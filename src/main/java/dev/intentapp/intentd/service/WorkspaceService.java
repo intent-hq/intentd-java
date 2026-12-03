@@ -23,6 +23,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
@@ -36,6 +37,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitCli.Result;
 import dev.intentapp.intentd.service.GitClone.Failure;
+import dev.intentapp.intentd.service.GitClone.Frame;
 import dev.intentapp.intentd.service.GitClone.Sink;
 import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 import dev.intentapp.intentd.service.PlainFolder.Guard;
@@ -87,6 +89,7 @@ public final class WorkspaceService {
         router.register("workspace.delete", (p, c) -> delete(p));
         router.register("workspace.initializeRepository", (p, c) -> initializeRepository(p));
         router.register("repo.list", (p, c) -> listKnownRepos());
+        router.register("repo.warmCache", (p, c) -> warmCache(GitService.requireStr(p, "githubUrl")));
         router.register("repo.remove", (p, c) -> removeKnownRepo(GitService.requireStr(p, "path")));
         router.register("workspace.retire",
                 (p, c) -> Map.of("workspace", retire(requireWorkspaceId(p))));
@@ -698,6 +701,60 @@ public final class WorkspaceService {
         }
     }
 
+    /** The one opportunistic cache warm in flight daemon-wide: {owner, repo}. */
+    private final AtomicReference<String[]> warmInFlight = new AtomicReference<>();
+
+    /**
+     * {@code repo.warmCache}: start a background refresh of one repository's
+     * cache slot; a second warm while one runs is {@code warm-in-flight}.
+     */
+    Map<String, Object> warmCache(String githubUrl) {
+        String url = SetContentRules.trimUnicode(githubUrl);
+        GitRemoteUrl parsed = GitRemoteUrl.parse(url);
+        RepoRef slug = parsed == null ? null : parsed.repoSlug();
+        if (slug == null) {
+            throw RpcException.invalidParams("invalid params: githubUrl carries no owner/repo pair: " + url);
+        }
+        for (String[] seg : new String[][] {{"owner", slug.owner()}, {"repo", slug.name()}}) {
+            String v = seg[1];
+            if (v.isEmpty()
+                    || v.equals(".")
+                    || v.equals("..")
+                    || v.startsWith("-")
+                    || v.contains("/")
+                    || v.contains("\\")
+                    || v.contains("\0")) {
+                throw RpcException.invalidParams("invalid params: githubUrl carries an invalid " + seg[0] + " segment: " + Toml.rustDebug(v));
+            }
+        }
+        Path cacheRoot = RepoCache.cacheRoot(workspacesParent());
+        String[] mine = {slug.owner(), slug.name()};
+        if (!warmInFlight.compareAndSet(null, mine)) {
+            String[] cur = warmInFlight.get();
+            String o = cur == null ? slug.owner() : cur[0];
+            String r = cur == null ? slug.name() : cur[1];
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "warm-in-flight");
+            data.put("owner", o);
+            data.put("repo", r);
+            throw new RpcException(RpcException.INTERNAL, "repo cache warm already in flight for " + o + "/" + r, data);
+        }
+        Thread.ofVirtual().start(() -> {
+            try {
+                RepoCache.ensure(cacheRoot, url, mine[0], mine[1], null);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.workspaces").log(Level.WARNING, "opportunistic repo cache warm failed: " + e.getMessage());
+            } finally {
+                warmInFlight.compareAndSet(mine, null);
+            }
+        });
+        var out = new LinkedHashMap<String, Object>();
+        out.put("started", true);
+        out.put("owner", slug.owner());
+        out.put("repo", slug.name());
+        return out;
+    }
+
     Map<String, Object> removeKnownRepo(String path) {
         return Map.of("removed", store.tx(db -> store.removeKnownRepo(db, path)));
     }
@@ -914,6 +971,8 @@ public final class WorkspaceService {
             }
             // Repository source: an existing repository, a new one (isNewRepo), or a GitHub clone.
             boolean newRepoDirect = false;
+            Path cacheHydration = null;
+            String hydrationUrl = null;
             boolean existingRepo = nonEmpty(repositoryPath) != null && Files.exists(Path.of(repositoryPath).resolve(".git"));
             boolean hasGithubUrl = githubUrl != null && !SetContentRules.trimUnicode(githubUrl).isEmpty();
             if (plain == null && !existingRepo) {
@@ -927,34 +986,79 @@ public final class WorkspaceService {
                             && provisions
                             && parsed != null
                             && parsed.repoSlug() != null) {
-                        throw RpcException.unsupported("workspace.create from githubUrl through the repository cache is not available in this daemon yet; pass clonePath to clone directly");
-                    }
-                    Path target = explicitClonePath ? Path.of(expandTilde(clonePath)) : root.resolve("clones").resolve(GitClone.defaultTarget(url));
-                    Path name = target.getFileName();
-                    if (target.toString().isEmpty()
-                            || name == null
-                            || name.toString().isEmpty()
-                            || name.toString().equals("..")
-                            || name.toString().equals(".")) {
-                        throw cloneFailed("path-invalid", "clonePath must resolve to a non-empty target");
-                    }
-                    if (targetExistsNonEmpty(target)) {
-                        throw cloneFailed("destination-exists-non-empty", "clone target already exists and is not empty: " + target);
-                    }
-                    Sink sink = progress != null ? progress.cloneSink() : GitClone.legacy(events, id,
-                            UUID.randomUUID().toString());
-                    Failure failure = GitClone.clone(url, target, true, sink);
-                    if (failure != null) {
-                        throw cloneFailed(failure.code(), failure.detail());
-                    }
-                    repositoryPath = target.toString();
-                    RepoRef gh = parsed == null ? null : parsed.githubRepo();
-                    if (gh != null) {
-                        if (repositoryOwner == null) {
-                            repositoryOwner = gh.owner();
+                        RepoRef slug = parsed.repoSlug();
+                        Sink legacy = GitClone.legacy(events, id,
+                                UUID.randomUUID().toString());
+                        if (progress != null) {
+                            progress.milestone("cache", 5, "Preparing repository cache...");
+                        } else {
+                            legacy.progress(new Frame("starting", 0, "Preparing repository cache..."), null);
                         }
-                        if (repositoryName == null) {
-                            repositoryName = gh.name();
+                        Path cachePath;
+                        try {
+                            cachePath = RepoCache.ensure(
+                                    RepoCache.cacheRoot(root),
+                                    url,
+                                    slug.owner(),
+                                    slug.name(),
+                                    progress == null ? null : progress.cacheSink());
+                        } catch (RpcException e) {
+                            String detail = GitCli.redactCredentials(e.code() == RpcException.INTERNAL ? e.detail() : e.getMessage());
+                            String code = GitClone.classify(detail);
+                            if (progress == null) {
+                                legacy.done(false, detail, code);
+                            }
+                            throw cloneFailed(code, detail);
+                        }
+                        if (progress != null) {
+                            progress.milestone("cache", CreateProgress.CLONE_SEGMENT_END, "Repository cache ready");
+                        } else {
+                            legacy.progress(new Frame("checkout", 90, "Repository cache ready"), null);
+                            legacy.done(true, null, null);
+                        }
+                        RepoRef cachedGh = parsed.githubRepo();
+                        if (cachedGh != null) {
+                            if (repositoryOwner == null) {
+                                repositoryOwner = cachedGh.owner();
+                            }
+                            if (repositoryName == null) {
+                                repositoryName = cachedGh.name();
+                            }
+                        }
+                        String slugName = nonEmpty(repositoryName) != null ? repositoryName : slug.name();
+                        repositoryPath = root.resolve(id)
+                                             .resolve(GitCli.folderSlug(slugName))
+                                             .toString();
+                        cacheHydration = cachePath;
+                        hydrationUrl = url;
+                    } else {
+                        Path target = explicitClonePath ? Path.of(expandTilde(clonePath)) : root.resolve("clones").resolve(GitClone.defaultTarget(url));
+                        Path name = target.getFileName();
+                        if (target.toString().isEmpty()
+                                || name == null
+                                || name.toString().isEmpty()
+                                || name.toString().equals("..")
+                                || name.toString().equals(".")) {
+                            throw cloneFailed("path-invalid", "clonePath must resolve to a non-empty target");
+                        }
+                        if (targetExistsNonEmpty(target)) {
+                            throw cloneFailed("destination-exists-non-empty", "clone target already exists and is not empty: " + target);
+                        }
+                        Sink sink = progress != null ? progress.cloneSink() : GitClone.legacy(events, id,
+                                UUID.randomUUID().toString());
+                        Failure failure = GitClone.clone(url, target, true, sink);
+                        if (failure != null) {
+                            throw cloneFailed(failure.code(), failure.detail());
+                        }
+                        repositoryPath = target.toString();
+                        RepoRef gh = parsed == null ? null : parsed.githubRepo();
+                        if (gh != null) {
+                            if (repositoryOwner == null) {
+                                repositoryOwner = gh.owner();
+                            }
+                            if (repositoryName == null) {
+                                repositoryName = gh.name();
+                            }
                         }
                     }
                 } else if (isNewRepo) {
@@ -1013,6 +1117,8 @@ public final class WorkspaceService {
                     parentId,
                     plain,
                     newRepoDirect,
+                    cacheHydration,
+                    hydrationUrl,
                     progress);
         } finally {
             reservedIds.remove(id);
@@ -1117,6 +1223,8 @@ public final class WorkspaceService {
             String parentId,
             Target plain,
             boolean newRepoDirect,
+            Path cacheHydration,
+            String hydrationUrl,
             CreateProgress progress) {
         Path gitRepo = nonEmpty(repositoryPath) == null || plain != null
                 ? null
@@ -1169,7 +1277,51 @@ public final class WorkspaceService {
         WorkspaceRow row = newRow(id, title == null ? "" : title.strip(),
                 branch, tags, now)
                 .with(cols);
-        if (newRepoDirect) {
+        if (cacheHydration != null) {
+            // githubUrl: hydrate <root>/<id>/<slug> from the repository cache (CoW copy, else a local clone).
+            Path checkout = Path.of(repositoryPath);
+            Path wsDir = root.resolve(id);
+            try {
+                Files.createDirectories(wsDir);
+            } catch (IOException e) {
+                throw RpcException.internal("cannot create workspace dir for cache hydration: " + FileService.ioText(e));
+            }
+            boolean cow = RepoCache.cowSupported(cacheHydration, wsDir);
+            if (progress != null) {
+                progress.milestone(cow ? "cow-copy" : "checkout", 88,
+                        cow ? "Copying repository..." : "Checking out repository...");
+            }
+            String base = row.str("base_ref");
+            Path cache = cacheHydration;
+            String url = hydrationUrl;
+            String[] provisioned;
+            try {
+                provisioned = RepoCache.withLock(cache,
+                        () -> {
+                            if (cow) {
+                                String sha = RepoCache.provisionCow(cache, checkout, branch, base);
+                                if (sha != null) {
+                                    GitCli.run(checkout, "remote", "set-url", "origin", url);
+                                    return new String[] {"cow", sha};
+                                }
+                                removeDirIfEmpty(wsDir);
+                            }
+                            String sha = RepoCache.provisionDirect(cache, checkout, url, branch, base,
+                                    progress == null ? null : progress.submoduleHydrationSink());
+                            return new String[] {"direct", sha};
+                        });
+            } catch (RuntimeException e) {
+                removeDirIfEmpty(wsDir);
+                throw e;
+            }
+            var hydrated = new LinkedHashMap<String, Object>();
+            hydrated.put("worktree_path", checkout.toString());
+            hydrated.put("checkout_mode", provisioned[0]);
+            if (row.str("base_commit_sha") == null) {
+                hydrated.put("base_commit_sha", provisioned[1]);
+            }
+            row = row.with(hydrated);
+        } else if (newRepoDirect) {
             // isNewRepo: work directly in the repository folder, on the workspace branch.
             if (gitRepo != null
                     && !isRemote
@@ -1838,8 +1990,8 @@ public final class WorkspaceService {
             boolean owned = wt != null
                     && parentIsWorkspaceDir(wt, w.id())
                     && (Path.of(wt).startsWith(bootRoot) || (location != null && Path.of(wt).startsWith(location)));
-            if (standalone && !owned) {
-                // The checkout is the user's own repository folder: keep it.
+            if (standalone) {
+                // Owned: removed with the workspace folder below. Not owned: the user's own repository, kept.
             } else if (!w.flag("plain_folder")
                     && repoPath != null
                     && wt != null

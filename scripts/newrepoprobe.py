@@ -56,7 +56,7 @@ def main():
                                    call("workspace.initializeRepository", path="rel/x"), call("workspace.initializeRepository")]
     out["errors"] = {
         "noPath": call("workspace.create", isNewRepo=True),
-        "githubUrl": call("workspace.create", githubUrl="https://github.com/acme/widget"),
+        "githubUrl": [x.split("\n")[0] if isinstance(x, str) else x for x in hide(call("workspace.create", githubUrl="file://" + os.path.join(scratch, "missing", "repo")))[:2]],
         "notBool": call("workspace.create", isNewRepo="yes", repositoryPath=fresh),
     }
     print(json.dumps(out))

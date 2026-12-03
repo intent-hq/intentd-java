@@ -77,7 +77,7 @@ def main():
     out["cloneErrors"] = {
         "exists": hide(err(c.call("workspace.create", {"githubUrl": url, "clonePath": target}))),
         "badUrl": hide(err(c.call("workspace.create", {"githubUrl": "file://" + os.path.join(scratch, "missing"), "clonePath": os.path.join(scratch, "x")}))),
-        "cache": err(c.call("workspace.create", {"githubUrl": url})),
+        "cache": err(c.call("workspace.create", {"githubUrl": url}))["workspace"]["checkoutMode"],
     }
     print(json.dumps(out))
 
