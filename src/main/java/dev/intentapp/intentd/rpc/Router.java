@@ -1,6 +1,6 @@
-package com.intent.intentd.rpc;
+package dev.intentapp.intentd.rpc;
 
-import com.intent.intentd.json.Json;
+import dev.intentapp.intentd.json.Json;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;

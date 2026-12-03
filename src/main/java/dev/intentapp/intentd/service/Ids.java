@@ -1,4 +1,4 @@
-package com.intent.intentd.service;
+package dev.intentapp.intentd.service;
 
 import java.security.SecureRandom;
 import java.time.Instant;

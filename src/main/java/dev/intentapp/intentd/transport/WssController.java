@@ -1,6 +1,6 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
-import com.intent.intentd.config.Config;
+import dev.intentapp.intentd.config.Config;
 import java.io.IOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;

@@ -1,6 +1,6 @@
-package com.intent.intentd.config;
+package dev.intentapp.intentd.config;
 
-import com.intent.intentd.json.Json;
+import dev.intentapp.intentd.json.Json;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

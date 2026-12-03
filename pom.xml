@@ -4,7 +4,7 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>com.intent</groupId>
+  <groupId>dev.intentapp</groupId>
   <artifactId>intentd-java</artifactId>
   <version>0.1.0-SNAPSHOT</version>
   <name>intentd-java</name>
@@ -12,7 +12,7 @@
   <properties>
     <maven.compiler.release>25</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <main.class>com.intent.intentd.Main</main.class>
+    <main.class>dev.intentapp.intentd.Main</main.class>
     <sqlite.version>3.50.3.0</sqlite.version>
     <native.plugin.version>0.11.1</native.plugin.version>
   </properties>

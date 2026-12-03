@@ -1,4 +1,4 @@
-package com.intent.intentd.rpc;
+package dev.intentapp.intentd.rpc;
 
 import java.util.LinkedHashMap;
 import java.util.Map;

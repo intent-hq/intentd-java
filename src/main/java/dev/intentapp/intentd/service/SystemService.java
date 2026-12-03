@@ -1,12 +1,12 @@
-package com.intent.intentd.service;
+package dev.intentapp.intentd.service;
 
-import com.intent.intentd.Version;
-import com.intent.intentd.rpc.Params;
-import com.intent.intentd.rpc.Router;
-import com.intent.intentd.rpc.RpcException;
-import com.intent.intentd.store.Store;
-import com.intent.intentd.tls.SelfSignedCert;
-import com.intent.intentd.transport.WssController;
+import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.tls.SelfSignedCert;
+import dev.intentapp.intentd.transport.WssController;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;

@@ -1,8 +1,8 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
-import com.intent.intentd.config.TokenStore;
-import com.intent.intentd.rpc.Router;
-import com.intent.intentd.tls.SelfSignedCert;
+import dev.intentapp.intentd.config.TokenStore;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.tls.SelfSignedCert;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

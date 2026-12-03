@@ -1,4 +1,4 @@
-package com.intent.intentd;
+package dev.intentapp.intentd;
 
 public final class Version {
     /** Daemon build version. */

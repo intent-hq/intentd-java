@@ -1,4 +1,4 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
 import java.net.Inet4Address;
 import java.net.Inet6Address;

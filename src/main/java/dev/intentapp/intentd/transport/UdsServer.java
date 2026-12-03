@@ -1,7 +1,7 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
-import com.intent.intentd.rpc.Router;
-import com.intent.intentd.rpc.RpcException;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;

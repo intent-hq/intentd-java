@@ -1,6 +1,6 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
-import com.intent.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;

@@ -1,4 +1,4 @@
-package com.intent.intentd.json;
+package dev.intentapp.intentd.json;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;

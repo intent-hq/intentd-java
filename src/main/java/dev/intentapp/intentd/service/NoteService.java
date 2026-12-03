@@ -1,11 +1,11 @@
-package com.intent.intentd.service;
+package dev.intentapp.intentd.service;
 
-import com.intent.intentd.json.Json;
-import com.intent.intentd.rpc.Params;
-import com.intent.intentd.rpc.Router;
-import com.intent.intentd.rpc.RpcException;
-import com.intent.intentd.store.Store;
-import com.intent.intentd.store.Store.NoteRow;
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.NoteRow;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;

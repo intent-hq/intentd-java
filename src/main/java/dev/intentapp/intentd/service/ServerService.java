@@ -1,13 +1,13 @@
-package com.intent.intentd.service;
+package dev.intentapp.intentd.service;
 
-import com.intent.intentd.config.Config;
-import com.intent.intentd.config.TokenStore;
-import com.intent.intentd.rpc.Params;
-import com.intent.intentd.rpc.Router;
-import com.intent.intentd.rpc.RpcException;
-import com.intent.intentd.tls.SelfSignedCert;
-import com.intent.intentd.transport.HostAddresses;
-import com.intent.intentd.transport.WssController;
+import dev.intentapp.intentd.config.Config;
+import dev.intentapp.intentd.config.TokenStore;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.tls.SelfSignedCert;
+import dev.intentapp.intentd.transport.HostAddresses;
+import dev.intentapp.intentd.transport.WssController;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URLEncoder;

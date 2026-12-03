@@ -1,6 +1,6 @@
-package com.intent.intentd.transport;
+package dev.intentapp.intentd.transport;
 
-import com.intent.intentd.json.Json;
+import dev.intentapp.intentd.json.Json;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;

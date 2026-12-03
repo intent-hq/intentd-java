@@ -1,6 +1,6 @@
-package com.intent.intentd.store;
+package dev.intentapp.intentd.store;
 
-import com.intent.intentd.json.Json;
+import dev.intentapp.intentd.json.Json;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;

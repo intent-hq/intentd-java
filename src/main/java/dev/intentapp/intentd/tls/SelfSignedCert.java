@@ -1,4 +1,4 @@
-package com.intent.intentd.tls;
+package dev.intentapp.intentd.tls;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
