@@ -3,9 +3,11 @@ package dev.intentapp.intentd.service;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
@@ -51,6 +53,7 @@ final class AgentBindings implements Bindings {
             case "terminal" -> terminal(rest, a);
             case "search" -> search(rest, a);
             case "script" -> script(rest, a);
+            case "crossWorkspace" -> crossWorkspace(rest, a);
             case "primitive" -> primitive(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
@@ -60,6 +63,584 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- crossWorkspace (bindings/cross_workspace.rs) --------------------------------------------
+
+    static final int NOTE_READ_BUDGET_BYTES = 480_000;
+    static final long CONV_DEFAULT_READ_LIMIT = 20;
+    static final long CONV_MAX_READ_LIMIT = 100;
+    static final int READ_PAGE_WALK_CAP = 100;
+
+    private Map<String, Object> wsRow(String id) {
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT * FROM workspace WHERE id = ?", id));
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    /**
+     * {@code github_repository_identity}: case-folded (owner, name), {@code
+     * .git} stripped.
+     */
+    static String[] githubIdentity(Map<String, Object> w) {
+        String owner = w.get("repository_owner") instanceof String o ? SkillService.rustTrim(o.toLowerCase(Locale.ROOT)) : "";
+        String name = w.get("repository_name") instanceof String n ? SkillService.rustTrim(n.toLowerCase(Locale.ROOT)) : "";
+        if (name.endsWith(".git")) {
+            name = name.substring(0, name.length() - 4);
+        }
+        return owner.isEmpty() || name.isEmpty()
+                ? null
+                : new String[] {owner, name};
+    }
+
+    static String repoPath(Map<String, Object> w) {
+        return w.get("repository_path") instanceof String p && !p.isEmpty()
+                ? p
+                : null;
+    }
+
+    static boolean hasRepositoryIdentity(Map<String, Object> w) {
+        return githubIdentity(w) != null || repoPath(w) != null;
+    }
+
+    static boolean shareRepository(Map<String, Object> a, Map<String, Object> b) {
+        String[] ia = githubIdentity(a);
+        String[] ib = githubIdentity(b);
+        if (ia != null && ib != null && Arrays.equals(ia, ib)) {
+            return true;
+        }
+        String pa = repoPath(a);
+        return pa != null && pa.equals(repoPath(b));
+    }
+
+    static boolean areRelatives(Map<String, Object> a, Map<String, Object> b) {
+        return !a.get("id").equals(b.get("id")) && (b.get("id").equals(a.get("parent_workspace_id")) || a.get("id").equals(b.get("parent_workspace_id")));
+    }
+
+    /** {@code visible_workspace}: a live, non-Assistant workspace row, else null. */
+    private Map<String, Object> visibleWorkspace(String id) {
+        if (id == null || WorkspaceService.CHIEF_ID.equals(id)) {
+            return null;
+        }
+        return wsRow(id);
+    }
+
+    private boolean visibleSiblings(Map<String, Object> a, Map<String, Object> b) {
+        Object pa = a.get("parent_workspace_id");
+        return !a.get("id").equals(b.get("id"))
+                && pa != null
+                && pa.equals(b.get("parent_workspace_id"))
+                && visibleWorkspace((String) pa) != null;
+    }
+
+    /** {@code sibling_workspace_or_throw}. */
+    private Map<String, Object> siblingOrThrow(String target) {
+        var current = wsRow(session.workspaceId);
+        if (current == null) {
+            throw new HostError("internal error: Current workspace not found");
+        }
+        var t = wsRow(target);
+        if (t == null) {
+            throw new HostError("internal error: Target workspace not found: " + target);
+        }
+        boolean same = hasRepositoryIdentity(current) && shareRepository(current, t);
+        if (!same && (areRelatives(current, t) || visibleSiblings(current, t))) {
+            return t;
+        }
+        if (!hasRepositoryIdentity(current)) {
+            throw new HostError("internal error: Current workspace is not associated with a repository");
+        }
+        if (!shareRepository(current, t)) {
+            throw new HostError("internal error: Access denied: Can only access workspaces in the same repository");
+        }
+        return t;
+    }
+
+    /** {@code lineage_relative_op}. */
+    private Map<String, Object> lineageTarget(String target, boolean allowSelf) {
+        var current = wsRow(session.workspaceId);
+        if (current == null) {
+            throw new HostError("not found: workspace " + session.workspaceId);
+        }
+        String refusal = allowSelf ? "not found: workspace " + target + " is not a parent, child or sibling of this workspace; ws.crossWorkspace lineage reads cover only direct relatives and siblings" : "not found: workspace " + target + " is not a parent or child of this workspace; ws.crossWorkspace lineage messaging covers only direct relatives";
+        var t = visibleWorkspace(target);
+        if (t == null) {
+            throw new HostError(refusal);
+        }
+        if (allowSelf && current.get("id").equals(t.get("id"))) {
+            return t;
+        }
+        if (!(areRelatives(current, t) || (allowSelf && visibleSiblings(current, t)))) {
+            throw new HostError(refusal);
+        }
+        return t;
+    }
+
+    private static String targetWorkspace(Map<?, ?> a) {
+        return reqStr(a, "targetWorkspaceId", "targetWorkspaceId is required");
+    }
+
+    private Object crossWorkspace(String method, Map<?, ?> a) {
+        return switch (method) {
+            case "listSiblings" -> cwListSiblings(a);
+            case "readNote" -> cwReadNote(a);
+            case "listNotes" -> cwListNotes(a);
+            case "listAgents" -> {
+                Object out = cwListAgents(a);
+                stripAgentHiddenFields(out);
+                yield out;
+            }
+            case "readConversation" -> {
+                Object out = cwReadConversation(a);
+                stripAgentHiddenFields(out);
+                yield out;
+            }
+            case "send" -> cwSend(a);
+            case "search" -> throw new HostError("unsupported: ws.crossWorkspace.search is not available in this daemon yet; use listSiblings and listNotes");
+            default -> throw new HostError("host: unknown method `crossWorkspace." + method + "`");
+        };
+    }
+
+    private Object cwListSiblings(Map<?, ?> a) {
+        Object raw = a.get("includeRetired");
+        if (a.containsKey("includeRetired") && !(raw instanceof Boolean)) {
+            throw new HostError("invalid params: `includeRetired` must be a boolean");
+        }
+        boolean includeRetired = Boolean.TRUE.equals(raw);
+        var current = wsRow(session.workspaceId);
+        if (current == null) {
+            throw new HostError("internal error: Current workspace not found");
+        }
+        if (!hasRepositoryIdentity(current)) {
+            throw new HostError("internal error: Current workspace is not associated with a repository");
+        }
+        String predicate = includeRetired ? "" : " AND status <> 'Retired'";
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT * FROM workspace WHERE id <> ? AND id <> ?" + predicate + " ORDER BY created_at, id",
+                WorkspaceService.CHIEF_ID, session.workspaceId));
+        var out = new ArrayList<Object>();
+        for (var w : rows) {
+            if ("Deleted".equals(w.get("status")) || !shareRepository(current, w)) {
+                continue;
+            }
+            var row = new LinkedHashMap<String, Object>();
+            String title = w.get("title") instanceof String t && !t.isEmpty()
+                    ? t
+                    : "Untitled";
+            row.put("id", w.get("id"));
+            row.put("title", title);
+            row.put("branch", w.get("branch"));
+            row.put("status", w.get("status"));
+            row.put("createdAt", w.get("created_at"));
+            row.put("updatedAt", w.get("updated_at"));
+            String[] links = workspaceLinks((String) w.get("id"), title);
+            row.put("link", links[0]);
+            row.put("markdownLink", links[1]);
+            out.add(row);
+        }
+        return out;
+    }
+
+    private Object cwListNotes(Map<?, ?> a) {
+        String target = reqStr(a, "targetWorkspaceId", "workspaceId is required");
+        siblingOrThrow(target);
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT id, title, created_at, updated_at FROM note WHERE workspace_id = ? ORDER BY created_at", target));
+        var out = new ArrayList<Object>();
+        for (var n : rows) {
+            var row = new LinkedHashMap<String, Object>();
+            row.put("id", n.get("id"));
+            row.put("title", n.get("title"));
+            row.put("createdAt", n.get("created_at"));
+            row.put("updatedAt", n.get("updated_at"));
+            if (n.get("id") instanceof String nid && !SkillService.rustTrim(nid).isEmpty()) {
+                String[] links = noteLinks(target, nid, n.get("title") instanceof String t ? t : "");
+                row.put("link", links[0]);
+                row.put("markdownLink", links[1]);
+            }
+            out.add(row);
+        }
+        return out;
+    }
+
+    static int escapedLen(String s) {
+        return (int) NoteReadBounds.jsonLen(s) - 2;
+    }
+
+    private Object cwReadNote(Map<?, ?> a) {
+        String both = "Both workspaceId and noteId are required";
+        String target = reqStr(a, "targetWorkspaceId", both);
+        String noteId = reqStr(a, "noteId", both);
+        Long startLineOpt = optPositiveLine(a, "startLine");
+        Long maxLinesOpt = optPositiveLine(a, "maxLines");
+        Long startOffsetOpt = optPositiveLine(a, "startOffset");
+        boolean requested = startLineOpt != null || maxLinesOpt != null || startOffsetOpt != null;
+        var t = siblingOrThrow(target);
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT id, title, content FROM note WHERE workspace_id = ? AND id = ?",
+                target, noteId));
+        if (rows.isEmpty()) {
+            throw new HostError("internal error: Note not found: " + noteId + " in workspace " + target);
+        }
+        var note = rows.getFirst();
+        String content = note.get("content") instanceof String c ? c : "";
+        String[] lines = content.split("\n", -1);
+        int total = lines.length;
+        long startLine = startLineOpt == null ? 1 : startLineOpt;
+        if (startLine > total) {
+            throw new HostError("invalid params: startLine (" + startLine + ") exceeds total lines in note (" + total + ")");
+        }
+        long startOffset = startOffsetOpt == null ? 0 : startOffsetOpt;
+        byte[] first = lines[(int) startLine - 1].getBytes(StandardCharsets.UTF_8);
+        if (startOffset > 0 && (startOffset >= first.length || (first[(int) startOffset] & 0xC0) == 0x80)) {
+            throw new HostError("invalid params: startOffset (" + startOffset + ") is not a character boundary inside the start line (" + first.length + " bytes)");
+        }
+        long maxLines = maxLinesOpt == null ? Long.MAX_VALUE : Math.max(1, maxLinesOpt);
+        var body = new StringBuilder();
+        var numbered = new StringBuilder();
+        long endLine = startLine - 1;
+        boolean lineCut = false;
+        Long cutOffset = null;
+        long used = 0;
+        for (long number = startLine; number <= total; number++) {
+            if (number - startLine >= maxLines) {
+                break;
+            }
+            long lineOffset = number == startLine ? startOffset : 0;
+            byte[] lb = lines[(int) number - 1].getBytes(StandardCharsets.UTF_8);
+            String line = new String(lb, (int) lineOffset, lb.length - (int) lineOffset, StandardCharsets.UTF_8);
+            String prefix = String.format("%4d | ", number);
+            int sep = number > startLine ? 1 : 0;
+            int sepCost = 2 * sep;
+            int escaped = escapedLen(line);
+            long cost = 2L * (escaped + sepCost) + prefix.length();
+            String served;
+            if (used + cost <= NOTE_READ_BUDGET_BYTES) {
+                served = line;
+            } else if (number == startLine) {
+                long room = Math.max(0, NOTE_READ_BUDGET_BYTES - prefix.length()) / 2;
+                var cut = new StringBuilder();
+                long u = 0;
+                for (int i = 0; i < line.length(); ) {
+                    int cp = line.codePointAt(i);
+                    String ch = new String(Character.toChars(cp));
+                    int c = escapedLen(ch);
+                    if (u + c > room) {
+                        break;
+                    }
+                    u += c;
+                    cut.append(ch);
+                    i += Character.charCount(cp);
+                }
+                if (cut.isEmpty() && !line.isEmpty()) {
+                    cut.appendCodePoint(line.codePointAt(0));
+                }
+                served = cut.toString();
+                int servedBytes = served.getBytes(StandardCharsets.UTF_8).length;
+                if (servedBytes < line.getBytes(StandardCharsets.UTF_8).length) {
+                    lineCut = true;
+                    cutOffset = lineOffset + servedBytes;
+                }
+            } else {
+                break;
+            }
+            if (sep == 1) {
+                body.append('\n');
+                numbered.append('\n');
+            }
+            body.append(served);
+            numbered.append(prefix).append(served);
+            used += 2L * (escapedLen(served) + sepCost) + prefix.length();
+            endLine = number;
+            if (lineCut) {
+                break;
+            }
+        }
+        boolean truncated = lineCut
+                || startLine > 1
+                || startOffset > 0
+                || endLine < total;
+        var out = new LinkedHashMap<String, Object>();
+        out.put("id", note.get("id"));
+        out.put("title", note.get("title"));
+        out.put("content", body.toString());
+        out.put("numberedContent", numbered.toString());
+        out.put("sourceWorkspaceId", target);
+        out.put("sourceWorkspaceTitle", t.get("title"));
+        out.put("branch", t.get("branch"));
+        out.put("lineCount", (long) total);
+        if (requested || truncated) {
+            out.put("startLine", startLine);
+            out.put("endLine", endLine);
+            out.put("truncated", truncated);
+            out.put("nextStartLine",
+                    cutOffset != null
+                            ? (Object) endLine
+                            : endLine < total ? (Object) (endLine + 1) : null);
+            out.put("nextStartOffset", cutOffset);
+            if (startOffset > 0) {
+                out.put("startOffset", startOffset);
+            }
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> agentsOf(String ws) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", ws);
+        var listed = (Map<String, Object>) rpc("agent.list", p);
+        var out = new ArrayList<Map<String, Object>>();
+        if (listed.get("agents") instanceof List<?> l) {
+            for (Object o : l) {
+                out.add((Map<String, Object>) o);
+            }
+        }
+        return out;
+    }
+
+    private static String lastActivity(Map<String, Object> agent) {
+        return agent.get("lastActivity") instanceof String s ? s : (String) agent.get("updatedAt");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object cwListAgents(Map<?, ?> a) {
+        String targetId = targetWorkspace(a);
+        boolean includeCompleted = Boolean.TRUE.equals(a.get("includeCompleted"));
+        var target = lineageTarget(targetId, true);
+        String tid = (String) target.get("id");
+        var agents = new ArrayList<Map<String, Object>>();
+        for (var ag : agentsOf(tid)) {
+            Object st = ag.get("status");
+            if ("deleted".equals(st)
+                    || (!includeCompleted && ("completed".equals(st) || "error".equals(st)))) {
+                continue;
+            }
+            agents.add(ag);
+        }
+        agents.sort((x, y) -> String.valueOf(lastActivity(y)).compareTo(String.valueOf(lastActivity(x))));
+        var rows = new ArrayList<Object>();
+        for (var ag : agents) {
+            String name = ag.get("name") instanceof String n ? n : "";
+            String link = "intent://local/" + tid + "/agent/" + ag.get("id");
+            var row = new LinkedHashMap<String, Object>();
+            row.put("id", ag.get("id"));
+            row.put("name", name);
+            row.put("status", ag.get("status"));
+            row.put("lastActivity", lastActivity(ag));
+            row.put("link", link);
+            row.put("markdownLink", markdownLink(SkillService.rustTrim(name).isEmpty() ? "Agent" : name, link));
+            if (ag.get("parentAgentId") != null) {
+                row.put("parentAgentId", ag.get("parentAgentId"));
+            }
+            if (ag.get("metadata") instanceof Map<?, ?> md && md.get("taskNoteId") != null) {
+                row.put("taskNoteId", md.get("taskNoteId"));
+            }
+            rows.add(row);
+        }
+        String title = SkillService.rustTrim(target.get("title") instanceof String t ? t : "");
+        var out = new LinkedHashMap<String, Object>();
+        out.put("workspaceId", tid);
+        out.put("workspaceTitle", title.isEmpty() ? "Untitled" : title);
+        out.put("agents", rows);
+        return out;
+    }
+
+    private static Map<String, Object> withoutToolCalls(Map<String, Object> message) {
+        if (message.get("contentBlocks") instanceof List<?> blocks) {
+            var kept = new ArrayList<Object>();
+            for (Object b : blocks) {
+                Object type = b instanceof Map<?, ?> m ? m.get("type") : null;
+                if (!"tool_use".equals(type) && !"tool_result".equals(type)) {
+                    kept.add(b);
+                }
+            }
+            var copy = new LinkedHashMap<>(message);
+            copy.put("contentBlocks", kept);
+            return copy;
+        }
+        return message;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> conversationPage(String agentId, String ws, long limit,
+            String token) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", ws);
+        p.put("agentId", agentId);
+        p.put("limit", limit);
+        if (token != null) {
+            p.put("nextToken", token);
+        }
+        p.put("projection", "slim");
+        p.put("includeInProgress", false);
+        return (Map<String, Object>) rpc("agent.getConversation", p);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object cwReadConversation(Map<?, ?> a) {
+        String targetId = targetWorkspace(a);
+        String agentId = reqStr(a, "agentId", "agentId is required");
+        var target = lineageTarget(targetId, true);
+        String tid = (String) target.get("id");
+        var getP = new LinkedHashMap<String, Object>();
+        getP.put("agentId", agentId);
+        getP.put("workspaceId", tid);
+        var got = (Map<String, Object>) rpc("agent.get", getP);
+        var agent = got.get("agent") instanceof Map<?, ?> m ? (Map<String, Object>) m : got;
+        if (!tid.equals(agent.get("workspaceId"))) {
+            throw new HostError("agent " + agentId + " not found in workspace " + tid);
+        }
+        Long lastN = a.get("lastN") instanceof Long n ? n : null;
+        Long startTurn = a.get("startTurn") instanceof Long n ? n : null;
+        Long endTurn = a.get("endTurn") instanceof Long n ? n : null;
+        boolean includeToolCalls = Boolean.TRUE.equals(a.get("includeToolCalls"));
+        if (lastN != null && lastN < 1) {
+            throw new HostError("limit must be a positive integer");
+        }
+        boolean turnRange = startTurn != null || endTurn != null;
+        long firstLimit = turnRange
+                ? 1
+                : lastN == null ? CONV_DEFAULT_READ_LIMIT : Math.min(lastN, CONV_MAX_READ_LIMIT);
+        var first = conversationPage(agentId, tid, firstLimit, null);
+        var rows = new ArrayList<Object>(first.get("messages") instanceof List<?> l ? l : List.of());
+        long total = first.get("totalMessages") instanceof Long t ? t : rows.size();
+        String next = first.get("nextToken") instanceof String s ? s : null;
+        long winStart;
+        long winEnd;
+        if (turnRange) {
+            long start = Math.max(1, startTurn == null ? 1 : startTurn) - 1;
+            long end = Math.min(endTurn == null ? total : Math.min(endTurn, total),
+                    start + CONV_MAX_READ_LIMIT);
+            if (end < start + 1) {
+                throw new HostError("endTurn must be greater than or equal to startTurn");
+            }
+            winStart = start;
+            winEnd = end;
+        } else {
+            winStart = Math.max(0, total - firstLimit);
+            winEnd = total;
+        }
+        long covered = rows.size();
+        int keep = (int) Math.min(Math.max(0, winEnd - Math.max(0, total - covered)),
+                rows.size());
+        rows = new ArrayList<>(rows.subList(0, keep));
+        int guard = 0;
+        while (Math.max(0, total - covered) > winStart && next != null) {
+            if (++guard > READ_PAGE_WALK_CAP) {
+                break;
+            }
+            long missing = Math.max(0, total - covered) - winStart;
+            var page = conversationPage(agentId, tid, Math.min(missing, 200), next);
+            var older = page.get("messages") instanceof List<?> l ? l : List.of();
+            if (older.isEmpty()) {
+                break;
+            }
+            covered += older.size();
+            var merged = new ArrayList<Object>(older);
+            merged.addAll(rows);
+            keep = (int) Math.min(Math.max(0, winEnd - Math.max(0, total - covered)),
+                    merged.size());
+            rows = new ArrayList<>(merged.subList(0, keep));
+            next = page.get("nextToken") instanceof String s ? s : null;
+        }
+        long suffixStart = Math.max(0, total - covered);
+        int localStart = (int) Math.min(Math.max(0, winStart - suffixStart), rows.size());
+        var selected = rows.subList(localStart, rows.size());
+        var messages = new ArrayList<Object>();
+        for (Object o : selected) {
+            var m = (Map<String, Object>) o;
+            var kept = includeToolCalls ? m : withoutToolCalls(m);
+            if (!(kept.get("contentBlocks") instanceof List<?> b) || !b.isEmpty()) {
+                messages.add(kept);
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("workspaceId", tid);
+        out.put("workspaceTitle", target.get("title"));
+        out.put("agentId", agentId);
+        out.put("agentName", agent.get("name"));
+        out.put("status", agent.get("status"));
+        out.put("sessionStatus", agent.get("status"));
+        out.put("totalMessages", total);
+        out.put("returnedMessages", (long) messages.size());
+        out.put("startTurn", Math.max(winStart, suffixStart) + 1);
+        out.put("endTurn", winEnd);
+        out.put("includeToolCalls", includeToolCalls);
+        out.put("taskNoteId", agent.get("metadata") instanceof Map<?, ?> md ? md.get("taskNoteId") : null);
+        out.put("createdAt", agent.get("createdAt"));
+        out.put("updatedAt", agent.get("updatedAt"));
+        out.put("lastActivity", agent.get("lastActivity"));
+        out.put("messages", messages);
+        return out;
+    }
+
+    private Object cwSend(Map<?, ?> a) {
+        String targetId = targetWorkspace(a);
+        String agentId = reqStr(a, "agentId", "agentId is required");
+        if (!(a.get("message") instanceof String message) || SkillService.rustTrim(message).isEmpty()) {
+            throw new HostError("message must be a non-empty string");
+        }
+        Object pr = a.get("priority");
+        String priority;
+        if (pr == null || "queue".equals(pr)) {
+            priority = null;
+        } else if ("interrupt".equals(pr)) {
+            priority = "interrupt";
+        } else {
+            throw new HostError("priority must be \"queue\" or \"interrupt\"");
+        }
+        String messageId = "user-msg-" + UUID.randomUUID();
+        var target = lineageTarget(targetId, true);
+        String tid = (String) target.get("id");
+        var current = wsRow(session.workspaceId);
+        boolean isChild = !tid.equals(session.workspaceId) && session.workspaceId.equals(target.get("parent_workspace_id"));
+        boolean isParent = !tid.equals(session.workspaceId) && current != null && tid.equals(current.get("parent_workspace_id"));
+        if (!isChild && !isParent) {
+            throw new HostError("workspace " + tid + " is not a parent or child of this workspace; ws.crossWorkspace lineage messaging covers only direct relatives (siblings are read-only; use ws.agent.send within this workspace)");
+        }
+        var refusal = pendingSendRefusal(agentId);
+        if (refusal != null) {
+            return refusal;
+        }
+        var caller = runtime.store.tx(db -> runtime.store.rows(db, "SELECT name, workspace_id, status FROM agent_session WHERE id = ?", session.id));
+        if (caller.isEmpty() || !session.workspaceId.equals(caller.getFirst()
+                .get("workspace_id"))
+                || "deleted".equals(caller.getFirst().get("status"))) {
+            throw new HostError("invalid params: caller agent " + session.id + " is not an active agent of this workspace");
+        }
+        var targetAgent = runtime.store.tx(db -> runtime.store.rows(db, "SELECT name, workspace_id, status FROM agent_session WHERE id = ?", agentId));
+        if (targetAgent.isEmpty() || !tid.equals(targetAgent.getFirst().get("workspace_id"))) {
+            throw new HostError("not found: agent " + agentId + " not found in workspace " + tid);
+        }
+        if ("deleted".equals(targetAgent.getFirst().get("status"))) {
+            throw new HostError("invalid params: agent " + agentId + " is deleted");
+        }
+        String currentTitle = current == null ? "" : SkillService.rustTrim(String.valueOf(current.get("title")));
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("type", "lineage_message");
+        metadata.put("fromAgentId", session.id);
+        metadata.put("fromAgentName", caller.getFirst().get("name")
+                + ", workspace "
+                + session.workspaceId
+                + " \""
+                + (currentTitle.isEmpty() ? "Untitled" : currentTitle)
+                + "\"");
+        metadata.put("fromWorkspaceId", session.workspaceId);
+        Map<String, Object> outcome;
+        try {
+            outcome = CallerAgent.runAs(
+                    session.id,
+                    () -> runtime.service.sendFromAgent(tid, agentId, message, messageId, priority, metadata,
+                            session.id));
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", agentId);
+        out.put("agentName", targetAgent.getFirst().get("name"));
+        out.put("workspaceId", tid);
+        out.put("workspaceTitle", target.get("title"));
+        out.putAll(outcome);
+        out.putIfAbsent("messageId", messageId);
+        return out;
     }
 
     // ---- script (bindings/script.rs) -------------------------------------------------------------

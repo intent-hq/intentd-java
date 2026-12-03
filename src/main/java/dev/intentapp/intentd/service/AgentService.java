@@ -775,8 +775,11 @@ public final class AgentService {
         Map<String, Object> metadata = explicitMetadata instanceof Map<?, ?> em ? new LinkedHashMap<>((Map<String, Object>) em) : new LinkedHashMap<>(Map.of("type", "agent_message"));
         metadata.remove("fromPrincipalId");
         metadata.put("fromAgentId", caller);
-        var cn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", caller));
-        metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
+        // A lineage message (crossWorkspace.send) carries its composed "name, workspace" sender.
+        if (!("lineage_message".equals(metadata.get("type")) && metadata.get("fromAgentName") instanceof String)) {
+            var cn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", caller));
+            metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
+        }
         message = annotateSender(message, metadata);
         boolean interrupt = "interrupt".equals(priority);
         if (interrupt && runtime.isBusy(target)) {

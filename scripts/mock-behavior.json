@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-cross",
+   "response": "crossed",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "cross",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst d = await ws.workspace.details();\nconst parent = d.parent.id;\nconst sib = d.siblings[0].id;\nconst notes = await ws.crossWorkspace.listNotes(parent);\nconst plan = notes.find((n) => n.title === 'Plan');\nconst part = await ws.crossWorkspace.readNote(parent, plan.id, { startLine: 2, maxLines: 1 });\nconst whole = await ws.crossWorkspace.readNote(parent, plan.id);\nlet past; try { await ws.crossWorkspace.readNote(parent, plan.id, { startLine: 9 }); } catch (e) { past = short(e); }\nlet missingNote; try { await ws.crossWorkspace.readNote(parent, 'nope'); } catch (e) { missingNote = short(e); }\nconst agents = await ws.crossWorkspace.listAgents(parent);\nconst boss = agents.agents.find((a) => a.name === 'Boss');\nconst conv = await ws.crossWorkspace.readConversation(parent, boss.id, { lastN: 5 });\nconst sent = await ws.crossWorkspace.send(parent, boss.id, 'status please');\nlet sibSend; try { await ws.crossWorkspace.send(sib, boss.id, 'x'); } catch (e) { sibSend = short(e); }\nlet noMsg; try { await ws.crossWorkspace.send(parent, boss.id, '  '); } catch (e) { noMsg = short(e); }\nlet badPri; try { await ws.crossWorkspace.send(parent, boss.id, 'x', 'now'); } catch (e) { badPri = short(e); }\nlet stranger; try { await ws.crossWorkspace.listAgents('nope'); } catch (e) { stranger = short(e); }\nlet noTarget; try { await ws.crossWorkspace.listAgents(); } catch (e) { noTarget = short(e); }\nconst sibAgents = await ws.crossWorkspace.listAgents(sib);\nlet siblings; try { siblings = (await ws.crossWorkspace.listSiblings()).map((w) => w.title); } catch (e) { siblings = short(e); }\nreturn { notes: notes.map((n) => [n.title, n.markdownLink]), part: { content: part.content, numbered: part.numberedContent, start: part.startLine, end: part.endLine, truncated: part.truncated, next: part.nextStartLine, lineCount: part.lineCount },\n  whole: Object.keys(whole), past, missingNote, agents: agents.agents.map((a) => [a.name, a.status, a.markdownLink]), title: agents.workspaceTitle,\n  conv: { total: conv.totalMessages, returned: conv.returnedMessages, start: conv.startTurn, end: conv.endTurn, roles: conv.messages.map((m) => m.role), name: conv.agentName },\n  sent: { ok: sent.ok, agentName: sent.agentName, title: sent.workspaceTitle, hasMsgId: !!sent.messageId }, sibSend, noMsg, badPri, stranger, noTarget, sibAgents: sibAgents.agents.length, siblings };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-script",
    "response": "scripted",
    "emitToolBlocks": true,

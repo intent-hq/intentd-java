@@ -793,7 +793,9 @@ public final class Store implements AutoCloseable {
         CREATE INDEX IF NOT EXISTS idx_hook_active_agent ON hook(agent_id, created_at) WHERE state IN ('scheduled', 'running');
         CREATE INDEX IF NOT EXISTS idx_hook_active_workspace ON hook(workspace_id, created_at) WHERE state IN ('scheduled', 'running');
         """,
-        // intent-store 0074 + 0112: the agent message full-text index and its search context.
+        // intent-store 0074 + 0112: the agent message full-text index and its search context
+        // (json_extract for ->> and an ordered subquery for group_concat ORDER BY: the same text,
+        // and the schema stays readable by SQLite before 3.44).
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS agent_message_fts USING fts5(
           text,
@@ -807,11 +809,12 @@ public final class Store implements AutoCloseable {
           INSERT INTO agent_message_fts(rowid, text)
           VALUES (new.rowid, CASE
             WHEN json_valid(new.content) = 0 THEN new.content
-            WHEN json_type(new.content) = 'text' THEN new.content ->> '$'
+            WHEN json_type(new.content) = 'text' THEN json_extract(new.content, '$')
             WHEN json_type(new.content) = 'array' THEN COALESCE(
-              (SELECT group_concat(new.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+              (SELECT group_concat(t, ' ') FROM (SELECT json_extract(new.content, je.fullkey || '.text') AS t
                  FROM json_each(new.content) AS je
-                WHERE json_type(new.content, je.fullkey || '.text') = 'text'),
+                 WHERE json_type(new.content, je.fullkey || '.text') = 'text'
+                 ORDER BY je.key)),
               '')
             ELSE json(new.content)
           END);
@@ -828,11 +831,12 @@ public final class Store implements AutoCloseable {
           INSERT INTO agent_message_fts(rowid, text)
           SELECT new.rowid, CASE
             WHEN json_valid(new.content) = 0 THEN new.content
-            WHEN json_type(new.content) = 'text' THEN new.content ->> '$'
+            WHEN json_type(new.content) = 'text' THEN json_extract(new.content, '$')
             WHEN json_type(new.content) = 'array' THEN COALESCE(
-              (SELECT group_concat(new.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+              (SELECT group_concat(t, ' ') FROM (SELECT json_extract(new.content, je.fullkey || '.text') AS t
                  FROM json_each(new.content) AS je
-                WHERE json_type(new.content, je.fullkey || '.text') = 'text'),
+                 WHERE json_type(new.content, je.fullkey || '.text') = 'text'
+                 ORDER BY je.key)),
               '')
             ELSE json(new.content)
           END
@@ -841,11 +845,12 @@ public final class Store implements AutoCloseable {
         INSERT INTO agent_message_fts(rowid, text)
         SELECT m.rowid, CASE
             WHEN json_valid(m.content) = 0 THEN m.content
-            WHEN json_type(m.content) = 'text' THEN m.content ->> '$'
+            WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$')
             WHEN json_type(m.content) = 'array' THEN COALESCE(
-              (SELECT group_concat(m.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+              (SELECT group_concat(t, ' ') FROM (SELECT json_extract(m.content, je.fullkey || '.text') AS t
                  FROM json_each(m.content) AS je
-                WHERE json_type(m.content, je.fullkey || '.text') = 'text'),
+                 WHERE json_type(m.content, je.fullkey || '.text') = 'text'
+                 ORDER BY je.key)),
               '')
             ELSE json(m.content)
           END
