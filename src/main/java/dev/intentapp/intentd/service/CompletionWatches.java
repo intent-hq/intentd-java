@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -330,6 +331,247 @@ public final class CompletionWatches {
         }
     }
 
+    // ---- delegation groups (waitMode "after_all") ---------------------------------------------
+
+    /**
+     * {@code DelegationGroup}: one aggregated wake once every expected child
+     * settled.
+     */
+    static final class Group {
+        final String groupId;
+        final String workspaceId;
+        final String parentAgentId;
+        final List<String> expected = new ArrayList<>();
+        final List<String> completed = new ArrayList<>();
+        final List<String> deleted = new ArrayList<>();
+        boolean sealed;
+        boolean delivered;
+        final List<String> summaries = new ArrayList<>();
+        final List<Map<String, Object>> rawEvents = new ArrayList<>();
+        final String createdAt = Ids.now();
+
+        Group(String groupId, String workspaceId, String parentAgentId) {
+            this.groupId = groupId;
+            this.workspaceId = workspaceId;
+            this.parentAgentId = parentAgentId;
+        }
+
+        boolean complete() {
+            return !expected.isEmpty() && expected.stream().allMatch(id -> completed.contains(id) || deleted.contains(id));
+        }
+    }
+
+    private final List<Group> groups = new CopyOnWriteArrayList<>();
+
+    Group openGroupFor(String parent) {
+        return groups.stream()
+                     .filter(g -> g.parentAgentId.equals(parent) && !g.sealed && !g.delivered)
+                     .findFirst()
+                     .orElse(null);
+    }
+
+    List<Group> groupsFor(String parent) {
+        return groups.stream()
+                     .filter(g -> g.parentAgentId.equals(parent))
+                     .toList();
+    }
+
+    /** {@code child_in_undelivered_group}. */
+    boolean childInUndeliveredGroup(String parent, String child) {
+        return groups.stream().anyMatch(g -> g.parentAgentId.equals(parent) && !g.delivered && g.expected.contains(child));
+    }
+
+    private void persistGroup(Group g) {
+        try {
+            store.tx(
+                    db -> store.exec(
+                            db,
+                            "INSERT OR REPLACE INTO delegation_group (group_id, workspace_id, parent_agent_id, " + "await_mode, expected_agent_ids, completed_agent_ids, deleted_agent_ids, sealed, delivered, " + "event_summaries, raw_events, created_at, updated_at) VALUES (?, ?, ?, 'after_all', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            g.groupId,
+                            g.workspaceId,
+                            g.parentAgentId,
+                            Json.write(g.expected),
+                            Json.write(g.completed),
+                            Json.write(g.deleted),
+                            g.sealed ? 1 : 0,
+                            g.delivered ? 1 : 0,
+                            Json.write(g.summaries),
+                            Json.write(g.rawEvents),
+                            g.createdAt,
+                            Ids.now()));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "delegation_group upsert failed " + g.groupId + ": " + e.getMessage());
+        }
+    }
+
+    private void deleteGroup(Group g) {
+        groups.remove(g);
+        store.tx(db -> store.exec(db, "DELETE FROM delegation_group WHERE group_id = ?", g.groupId));
+    }
+
+    /** {@code get_or_create_delegation_group}. */
+    String getOrCreateGroup(String parentWorkspaceId, String parent) {
+        synchronized (lock) {
+            Group g = openGroupFor(parent);
+            if (g != null) {
+                return g.groupId;
+            }
+            g = new Group(UUID.randomUUID().toString(), parentWorkspaceId,
+                    parent);
+            groups.add(g);
+            return g.groupId;
+        }
+    }
+
+    /** {@code enroll_child_in_group}. */
+    void enrollChild(String groupId, String child) {
+        synchronized (lock) {
+            for (Group g : groups) {
+                if (g.groupId.equals(groupId) && !g.expected.contains(child)) {
+                    g.expected.add(child);
+                    persistGroup(g);
+                }
+            }
+        }
+    }
+
+    /**
+     * A grouped (non-explicit) watch for {@code child}; never adopts an
+     * ungrouped one.
+     */
+    String registerGrouped(String parentWorkspaceId, String childWorkspaceId, String parent,
+                           String parentName, String child, String groupId) {
+        checkWatchScope(parentWorkspaceId, childWorkspaceId);
+        var w = new Watch(
+                UUID.randomUUID().toString(),
+                parentWorkspaceId,
+                childWorkspaceId,
+                parent,
+                parentName,
+                child,
+                groupId,
+                Ids.now(),
+                false,
+                false,
+                false);
+        watches.add(w);
+        persist(w);
+        return w.id;
+    }
+
+    String sealGroupFor(String parent) {
+        synchronized (lock) {
+            Group g = openGroupFor(parent);
+            if (g == null) {
+                return null;
+            }
+            g.sealed = true;
+            persistGroup(g);
+            return g.groupId;
+        }
+    }
+
+    /** {@code record_group_child_completion}. */
+    boolean recordGroupChildCompletion(String groupId, String child, boolean deletedChild,
+            String line, Map<String, Object> event) {
+        synchronized (lock) {
+            for (Group g : groups) {
+                if (!g.groupId.equals(groupId)) {
+                    continue;
+                }
+                if (!g.expected.contains(child) || g.completed.contains(child) || g.deleted.contains(child)) {
+                    return false;
+                }
+                (deletedChild ? g.deleted : g.completed).add(child);
+                g.summaries.add(line);
+                g.rawEvents.add(event);
+                persistGroup(g);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * {@code try_fire_group}: one aggregated wake when the sealed group is
+     * complete.
+     */
+    void tryFireGroup(String groupId) {
+        Group g;
+        synchronized (lock) {
+            g = groups.stream()
+                      .filter(x -> x.groupId.equals(groupId))
+                      .findFirst()
+                      .orElse(null);
+            if (g == null
+                    || !g.sealed
+                    || g.delivered
+                    || !g.complete()) {
+                return;
+            }
+            g.delivered = true;
+        }
+        boolean partial = !g.deleted.isEmpty() || g.rawEvents.stream().anyMatch(e -> "agent:failed".equals(e.get("type")));
+        var text = new StringBuilder("[WORKSPACE EVENTS] All ")
+                .append(g.expected.size())
+                .append(" delegated child agent(s) settled (completionStatus: ")
+                .append(partial ? "partial" : "completed")
+                .append(").");
+        for (String line : g.summaries) {
+            text.append('\n').append(line);
+        }
+        var metadata = EventSubscriptions.notificationMetadata(g.rawEvents);
+        var flushed = new ArrayList<QueuedMessage>();
+        for (String child : g.expected) {
+            for (QueuedMessage m : agents.retractReportWakes(g.parentAgentId, g.workspaceId, child)) {
+                if (m.holdKind != null) {
+                    mergeHeldReportMetadata(metadata, m.messageMetadata);
+                } else {
+                    flushed.add(m);
+                }
+            }
+        }
+        flushed.sort(Comparator.comparing((QueuedMessage m) -> m.queuedAt));
+        for (int i = flushed.size() - 1; i >= 0; i--) {
+            mergeHeldReportMetadata(metadata, flushed.get(i).messageMetadata);
+        }
+        try {
+            agents.deliverWake(g.workspaceId, g.parentAgentId, text.toString(), metadata,
+                    "completion-group-wake:" + groupId);
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "failed to deliver aggregated after_all wake to " + g.parentAgentId + ": " + e.getMessage());
+        }
+        deleteGroup(g);
+        publishSubscriptionsChanged(g.workspaceId, g.parentAgentId);
+    }
+
+    /** Harness v1 {@code group_child_line}. */
+    static String groupChildLine(String childId, String agentName, String eventType,
+            String report, String summary, String error) {
+        String kind = switch (eventType) {
+            case "agent:idle" -> "completed";
+            case "agent:failed" -> "failed";
+            case "agent:deleted" -> "was deleted";
+            case "agent:retired" -> "retired";
+            default -> eventType;
+        };
+        String label = agentName == null ? childId : agentName + " (" + childId + ")";
+        var line = new StringBuilder("- ")
+                .append(label)
+                .append(' ')
+                .append(kind)
+                .append('.');
+        if (report != null) {
+            line.append(" Report: ").append(report);
+        } else if (summary != null) {
+            line.append(" Summary: ").append(summary);
+        }
+        if (error != null) {
+            line.append(" Error: ").append(error);
+        }
+        return line.toString();
+    }
+
     // ---- agent.watch / agent.unwatch (agent_ops.rs) ------------------------------------------
 
     /**
@@ -445,6 +687,13 @@ public final class CompletionWatches {
                 participants.add(w.childAgentId);
             }
         }
+        for (Group g : groupsFor(agentId)) {
+            for (String id : g.expected) {
+                if (!participants.contains(id)) {
+                    participants.add(id);
+                }
+            }
+        }
         var present = new ArrayList<>(participants);
         if (!present.contains(agentId)) {
             present.add(agentId);
@@ -459,8 +708,21 @@ public final class CompletionWatches {
             m.put("createdAt", w.createdAt);
             m.put("actorIds", new ArrayList<Object>(List.of(w.childAgentId)));
             m.put("eventTypes", new ArrayList<Object>(eventTypes));
-            m.put("delegationGroup", null);
-            m.put("description", w.parentAgentName + ": " + eventTypes.size() + " event types, from " + w.childAgentId);
+            Map<String, Object> dg = null;
+            String desc = w.parentAgentName + ": " + eventTypes.size() + " event types, from " + w.childAgentId;
+            if (w.groupId != null) {
+                for (Group g : groupsFor(agentId)) {
+                    if (g.groupId.equals(w.groupId)) {
+                        dg = new LinkedHashMap<>();
+                        dg.put("groupId", g.groupId);
+                        dg.put("awaitMode", "all");
+                        dg.put("expectedAgentIds", new ArrayList<Object>(g.expected));
+                        desc += ", delegation group " + g.groupId + " (await all, " + g.expected.size() + " expected)";
+                    }
+                }
+            }
+            m.put("delegationGroup", dg);
+            m.put("description", desc);
             subs.add(m);
         }
         var statuses = new LinkedHashMap<String, Object>();
@@ -484,7 +746,19 @@ public final class CompletionWatches {
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("subscriptions", subs);
-        out.put("delegationGroups", new ArrayList<>());
+        var groupRows = new ArrayList<Object>();
+        for (Group g : groupsFor(agentId)) {
+            var gm = new LinkedHashMap<String, Object>();
+            gm.put("groupId", g.groupId);
+            gm.put("parentAgentId", g.parentAgentId);
+            gm.put("awaitMode", "all");
+            gm.put("expectedAgentIds", new ArrayList<Object>(g.expected));
+            gm.put("completedAgentIds", new ArrayList<Object>(g.completed));
+            gm.put("deletedAgentIds", new ArrayList<Object>(g.deleted));
+            gm.put("delivered", g.delivered);
+            groupRows.add(gm);
+        }
+        out.put("delegationGroups", groupRows);
         out.put("agentStatuses", statuses);
         out.put("agents", agentsOut);
         out.put("eventSubscriptions",
@@ -505,6 +779,9 @@ public final class CompletionWatches {
                 }
             }
             removeAllForParent(agentId);
+            for (Group g : groupsFor(agentId)) {
+                deleteGroup(g);
+            }
             if (runtime.subscriptions != null) {
                 runtime.subscriptions.removeForAgent(agentId);
             }
@@ -518,11 +795,39 @@ public final class CompletionWatches {
                     .findFirst()
                     .orElseThrow(() -> RpcException.invalidParams("invalid params: unknown subscription id: " + subscriptionId));
         }
+        Group targetGroup = null;
         if (groupId != null) {
-            throw RpcException.invalidParams("invalid params: unknown delegation group id: " + groupId);
+            targetGroup = groupsFor(agentId)
+                    .stream()
+                    .filter(g -> g.groupId.equals(groupId))
+                    .findFirst()
+                    .orElseThrow(() -> RpcException.invalidParams("invalid params: unknown delegation group id: " + groupId));
         }
-        remove(target.id);
-        publishSubscriptionsChanged(target.parentWorkspaceId, agentId);
+        String refire = null;
+        if (target != null) {
+            remove(target.id);
+            if (target.groupId != null && (targetGroup == null || !targetGroup.groupId.equals(target.groupId))) {
+                for (Group g : groupsFor(agentId)) {
+                    if (g.groupId.equals(target.groupId) && g.expected.remove(target.childAgentId)) {
+                        persistGroup(g);
+                        refire = g.groupId;
+                    }
+                }
+            }
+            publishSubscriptionsChanged(target.parentWorkspaceId, agentId);
+        }
+        if (targetGroup != null) {
+            for (Watch w : forParent(agentId)) {
+                if (targetGroup.groupId.equals(w.groupId)) {
+                    remove(w.id);
+                }
+            }
+            deleteGroup(targetGroup);
+            publishSubscriptionsChanged(targetGroup.workspaceId, agentId);
+        }
+        if (refire != null) {
+            tryFireGroup(refire);
+        }
         return Map.of("success", true);
     }
 
@@ -556,7 +861,8 @@ public final class CompletionWatches {
         if (!(event.get("data") instanceof Map<?, ?> data) || !(data.get("agentId") instanceof String child)) {
             return;
         }
-        if (forChild(child).isEmpty()) {
+        boolean sealable = type.equals("agent:idle") && openGroupFor(child) != null;
+        if (forChild(child).isEmpty() && !sealable) {
             if (type.equals("agent:deleted") || type.equals("agent:retired")) {
                 removeAllForParent(child);
             }
@@ -565,6 +871,12 @@ public final class CompletionWatches {
         Thread.ofVirtual().start(() -> {
             try {
                 deliver(child, event);
+                if (type.equals("agent:idle") && agents.queueSnapshot(child).isEmpty()) {
+                    String gid = sealGroupFor(child);
+                    if (gid != null) {
+                        tryFireGroup(gid);
+                    }
+                }
             } catch (RuntimeException e) {
                 LOG.log(Level.WARNING, "completion delivery for " + child + " failed: " + e.getMessage());
             }
@@ -599,6 +911,13 @@ public final class CompletionWatches {
         String error = data.get("error") instanceof String e ? e : null;
         for (Watch w : forChild(child)) {
             if (w.groupId != null) {
+                if (!remove(w.id)) {
+                    continue;
+                }
+                String line = groupChildLine(child, name, type, report, summary, error);
+                if (recordGroupChildCompletion(w.groupId, child, type.equals("agent:deleted"), line, event)) {
+                    tryFireGroup(w.groupId);
+                }
                 continue;
             }
             if (w.reportDelivered && type.equals("agent:idle")) {

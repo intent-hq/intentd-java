@@ -183,9 +183,7 @@ public final class AgentService {
         if (in.get("tasks") != null) {
             throw RpcException.unsupported("agent.delegate tasks (batch delegation) is not available in this daemon yet");
         }
-        if ("after_all".equals(in.get("waitMode"))) {
-            throw RpcException.unsupported("agent.delegate waitMode \"after_all\" is not available in this daemon yet");
-        }
+
         String taskNoteId = in.get("taskNoteId") instanceof String t
                 ? t
                 : in.get("noteId") instanceof String n ? n : null;
@@ -315,7 +313,13 @@ public final class AgentService {
         if (parent != null && !parentDeleted && runtime.watches != null) {
             String home = parentRow != null ? (String) parentRow.get("workspace_id") : ws;
             String parentName = parentRow != null ? String.valueOf(parentRow.get("name")) : "";
-            runtime.watches.register(home, ws, parent, parentName, childId, false);
+            if ("after_all".equals(in.get("waitMode"))) {
+                String gid = runtime.watches.getOrCreateGroup(home, parent);
+                runtime.watches.enrollChild(gid, childId);
+                runtime.watches.registerGrouped(home, ws, parent, parentName, childId, gid);
+            } else {
+                runtime.watches.register(home, ws, parent, parentName, childId, false);
+            }
             runtime.watches.publishSubscriptionsChanged(home, parent);
         }
         if (message != null) {
@@ -398,6 +402,14 @@ public final class AgentService {
                     System.getLogger("intentd.report").log(Level.WARNING, "failed to transition linked task status: " + e.getMessage());
                 }
             }
+        }
+        if (runtime.watches != null && runtime.watches.childInUndeliveredGroup(parent, caller)) {
+            var grouped = new LinkedHashMap<String, Object>();
+            grouped.put("ok", true);
+            grouped.put("parentAgentId", parent);
+            grouped.put("reportLength", reportLen);
+            grouped.put("savedAt", savedAt);
+            return grouped;
         }
         boolean armed = runtime.watches != null && runtime.watches.forChild(caller)
                 .stream()

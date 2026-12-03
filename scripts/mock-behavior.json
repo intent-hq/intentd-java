@@ -128,6 +128,20 @@
    ]
   },
   {
+   "ifPromptContains": "wsapi-group",
+   "response": "grouped",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "group",
+      "code": "const a = await ws.agent.delegate({ taskText: 'slow-target first', waitMode: 'after_all' });\nconst b = await ws.agent.delegate({ taskText: 'quick second', waitMode: 'after_all' });\nreturn { a: a.ok, b: b.ok };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-delegate",
    "response": "delegated",
    "emitToolBlocks": true,
