@@ -21,6 +21,12 @@
       },
       {
         "pattern": "dev/intentapp/intentd/acp/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/native/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/js/.*"
       }
     ]
   }
