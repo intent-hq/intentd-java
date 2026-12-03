@@ -59,7 +59,7 @@ public final class ScriptService {
     /** {@code ScriptRuntimeState}: the wire runtime of one script. */
     static final class RuntimeState {
         String runId;
-        String status = "idle";
+        volatile String status = "idle";
         Long pid;
         Long exitCode;
         String startedAt;
@@ -128,7 +128,7 @@ public final class ScriptService {
      */
     static final class Managed {
         volatile ScriptDef def;
-        RuntimeState state = new RuntimeState();
+        volatile RuntimeState state = new RuntimeState();
         Long ptyId;
         boolean stoppedByUser;
         Thread supervisor;
@@ -138,7 +138,7 @@ public final class ScriptService {
         CountDownLatch runReserved;
 
         /** The durable run admission token. */
-        String runId;
+        volatile String runId;
 
         Long runGeneration;
         String cancellation;
@@ -174,6 +174,7 @@ public final class ScriptService {
         this.pty = pty;
         this.output = new ScriptOutputStore(dataDir);
         hydrate();
+        WorkspaceService.scriptsRunning = this::seedScriptsRunning;
     }
 
     /** Late wiring: {@code scripts.outputMaxBytesPerRun}. */
@@ -444,6 +445,7 @@ public final class ScriptService {
         data.put("action", action);
         data.put("script", row(m));
         events.publish("script:changed", ws, data);
+        refreshScriptsRunning(ws);
     }
 
     // ---- create ------------------------------------------------------------------------------
@@ -1337,6 +1339,63 @@ public final class ScriptService {
         return m;
     }
 
+    // ---- Workspace.scriptsRunning (§5.1) ---------------------------------------------------
+
+    private final Map<String, Boolean> runningBaseline = new ConcurrentHashMap<>();
+
+    /** {@code command_in_flight}: an admitted or live command run. */
+    static boolean commandInFlight(Managed m) {
+        // Lock-free: callers may hold another entry's monitor.
+        RuntimeState state = m.state;
+        String status = state.status;
+        return m.def.mode().equals("command")
+                && (m.runId != null
+                        || status.equals("starting")
+                        || status.equals("running")
+                        || status.equals("restarting"));
+    }
+
+    boolean workspaceCommandRunning(String ws) {
+        return scripts.entrySet()
+                      .stream()
+                      .anyMatch(e -> e.getKey()
+                                      .getFirst()
+                                      .equals(ws)
+                              && commandInFlight(e.getValue()));
+    }
+
+    /** The served value, which also seeds the transition baseline. */
+    public boolean seedScriptsRunning(String ws) {
+        boolean running = workspaceCommandRunning(ws);
+        runningBaseline.put(ws, running);
+        return running;
+    }
+
+    /**
+     * {@code maybe_emit_scripts_running_changed}: publish {@code
+     * workspace:scriptsRunning-changed} when the flag transitioned (a missing
+     * baseline reads false).
+     */
+    private void refreshScriptsRunning(String ws) {
+        if (ws.equals(WorkspaceService.CHIEF_ID)) {
+            return;
+        }
+        synchronized (runningBaseline) {
+            boolean running = workspaceCommandRunning(ws);
+            if (runningBaseline.getOrDefault(ws, false) == running) {
+                return;
+            }
+            if (store.tx(db -> store.findWorkspace(db, ws)).isEmpty()) {
+                return;
+            }
+            runningBaseline.put(ws, running);
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", ws);
+            data.put("scriptsRunning", running);
+            events.publish("workspace:scriptsRunning-changed", ws, data);
+        }
+    }
+
     /** {@code require_launch_open_locked}. */
     private void requireLaunchOpen(String ws) {
         if (closing.contains(ws)) {
@@ -1349,6 +1408,7 @@ public final class ScriptService {
         var data = state.toWire();
         data.put("scriptId", id);
         events.publish("script:state", ws, data);
+        refreshScriptsRunning(ws);
     }
 
     /** Publishes the entry's state when it still has {@code generation}. */
@@ -2643,6 +2703,7 @@ public final class ScriptService {
         data.put("action", "removed");
         data.put("purpose", m.def.purpose());
         events.publish("script:changed", ws, data);
+        refreshScriptsRunning(ws);
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", true);
         out.put("scriptId", id);

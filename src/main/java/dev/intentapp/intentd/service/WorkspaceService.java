@@ -172,6 +172,12 @@ public final class WorkspaceService {
         }
     }
 
+    /**
+     * Late wiring: {@code Workspace.scriptsRunning} (a command run in flight),
+     * read live and seeding the change event's baseline.
+     */
+    static volatile Predicate<String> scriptsRunning;
+
     /** intentd's {@code Workspace} in serde's field order. */
     static Map<String, Object> toWire(WorkspaceRow w, Derived d, boolean slim) {
         var m = new LinkedHashMap<String, Object>();
@@ -240,6 +246,8 @@ public final class WorkspaceService {
                 putIf(m, "agentSummary", d.agentSummary());
             }
             putIf(m, "displayStatus", d.displayStatus());
+            var running = scriptsRunning;
+            putTrue(m, "scriptsRunning", running != null && running.test(w.id()));
         }
         if (!slim) {
             putIf(m, "tokenUsage", json(w, "token_usage"));

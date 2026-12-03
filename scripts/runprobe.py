@@ -21,7 +21,7 @@ def main():
     subprocess.run(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "root"], check=True)
     c = Conn(sock)
     sub = Conn(sock)
-    sub.call("events.subscribe", {"eventTypes": ["script:*"]})
+    sub.call("events.subscribe", {"eventTypes": ["script:*", "workspace:scriptsRunning-changed"]})
     err = lambda r: [r["error"]["code"], r["error"]["message"], r["error"].get("data")] if "error" in r else r["result"]
     call = lambda m, **p: err(c.call(m, p))
     ws = c.call("workspace.create", {"repositoryPath": repo, "branch": "runs", "skipBaseRefresh": True})["result"]["workspace"]
@@ -115,6 +115,18 @@ def main():
                       [e["data"]["status"] for e in evs if e["type"] == "script:state" and e["data"]["scriptId"] == long]]
     out["removeRunning"] = call("script.remove", workspaceId=w, scriptId=long)
     out["afterRemove"] = call("script.status", workspaceId=w, scriptId=long)
+    # ---- Workspace.scriptsRunning ----
+    import threading
+    sub.events(0.3)
+    held = mk("held", "sleep 30", "command", purpose="saved")
+    threading.Thread(target=lambda: Conn(sock).call("script.run", {"workspaceId": w, "scriptId": held}), daemon=True).start()
+    wait_status(held, "running")
+    during = call("workspace.get", workspaceId=w)["workspace"].get("scriptsRunning")
+    call("script.stop", workspaceId=w, scriptId=held)
+    time.sleep(0.5)
+    after = call("workspace.get", workspaceId=w)["workspace"].get("scriptsRunning")
+    flips = [e["event"]["data"] for e in sub.events(0.5) if e["event"]["type"] == "workspace:scriptsRunning-changed"]
+    out["scriptsRunning"] = [during, after, [hide(f) for f in flips]]
     out["errors"] = {
         "startUnknown": call("script.start", workspaceId=w, scriptId="nope"),
         "stopUnknown": call("script.stop", workspaceId=w, scriptId="nope"),
