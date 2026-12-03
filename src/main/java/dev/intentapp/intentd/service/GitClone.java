@@ -35,7 +35,7 @@ final class GitClone {
 
     /** {@code derive_default_target}: the URL's basename without {@code .git}. */
     static String defaultTarget(String url) {
-        String trimmed = url.strip().replaceAll("/+$", "");
+        String trimmed = SetContentRules.trimUnicode(url).replaceAll("/+$", "");
         int cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf(':'));
         String base = trimmed.substring(cut + 1);
         return base.endsWith(".git") ? base.substring(0, base.length() - 4) : base;
@@ -286,14 +286,35 @@ final class GitClone {
 
     /** {@code SubmoduleAwareParser} (clone mode). */
     static final class Parser {
+        private final boolean submodulesOnly;
         private boolean seenSuperproject;
         private int registered;
         private int started;
+        private int checkedOut;
         private int base;
         private int[] slice;
 
+        /** {@code SubmoduleAwareParser::for_clone}. */
+        Parser() {
+            this(false);
+        }
+
+        /**
+         * {@code for_submodule_update} when {@code submodulesOnly}: every frame
+         * is a submodule frame.
+         */
+        Parser(boolean submodulesOnly) {
+            this.submodulesOnly = submodulesOnly;
+        }
+
         private boolean inSubmodules() {
-            return started > 0;
+            return submodulesOnly || started > 0;
+        }
+
+        private int completeOne() {
+            base = slice != null ? cappedTop(slice) : base + (100 - base) / 2;
+            slice = null;
+            return base;
         }
 
         private static int cappedTop(int[] s) {
@@ -338,7 +359,7 @@ final class GitClone {
                 return;
             }
             if (line.contains("Cloning into")) {
-                if (!seenSuperproject) {
+                if (!submodulesOnly && !seenSuperproject) {
                     seenSuperproject = true;
                     out.add(new Frame("starting", 0, "Cloning repository..."));
                 } else {
@@ -346,6 +367,12 @@ final class GitClone {
                     openSlice();
                     out.add(new Frame("submodules", slicePercent(0), submoduleMessage()));
                 }
+                return;
+            }
+            if (submodulesOnly && line.contains("Submodule path") && line.contains("checked out")) {
+                checkedOut++;
+                int pct = completeOne();
+                out.add(new Frame("submodules", pct, "Updating submodules (" + checkedOut + ")"));
                 return;
             }
             var frames = new ArrayList<Frame>();
@@ -407,8 +434,8 @@ final class GitClone {
 
     // ---- the clone -----------------------------------------------------------------------------
 
-    private static void progress(EventBus bus, String requestId, Frame f,
-            Transfer t) {
+    private static void progress(EventBus bus, String workspaceId, String requestId,
+            Frame f, Transfer t) {
         var data = new LinkedHashMap<String, Object>();
         data.put("requestId", requestId);
         data.put("phase", f.phase());
@@ -417,11 +444,11 @@ final class GitClone {
         if (t != null) {
             data.put("transfer", t.toJson());
         }
-        bus.publish("git:clone:progress", "", data);
+        bus.publish("git:clone:progress", workspaceId, data);
     }
 
-    private static void done(EventBus bus, String requestId, boolean ok,
-            String error, String code) {
+    private static void done(EventBus bus, String workspaceId, String requestId,
+            boolean ok, String error, String code) {
         var data = new LinkedHashMap<String, Object>();
         data.put("requestId", requestId);
         data.put("ok", ok);
@@ -431,8 +458,39 @@ final class GitClone {
         if (code != null && !code.equals("clone-failed")) {
             data.put("errorCode", code);
         }
-        bus.publish("git:clone:done", "", data);
+        bus.publish("git:clone:done", workspaceId, data);
     }
+
+    /** Where clone frames go: the legacy events, or a create's progress reporter. */
+    interface Sink {
+        void progress(Frame f, Transfer t);
+
+        void done(boolean ok, String error, String code);
+    }
+
+    /**
+     * {@code ProgressSink::Legacy}: {@code git:clone:*} events of {@code
+     * requestId}.
+     */
+    static Sink legacy(EventBus bus, String workspaceId, String requestId) {
+        return new Sink() {
+            @Override
+            public void progress(Frame f, Transfer t) {
+                GitClone.progress(bus, workspaceId, requestId, f, t);
+            }
+
+            @Override
+            public void done(boolean ok, String error, String code) {
+                GitClone.done(bus, workspaceId, requestId, ok, error, code);
+            }
+        };
+    }
+
+    /**
+     * A failed clone: the category's wire code ("clone-failed" for Other) and
+     * the detail.
+     */
+    record Failure(String code, String detail) {}
 
     /**
      * {@code run_clone} for the standalone {@code git.clone}: runs to
@@ -440,7 +498,13 @@ final class GitClone {
      */
     static void run(EventBus bus, String requestId, String url,
                     Path target) {
-        progress(bus, requestId, new Frame("starting", 0, "Starting clone..."), null);
+        clone(url, target, false, legacy(bus, "", requestId));
+    }
+
+    /** {@code run_clone}: clone {@code url} into {@code target}; null on success. */
+    static Failure clone(String url, Path target, boolean recurseSubmodules,
+                         Sink sink) {
+        sink.progress(new Frame("starting", 0, "Starting clone..."), null);
         if (target.getParent() != null) {
             try {
                 Files.createDirectories(target.getParent());
@@ -448,8 +512,12 @@ final class GitClone {
                 // git reports the failure.
             }
         }
-        var cmd = new ArrayList<>(List.of("setsid", "git", "clone", "--progress", url,
-                target.toString()));
+        var cmd = new ArrayList<>(List.of("setsid", "git", "clone", "--progress"));
+        if (recurseSubmodules) {
+            cmd.add("--recurse-submodules");
+        }
+        cmd.add(url);
+        cmd.add(target.toString());
         var pb = new ProcessBuilder(cmd).redirectOutput(Redirect.DISCARD);
         pb.environment().put("GIT_LFS_SKIP_SMUDGE", "1");
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
@@ -459,8 +527,9 @@ final class GitClone {
             p = pb.start();
             p.getOutputStream().close();
         } catch (IOException e) {
-            done(bus, requestId, false, "git spawn failed: " + e.getMessage(), null);
-            return;
+            String msg = "git spawn failed: " + e.getMessage();
+            sink.done(false, msg, null);
+            return new Failure("clone-failed", msg);
         }
         String[] tail = {""};
         Thread reader = Thread.ofVirtual().start(() -> {
@@ -483,7 +552,7 @@ final class GitClone {
                         if (supersedes(f, ft, lastFrame, lastTransfer)) {
                             lastFrame = f;
                             lastTransfer = ft;
-                            progress(bus, requestId, f, ft);
+                            sink.progress(f, ft);
                         }
                     }
                     tail[0] = trimTail(tail[0] + text);
@@ -523,19 +592,20 @@ final class GitClone {
         }
         if (!finished) {
             String msg = "git clone timed out";
-            done(bus, requestId, false, msg, classify(msg));
-            return;
+            sink.done(false, msg, classify(msg));
+            return new Failure(classify(msg), msg);
         }
         if (p.exitValue() == 0) {
-            progress(bus, requestId, new Frame("complete", 100, "Clone complete!"), null);
-            done(bus, requestId, true, null, null);
-            return;
+            sink.progress(new Frame("complete", 100, "Clone complete!"), null);
+            sink.done(true, null, null);
+            return null;
         }
         String t = tail[0].strip();
         String status = "exit status: " + p.exitValue();
         String msg = t.isEmpty() ? "git clone failed (" + status + ")" : "git clone failed (" + status + "): " + t;
         String redacted = GitCli.redactCredentials(msg);
-        done(bus, requestId, false, redacted, classify(redacted));
+        sink.done(false, redacted, classify(redacted));
+        return new Failure(classify(redacted), redacted);
     }
 
     private static void killGroup(long pid, String signal) {

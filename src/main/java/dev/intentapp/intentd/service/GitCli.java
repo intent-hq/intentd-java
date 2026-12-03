@@ -5,6 +5,7 @@ import java.io.UncheckedIOException;
 import java.lang.ProcessBuilder.Redirect;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -16,6 +17,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import dev.intentapp.intentd.rpc.RpcException;
@@ -284,6 +287,146 @@ final class GitCli {
         data.put("baseRef", branch);
         data.put("remote", remote);
         throw new RpcException(RpcException.INTERNAL, "Couldn't update " + branch + " from " + remote + ": " + cause, data);
+    }
+
+    /**
+     * {@code workspace_base_refresh_branch}: the remote branch a base refresh
+     * will fetch (the base names an existing, non-symbolic tracking branch of
+     * {@code remote}), else null.
+     */
+    static String baseRefreshBranch(Path repo, String baseRef, String remote) {
+        if (baseRef == null || baseRef.isEmpty()) {
+            return null;
+        }
+        String prefix = "refs/remotes/" + remote + "/";
+        String branch = baseRef.startsWith(prefix) ? baseRef.substring(prefix.length()) : baseRef;
+        String tracking = prefix + branch;
+        if (branch.equals("HEAD") || !run(repo, "check-ref-format", tracking).ok()) {
+            return null;
+        }
+        boolean found = run(repo, "show-ref", "--verify", "-q", tracking).ok() && !run(repo, "symbolic-ref", "-q", tracking).ok();
+        return found ? branch : null;
+    }
+
+    static final String NEW_REPO_GITIGNORE = "# Dependencies\nnode_modules/\n.pnpm-store/\n\n# Build outputs\ndist/\nbuild/\nout/\n\n# IDE\n.idea/\n.vscode/\n*.swp\n*.swo\n\n# OS\n.DS_Store\nThumbs.db\n\n# Environment\n.env\n.env.local\n.env.*.local\n\n# Logs\n*.log\nnpm-debug.log*\n";
+
+    /**
+     * {@code initialize_repository_blocking}: create the folder, and unless
+     * the repository already has a commit, {@code git init -b main}, set the
+     * identity (global, else "Intent" / "intent@local"), add a starter
+     * {@code .gitignore} and {@code README.md}, and commit everything. Errors
+     * are internal with the "workspace.initializeRepository: " prefix. Unlike
+     * intentd, an existing {@code .gitignore} or {@code README.md} in the
+     * folder is kept (intentd overwrites the user's files).
+     */
+    static void initializeRepository(Path repo) {
+        String pfx = "workspace.initializeRepository: ";
+        try {
+            Files.createDirectories(repo);
+        } catch (IOException e) {
+            throw RpcException.internal(pfx + "mkdir " + repo + " failed: " + FileService.ioText(e));
+        }
+        if (Files.exists(repo.resolve(".git"))) {
+            Result head = run(repo, "rev-parse", "HEAD");
+            if (head.ok() && !head.out().isEmpty()) {
+                return;
+            }
+        }
+        Consumer<String[]> git = args -> {
+            Result r = run(repo, args);
+            if (r.exit() == -1) {
+                throw RpcException.internal(pfx
+                        + "git "
+                        + String.join(" ", args)
+                        + " failed to spawn: "
+                        + r.err());
+            }
+            if (!r.ok()) {
+                throw RpcException.internal(pfx
+                        + "git "
+                        + String.join(" ", args)
+                        + " failed: "
+                        + r.err().strip());
+            }
+        };
+        git.accept(new String[] {"init", "-b", "main"});
+        Function<String, String> global = key -> {
+            Result r = run(repo, "config", "--global", key);
+            String v = r.ok() ? r.out().strip() : "";
+            return v.isEmpty() ? null : v;
+        };
+        String name = global.apply("user.name");
+        String email = global.apply("user.email");
+        git.accept(new String[] {"config", "user.name", name == null ? "Intent" : name});
+        git.accept(new String[] {"config", "user.email", email == null ? "intent@local" : email});
+        Path ignore = repo.resolve(".gitignore");
+        if (!Files.exists(ignore, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                Files.writeString(ignore, NEW_REPO_GITIGNORE);
+            } catch (IOException e) {
+                throw RpcException.internal(pfx + "write .gitignore failed: " + FileService.ioText(e));
+            }
+        }
+        Path readme = repo.resolve("README.md");
+        if (!Files.exists(readme, LinkOption.NOFOLLOW_LINKS)) {
+            String repoName = repo.getFileName() == null ? "workspace" : repo.getFileName().toString();
+            try {
+                Files.writeString(readme, "# " + repoName + "\n\nA new project created with Intent.\n");
+            } catch (IOException e) {
+                throw RpcException.internal(pfx + "write README.md failed: " + FileService.ioText(e));
+            }
+        }
+        git.accept(new String[] {"add", "."});
+        Result commit = run(repo, "commit", "-m", "Initial commit");
+        if (commit.exit() == -1) {
+            throw RpcException.internal(pfx + "git commit failed to spawn: " + commit.err());
+        }
+        if (!commit.ok() && !commit.out().contains("nothing to commit")) {
+            throw RpcException.internal(pfx + "git commit failed: " + commit.err().strip());
+        }
+    }
+
+    /**
+     * An {@code isNewRepo} workspace works directly in the repository: check
+     * out {@code branch} (an existing one, else created at {@code baseRef} or
+     * HEAD, as intentd's {@code checkout_branch} / {@code create_branch_at} /
+     * {@code create_branch}); returns HEAD.
+     */
+    static String directCheckout(Path repo, String branch, String baseRef) {
+        boolean done = commitOf(repo, "refs/heads/" + branch) != null && run(repo, "checkout", "-q", branch, "--").ok();
+        if (!done) {
+            String at;
+            if (baseRef != null && !baseRef.isEmpty()) {
+                at = commitOf(repo, "refs/heads/" + baseRef);
+                if (at == null) {
+                    at = commitOf(repo, baseRef);
+                }
+                if (at == null) {
+                    throw new RpcException(RpcException.INVALID_PARAMS, "invalid params: cannot resolve base ref '" + baseRef + "'",
+                            ordered("code", "base-ref-unresolvable", "baseRef", baseRef));
+                }
+            } else {
+                at = commitOf(repo, "HEAD");
+                if (at == null) {
+                    Result sym = run(repo, "symbolic-ref", "-q", "HEAD");
+                    throw RpcException.internal("reference '"
+                            + (sym.ok() ? sym.out().strip() : "HEAD")
+                            + "' not found");
+                }
+            }
+            if (run(repo, "show-ref", "--verify", "-q", "refs/heads/" + branch).ok()) {
+                throw RpcException.internal("failed to write reference 'refs/heads/" + branch + "': a reference with that name already exists.");
+            }
+            Result made = run(repo, "branch", "--no-track", branch, at);
+            if (!made.ok()) {
+                throw RpcException.internal(made.err().strip());
+            }
+            Result co = run(repo, "checkout", "-q", branch, "--");
+            if (!co.ok()) {
+                throw RpcException.internal(co.err().strip());
+            }
+        }
+        return commitOf(repo, "HEAD");
     }
 
     /**

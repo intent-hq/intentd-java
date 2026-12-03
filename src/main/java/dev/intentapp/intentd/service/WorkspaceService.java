@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -34,6 +35,11 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitCli.Result;
+import dev.intentapp.intentd.service.GitClone.Failure;
+import dev.intentapp.intentd.service.GitClone.Sink;
+import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
+import dev.intentapp.intentd.service.PlainFolder.Guard;
+import dev.intentapp.intentd.service.PlainFolder.Target;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -79,6 +85,7 @@ public final class WorkspaceService {
         router.register("workspace.dismissAttention",
                 (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
         router.register("workspace.delete", (p, c) -> delete(p));
+        router.register("workspace.initializeRepository", (p, c) -> initializeRepository(p));
         router.register("repo.list", (p, c) -> listKnownRepos());
         router.register("repo.remove", (p, c) -> removeKnownRepo(GitService.requireStr(p, "path")));
         router.register("workspace.retire",
@@ -762,8 +769,85 @@ public final class WorkspaceService {
         }
     }
 
+    /** One in-flight keyed create per idempotency key. */
+    private final Map<String, Object> createKeyLocks = new ConcurrentHashMap<>();
+
+    /**
+     * {@code workspace.create}: the request is type- and shape-checked first;
+     * the rest runs under the idempotency key (a replay returns the stored
+     * result) and reports {@code progressId} milestones.
+     */
     private Map<String, Object> create(Params p) {
         Map<String, Object> raw = p.raw();
+        for (String key : List.of("title", "statusMessage", "branch", "baseRef", "baseCommitSha")) {
+            createString(raw, key);
+        }
+        Object tagsRaw = raw.get("tags");
+        if (tagsRaw != null && !(tagsRaw instanceof List<?> l && l.stream().allMatch(String.class::isInstance))) {
+            throw invalidField("tags", "a sequence", tagsRaw instanceof List<?> ? "a string" : tagsRaw);
+        }
+        for (String key : List.of("path", "repositoryPath", "repositoryOwner", "repositoryName", "worktreePath", "scope")) {
+            createString(raw, key);
+        }
+        createBool(raw, raw.containsKey("skipIsolation") ? "skipIsolation" : "skipWorktree");
+        createBool(raw, "isRemote");
+        createString(raw, "defaultModel");
+        createString(raw, "remote");
+        for (String key : List.of("skipBaseRefresh", "plainFolder", "isNewRepo")) {
+            createBool(raw, key);
+        }
+        for (String key : List.of("githubUrl", "clonePath", "progressId", "parentWorkspaceId")) {
+            createString(raw, key);
+        }
+        PlainFolder.validateCreateShape(raw);
+        String progressId = raw.get("progressId") instanceof String pid && !SetContentRules.trimUnicode(pid).isEmpty()
+                ? SetContentRules.trimUnicode(pid)
+                : null;
+        String key = raw.get("idempotencyKey") instanceof String k ? k : null;
+        Object lock = key == null ? new Object() : createKeyLocks.computeIfAbsent(key, k -> new Object());
+        synchronized (lock) {
+            try {
+                if (key != null) {
+                    var stored = store.tx(db -> store.findIdempotent(db, "", key));
+                    if (stored.isPresent()) {
+                        @SuppressWarnings("unchecked")
+                        var replay = (Map<String, Object>) Json.parse(stored.get());
+                        return replay;
+                    }
+                }
+                CreateProgress[] progress = new CreateProgress[1];
+                try {
+                    Map<String, Object> result = createBody(raw, progressId, progress);
+                    if (key != null) {
+                        String json = Json.write(result);
+                        store.tx(db -> {
+                            store.insertIdempotent(db, "", key, "workspace.create", json,
+                                    Ids.now());
+                            return null;
+                        });
+                    }
+                    if (progress[0] != null) {
+                        progress[0].doneOk();
+                    }
+                    return result;
+                } catch (RpcException e) {
+                    CreateProgress reporter = progress[0] != null
+                            ? progress[0]
+                            : progressId != null ? new CreateProgress(events, "", progressId) : null;
+                    if (reporter != null) {
+                        reporter.doneErr(e);
+                    }
+                    throw e;
+                }
+            } finally {
+                if (key != null) {
+                    createKeyLocks.remove(key, lock);
+                }
+            }
+        }
+    }
+
+    private Map<String, Object> createBody(Map<String, Object> raw, String progressId, CreateProgress[] progressSlot) {
         String title = createString(raw, "title");
         String statusMessage = createString(raw, "statusMessage");
         String explicitBranch = nonEmpty(createString(raw, "branch"));
@@ -786,6 +870,11 @@ public final class WorkspaceService {
         String defaultModel = createString(raw, "defaultModel");
         String remote = createString(raw, "remote");
         boolean skipBaseRefresh = createBool(raw, "skipBaseRefresh");
+        boolean plainFolder = createBool(raw, "plainFolder");
+        boolean isNewRepo = createBool(raw, "isNewRepo");
+        String githubUrl = createString(raw, "githubUrl");
+        createString(raw, "clonePath");
+        PlainFolder.validateCreateShape(raw);
         String prompt = null;
         if (raw.get("initialAgent") instanceof Map<?, ?> agent && agent.get("prompt") instanceof String s) {
             prompt = s;
@@ -805,9 +894,101 @@ public final class WorkspaceService {
         if (repositoryPath != null) {
             repositoryPath = expandTilde(repositoryPath);
         }
+        Target plain = null;
+        if (plainFolder) {
+            var roots = new ArrayList<Path>(List.of(bootRoot));
+            String location = setting("workspace.worktreesLocation") instanceof String loc ? SetContentRules.trimUnicode(loc) : "";
+            if (!location.isEmpty()) {
+                roots.add(Path.of(expandTilde(location)));
+            }
+            plain = PlainFolder.resolveTarget(Path.of(repositoryPath), roots);
+        }
+        refuseParentInPlainFolder();
         Path root = workspacesParent();
         String id = deriveId(prompt, root);
         try {
+            CreateProgress progress = progressId == null ? null : new CreateProgress(events, id, progressId);
+            progressSlot[0] = progress;
+            if (progress != null) {
+                progress.milestone("starting", 0, "Preparing workspace...");
+            }
+            // Repository source: an existing repository, a new one (isNewRepo), or a GitHub clone.
+            boolean newRepoDirect = false;
+            boolean existingRepo = nonEmpty(repositoryPath) != null && Files.exists(Path.of(repositoryPath).resolve(".git"));
+            boolean hasGithubUrl = githubUrl != null && !SetContentRules.trimUnicode(githubUrl).isEmpty();
+            if (plain == null && !existingRepo) {
+                if (hasGithubUrl) {
+                    String url = SetContentRules.trimUnicode(githubUrl);
+                    String clonePath = createString(raw, "clonePath");
+                    boolean explicitClonePath = clonePath != null && !SetContentRules.trimUnicode(clonePath).isEmpty();
+                    boolean provisions = !isRemote && !skipIsolation && nonEmpty(worktreePath) == null;
+                    GitRemoteUrl parsed = GitRemoteUrl.parse(url);
+                    if (!explicitClonePath
+                            && provisions
+                            && parsed != null
+                            && parsed.repoSlug() != null) {
+                        throw RpcException.unsupported("workspace.create from githubUrl through the repository cache is not available in this daemon yet; pass clonePath to clone directly");
+                    }
+                    Path target = explicitClonePath ? Path.of(expandTilde(clonePath)) : root.resolve("clones").resolve(GitClone.defaultTarget(url));
+                    Path name = target.getFileName();
+                    if (target.toString().isEmpty()
+                            || name == null
+                            || name.toString().isEmpty()
+                            || name.toString().equals("..")
+                            || name.toString().equals(".")) {
+                        throw cloneFailed("path-invalid", "clonePath must resolve to a non-empty target");
+                    }
+                    if (targetExistsNonEmpty(target)) {
+                        throw cloneFailed("destination-exists-non-empty", "clone target already exists and is not empty: " + target);
+                    }
+                    Sink sink = progress != null ? progress.cloneSink() : GitClone.legacy(events, id,
+                            UUID.randomUUID().toString());
+                    Failure failure = GitClone.clone(url, target, true, sink);
+                    if (failure != null) {
+                        throw cloneFailed(failure.code(), failure.detail());
+                    }
+                    repositoryPath = target.toString();
+                    RepoRef gh = parsed == null ? null : parsed.githubRepo();
+                    if (gh != null) {
+                        if (repositoryOwner == null) {
+                            repositoryOwner = gh.owner();
+                        }
+                        if (repositoryName == null) {
+                            repositoryName = gh.name();
+                        }
+                    }
+                } else if (isNewRepo) {
+                    if (nonEmpty(repositoryPath) == null) {
+                        throw RpcException.invalidParams("invalid params: repositoryPath is required when isNewRepo is true");
+                    }
+                    initializeRepositoryForCreate(Path.of(repositoryPath));
+                    newRepoDirect = true;
+                }
+            } else if (plain == null && isNewRepo && !hasGithubUrl) {
+                initializeRepositoryForCreate(Path.of(repositoryPath));
+                newRepoDirect = true;
+            }
+            // Owner / name: from a GitHub origin, else the name from the folder.
+            RepoRef derived = null;
+            if (nonEmpty(repositoryPath) != null && Files.exists(Path.of(repositoryPath).resolve(".git"))) {
+                Result origin = GitCli.run(Path.of(repositoryPath), "config", "--get", "remote.origin.url");
+                if (origin.ok()) {
+                    derived = GitRemoteUrl.github(origin.out().strip());
+                }
+            }
+            if (nonEmpty(repositoryOwner) == null && derived != null) {
+                repositoryOwner = derived.owner();
+            }
+            if (nonEmpty(repositoryName) == null) {
+                if (derived != null) {
+                    repositoryName = derived.name();
+                } else if (nonEmpty(repositoryPath) != null) {
+                    String base = repositoryPath.substring(Math.max(repositoryPath.lastIndexOf('/'), repositoryPath.lastIndexOf('\\')) + 1);
+                    if (!base.isEmpty()) {
+                        repositoryName = base;
+                    }
+                }
+            }
             return createWith(
                     id,
                     root,
@@ -829,9 +1010,86 @@ public final class WorkspaceService {
                     remote,
                     skipBaseRefresh,
                     prompt,
-                    parentId);
+                    parentId,
+                    plain,
+                    newRepoDirect,
+                    progress);
         } finally {
             reservedIds.remove(id);
+        }
+    }
+
+    /**
+     * {@code Error::CloneFailed}: -32602 for a bad target, else -32603; data
+     * {@code { code, detail }}.
+     */
+    static RpcException cloneFailed(String code, String detail) {
+        int rpc = code.equals("path-invalid") || code.equals("destination-exists-non-empty")
+                ? RpcException.INVALID_PARAMS
+                : RpcException.INTERNAL;
+        return new RpcException(rpc, "workspace.create clone failed (" + code + "): " + detail, GitCli.ordered("code", code, "detail", detail));
+    }
+
+    /**
+     * {@code target_exists_non_empty}: an existing path that is not an empty
+     * directory.
+     */
+    static boolean targetExistsNonEmpty(Path target) {
+        if (!Files.exists(target)) {
+            return false;
+        }
+        try (var entries = Files.list(target)) {
+            return entries.findAny().isPresent();
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    /**
+     * {@code initialize_repository_for_create}: the init with the create's
+     * error prefix.
+     */
+    private static void initializeRepositoryForCreate(Path repo) {
+        try {
+            GitCli.initializeRepository(repo);
+        } catch (RpcException e) {
+            String detail = e.detail();
+            if (detail.startsWith("workspace.initializeRepository: ")) {
+                detail = detail.substring("workspace.initializeRepository: ".length());
+            }
+            throw RpcException.internal("workspace.create: repository initialization failed: " + detail);
+        }
+    }
+
+    /**
+     * {@code workspace.initializeRepository}. intentd resolves a relative
+     * path against the daemon's working directory; the port refuses it.
+     */
+    private Map<String, Object> initializeRepository(Params p) {
+        String path = GitService.requireStr(p, "path");
+        if (!Path.of(path).isAbsolute()) {
+            throw RpcException.invalidParams("invalid params: path must be absolute: " + path);
+        }
+        GitCli.initializeRepository(Path.of(path));
+        return Map.of("success", true);
+    }
+
+    /** The plain-folder guard over the store's plain folders. */
+    Guard plainFolderGuard() {
+        return new Guard(store.tx(store::plainFolderPaths));
+    }
+
+    /**
+     * {@code refuse_parent_in_plain_folder}: never provision inside a user's
+     * plain folder.
+     */
+    private void refuseParentInPlainFolder() {
+        String location = setting("workspace.worktreesLocation") instanceof String loc ? SetContentRules.trimUnicode(loc) : "";
+        Path parent = rootPinned || location.isEmpty()
+                ? bootRoot
+                : Path.of(expandTilde(location));
+        if (plainFolderGuard().isInside(parent)) {
+            throw RpcException.invalidParams("invalid params: the workspaces folder " + parent + " is inside a plain-folder workspace; choose another workspace.worktreesLocation");
         }
     }
 
@@ -856,15 +1114,22 @@ public final class WorkspaceService {
             String remote,
             boolean skipBaseRefresh,
             String prompt,
-            String parentId) {
-        Path gitRepo = nonEmpty(repositoryPath) == null ? null : Path.of(repositoryPath);
+            String parentId,
+            Target plain,
+            boolean newRepoDirect,
+            CreateProgress progress) {
+        Path gitRepo = nonEmpty(repositoryPath) == null || plain != null
+                ? null
+                : Path.of(repositoryPath);
         if (gitRepo != null && !GitCli.isRepo(gitRepo)) {
             gitRepo = null;
         }
         // Branch naming: an explicit branch wins; else <prefix><slug>, unique in the repo.
-        boolean branchAutoGenerated = explicitBranch == null;
+        boolean branchAutoGenerated = explicitBranch == null && plain == null;
         String branch;
-        if (explicitBranch != null) {
+        if (plain != null) {
+            branch = "";
+        } else if (explicitBranch != null) {
             branch = explicitBranch;
         } else {
             String slug = prompt == null ? null : Slugs.fromPrompt(prompt);
@@ -894,11 +1159,41 @@ public final class WorkspaceService {
         cols.put("is_remote", isRemote ? 1L : 0L);
         cols.put("default_model", defaultModel);
         cols.put("parent_workspace_id", parentId);
+        if (plain != null) {
+            cols.put("plain_folder", 1L);
+            cols.put("path", null);
+            cols.put("worktree_path", null);
+            cols.put("base_ref", null);
+            cols.put("base_commit_sha", null);
+        }
         WorkspaceRow row = newRow(id, title == null ? "" : title.strip(),
                 branch, tags, now)
                 .with(cols);
-        // Provision the checkout: <root>/<id>/<repo-slug> as a linked worktree on the branch.
-        if (gitRepo != null
+        if (newRepoDirect) {
+            // isNewRepo: work directly in the repository folder, on the workspace branch.
+            if (gitRepo != null
+                    && !isRemote
+                    && !skipIsolation
+                    && nonEmpty(worktreePath) == null) {
+                Path repo = gitRepo;
+                String base = row.str("base_ref");
+                if (progress != null) {
+                    progress.milestone("checkout", 50, "Checking out workspace branch...");
+                }
+                String sha;
+                synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                        k -> new Object())) {
+                    sha = GitCli.directCheckout(repo, branch, base);
+                }
+                var direct = new LinkedHashMap<String, Object>();
+                direct.put("checkout_mode", "direct");
+                direct.put("worktree_path", repositoryPath);
+                if (row.str("base_commit_sha") == null) {
+                    direct.put("base_commit_sha", sha);
+                }
+                row = row.with(direct);
+            }
+        } else if (gitRepo != null
                 && !isRemote
                 && !skipIsolation
                 && nonEmpty(worktreePath) == null) {
@@ -908,11 +1203,24 @@ public final class WorkspaceService {
             String base = row.str("base_ref");
             Path repo = gitRepo;
             String sha;
+            // The base refresh milestone, when the checkout first fetches a remote-tracking base.
+            String refreshing = progress == null || skipBaseRefresh
+                    ? null
+                    : GitCli.baseRefreshBranch(repo, base, rem);
+            if (progress != null && refreshing == null) {
+                progress.milestone("worktree", 30, "Creating linked worktree...");
+            }
             try {
                 synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
                         k -> new Object())) {
+                    if (refreshing != null) {
+                        progress.milestone("base-refresh", 20, "Updating " + refreshing + " from " + rem + "...");
+                    }
                     if (!skipBaseRefresh) {
                         GitCli.refreshBase(repo, base, rem, GitCli.FETCH_TIMEOUT);
+                    }
+                    if (refreshing != null) {
+                        progress.milestone("worktree", 30, "Creating linked worktree...");
                     }
                     sha = GitCli.provisionWorktree(repo, wt, branch, base, rem);
                 }
@@ -929,37 +1237,61 @@ public final class WorkspaceService {
             row = row.with(provisioned);
         }
         Boolean autoCommit = setting("git.autoCommit") instanceof Boolean b ? b : Boolean.TRUE;
+        if (progress != null) {
+            progress.milestone("finalizing", 95, "Finalizing workspace...");
+        }
+        boolean createdPlainFolder = plain != null && plain.materialize();
+        if (plain != null) {
+            try {
+                row = row.with(Map.of("repository_path",
+                        plain.path()
+                             .toRealPath()
+                             .toString()));
+            } catch (IOException e) {
+                if (createdPlainFolder) {
+                    removeDirIfEmpty(plain.path());
+                }
+                throw RpcException.internal("cannot resolve plain folder " + plain.path() + ": " + FileService.ioText(e));
+            }
+        }
         WorkspaceRow inserted = row;
-        store.tx(
-                db -> {
-                    store.insertWorkspace(db, inserted);
-                    store.setAutoCommitEnabled(db, id, autoCommit);
-                    if (branchAutoGenerated) {
-                        store.setBranchAutoGenerated(db, id, true);
-                    }
-                    var spec = new NoteRow(
-                            // intentd's workspace spec has the literal id "spec".
-                            "spec",
-                            id,
-                            "Spec",
-                            "",
-                            "markdown",
-                            List.of("spec"),
-                            // intentd's ensure_spec_note seeds the spec pinned.
-                            true,
-                            false,
-                            true,
-                            null,
-                            "workspace",
-                            null,
-                            0,
-                            now,
-                            now);
-                    store.insertNote(db, spec);
-                    // intentd seeds the spec with its first version (insert_note_with_version_if_absent).
-                    store.appendNoteVersion(db, spec, now, VersionAuthor.SYSTEM);
-                    return null;
-                });
+        try {
+            store.tx(
+                    db -> {
+                        store.insertWorkspace(db, inserted);
+                        store.setAutoCommitEnabled(db, id, autoCommit);
+                        if (branchAutoGenerated) {
+                            store.setBranchAutoGenerated(db, id, true);
+                        }
+                        var spec = new NoteRow(
+                                // intentd's workspace spec has the literal id "spec".
+                                "spec",
+                                id,
+                                "Spec",
+                                "",
+                                "markdown",
+                                List.of("spec"),
+                                // intentd's ensure_spec_note seeds the spec pinned.
+                                true,
+                                false,
+                                true,
+                                null,
+                                "workspace",
+                                null,
+                                0,
+                                now,
+                                now);
+                        store.insertNote(db, spec);
+                        // intentd seeds the spec with its first version (insert_note_with_version_if_absent).
+                        store.appendNoteVersion(db, spec, now, VersionAuthor.SYSTEM);
+                        return null;
+                    });
+        } catch (RuntimeException e) {
+            if (createdPlainFolder) {
+                removeDirIfEmpty(plain.path());
+            }
+            throw e;
+        }
         Map<String, Object> workspace = toWire(inserted, null, false);
         writeMetadataFile(root, id, workspace);
         registerKnownRepo(inserted, root);
@@ -1501,7 +1833,14 @@ public final class WorkspaceService {
             }
             Path root = workspacesParent();
             String repoPath = nonEmpty(w.str("repository_path"));
-            if (!w.flag("plain_folder")
+            boolean standalone = "direct".equals(w.str("checkout_mode")) || "cow".equals(w.str("checkout_mode"));
+            Path location = configuredWorktreesLocation();
+            boolean owned = wt != null
+                    && parentIsWorkspaceDir(wt, w.id())
+                    && (Path.of(wt).startsWith(bootRoot) || (location != null && Path.of(wt).startsWith(location)));
+            if (standalone && !owned) {
+                // The checkout is the user's own repository folder: keep it.
+            } else if (!w.flag("plain_folder")
                     && repoPath != null
                     && wt != null
                     && !w.flag("skip_worktree")
@@ -1513,8 +1852,11 @@ public final class WorkspaceService {
                     GitCli.removeWorktree(repo, worktree, w.str("branch"), branchAutoGenerated);
                 }
             }
+            Guard guard = plainFolderGuard();
             for (Path dir : dirCandidates(w.id(), wt, bootRoot, root)) {
-                deleteTree(dir);
+                if (!guard.protects(dir)) {
+                    deleteTree(dir);
+                }
             }
         } catch (RuntimeException e) {
             System.getLogger("intentd.workspaces").log(Level.WARNING, "workspace.delete cleanup failed: " + e.getMessage());

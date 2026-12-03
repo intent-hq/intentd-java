@@ -658,6 +658,27 @@ public final class Store implements AutoCloseable {
         return true;
     }
 
+    /**
+     * {@code plain_folder_paths}: live plain-folder rows plus deleted ones
+     * remembered on their tombstone.
+     */
+    public List<String> plainFolderPaths(Connection c) throws SQLException {
+        try (
+             PreparedStatement ps = c
+                     .prepareStatement("""
+                SELECT repository_path FROM workspace
+                WHERE plain_folder = 1 AND repository_path IS NOT NULL AND repository_path != ''
+                UNION SELECT plain_folder_path FROM deleted_workspace_id
+                WHERE plain_folder_path IS NOT NULL AND plain_folder_path != ''""");
+             ResultSet rs = ps.executeQuery()) {
+            var out = new ArrayList<String>();
+            while (rs.next()) {
+                out.add(rs.getString(1));
+            }
+            return out;
+        }
+    }
+
     /** {@code workspace_id_ever_used}: a live row or a delete tombstone. */
     public boolean workspaceIdEverUsed(Connection c, String id) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = ?) OR EXISTS(SELECT 1 FROM deleted_workspace_id WHERE id = ?)")) {
