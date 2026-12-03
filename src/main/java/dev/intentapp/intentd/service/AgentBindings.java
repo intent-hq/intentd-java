@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -10,6 +11,7 @@ import java.util.UUID;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -43,6 +45,10 @@ final class AgentBindings implements Bindings {
             case "git" -> git(rest, a);
             case "file" -> file(rest, a);
             case "event" -> agentVisible(event(rest, a));
+            case "hook" -> hook(rest, a);
+            case "host" -> host(rest, a);
+            case "terminal" -> terminal(rest, a);
+            case "primitive" -> primitive(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -51,6 +57,156 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- terminal (bindings/terminal.rs) ---------------------------------------------------------
+
+    private Object terminal(String method, Map<?, ?> a) {
+        var params = new LinkedHashMap<String, Object>();
+        params.put("workspaceId", session.workspaceId);
+        switch (method) {
+            case "list" -> {
+                Object listed = rpc("terminal.list", params);
+                return listed instanceof Map<?, ?> m && m.containsKey("terminals")
+                        ? m.get("terminals")
+                        : listed;
+            }
+            case "readOutput" -> {
+                params.put("terminalId", reqStr(a, "terminalId", "terminalId is required"));
+                if (a.get("maxLines") instanceof Long n) {
+                    params.put("maxLines", n);
+                }
+                return rpc("terminal.readOutput", params);
+            }
+            default -> throw new HostError("host: unknown method `terminal." + method + "`");
+        }
+    }
+
+    // ---- primitive (bindings/primitive.rs) -------------------------------------------------------
+
+    private Object primitive(String method, Map<?, ?> a) {
+        var params = new LinkedHashMap<String, Object>();
+        params.put("workspaceId", session.workspaceId);
+        switch (method) {
+            case "addReference" -> {
+                params.put("noteId", reqStr(a, "noteId", null));
+                params.put("semanticId", reqStr(a, "semanticId", null));
+                params.put("description", reqStr(a, "description", null));
+                if (optStr(a, "snapshot") != null) {
+                    params.put("snapshot", optStr(a, "snapshot"));
+                }
+                return noteRpc("primitive.addReference", params);
+            }
+            case "addCli" -> {
+                params.put("noteId", reqStr(a, "noteId", null));
+                params.put("command", reqStr(a, "command", null));
+                params.put("description", reqStr(a, "description", null));
+                if (optStr(a, "workingDirectory") != null) {
+                    params.put("workingDirectory", optStr(a, "workingDirectory"));
+                }
+                return noteRpc("primitive.addCli", params);
+            }
+            case "addPatch" -> {
+                params.put("noteId", reqStr(a, "noteId", null));
+                params.put("filePath", reqStr(a, "filePath", null));
+                params.put("diff", reqStr(a, "diff", null));
+                params.put("description", reqStr(a, "description", null));
+                return noteRpc("primitive.addPatch", params);
+            }
+            case "addAgentAction" -> {
+                String noteId = reqStr(a, "noteId", null);
+                String agentId = reqStr(a, "agentId", null);
+                String goal = reqStr(a, "goal", null);
+                String description = reqStr(a, "description", null);
+                try {
+                    return CallerAgent.runAs(session.id, () -> runtime.primitives.addAgentAction(session.workspaceId, noteId, agentId, goal, description));
+                } catch (RpcException e) {
+                    if (e.toError().get("data") instanceof Map<?, ?> d && "not-found".equals(d.get("code"))) {
+                        throw new HostError("not found: note " + noteId);
+                    }
+                    throw new HostError(errorText(e));
+                }
+            }
+            default -> throw new HostError("host: unknown method `primitive." + method + "`");
+        }
+    }
+
+    // ---- host (bindings/host.rs) -----------------------------------------------------------------
+
+    static final String SECRET_REQUESTS_UNAVAILABLE = "ws.secret is not available here (agentFeatures.secretRequests and agentFeatures.hostExec must be on, for a top-level agent's own turn outside the Assistant workspace; background hooks never get secrets)";
+
+    private Object host(String method, Map<?, ?> a) {
+        if (!method.equals("exec")) {
+            throw new HostError("host: unknown method `host." + method + "`");
+        }
+        if (a.get("secretEnv") != null) {
+            throw new HostError("host: secretEnv is unavailable — " + SECRET_REQUESTS_UNAVAILABLE);
+        }
+        var args = new LinkedHashMap<Object, Object>(a);
+        args.remove("secretEnv");
+        try {
+            return runtime.hostExec.runForWorkspace(session.workspaceId, args);
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
+
+    // ---- hook (bindings/hook.rs) -----------------------------------------------------------------
+
+    /** {@code FIRST_RUN_REPLY_RESERVE}. */
+    static final long FIRST_RUN_REPLY_RESERVE_MS = 5000;
+
+    private Object hook(String method, Map<?, ?> a) {
+        HookService hooks = runtime.hooks;
+        if (hooks == null) {
+            throw new HostError("internal error: background hooks are not available");
+        }
+        String ws = session.workspaceId;
+        try {
+            return CallerAgent.runAs(session.id, () -> switch (method) {
+                case "schedule" -> {
+                    var params = new LinkedHashMap<String, Object>();
+                    for (var e : a.entrySet()) {
+                        params.put(String.valueOf(e.getKey()), e.getValue());
+                    }
+                    Duration left = WorkspaceMcpServer.remainingBudget();
+                    if (left != null) {
+                        params.put(HookService.HOOK_VALIDATION_BUDGET_PARAM, Math.max(0, left.toMillis() - FIRST_RUN_REPLY_RESERVE_MS));
+                    }
+                    yield hooks.schedule(ws, session.id, params);
+                }
+                case "list" -> hooks.list(ws, Boolean.TRUE.equals(a.get("includeRetired")));
+                case "get" -> {
+                    if (!(a.get("hookId") instanceof String id)) {
+                        throw new HostError("hookId is required");
+                    }
+                    int offset = 0;
+                    Object o = a.get("codeOffset");
+                    if (o != null) {
+                        if (!(o instanceof Long n) || n < 0 || n > Integer.MAX_VALUE) {
+                            throw new HostError("codeOffset must be a non-negative integer");
+                        }
+                        offset = n.intValue();
+                    }
+                    yield hooks.get(ws, id, offset);
+                }
+                case "cancel" -> {
+                    if (!(a.get("hookId") instanceof String id)) {
+                        throw new HostError("hookId is required");
+                    }
+                    yield hooks.cancel(ws, id, session.id);
+                }
+                case "runNow" -> {
+                    if (!(a.get("hookId") instanceof String id)) {
+                        throw new HostError("hookId is required");
+                    }
+                    yield hooks.runNow(ws, id);
+                }
+                default -> throw new HostError("hook: unknown method `hook." + method + "`");
+            });
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
     }
 
     // ---- helpers (bindings/mod.rs) ---------------------------------------------------------------

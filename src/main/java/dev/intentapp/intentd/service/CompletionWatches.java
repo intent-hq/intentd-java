@@ -845,6 +845,9 @@ public final class CompletionWatches {
         if (runtime.subscriptions != null && !runtime.subscriptions.waitEntries(agentId).isEmpty()) {
             return true;
         }
+        if (runtime.hooks != null && runtime.hooks.hasActive(agentId)) {
+            return true;
+        }
         return !waitingForParent(agentId).isEmpty();
     }
 

@@ -91,6 +91,9 @@ final class AgentRuntime {
     volatile CommentService comments;
     volatile EventSubscriptions subscriptions;
     volatile CompletionWatches watches;
+    volatile HookService hooks;
+    volatile HostExec hostExec;
+    volatile PrimitiveService primitives;
     volatile AgentService service;
 
     /**
@@ -1939,6 +1942,12 @@ final class AgentRuntime {
             }
             stampSessionSummary(s.id, idle);
             idle.put("isWaitingForOtherAgents", watches != null && !watches.waitingForParent(s.id).isEmpty());
+            if (hooks != null) {
+                var waitingOnHooks = hooks.waitingOnHooks(s.id);
+                if (!waitingOnHooks.isEmpty()) {
+                    idle.put("waitingOnHooks", waitingOnHooks);
+                }
+            }
             if (!queue.hasReadyToSend(s.id)) {
                 events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
             }

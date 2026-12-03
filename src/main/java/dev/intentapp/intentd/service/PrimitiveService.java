@@ -120,6 +120,21 @@ public final class PrimitiveService {
         return append(workspaceId, noteId, m, "patch", id);
     }
 
+    /**
+     * {@code primitive_add_agent_action} (MCP-only): an agent-action block
+     * naming an agent, its goal and a description.
+     */
+    Map<String, Object> addAgentAction(String workspaceId, String noteId, String agentId,
+            String goal, String description) {
+        String id = UUID.randomUUID().toString();
+        var m = head(id, "agent_action");
+        m.put("agentId", agentId);
+        m.put("goal", goal);
+        m.put("description", description);
+        m.put("inputs", List.of());
+        return append(workspaceId, noteId, m, "agent_action", id);
+    }
+
     /** {@code append_primitive}. */
     private Map<String, Object> append(String workspaceId, String noteId, Map<String, Object> primitive,
             String blockType, String id) {

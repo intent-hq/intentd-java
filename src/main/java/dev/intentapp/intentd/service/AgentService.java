@@ -99,6 +99,27 @@ public final class AgentService {
         runtime.watches.healOnStartup();
     }
 
+    /** Late wiring: {@code ws.primitive.addAgentAction}. */
+    public void usePrimitives(PrimitiveService primitives) {
+        runtime.primitives = primitives;
+    }
+
+    /** Late wiring: {@code ws.host.exec}. */
+    public void useHostExec(HostExec hostExec) {
+        runtime.hostExec = hostExec;
+    }
+
+    /** Wires background hooks ({@code hook.*}) and resumes active hooks. */
+    public HookService startHooks() {
+        var hooks = new HookService(store, events, this, runtime);
+        runtime.hooks = hooks;
+        int resumed = hooks.rehydrate();
+        if (resumed > 0) {
+            System.getLogger("intentd.hooks").log(Level.INFO, "resumed " + resumed + " background hook(s)");
+        }
+        return hooks;
+    }
+
     // ---- agent.delegate (agent_ops.rs agent_delegate_op) -------------------------------------
 
     static final long MAX_DELEGATION_DEPTH = 2;
@@ -2723,6 +2744,9 @@ public final class AgentService {
         if (runtime.subscriptions != null) {
             runtime.subscriptions.removeForAgent(s.id);
         }
+        if (runtime.hooks != null) {
+            runtime.hooks.cancelAgentHooks(s.id);
+        }
         events.publishSession("agent:retired", s.workspaceId, s.id, data);
         return now;
     }
@@ -2862,8 +2886,12 @@ public final class AgentService {
         }
         runtime.stop(id);
         queue.drop(id);
+        if (runtime.hooks != null) {
+            runtime.hooks.abortAgentTasks(id);
+        }
         store.tx(
                 db -> {
+                    store.exec(db, "DELETE FROM hook WHERE agent_id = ?", id);
                     store.exec(db, "DELETE FROM agent_message_payload WHERE agent_id = ?", id);
                     store.exec(db, "DELETE FROM agent_message WHERE agent_id = ?", id);
                     store.exec(db, "DELETE FROM agent_queue WHERE agent_id = ?", id);

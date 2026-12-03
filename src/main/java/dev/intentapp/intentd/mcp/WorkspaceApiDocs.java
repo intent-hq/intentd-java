@@ -101,6 +101,29 @@ public final class WorkspaceApiDocs {
                     mcpTools);
         }
 
+        /**
+         * {@code hook_agent_features}: a hook run never requests secrets or
+         * drives the desktop.
+         */
+        public Features forHook() {
+            return new Features(
+                    backgroundHooks,
+                    hostExec,
+                    scripts,
+                    terminalAccess,
+                    browserAutomation,
+                    false,
+                    richChatBlocks,
+                    structuredQuestions,
+                    false,
+                    attentionRequests,
+                    stateSnapshot,
+                    prMonitor,
+                    taskGraph,
+                    peerAgents,
+                    mcpTools);
+        }
+
         Features withStructuredQuestions(boolean v) {
             return new Features(
                     backgroundHooks,

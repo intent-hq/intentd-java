@@ -763,6 +763,36 @@ public final class Store implements AutoCloseable {
         CREATE INDEX IF NOT EXISTS idx_delegation_group_parent ON delegation_group(parent_agent_id);
         CREATE INDEX IF NOT EXISTS idx_delegation_group_delivered ON delegation_group(delivered);
         """,
+        // intent-store 0075 + 0076 + 0077 + 0078 + 0084 + 0107 + 0143: background hooks.
+        """
+        CREATE TABLE IF NOT EXISTS hook (
+          hook_id        TEXT PRIMARY KEY,
+          workspace_id   TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          agent_id       TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          name           TEXT NOT NULL,
+          code           TEXT NOT NULL,
+          delay_ms       INTEGER NOT NULL,
+          state          TEXT NOT NULL CHECK (state IN
+                           ('scheduled', 'running', 'dispatched', 'evicted', 'cancelled', 'expired')),
+          created_at     TEXT NOT NULL,
+          last_run_at    TEXT,
+          next_run_at    TEXT,
+          run_count      INTEGER NOT NULL DEFAULT 0,
+          last_error     TEXT,
+          last_logs      TEXT,
+          last_state     TEXT,
+          expires_at     TEXT,
+          perpetual      INTEGER NOT NULL DEFAULT 0,
+          dispatch_count INTEGER NOT NULL DEFAULT 0,
+          cron           TEXT,
+          run_at         TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_hook_workspace ON hook(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_hook_agent ON hook(agent_id);
+        CREATE INDEX IF NOT EXISTS idx_hook_state ON hook(state);
+        CREATE INDEX IF NOT EXISTS idx_hook_active_agent ON hook(agent_id, created_at) WHERE state IN ('scheduled', 'running');
+        CREATE INDEX IF NOT EXISTS idx_hook_active_workspace ON hook(workspace_id, created_at) WHERE state IN ('scheduled', 'running');
+        """,
     };
 
     /**

@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.js.JsEngine;
@@ -257,7 +258,9 @@ public final class WorkspaceMcpServer {
         String full = prelude + "\nconst __wsapi_user = await (async () => { " + code + "\n})();\n" + "return { __k: __wsapi_user === undefined ? 'u' : 'v', __v: __wsapi_user };";
         Object value;
         try {
-            value = JsEngine.eval(full, timeout, JsEngine.DEFAULT_MEMORY_LIMIT_BYTES, arg -> host(b, f, arg));
+            long deadline = System.nanoTime() + timeout.toNanos();
+            value = JsEngine.eval(full, timeout, JsEngine.DEFAULT_MEMORY_LIMIT_BYTES,
+                    arg -> ScopedValue.where(EVAL_DEADLINE, deadline).call(() -> host(b, f, arg)));
         } catch (JsError e) {
             return textResult(formatJsError(e), true);
         }
@@ -284,6 +287,38 @@ public final class WorkspaceMcpServer {
         }
         String[] rendered = render(v, toon);
         return finalizeOutput(b, rendered[0], rendered[1], maxChars);
+    }
+
+    /**
+     * The {@code System.nanoTime} deadline of the evaluation whose host frame
+     * is running ({@code EvalBudget}).
+     */
+    public static final ScopedValue<Long> EVAL_DEADLINE = ScopedValue.newInstance();
+
+    /** The time left in the current evaluation's budget, or null outside one. */
+    public static Duration remainingBudget() {
+        if (!EVAL_DEADLINE.isBound()) {
+            return null;
+        }
+        return Duration.ofNanos(Math.max(0, EVAL_DEADLINE.get() - System.nanoTime()));
+    }
+
+    /**
+     * A background hook run: {@code body} (an async function body that
+     * returns the envelope) after this bridge's preludes, each host frame
+     * passing the same gates and wrapped by {@code around}.
+     */
+    public Object evalScript(String body, Duration budget, Function<Supplier<Object>, Object> around) throws JsError {
+        Features f = effective();
+        Bindings b = bindings.get();
+        String prelude = Preludes.forAgentBridge(f, isSubAgent, isChief, false);
+        long deadline = System.nanoTime() + budget.toNanos();
+        return JsEngine.eval(
+                prelude + "\n" + body,
+                budget,
+                JsEngine.DEFAULT_MEMORY_LIMIT_BYTES,
+                arg ->
+                        ScopedValue.where(EVAL_DEADLINE, deadline).call(() -> around.apply(() -> host(b, f, arg))));
     }
 
     /** {@code render_workspace_api_value}: (text, file extension). */

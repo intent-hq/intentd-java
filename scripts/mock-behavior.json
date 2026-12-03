@@ -2,6 +2,34 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-hostexec",
+   "response": "execs",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "host",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst pwd = await ws.host.exec({ command: 'pwd' });\nconst sub = await ws.host.exec({ command: 'pwd', cwd: 'sub' });\nconst fail = await ws.host.exec({ command: 'sh', args: ['-c', 'exit 3'] });\nlet escape; try { await ws.host.exec({ command: 'pwd', cwd: '/' }); } catch (e) { escape = short(e); }\nlet noCmd; try { await ws.host.exec({}); } catch (e) { noCmd = short(e); }\nlet secret; try { await ws.host.exec({ command: 'echo', secretEnv: { A: 'b' } }); } catch (e) { secret = short(e); }\nconst nullSecret = await ws.host.exec({ command: 'echo', args: ['ok'], secretEnv: null });\nreturn { pwd: pwd.stdout.trim(), sub: sub.stdout.trim(), fail: fail.exitCode, escape, noCmd, secret, nullSecret: nullSecret.stdout };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-hook",
+   "response": "hooks",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "hook",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nlet noName; try { await ws.hook.schedule({ code: 'return;', delayMs: 10000 }); } catch (e) { noName = short(e); }\nlet both; try { await ws.hook.schedule({ name: 'x', code: 'return;', delayMs: 10000, cron: '* * * * *' }); } catch (e) { both = short(e); }\nlet small; try { await ws.hook.schedule({ name: 'x', code: 'return;', delayMs: 5 }); } catch (e) { small = short(e); }\nlet throws; try { await ws.hook.schedule({ name: 'boom', code: 'throw new Error(\"bad\")', delayMs: 10000 }); } catch (e) { throws = short(e); }\nlet badCron; try { await ws.hook.schedule({ name: 'c', code: 'return;', cron: '61 * * * *' }); } catch (e) { badCron = short(e).slice(0, 69); }\nlet perpRunAt; try { await ws.hook.schedule({ name: 'r', code: 'return;', runAt: '2999-01-01T00:00:00Z', perpetual: true }); } catch (e) { perpRunAt = short(e); }\nconst now = await ws.hook.schedule({ name: 'Immediate', code: 'console.log(\"hi\"); return { dispatch: true, message: \"ready\" };', delayMs: 10000 });\nconst later = await ws.hook.schedule({ name: 'Counter', code: 'const n = ((hookState && hookState.n) || 0) + 1; console.log(\"run\", n); return n >= 2 ? { dispatch: true, message: \"count \" + n, state: { n } } : { dispatch: false, state: { n } };', delayMs: 600000 });\nconst cron = await ws.hook.schedule({ name: 'Cron', code: 'return;', cron: '*/5 * * * *' });\nconst list = await ws.hook.list();\nconst got = await ws.hook.get(cron.hook.hookId);\nconst cancelled = await ws.hook.cancel(cron.hook.hookId);\nlet again; try { await ws.hook.cancel(cron.hook.hookId); } catch (e) { again = short(e); }\nlet missing; try { await ws.hook.get('nope'); } catch (e) { missing = short(e); }\nconst retired = await ws.hook.list({ includeRetired: true });\nreturn { noName, both, small, throws, badCron, perpRunAt,\n  now: { dispatched: now.dispatched, state: now.hook.state, runCount: now.hook.runCount, logs: now.hook.lastLogs, dispatchCount: now.hook.dispatchCount },\n  later: { dispatched: later.dispatched, state: later.hook.state, lastState: later.hook.lastState, hasNext: !!later.hook.nextRunAt, logs: later.hook.lastLogs },\n  cronNext: /:[0-5][05]:00\\.000Z$/.test(cron.hook.nextRunAt), cronDelay: cron.hook.delayMs, cronExpr: cron.hook.cron,\n  list: list.map((h) => h.name), gotCode: got.code, cancelled: cancelled.hook.state, again, missing,\n  retired: retired.map((h) => [h.name, h.state, 'code' in h]) };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-report-parent",
    "response": "delegated",
    "emitToolBlocks": true,
