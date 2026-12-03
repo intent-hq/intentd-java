@@ -1,14 +1,22 @@
 package dev.intentapp.intentd.service;
 
+import java.lang.System.Logger.Level;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
+import dev.intentapp.intentd.config.Toml;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
@@ -50,6 +58,17 @@ public final class WorkspaceService {
         router.register("workspace.create", (p, c) -> create(p));
         router.register("workspace.get", (p, c) -> get(p));
         router.register("workspace.list", (p, c) -> list(p));
+        router.register("workspace.update", (p, c) -> update(p));
+        router.register("workspace.archive",
+                (p, c) -> Map.of("workspace", archive(requireWorkspaceId(p))));
+        router.register("workspace.unarchive",
+                (p, c) -> Map.of("workspace", unarchive(requireWorkspaceId(p))));
+        router.register("workspace.markSeen",
+                (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), true)));
+        router.register("workspace.dismissAttention",
+                (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
+        router.register("workspace.delete", (p, c) -> delete(p));
+        router.register("workspace.cancelDelete", (p, c) -> cancelDelete(requireWorkspaceId(p)));
     }
 
     // ---- rows --------------------------------------------------------------------------------
@@ -370,8 +389,9 @@ public final class WorkspaceService {
         Map<String, Object> stats = taskStats(notes);
         String last = latest(w.str("last_activity"), w.updatedAt(), w.createdAt(),
                 maxNote);
+        PendingDelete pending = pendingDeletes.get(w.id());
         return new Derived(last, stats, emptyAgentSummary(), displayStatus(w, stats),
-                null);
+                pending == null ? null : pending.deleteAt());
     }
 
     Map<String, Object> wire(WorkspaceRow w) {
@@ -535,5 +555,463 @@ public final class WorkspaceService {
         spec.put("action", "create");
         events.publish("note:created", row.id(), spec);
         return Map.of("workspace", workspace);
+    }
+
+    // ---- lifecycle -----------------------------------------------------------------------------
+
+    /** A scheduled delete inside its undo window. */
+    private record PendingDelete(String deleteAt, ScheduledFuture<?> timer) {}
+
+    static final long MAX_UNDO_DELAY_MS = 60_000;
+    private final Map<String, PendingDelete> pendingDeletes = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService deleteTimers = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual()
+            .factory());
+
+    private static RpcException retired(String id) {
+        return new RpcException(RpcException.INVALID_PARAMS, "workspace " + id + " is retired; its folder on disk was deleted",
+                Map.of("code", "workspace-retired", "workspaceId", id));
+    }
+
+    private void publishUpdated(String id, Map<String, Object> changes) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", id);
+        data.put("changes", changes);
+        events.publish("workspace:updated", id, data);
+    }
+
+    /**
+     * {@code derive_and_persist_last_activity}: the derived {@code
+     * lastActivity}, stored when it moves forward.
+     */
+    private WorkspaceRow persistLastActivity(WorkspaceRow w) {
+        String maxNote = store.tx(db -> store.maxNoteUpdatedAt(db, w.id())).orElse(null);
+        String last = latest(w.str("last_activity"), w.updatedAt(), w.createdAt(),
+                maxNote);
+        if (last == null || last.equals(w.str("last_activity"))) {
+            return w;
+        }
+        WorkspaceRow next = w.with(Map.of("last_activity", last));
+        store.tx(db -> {
+            store.updateWorkspace(db, next);
+            return null;
+        });
+        return next;
+    }
+
+    /**
+     * A mutation's reply row: the stored columns, {@code activity}, no card
+     * aggregates.
+     */
+    private static Map<String, Object> plain(WorkspaceRow w) {
+        return toWire(w, null, false);
+    }
+
+    Map<String, Object> archive(String id) {
+        if (CHIEF_ID.equals(id)) {
+            return plain(chief());
+        }
+        WorkspaceRow w = requireForWorkspaceMethod(id);
+        if ("Retired".equals(w.str("status"))) {
+            throw retired(id);
+        }
+        String now = Ids.now();
+        var cols = new LinkedHashMap<String, Object>();
+        cols.put("status", "Archived");
+        cols.put("archived", 1L);
+        cols.put("archived_at", now);
+        cols.put("updated_at", now);
+        WorkspaceRow next = w.with(cols);
+        store.tx(db -> {
+            store.updateWorkspace(db, next);
+            return null;
+        });
+        WorkspaceRow stored = persistLastActivity(next);
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("archived", true);
+        changes.put("status", "Archived");
+        changes.put("archivedAt", now);
+        publishUpdated(id, changes);
+        return plain(stored);
+    }
+
+    Map<String, Object> unarchive(String id) {
+        if (CHIEF_ID.equals(id)) {
+            return plain(chief());
+        }
+        WorkspaceRow w = requireForWorkspaceMethod(id);
+        if ("Retired".equals(w.str("status"))) {
+            // Reviving a retired checkout needs the git port.
+            throw retired(id);
+        }
+        WorkspaceRow next = w;
+        if (w.archived()) {
+            var cols = new LinkedHashMap<String, Object>();
+            cols.put("status", "Active");
+            cols.put("archived", 0L);
+            cols.put("archived_at", null);
+            cols.put("updated_at", Ids.now());
+            next = w.with(cols);
+            WorkspaceRow write = next;
+            store.tx(db -> {
+                store.updateWorkspace(db, write);
+                return null;
+            });
+        }
+        WorkspaceRow stored = persistLastActivity(next);
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("archived", false);
+        changes.put("status", stored.str("status"));
+        changes.put("archivedAt", null);
+        publishUpdated(id, changes);
+        return plain(stored);
+    }
+
+    /**
+     * {@code workspace.markSeen} (clears only {@code unread}; no agents means
+     * every session is seen) and {@code workspace.dismissAttention} (clears
+     * any flag). A change publishes {@code workspace:attention-changed}.
+     */
+    private Map<String, Object> clearAttention(String id, boolean unreadOnly) {
+        if (CHIEF_ID.equals(id)) {
+            return plain(chief());
+        }
+        WorkspaceRow w = requireForWorkspaceMethod(id);
+        String attention = w.str("attention");
+        boolean change = unreadOnly ? "unread".equals(attention) : !"none".equals(attention);
+        if (change) {
+            WorkspaceRow next = w.with(Map.of("attention", "none"));
+            store.tx(db -> {
+                store.updateWorkspace(db, next);
+                return null;
+            });
+            w = next;
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", id);
+            data.put("attention", "none");
+            events.publish("workspace:attention-changed", id, data);
+        }
+        return plain(w);
+    }
+
+    private Map<String, Object> delete(Params p) {
+        String id = requireWorkspaceId(p);
+        Object raw = p.raw().get("undoDelayMs");
+        long delay = 0;
+        if (raw != null) {
+            if (!(raw instanceof Long l) || l < 0) {
+                throw RpcException.invalidParams("Invalid parameter: undoDelayMs must be a non-negative integer");
+            }
+            delay = l;
+        }
+        var result = new LinkedHashMap<String, Object>();
+        result.put("success", true);
+        if (delay > 0) {
+            long ms = Math.min(delay, MAX_UNDO_DELAY_MS);
+            String deleteAt = Ids.iso(Instant.now().plusMillis(ms));
+            if (!CHIEF_ID.equals(id)) {
+                requireForWorkspaceMethod(id);
+                var timer = deleteTimers.schedule(() -> {
+                    pendingDeletes.remove(id);
+                    try {
+                        deleteNow(id);
+                    } catch (RuntimeException e) {
+                        System.getLogger("intentd.workspaces").log(Level.WARNING, "scheduled workspace delete failed: " + e.getMessage());
+                    }
+                },
+                        ms, TimeUnit.MILLISECONDS);
+                PendingDelete prior = pendingDeletes.put(id, new PendingDelete(deleteAt, timer));
+                if (prior != null) {
+                    prior.timer().cancel(false);
+                }
+                var data = new LinkedHashMap<String, Object>();
+                data.put("workspaceId", id);
+                data.put("deleteAt", deleteAt);
+                events.publish("workspace:delete-scheduled", id, data);
+            }
+            result.put("scheduled", true);
+            result.put("deleteAt", deleteAt);
+            return result;
+        }
+        deleteNow(id);
+        return result;
+    }
+
+    private void deleteNow(String id) {
+        if (CHIEF_ID.equals(id)) {
+            return;
+        }
+        requireForWorkspaceMethod(id);
+        PendingDelete pending = pendingDeletes.remove(id);
+        if (pending != null) {
+            pending.timer().cancel(false);
+        }
+        store.tx(db -> store.deleteWorkspace(db, id));
+        events.publish("workspace:deleted", id, Map.of("workspaceId", id));
+    }
+
+    private Map<String, Object> cancelDelete(String id) {
+        PendingDelete pending = pendingDeletes.remove(id);
+        boolean cancelled = pending != null && pending.timer().cancel(false);
+        if (cancelled) {
+            events.publish("workspace:delete-cancelled", id, Map.of("workspaceId", id));
+        }
+        return Map.of("cancelled", cancelled);
+    }
+
+    // ---- workspace.update ------------------------------------------------------------------
+
+    /** {@code WorkspaceUpdate}'s fields in serde order: wire key, column, kind. */
+    private static final String[][] UPDATE_FIELDS = {
+        {"title", "title", "string"},
+        {"statusMessage", "status_message", "string"},
+        {"statusImageAssetId", "status_image_asset_id", "clearable"},
+        {"label", "label", "clearable"},
+        {"autoArchiveDisabled", "auto_archive_disabled", "present-bool"},
+        {"workDone", "work_done", "present-bool"},
+        {"branch", "branch", "string"},
+        {"baseRef", "base_ref", "string"},
+        {"baseCommitSha", "base_commit_sha", "string"},
+        {"status", "status", "status"},
+        {"tags", "tags", "strings"},
+        {"path", "path", "string"},
+        {"repositoryPath", "repository_path", "string"},
+        {"repositoryOwner", "repository_owner", "string"},
+        {"repositoryName", "repository_name", "string"},
+        {"worktreePath", "worktree_path", "string"},
+        {"scope", "scope", "string"},
+        {"skipIsolation", "skip_worktree", "bool"},
+        {"setupScript", "setup_script", "string"},
+        {"isRemote", "is_remote", "bool"},
+        {"defaultModel", "default_model", "string"},
+        {"prNumber", "pr_number", "clearable-number"},
+        {"prUrl", "pr_url", "clearable"},
+        {"prStatus", "pr_status", "clearable-pr-status"},
+        {"activePullRequest", "active_pull_request", "clearable-json"},
+        {"pullRequests", "pull_requests", "clearable-json"},
+        {"lastActivity", "last_activity", "string"},
+        {"attention", "attention", "attention"},
+        {"archived", "archived", "bool"}
+    };
+
+    private static final List<String> STATUSES = List.of("Active", "Inactive", "Archived", "Retired", "Deleted");
+
+    /** serde's {@code invalid type} message for a JSON value. */
+    private static RpcException invalidField(String key, String expected, Object got) {
+        String unexpected = switch (got) {
+            case null -> "null";
+            case String str -> "string " + Json.write(str);
+            case Boolean b -> "boolean `" + b + "`";
+            case Long l -> "integer `" + l + "`";
+            case Double d -> "floating point `"
+                    + Toml.rustDisplay(d)
+                    + (d == Math.rint(d) ? ".0" : "")
+                    + "`";
+            case List<?> l -> "sequence";
+            case Map<?, ?> m -> "map";
+            default -> String.valueOf(got);
+        };
+        return RpcException.invalidParams("invalid params: invalid type: " + unexpected + ", expected " + expected);
+    }
+
+    private Map<String, Object> update(Params p) {
+        String id = requireWorkspaceId(p);
+        Map<String, Object> raw = p.raw();
+        if (raw.containsKey("plainFolder")) {
+            throw RpcException.invalidParams("invalid params: plainFolder is set only by workspace.create and cannot be changed");
+        }
+        if (raw.containsKey("parentWorkspaceId")) {
+            throw RpcException.invalidParams("invalid params: parentWorkspaceId is set only by workspace.create and cannot be changed");
+        }
+        // Parse into (wire key -> value) with the double-option rules; NO_CHANGE = absent.
+        var changes = new LinkedHashMap<String, Object>();
+        var columns = new LinkedHashMap<String, Object>();
+        for (String[] f : UPDATE_FIELDS) {
+            String key = f[0];
+            String wireKey = key;
+            Object v;
+            if (key.equals("skipIsolation") && !raw.containsKey(key) && raw.containsKey("skipWorktree")) {
+                v = raw.get("skipWorktree");
+            } else if (!raw.containsKey(key)) {
+                continue;
+            } else {
+                v = raw.get(key);
+            }
+            switch (f[2]) {
+                case "string" -> {
+                    if (v == null) {
+                        continue;
+                    }
+                    if (!(v instanceof String)) {
+                        throw invalidField(key, "a string", v);
+                    }
+                }
+                case "bool" -> {
+                    if (v == null) {
+                        continue;
+                    }
+                    if (!(v instanceof Boolean)) {
+                        throw invalidField(key, "a boolean", v);
+                    }
+                }
+                case "present-bool" -> {
+                    if (!(v instanceof Boolean)) {
+                        throw invalidField(key, "a boolean", v);
+                    }
+                }
+                case "strings" -> {
+                    if (v == null) {
+                        continue;
+                    }
+                    if (!(v instanceof List<?> l) || !l.stream().allMatch(String.class::isInstance)) {
+                        throw invalidField(key, "a sequence of strings", v);
+                    }
+                }
+                case "clearable" -> {
+                    if (v != null && !(v instanceof String)) {
+                        throw invalidField(key, "a string", v);
+                    }
+                }
+                case "clearable-number" -> {
+                    if (v != null && !(v instanceof Long l && l >= 0)) {
+                        throw invalidField(key, "u64", v);
+                    }
+                }
+                case "clearable-pr-status" -> {
+                    if (v != null && !(v instanceof String s && List.of("Open", "Closed", "Merged", "Draft").contains(s))) {
+                        throw RpcException.invalidParams("invalid params: unknown variant `" + v + "`, expected one of `Open`, `Closed`, `Merged`, `Draft`");
+                    }
+                }
+                case "clearable-json" -> {}
+                case "status" -> {
+                    if (v == null) {
+                        continue;
+                    }
+                    if (!(v instanceof String s) || !STATUSES.contains(s)) {
+                        throw RpcException.invalidParams("invalid params: unknown variant `" + v + "`, expected one of `Active`, `Inactive`, `Archived`, `Retired`, `Deleted`");
+                    }
+                }
+                case "attention" -> {
+                    if (v == null) {
+                        continue;
+                    }
+                    if (!(v instanceof String s) || !List.of("none", "unread", "review_required").contains(s)) {
+                        throw RpcException.invalidParams("invalid params: unknown variant `" + v + "`, expected one of `none`, `unread`, `review_required`");
+                    }
+                }
+                default -> {}
+            }
+            changes.put(wireKey, v);
+        }
+        // Normalisation shared by the event and the write.
+        if (changes.get("baseRef") instanceof String b) {
+            for (String prefix : List.of("origin/", "upstream/", "fork/")) {
+                if (b.startsWith(prefix) && b.length() > prefix.length()) {
+                    changes.put("baseRef", b.substring(prefix.length()));
+                    break;
+                }
+            }
+        }
+        if (changes.get("statusMessage") instanceof String sm && SetContentRules.trimUnicode(sm).isEmpty()) {
+            changes.put("statusMessage", "");
+            if (!Boolean.TRUE.equals(changes.get("workDone"))) {
+                putInOrder(changes, "workDone", false);
+            }
+        }
+        if (changes.get("statusImageAssetId") instanceof String img && SetContentRules.trimUnicode(img).isEmpty()) {
+            changes.put("statusImageAssetId", null);
+        }
+        if (changes.get("label") instanceof String label) {
+            String trimmed = SetContentRules.trimUnicode(label);
+            if (trimmed.isEmpty()) {
+                throw RpcException.invalidParams("workspace.update: `label` must not be empty (pass null to clear it)");
+            }
+            if (trimmed.codePointCount(0, trimmed.length()) > 64) {
+                throw RpcException.invalidParams("workspace.update: `label` must be at most 64 characters");
+            }
+            changes.put("label", trimmed);
+        }
+        if (CHIEF_ID.equals(id) && changes.containsKey("autoArchiveDisabled")) {
+            throw RpcException.invalidParams("workspace.update: `autoArchiveDisabled` does not apply to the Chief workspace");
+        }
+        if ("Retired".equals(changes.get("status"))) {
+            throw RpcException.invalidParams("workspace.update: status \"Retired\" is set only by workspace.retire");
+        }
+        WorkspaceRow w = requireForWorkspaceMethod(id);
+        Boolean wantArchived = null;
+        Object archived = changes.get("archived");
+        Object status = changes.get("status");
+        if (archived instanceof Boolean a && status instanceof String st && a != st.equals("Archived")) {
+            throw RpcException.invalidParams("workspace.update: `archived` and `status` disagree");
+        }
+        if (archived instanceof Boolean a) {
+            wantArchived = a;
+        } else if ("Archived".equals(status)) {
+            wantArchived = true;
+        } else if (status != null && w.archived()) {
+            wantArchived = false;
+        }
+        for (String[] f : UPDATE_FIELDS) {
+            if (!changes.containsKey(f[0]) || f[0].equals("archived")) {
+                continue;
+            }
+            Object v = changes.get(f[0]);
+            Object col = switch (f[2]) {
+                case "bool", "present-bool" -> Boolean.TRUE.equals(v) ? 1L : 0L;
+                case "strings", "clearable-json" -> v == null ? null : Json.write(v);
+                default -> v;
+            };
+            if (f[0].equals("statusMessage") && v instanceof String sm && SetContentRules.trimUnicode(sm).isEmpty()) {
+                col = null;
+            }
+            if (f[0].equals("setupScript")) {
+                var script = new LinkedHashMap<String, Object>();
+                script.put("script", v);
+                script.put("updatedAt", System.currentTimeMillis());
+                script.put("generatedBy", "user");
+                col = Json.write(script);
+            }
+            if (f[0].equals("status") && wantArchived != null) {
+                continue;
+            }
+            columns.put(f[1], col);
+        }
+        if (CHIEF_ID.equals(id)) {
+            publishUpdated(id, changes);
+            return Map.of("workspace",
+                    plain(chief()
+                            .with(columns)
+                            .with(Map.of("created_at", CHIEF_TIMESTAMP, "updated_at", CHIEF_TIMESTAMP, "last_activity", CHIEF_TIMESTAMP))));
+        }
+        columns.put("updated_at", Ids.now());
+        WorkspaceRow next = w.with(columns);
+        store.tx(db -> {
+            store.updateWorkspace(db, next);
+            return null;
+        });
+        Map<String, Object> result;
+        if (wantArchived != null) {
+            result = wantArchived ? archive(id) : unarchive(id);
+            changes.remove("archived");
+            changes.remove("status");
+        } else {
+            result = plain(persistLastActivity(next));
+        }
+        if (!changes.isEmpty() || wantArchived == null) {
+            publishUpdated(id, changes);
+        }
+        return Map.of("workspace", result);
+    }
+
+    /** Insert {@code key} at its serde position among the update fields. */
+    private static void putInOrder(LinkedHashMap<String, Object> changes, String key, Object value) {
+        var copy = new LinkedHashMap<>(changes);
+        changes.clear();
+        for (String[] f : UPDATE_FIELDS) {
+            if (f[0].equals(key)) {
+                changes.put(key, value);
+            } else if (copy.containsKey(f[0])) {
+                changes.put(f[0], copy.get(f[0]));
+            }
+        }
     }
 }
