@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-monitor",
+   "response": "monitoring",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "monitor",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nawait ws.script.create('Quick', 'sleep 1; echo done', 'command', { scriptId: 'quick-1', purpose: 'saved' });\nawait ws.script.create('Slow', 'echo start; sleep 2; echo READY now; sleep 30', 'command', { scriptId: 'slow-1', purpose: 'saved' });\nconst q = await ws.script.start('quick-1');\nconst s = await ws.script.start('slow-1');\nconst replaced = await ws.script.monitor('slow-1', { ttlMs: 60000, outputPattern: 'READY', runId: s.runId });\nconst errs = {};\nconst bad = { ttl: { ttlMs: 0 }, run: { ttlMs: 1000, runId: '' }, pattern: { ttlMs: 1000, outputPattern: '(' }, count: { ttlMs: 1000, lineCount: 0 } };\nfor (const [k, o] of Object.entries(bad)) { try { await ws.script.monitor('slow-1', o); } catch (e) { errs[k] = short(e); } }\nlet noRun; try { await ws.script.monitor('nope', { ttlMs: 1000 }); } catch (e) { noRun = short(e); }\nconst mine = await ws.script.monitors();\nconst details = await ws.script.monitorDetails(replaced.monitor.monitorId);\nlet unknown; try { await ws.script.monitorDetails('nope'); } catch (e) { unknown = short(e); }\nreturn { quickAuto: q.autoMonitor.ok, slowAutoTtl: Date.parse(s.autoMonitor.monitor.expiresAt) - Date.parse(s.autoMonitor.monitor.createdAt), replacedNew: replaced.monitor.monitorId !== s.autoMonitor.monitor.monitorId, pattern: replaced.monitor.outputPattern, errs, noRun, mine: mine.map((m) => m.scriptId).sort(), details: [details.scriptName, details.mode, details.state], unknown };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-cross",
    "response": "crossed",
    "emitToolBlocks": true,

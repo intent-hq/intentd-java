@@ -43,7 +43,7 @@ public final class Native {
     }
 
     private static final MethodHandle OPENPTY = handle("openpty", FunctionDescriptor.of(INT, PTR, PTR, PTR, PTR, PTR), true);
-    private static final MethodHandle TTYNAME = handle("ttyname", FunctionDescriptor.of(PTR, INT), false);
+    private static final MethodHandle TTYNAME_R = handle("ttyname_r", FunctionDescriptor.of(INT, INT, PTR, ValueLayout.JAVA_LONG), false);
     private static final MethodHandle FA_INIT = handle("posix_spawn_file_actions_init", FunctionDescriptor.of(INT, PTR), false);
     private static final MethodHandle FA_DESTROY = handle("posix_spawn_file_actions_destroy", FunctionDescriptor.of(INT, PTR), false);
     private static final MethodHandle FA_OPEN = handle("posix_spawn_file_actions_addopen", FunctionDescriptor.of(INT, PTR, INT, PTR, INT, INT), false);
@@ -145,13 +145,19 @@ public final class Native {
         return ws;
     }
 
+    /**
+     * The slave's path ({@code ttyname_r}: {@code ttyname}'s static buffer
+     * raced when two runs spawned at once, and one script's output went to
+     * the other's terminal).
+     */
     static String ttyname(int fd) {
-        try {
-            MemorySegment name = (MemorySegment) TTYNAME.invokeExact(fd);
-            if (name.equals(MemorySegment.NULL)) {
-                throw new NativeException("ttyname", 0);
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment buf = arena.allocate(4096);
+            int rc = (int) TTYNAME_R.invokeExact(fd, buf, 4096L);
+            if (rc != 0) {
+                throw new NativeException("ttyname_r", rc);
             }
-            return name.reinterpret(4096).getString(0);
+            return buf.getString(0);
         } catch (Throwable t) {
             throw rethrow(t);
         }

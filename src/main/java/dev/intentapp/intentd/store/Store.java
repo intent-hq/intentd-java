@@ -889,6 +889,59 @@ public final class Store implements AutoCloseable {
         JOIN agent_session s ON s.id = m.agent_id
         WHERE m.role IN ('user', 'assistant');
         """,
+        // intent-store 0142 + 0157 (script monitors; the delete triggers that end them with their owner).
+        """
+        CREATE TABLE IF NOT EXISTS script_notification_job (
+          wake_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+          script_id TEXT NOT NULL, run_id TEXT NOT NULL, metadata TEXT NOT NULL,
+          body TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('pending','message-persisted')),
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS script_notification_owner ON script_notification_job(agent_id);
+        CREATE TABLE IF NOT EXISTS script_monitor (
+          id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+          script_id TEXT NOT NULL, run_id TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state='active'), row_json TEXT NOT NULL,
+          created_at TEXT NOT NULL, cancel_intent INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS script_monitor_owner ON script_monitor(workspace_id,script_id);
+        CREATE INDEX IF NOT EXISTS script_monitor_agent ON script_monitor(agent_id,state);
+        CREATE INDEX IF NOT EXISTS script_monitor_workspace ON script_monitor(workspace_id,created_at,id);
+        CREATE TRIGGER script_monitor_owner_retired AFTER UPDATE OF retired_at ON agent_session WHEN new.retired_at IS NOT NULL
+        BEGIN
+         DELETE FROM script_monitor WHERE agent_id=new.id;
+         DELETE FROM script_notification_job WHERE agent_id=new.id;
+         DELETE FROM agent_queue_admission WHERE agent_id=new.id;
+         DELETE FROM agent_queue WHERE json_valid(payload) AND json_extract(payload,'$.messageMetadata.type')='script_monitor_wake' AND agent_id=new.id;
+        END;
+        CREATE TRIGGER script_monitor_owner_deleted BEFORE DELETE ON agent_session
+        BEGIN
+         DELETE FROM script_monitor WHERE agent_id=old.id;
+         DELETE FROM script_notification_job WHERE agent_id=old.id;
+         DELETE FROM agent_queue_admission WHERE agent_id=old.id;
+         DELETE FROM agent_queue WHERE json_valid(payload) AND json_extract(payload,'$.messageMetadata.type')='script_monitor_wake' AND agent_id=old.id;
+        END;
+        CREATE TRIGGER script_monitor_workspace_archived AFTER UPDATE OF archived ON workspace WHEN new.archived=1
+        BEGIN
+         DELETE FROM script_monitor WHERE workspace_id=new.id;
+         DELETE FROM script_notification_job WHERE workspace_id=new.id;
+         DELETE FROM agent_queue_admission WHERE workspace_id=new.id;
+         DELETE FROM agent_queue WHERE json_valid(payload) AND json_extract(payload,'$.messageMetadata.type')='script_monitor_wake' AND json_extract(payload,'$.messageMetadata.workspaceId')=new.id;
+        END;
+        CREATE TRIGGER script_monitor_workspace_deleted BEFORE DELETE ON workspace
+        BEGIN
+         DELETE FROM script_monitor WHERE workspace_id=old.id;
+         DELETE FROM script_notification_job WHERE workspace_id=old.id;
+         DELETE FROM agent_queue_admission WHERE workspace_id=old.id;
+         DELETE FROM agent_queue WHERE json_valid(payload) AND json_extract(payload,'$.messageMetadata.type')='script_monitor_wake' AND json_extract(payload,'$.messageMetadata.workspaceId')=old.id;
+        END;
+        CREATE TRIGGER script_monitor_registration_fence BEFORE INSERT ON script_monitor
+        WHEN NOT EXISTS (SELECT 1 FROM agent_session a JOIN workspace w ON w.id=a.workspace_id
+         WHERE a.id=new.agent_id AND a.workspace_id=new.workspace_id AND a.retired_at IS NULL AND w.archived=0)
+        BEGIN
+         SELECT RAISE(ABORT,'script monitor lifecycle fence');
+        END;
+        """,
     };
 
     /**

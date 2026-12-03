@@ -94,6 +94,7 @@ final class AgentRuntime {
     volatile HookService hooks;
     volatile HostExec hostExec;
     volatile PrimitiveService primitives;
+    volatile ScriptMonitors scriptMonitors;
     volatile AgentService service;
 
     /**

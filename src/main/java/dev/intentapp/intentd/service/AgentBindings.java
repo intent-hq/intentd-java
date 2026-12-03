@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
@@ -684,6 +685,17 @@ final class AgentBindings implements Bindings {
         return v;
     }
 
+    private Object monitorCall(Supplier<Object> call) {
+        if (runtime.scriptMonitors == null) {
+            throw new HostError("internal error: script monitors are not available");
+        }
+        try {
+            return CallerAgent.runAs(session.id, call::get);
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
+
     private Map<String, Object> scriptParams(Map<?, ?> a) {
         var params = new LinkedHashMap<String, Object>();
         params.put("workspaceId", session.workspaceId);
@@ -709,8 +721,22 @@ final class AgentBindings implements Bindings {
                 params.put("scriptId", reqStr(a, "scriptId", null));
                 return rpc("script.get", params);
             }
-            case "monitor", "monitors", "unmonitor", "monitorsPage", "monitorDetails" ->
-                    throw new HostError("unsupported: script monitors are not available in this daemon yet; poll ws.script.status / ws.script.output instead");
+            case "monitor" -> {
+                String id = reqStr(a, "scriptId", null);
+                return monitorCall(() -> runtime.scriptMonitors.monitor(ws, session.id, id, a));
+            }
+            case "monitors" -> {
+                return monitorCall(() -> runtime.scriptMonitors.list(ws, session.id));
+            }
+            case "unmonitor" -> {
+                String id = reqStr(a, "monitorId", null);
+                return monitorCall(() -> runtime.scriptMonitors.cancel(ws, id, session.id, false));
+            }
+            case "monitorDetails" -> {
+                String id = reqStr(a, "monitorId", null);
+                return monitorCall(() -> runtime.scriptMonitors.get(ws, id, session.id));
+            }
+            case "monitorsPage" -> throw new HostError("unsupported: ws.script.monitorsPage is not available in this daemon yet; use ws.script.monitors()");
             case "list" -> {
                 if (a.containsKey("view") && "summary".equals(a.get("view"))) {
                     throw new HostError("use script.listPage for summary pages");
@@ -802,8 +828,29 @@ final class AgentBindings implements Bindings {
                 }
                 return rpc("script.create", params);
             }
-            case "remove", "start", "stop", "restart" -> {
+            case "remove", "stop" -> {
                 return rpc("script." + method, scriptParams(a));
+            }
+            case "start", "restart" -> {
+                Object reply = rpc("script." + method, scriptParams(a));
+                if (reply instanceof Map<?, ?> rm
+                        && rm.get("runId") instanceof String run
+                        && !run.isEmpty()
+                        && runtime.scriptMonitors != null) {
+                    @SuppressWarnings("unchecked")
+                    var out = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
+                    String sid = (String) scriptParams(a).get("scriptId");
+                    try {
+                        var monitor = CallerAgent.runAs(session.id, () -> runtime.scriptMonitors.startMonitor(ws, session.id, sid, run));
+                        if (monitor != null) {
+                            out.put("autoMonitor", monitor);
+                        }
+                    } catch (RpcException e) {
+                        out.put("autoMonitorError", errorText(e));
+                    }
+                    return out;
+                }
+                return reply;
             }
             case "output" -> {
                 var params = scriptParams(a);

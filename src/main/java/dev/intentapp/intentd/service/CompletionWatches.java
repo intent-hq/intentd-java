@@ -848,6 +848,9 @@ public final class CompletionWatches {
         if (runtime.hooks != null && runtime.hooks.hasActive(agentId)) {
             return true;
         }
+        if (runtime.scriptMonitors != null && runtime.scriptMonitors.hasActive(agentId)) {
+            return true;
+        }
         return !waitingForParent(agentId).isEmpty();
     }
 

@@ -157,6 +157,10 @@ public final class ScriptService {
 
     private final Store store;
     private final EventBus events;
+
+    /** Late wiring: script monitors observe output and settled runs. */
+    volatile ScriptMonitors monitors;
+
     private final FileService files;
     private final PtyHost pty;
     private final ScriptOutputStore output;
@@ -176,6 +180,11 @@ public final class ScriptService {
         this.output = new ScriptOutputStore(dataDir);
         hydrate();
         WorkspaceService.scriptsRunning = this::seedScriptsRunning;
+    }
+
+    /** Late wiring: {@code ws.script.monitor}. */
+    public void useMonitors(ScriptMonitors monitors) {
+        this.monitors = monitors;
     }
 
     /** Late wiring: {@code scripts.outputMaxBytesPerRun}. */
@@ -1630,8 +1639,18 @@ public final class ScriptService {
         }
     }
 
-    /** The wire caller: socket clients start runs as the user. */
+    /**
+     * {@code ScriptStartedBy::from_caller}: an agent's binding call starts the
+     * run as that agent; socket clients start it as the user.
+     */
     private static Map<String, Object> userStarter() {
+        String agent = CallerAgent.id();
+        if (agent != null) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("kind", "agent");
+            m.put("agentId", agent);
+            return m;
+        }
         return Map.of("kind", "user");
     }
 
@@ -1803,6 +1822,10 @@ public final class ScriptService {
             }
         }
         emitChanged(ws, id, "updated");
+        ScriptMonitors mon = monitors;
+        if (mon != null) {
+            mon.onRunSettled(ws, id, token, result);
+        }
     }
 
     private void finishPreviousLocked(String ws, String id) {
@@ -1893,7 +1916,15 @@ public final class ScriptService {
         if (run != null && !closing.contains(ws)) {
             writer = output.openWriter(ws, id, run, outputCap());
             base = writer.end();
-            spec.sink = writer::append;
+            Writer w = writer;
+            String runToken = run;
+            spec.sink = bytes -> {
+                w.append(bytes);
+                ScriptMonitors mon = monitors;
+                if (mon != null) {
+                    mon.onOutput(ws, id, runToken, bytes);
+                }
+            };
         }
         long ptyId;
         try {

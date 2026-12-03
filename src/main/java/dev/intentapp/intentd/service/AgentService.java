@@ -99,6 +99,11 @@ public final class AgentService {
         runtime.watches.healOnStartup();
     }
 
+    /** Late wiring: {@code ws.script.monitor}. */
+    public void useScriptMonitors(ScriptMonitors monitors) {
+        runtime.scriptMonitors = monitors;
+    }
+
     /** Late wiring: {@code ws.primitive.addAgentAction}. */
     public void usePrimitives(PrimitiveService primitives) {
         runtime.primitives = primitives;
