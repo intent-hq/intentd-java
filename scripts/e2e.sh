@@ -28,6 +28,8 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 export INTENTD_HEARTBEAT_INTERVAL_MS=300 INTENTD_HEARTBEAT_TIMEOUT_MS=1000
 export INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS=400  # intentd waits 5 s; the e2e need not
+# Like intentd's hermetic test launcher: interrupted agents are not resumed at boot (the probe resumes them).
+export INTENTD_TEST_RESUME_ON_START_DEFAULT=off
 
 [[ -x "$bin" ]] || { echo "missing native binary: $bin (run: mvn -Pnative package)" >&2; exit 2; }
 
@@ -976,12 +978,19 @@ race="$(events reply-first 3)"
 check "events flow while subscribing under load" 'ok' "$([[ "$race" =~ events=[1-9] ]] && echo ok)"
 check "every subscribe reply precedes its first event under load" 'early=0' "$race"
 
+python3 -I "$root/scripts/interruptprobe.py" "$sock" "$data/interruptprobe" before >/dev/null 2>&1 || true
 check "data survives a restart (stop)" '"ok":true' "$(call system.shutdown)"
 wait "$daemon" || true
 "$bin" --data-dir "$data" serve 2>>"$data/daemon.log" &
 daemon=$!
 for _ in $(seq 1 100); do [[ -S "$sock" ]] && break; sleep 0.02; done
 check "data survives a restart (read)" '"java-port-2"' "$(call workspace.list)"
+ipo="$(python3 -I "$root/scripts/interruptprobe.py" "$sock" "$data/interruptprobe" after 2>&1 || true)"
+check 'a graceful restart heals the agent it cut mid-turn: idle with the restart stop reason' '"healed": ["idle", "daemon restarted while the agent was responding (previous status: active)"]' "$ipo"
+check 'agent.listInterrupted lists it' '"list": [{"agentId": "AGENT", "workspaceId": "WS", "workspaceName": "Interrupted", "agentName": "Cut", "prevStatus": "active"}]' "$ipo"
+check 'agent.resolveInterrupted errors: both lists, a non-array' '"both": "invalid params: Agent id AGENT appears in both resume and abandon", "notArray": "resume must be an array"' "$ipo"
+check 'agent.resolveInterrupted resume: a transcript marker and a continuation turn' '"resolve": {"resumed": ["AGENT"], "abandoned": [], "failed": []}, "conv": [["user", "slow-target please"], ["system", "The previous turn was interrupted because the harness shut d"], ["user", "You were interrupted for about N due to a harness sh"], ["assistant", "target done"]]' "$ipo"
+check 'a resolved agent is no longer pending' '"again": {"resumed": [], "abandoned": [], "failed": [{"agentId": "AGENT", "error": "invalid params: Agent AGENT is not in pending interrupted state"}]}' "$ipo"
 
 # ---- WSS listener (§1.1, §1.2, §2, §4) ----
 field() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }

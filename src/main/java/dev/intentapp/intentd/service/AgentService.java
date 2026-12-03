@@ -114,6 +114,21 @@ public final class AgentService {
         runtime.hostExec = hostExec;
     }
 
+    /**
+     * Interrupted-agent recovery: heal sessions a daemon stop left mid-turn,
+     * register {@code agent.listInterrupted} / {@code
+     * agent.resolveInterrupted}, and run the resume-on-start policy.
+     */
+    public void startInterrupted(Router router) {
+        var interrupted = new InterruptedAgents(store, events, this, runtime);
+        int healed = interrupted.healOnStartup();
+        if (healed > 0) {
+            System.getLogger("intentd.interrupted").log(System.Logger.Level.INFO, "healed " + healed + " interrupted agent session(s)");
+        }
+        interrupted.register(router);
+        interrupted.startupResume(runtime.setting.apply("agents.resumeInterruptedOnStart"));
+    }
+
     /** Wires background hooks ({@code hook.*}) and resumes active hooks. */
     public HookService startHooks() {
         var hooks = new HookService(store, events, this, runtime);

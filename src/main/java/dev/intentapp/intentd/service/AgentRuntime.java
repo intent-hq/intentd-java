@@ -1898,6 +1898,10 @@ final class AgentRuntime {
                 if (!release(l, t)) {
                     return "aborted";
                 }
+                if (shuttingDown) {
+                    // Cut by a graceful shutdown: left in flight for the next start's heal.
+                    return "aborted";
+                }
                 setStatus(s, "error", false, false);
                 failed(s, f.getMessage(), turnId);
                 return "failed";
@@ -2322,8 +2326,34 @@ final class AgentRuntime {
         publishMessageEvents(s.workspaceId, s.id, message, turnId);
     }
 
-    /** Stops every live process (shutdown). */
+    /** Set once a graceful shutdown starts: a turn cut by it is interrupted, not failed. */
+    volatile boolean shuttingDown;
+
+    /**
+     * Stops every live process (shutdown). Agents mid-turn are recorded in
+     * {@code interrupted_agent} first (intentd's graceful-shutdown capture)
+     * and keep their in-flight status for the next start's heal.
+     */
     void shutdown() {
+        shuttingDown = true;
+        String now = Ids.now();
+        for (String id : List.copyOf(busy)) {
+            try {
+                store.tx(db -> {
+                    var rows = store.rows(db, "SELECT workspace_id, status FROM agent_session WHERE id = ?", id);
+                    if (!rows.isEmpty()) {
+                        Object st = rows.getFirst().get("status");
+                        String prev = List.of("pending", "idle", "Idle", "error", "deleted").contains(st) ? "active" : String.valueOf(st);
+                        store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) "
+                                + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                                id, rows.getFirst().get("workspace_id"), prev, now);
+                    }
+                    return null;
+                });
+            } catch (RuntimeException e) {
+                LOG.warning("graceful shutdown: failed to record interrupted agent " + id + ": " + e.getMessage());
+            }
+        }
         for (var l : live.values()) {
             l.conn.close();
             McpService.reapProcess(l.process);

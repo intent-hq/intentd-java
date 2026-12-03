@@ -230,6 +230,7 @@ public final class Main {
             agents.useSubscriptions(eventSubs);
             eventSubs.healOnStartup();
             agents.startWatches();
+            agents.startInterrupted(router);
             new CrossWorkspace(store).register(router);
             new WorkspaceStats(store).register(router);
             var hostExec = new HostExec(store);
