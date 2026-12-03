@@ -77,19 +77,40 @@ public final class EventBus {
         publish(type, workspaceId, data, true);
     }
 
+    /** An agent's event: the system actor and the agent id as {@code sessionId}. */
+    public void publishSession(String type, String workspaceId, String sessionId,
+            Map<String, Object> data) {
+        publish(type, workspaceId, sessionId, data, false);
+    }
+
     private void publish(String type, String workspaceId, Map<String, Object> data,
                          boolean transientOnly) {
+        publish(type, workspaceId, null, data, transientOnly);
+    }
+
+    private void publish(String type, String workspaceId, String sessionId,
+                         Map<String, Object> data, boolean transientOnly) {
         var event = new LinkedHashMap<String, Object>();
         event.put("type", type);
         event.put("workspaceId", workspaceId);
         event.put("id", uuidV7());
         event.put("timestamp", Ids.now());
         event.put("actor", SYSTEM_ACTOR);
+        if (sessionId != null) {
+            event.put("sessionId", sessionId);
+        }
         event.put("data", data);
         if (store != null && !TRANSIENT.contains(type) && !transientOnly) {
             store.tx(db -> {
-                store.insertEvent(db, (String) event.get("id"), workspaceId,
-                        (String) event.get("timestamp"), type, SYSTEM_ACTOR, data);
+                store.insertEvent(
+                        db,
+                        (String) event.get("id"),
+                        workspaceId,
+                        (String) event.get("timestamp"),
+                        type,
+                        SYSTEM_ACTOR,
+                        sessionId,
+                        data);
                 return null;
             });
         }

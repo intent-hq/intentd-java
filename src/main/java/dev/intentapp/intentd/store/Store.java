@@ -547,7 +547,7 @@ public final class Store implements AutoCloseable {
         CREATE INDEX idx_agent_session_unread_top_level ON agent_session(
             workspace_id,
             last_message_id,
-            metadata ->> '$.lastSeenMessageId'
+            json_extract(metadata, '$.lastSeenMessageId')
         ) WHERE parent_agent_id IS NULL
             AND is_background = 0
             AND status <> 'deleted'
@@ -1309,6 +1309,55 @@ public final class Store implements AutoCloseable {
                 id,
                 ws)
                 > 0;
+    }
+
+    // ---- agent sessions ------------------------------------------------------------------------
+
+    /** Inserts one row; {@code columns} maps column names to values (in order). */
+    public void insertRow(Connection c, String table, Map<String, Object> columns) throws SQLException {
+        var names = String.join(", ", columns.keySet());
+        var marks = String.join(",", Collections.nCopies(columns.size(), "?"));
+        update(c, "INSERT INTO "
+                + table
+                + " ("
+                + names
+                + ") VALUES ("
+                + marks
+                + ")",
+                columns.values().toArray());
+    }
+
+    /**
+     * Rows of {@code sql} as column → value maps (TEXT as String, INTEGER as
+     * Long).
+     */
+    public List<Map<String, Object>> rows(Connection c, String sql, Object... args) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                ps.setObject(i + 1, args[i]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                var meta = rs.getMetaData();
+                var out = new ArrayList<Map<String, Object>>();
+                while (rs.next()) {
+                    var row = new LinkedHashMap<String, Object>();
+                    for (int k = 1; k <= meta.getColumnCount(); k++) {
+                        Object v = rs.getObject(k);
+                        if (v instanceof Integer n) {
+                            v = n.longValue();
+                        }
+                        row.put(meta.getColumnLabel(k), v);
+                    }
+                    out.add(row);
+                }
+                return out;
+            }
+        }
+    }
+
+    /** Runs an UPDATE / DELETE; the number of changed rows. */
+    public int exec(Connection c, String sql, Object... args) throws SQLException {
+        return update(c, sql, args);
     }
 
     // ---- MCP -----------------------------------------------------------------------------------
@@ -2127,13 +2176,28 @@ public final class Store implements AutoCloseable {
             Object actor,
             Object data)
             throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("INSERT INTO event (id, workspace_id, timestamp, event_type, actor, data_json) VALUES (?,?,?,?,?,?)")) {
+        insertEvent(c, id, workspaceId, timestamp, type, actor,
+                null, data);
+    }
+
+    public void insertEvent(
+            Connection c,
+            String id,
+            String workspaceId,
+            String timestamp,
+            String type,
+            Object actor,
+            String sessionId,
+            Object data)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO event (id, workspace_id, timestamp, event_type, actor, session_id, data_json) VALUES (?,?,?,?,?,?,?)")) {
             ps.setString(1, id);
             ps.setString(2, workspaceId);
             ps.setString(3, timestamp);
             ps.setString(4, type);
             ps.setString(5, Json.write(actor));
-            ps.setString(6, Json.write(data));
+            ps.setString(6, sessionId);
+            ps.setString(7, Json.write(data));
             ps.executeUpdate();
         }
     }

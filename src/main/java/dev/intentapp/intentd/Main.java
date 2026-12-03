@@ -19,6 +19,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
@@ -191,6 +192,10 @@ public final class Main {
             specialists.useSettings(settings);
             specialists.register(router);
             new SkillService(store, events).register(router);
+            var agents = new AgentService(store, events);
+            agents.useSettings(settings);
+            agents.useGit(git);
+            agents.register(router);
             var mcp = new McpService(secrets, store, events);
             mcp.useSettings(settings);
             mcp.register(router);
