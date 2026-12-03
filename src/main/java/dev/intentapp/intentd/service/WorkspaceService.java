@@ -2351,7 +2351,8 @@ public final class WorkspaceService {
      */
     static Map<String, Object> capabilities() {
         var caps = new LinkedHashMap<String, Object>();
-        for (String k : List.of("workspaceLabels", "workspaceAutoArchiveOptOut", "messageBlockPages", "boundedReads", "scriptOutputCursor")) {
+        for (String k : List.of("workspaceLabels", "workspaceAutoArchiveOptOut", "messageBlockPages",
+                "boundedReads", "scriptOutputCursor", "conversationGoal")) {
             caps.put(k, 1L);
         }
         return caps;

@@ -143,8 +143,9 @@ final class AgentRuntime {
         String setup = setupNotice(cur);
         String naming = namingNudge(cur);
         String lineage = lineageNote(cur);
+        String goal = cur.goal == null ? null : h.conversationGoalBlock(cur.goal);
         return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, null, naming, lineage,
-                null, null, body));
+                null, goal, body));
     }
 
     @SuppressWarnings("unchecked")
@@ -2326,7 +2327,10 @@ final class AgentRuntime {
         publishMessageEvents(s.workspaceId, s.id, message, turnId);
     }
 
-    /** Set once a graceful shutdown starts: a turn cut by it is interrupted, not failed. */
+    /**
+     * Set once a graceful shutdown starts: a turn cut by it is interrupted, not
+     * failed.
+     */
     volatile boolean shuttingDown;
 
     /**
@@ -2344,9 +2348,13 @@ final class AgentRuntime {
                     if (!rows.isEmpty()) {
                         Object st = rows.getFirst().get("status");
                         String prev = List.of("pending", "idle", "Idle", "error", "deleted").contains(st) ? "active" : String.valueOf(st);
-                        store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) "
-                                + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
-                                id, rows.getFirst().get("workspace_id"), prev, now);
+                        store.exec(
+                                db,
+                                "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                                id,
+                                rows.getFirst().get("workspace_id"),
+                                prev,
+                                now);
                     }
                     return null;
                 });

@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +47,8 @@ public final class InterruptedAgents {
     private final AgentService agents;
     private final AgentRuntime runtime;
 
-    InterruptedAgents(Store store, EventBus events, AgentService agents, AgentRuntime runtime) {
+    InterruptedAgents(Store store, EventBus events, AgentService agents,
+                      AgentRuntime runtime) {
         this.store = store;
         this.events = events;
         this.agents = agents;
@@ -55,7 +57,8 @@ public final class InterruptedAgents {
 
     void register(Router router) {
         router.register("agent.listInterrupted", (p, c) -> list());
-        router.register("agent.resolveInterrupted", (p, c) -> resolve(ids(p.raw(), "resume"), ids(p.raw(), "abandon")));
+        router.register("agent.resolveInterrupted",
+                (p, c) -> resolve(ids(p.raw(), "resume"), ids(p.raw(), "abandon")));
     }
 
     private static List<String> ids(Map<String, Object> p, String key) {
@@ -85,8 +88,7 @@ public final class InterruptedAgents {
             String id = (String) r.get("id");
             String prev = (String) r.get("status");
             store.tx(db -> {
-                store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) "
-                        + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
                         id, r.get("workspace_id"), prev, now);
                 store.exec(db, "UPDATE agent_session SET status = 'idle', is_active = 0, updated_at = ?, stop_reason = ?, stop_reason_timestamp = ? WHERE id = ?",
                         now, "daemon restarted while the agent was responding (previous status: " + prev + ")", now, id);
@@ -123,23 +125,24 @@ public final class InterruptedAgents {
         if (pending.isEmpty()) {
             return;
         }
-        Thread.ofVirtual().name("resume-interrupted").start(() -> {
-            for (var r : pending) {
-                try {
-                    resume((String) r.get("agent_id"));
-                } catch (RuntimeException e) {
-                    LOG.log(Level.WARNING, "resume-on-start failed for " + r.get("agent_id") + ": " + e.getMessage());
-                }
-            }
-        });
+        Thread.ofVirtual()
+                .name("resume-interrupted")
+                .start(() -> {
+                    for (var r : pending) {
+                        try {
+                            resume((String) r.get("agent_id"));
+                        } catch (RuntimeException e) {
+                            LOG.log(Level.WARNING, "resume-on-start failed for " + r.get("agent_id") + ": " + e.getMessage());
+                        }
+                    }
+                });
     }
 
     // ---- list / resolve ------------------------------------------------------------------------
 
     /** {@code agent_list_interrupted}. */
     Map<String, Object> list() {
-        var rows = store.tx(db -> store.rows(db, "SELECT ia.agent_id, ia.workspace_id, ia.prev_status, ia.interrupted_at, ag.name AS agent_name, w.title AS workspace_name "
-                + "FROM interrupted_agent ia INNER JOIN agent_session ag ON ia.agent_id = ag.id LEFT JOIN workspace w ON ia.workspace_id = w.id WHERE ia.resolution = 'pending'"));
+        var rows = store.tx(db -> store.rows(db, "SELECT ia.agent_id, ia.workspace_id, ia.prev_status, ia.interrupted_at, ag.name AS agent_name, w.title AS workspace_name " + "FROM interrupted_agent ia INNER JOIN agent_session ag ON ia.agent_id = ag.id LEFT JOIN workspace w ON ia.workspace_id = w.id WHERE ia.resolution = 'pending'"));
         var agentsOut = new ArrayList<Object>();
         for (var r : rows) {
             var m = new LinkedHashMap<String, Object>();
@@ -205,7 +208,9 @@ public final class InterruptedAgents {
     }
 
     private boolean claim(String id, String resolution) {
-        return store.tx(db -> store.exec(db, "UPDATE interrupted_agent SET resolution = ?, resolved_at = ? WHERE agent_id = ? AND resolution = 'pending'", resolution, Ids.now(), id)) > 0;
+        return store.tx(db -> store.exec(db, "UPDATE interrupted_agent SET resolution = ?, resolved_at = ? WHERE agent_id = ? AND resolution = 'pending'",
+                resolution, Ids.now(), id))
+                > 0;
     }
 
     private void resetToPending(String id) {
@@ -225,7 +230,8 @@ public final class InterruptedAgents {
     @SuppressWarnings("unchecked")
     private void appendSystem(Session s, String text) {
         var blocks = (List<Map<String, Object>>) (List<?>) textContent(text);
-        var message = runtime.appendMessage(s.id, EventBus.uuidV7(), "system", blocks, null, Ids.now());
+        var message = runtime.appendMessage(s.id, EventBus.uuidV7(), "system", blocks, null,
+                Ids.now());
         runtime.publishMessageEvents(s.workspaceId, s.id, message, null);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
@@ -246,7 +252,10 @@ public final class InterruptedAgents {
         appendSystem(s, ABANDON_NOTICE_TEXT);
     }
 
-    /** {@code resume_interrupted_agent}: marker, then the continuation turn with the tail recap. */
+    /**
+     * {@code resume_interrupted_agent}: marker, then the continuation turn with
+     * the tail recap.
+     */
     void resume(String id) {
         var row = pendingRow(id);
         if (!claim(id, "resumed")) {
@@ -263,9 +272,7 @@ public final class InterruptedAgents {
         }
         var messages = store.tx(db -> store.rows(db, "SELECT role, content, metadata FROM agent_message WHERE agent_id = ? ORDER BY seq", id));
         String marker = RESUME_MARKER_TEXT;
-        boolean alreadyMarked = !messages.isEmpty()
-                && "system".equals(messages.getLast().get("role"))
-                && Json.write(Json.parse((String) messages.getLast().get("content"))).equals(Json.write(textContent(marker)));
+        boolean alreadyMarked = !messages.isEmpty() && "system".equals(messages.getLast().get("role")) && Json.write(Json.parse((String) messages.getLast().get("content"))).equals(Json.write(textContent(marker)));
         if (!alreadyMarked) {
             appendSystem(s, marker);
         }
@@ -282,9 +289,15 @@ public final class InterruptedAgents {
         }
     }
 
-    /** The continuation turn: the stored message is the continuation; the prompt carries the recap first. */
-    private void send(Session s, String continuation, String recap, Map<String, Object> metadata) {
-        String prompt = recap == null || recap.isEmpty() ? continuation : recap + "\n\n" + continuation;
+    /**
+     * The continuation turn: the stored message is the continuation; the prompt
+     * carries the recap first.
+     */
+    private void send(Session s, String continuation, String recap,
+                      Map<String, Object> metadata) {
+        String prompt = recap == null || recap.isEmpty()
+                ? continuation
+                : recap + "\n\n" + continuation;
         if (!runtime.tryBegin(s.id)) {
             agents.deliverWake(s.workspaceId, s.id, prompt, metadata, null);
             return;
@@ -337,14 +350,23 @@ public final class InterruptedAgents {
             value = seconds / day;
             unit = "day";
         }
-        return value + " " + unit + (value == 1 ? "" : "s");
+        return value
+                + " "
+                + unit
+                + (value == 1 ? "" : "s");
     }
 
     static String escapeXml(String text) {
-        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+        return text.replace("&", "&amp;")
+                   .replace("<", "&lt;")
+                   .replace(">", "&gt;")
+                   .replace("\"", "&quot;");
     }
 
-    /** {@code truncate_marked}: middle-truncated text and the truncation attributes. */
+    /**
+     * {@code truncate_marked}: middle-truncated text and the truncation
+     * attributes.
+     */
     static String[] truncateMarked(String text, int maxChars) {
         int[] cps = text.codePoints().toArray();
         if (cps.length <= maxChars) {
@@ -355,7 +377,11 @@ public final class InterruptedAgents {
         if (half == 0) {
             cut = new String(cps, 0, Math.min(maxChars, cps.length));
         } else {
-            cut = new String(cps, 0, half) + "\n... [" + (cps.length - half * 2) + " characters truncated] ...\n" + new String(cps, cps.length - half, half);
+            cut = new String(cps, 0, half)
+                  + "\n... ["
+                  + (cps.length - half * 2)
+                  + " characters truncated] ...\n"
+                  + new String(cps, cps.length - half, half);
         }
         return new String[] {cut, " truncated=\"true\" original_chars=\"" + cps.length + "\""};
     }
@@ -372,7 +398,10 @@ public final class InterruptedAgents {
         return String.join(sep, parts);
     }
 
-    /** {@code build_resume_tail_recap}: the cut tail (user messages, interrupted partials) as a supervisor block. */
+    /**
+     * {@code build_resume_tail_recap}: the cut tail (user messages, interrupted
+     * partials) as a supervisor block.
+     */
     static String tailRecap(List<Map<String, Object>> messages) {
         var segments = new ArrayList<String[]>();
         for (int i = messages.size() - 1; i >= 0; i--) {
@@ -416,7 +445,7 @@ public final class InterruptedAgents {
         if (segments.isEmpty()) {
             return null;
         }
-        java.util.Collections.reverse(segments);
+        Collections.reverse(segments);
         int elided = Math.max(0, segments.size() - RESUME_RECAP_MAX_SEGMENTS);
         if (elided > 0) {
             segments.subList(1, 1 + elided).clear();
@@ -425,13 +454,19 @@ public final class InterruptedAgents {
         var body = new StringBuilder();
         boolean truncatedAny = false;
         for (String[] sg : segments) {
-            String label = sg[0].equals("user")
-                    ? "The user's message, delivered before the interruption:"
-                    : "Your partial response before the cut-off (it did NOT complete; anything after this point was lost):";
+            String label = sg[0].equals("user") ? "The user's message, delivered before the interruption:" : "Your partial response before the cut-off (it did NOT complete; anything after this point was lost):";
             String tag = sg[0].equals("user") ? "interrupted_user_message" : "interrupted_partial_response";
             String[] cut = truncateMarked(sg[1], RESUME_RECAP_SEGMENT_MAX_CHARS);
             truncatedAny |= !cut[1].isEmpty();
-            body.append(label).append("\n<").append(tag).append(cut[1]).append(">\n").append(escapeXml(cut[0])).append("\n</").append(tag).append(">\n\n");
+            body.append(label)
+                .append("\n<")
+                .append(tag)
+                .append(cut[1])
+                .append(">\n")
+                .append(escapeXml(cut[0]))
+                .append("\n</")
+                .append(tag)
+                .append(">\n\n");
         }
         var recap = new StringBuilder("<supervisor>\nRestart recovery: the harness restarted while you were responding, and your restored session may predate the exchange below — it is repeated here (parts of it may or may not already be in your context).\n\n");
         recap.append(REPLAY_ESCAPING_NOTE);
@@ -439,7 +474,9 @@ public final class InterruptedAgents {
             recap.append(RESUME_RECAP_TRUNCATION_HINT);
         }
         if (elided > 0) {
-            recap.append("(").append(elided).append(" older interrupted segment(s) elided.)\n\n");
+            recap.append("(")
+                 .append(elided)
+                 .append(" older interrupted segment(s) elided.)\n\n");
         }
         recap.append(body);
         if (!hasPartial) {

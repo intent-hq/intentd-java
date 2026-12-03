@@ -123,7 +123,7 @@ public final class AgentService {
         var interrupted = new InterruptedAgents(store, events, this, runtime);
         int healed = interrupted.healOnStartup();
         if (healed > 0) {
-            System.getLogger("intentd.interrupted").log(System.Logger.Level.INFO, "healed " + healed + " interrupted agent session(s)");
+            System.getLogger("intentd.interrupted").log(Level.INFO, "healed " + healed + " interrupted agent session(s)");
         }
         interrupted.register(router);
         interrupted.startupResume(runtime.setting.apply("agents.resumeInterruptedOnStart"));
@@ -1437,6 +1437,7 @@ public final class AgentService {
     }
 
     private final AgentQueue queue;
+    private final ConversationGoals goals;
 
     public AgentService(Store store, EventBus events) {
         this.store = store;
@@ -1444,6 +1445,7 @@ public final class AgentService {
         this.runtime = new AgentRuntime(store, events);
         this.runtime.service = this;
         this.queue = new AgentQueue(store, events);
+        this.goals = new ConversationGoals(store, events, this);
         this.runtime.queue = queue;
         this.runtime.setting = this::setting;
         this.runtime.loadSession = this::load;
@@ -1509,6 +1511,7 @@ public final class AgentService {
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));
         router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
+        router.register("agent.setGoal", (p, c) -> goals.setGoal(p.raw()));
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
@@ -3871,6 +3874,11 @@ public final class AgentService {
             throw RpcException.invalidParams("Missing required parameter: content");
         }
         String ws = requireWorkspace(p);
+        // Conversation goal (§5.5): a recognized /goal command runs before every send side effect.
+        String goalStatement = ConversationGoals.commandStatement(p, content);
+        if (goalStatement != null) {
+            return goals.command(ws, id, goalStatement);
+        }
         var s = load(id);
         if (s == null) {
             throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
