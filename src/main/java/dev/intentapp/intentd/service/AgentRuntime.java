@@ -54,6 +54,7 @@ import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
+import dev.intentapp.intentd.service.UsageStats.Cost;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -1219,6 +1220,12 @@ final class AgentRuntime {
         /** §5.36 tally: total, failed, lines added, lines deleted. */
         final long[] toolTally = new long[4];
 
+        /** The last provider-reported cost ({@code usage_update}, latest wins). */
+        volatile Cost usageCost;
+
+        /** The turn's start ({@code System.nanoTime}), for the run duration. */
+        long startedNanos = System.nanoTime();
+
         /**
          * When this turn last sent {@code agent:stream:activity} ({@code
          * System.nanoTime}).
@@ -1629,7 +1636,10 @@ final class AgentRuntime {
             }
             case ToolCall tc -> recordTool(s, t, tc);
             case Usage u -> {
-                // context usage overlay comes with the stats slice
+                // §5.23: cumulative per ACP session, so the latest cost report wins.
+                if (u.costAmount() != null && u.costCurrency() != null) {
+                    t.usageCost = new Cost(u.costAmount(), u.costCurrency());
+                }
             }
             case Notice n -> {
                 // diagnostics only
@@ -1935,6 +1945,7 @@ final class AgentRuntime {
                 if (pending != null) {
                     pending.attachments.finishTurn(s.id);
                 }
+                turnBookkeeping(s, t, null, false);
                 failed(s, f.getMessage(), turnId);
                 return "failed";
             }
@@ -1982,6 +1993,7 @@ final class AgentRuntime {
                 end.put("finishReason", stop);
             }
             AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(t.textBlocks()));
+            turnBookkeeping(s, t, outcome, true);
             events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
             var idle = new LinkedHashMap<String, Object>();
             idle.put("agentId", s.id);
@@ -2380,6 +2392,32 @@ final class AgentRuntime {
 
     /** Agent change attribution (file-tracking.*), fed by agent file writes. */
     volatile FileTracking fileTracking;
+
+    /** The usage-stats recorder (set once wiring completes). */
+    volatile UsageStats usageStats;
+
+    /**
+     * The detached turn-end usage bookkeeping (monorepo#738): stats delta,
+     * then the token snapshot, chained per agent.
+     */
+    private void turnBookkeeping(Session s, Transcript t, PromptOutcome outcome,
+            boolean runCompleted) {
+        var stats = usageStats;
+        if (stats == null) {
+            return;
+        }
+        long durationMs = (System.nanoTime() - t.startedNanos) / 1_000_000;
+        stats.turnEnd(
+                s.workspaceId,
+                s.id,
+                outcome == null ? null : outcome.usage(),
+                t.usageCost,
+                outcome == null ? null : outcome.meta(),
+                durationMs,
+                Instant.now(),
+                runCompleted,
+                t.toolTally);
+    }
 
     volatile boolean shuttingDown;
 

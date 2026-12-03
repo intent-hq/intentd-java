@@ -249,6 +249,7 @@ public final class Main {
             new DraftService(store, events).register(router);
             new PrincipalService(store).register(router);
             agents.useFileTracking(new FileTracking(store, events, agents), router);
+            agents.useUsageStats(router);
             var hooks = agents.startHooks();
             hooks.register(router);
             workspaces.onArchive(hooks::cancelWorkspaceHooks);

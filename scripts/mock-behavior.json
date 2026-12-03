@@ -2,6 +2,73 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "usage-one",
+   "response": "Counted.",
+   "rawUpdates": [
+    {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "u1",
+     "title": "bash: ls",
+     "kind": "execute",
+     "status": "in_progress",
+     "rawInput": {
+      "command": "ls"
+     }
+    },
+    {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "u1",
+     "status": "completed",
+     "rawOutput": "ok"
+    },
+    {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "u2",
+     "title": "bash: false",
+     "kind": "execute",
+     "status": "in_progress",
+     "rawInput": {
+      "command": "false"
+     }
+    },
+    {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "u2",
+     "status": "failed",
+     "rawOutput": "boom"
+    }
+   ],
+   "usage": {
+    "totalTokens": 170,
+    "inputTokens": 100,
+    "outputTokens": 50,
+    "thoughtTokens": 7,
+    "cachedReadTokens": 13
+   }
+  },
+  {
+   "ifPromptContains": "usage-two",
+   "response": "Counted again.",
+   "rawUpdates": [
+    {
+     "sessionUpdate": "usage_update",
+     "used": 5000,
+     "size": 200000,
+     "cost": {
+      "amount": 0.25,
+      "currency": "USD"
+     }
+    }
+   ],
+   "usage": {
+    "totalTokens": 290,
+    "inputTokens": 160,
+    "outputTokens": 90,
+    "thoughtTokens": 7,
+    "cachedReadTokens": 33
+   }
+  },
+  {
    "ifPromptContains": "wsapi-trackauto",
    "response": "wrote",
    "emitToolBlocks": true,

@@ -1555,6 +1555,18 @@ public final class AgentService {
     }
 
     /** Late wiring: agent change attribution and its reads. */
+    /** The usage statistics and token usage (stats.*, turn bookkeeping). */
+    public void useUsageStats(Router router) {
+        var stats = new UsageStats(store, events, this);
+        stats.register(router);
+        runtime.usageStats = stats;
+        stats.startReaper();
+    }
+
+    UsageStats usageStats() {
+        return runtime.usageStats;
+    }
+
     public void useFileTracking(FileTracking tracking, Router router) {
         tracking.register(router);
         runtime.fileTracking = tracking;
@@ -2319,6 +2331,11 @@ public final class AgentService {
             }
             return null;
         });
+        // Global usage stats (D2): count this session start; a parent makes it a sub-agent.
+        var stats = runtime.usageStats;
+        if (stats != null) {
+            stats.recordSessionStarted(s.model, s.provider, derivedDefaultProvider(), s.parentAgentId != null);
+        }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("name", s.name);

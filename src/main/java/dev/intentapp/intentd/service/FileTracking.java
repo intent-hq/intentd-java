@@ -163,9 +163,14 @@ public final class FileTracking {
                 : summary.oldBlob() == null
                         ? "added"
                         : summary.newBlob() == null ? "deleted" : "modified";
-        trackChange(ws, rel, "unstaged", status, agentId, sessionId,
+        long[] lines = trackChange(ws, rel, "unstaged", status, agentId, sessionId,
                 summary);
         recomputeMetrics(ws);
+        // Global usage stats (D5): the attributed lines-changed delta.
+        var stats = agents.usageStats();
+        if (stats != null && lines != null) {
+            stats.recordLinesChanged(ws, agentId, lines[0], lines[1]);
+        }
         refreshLocks(ws);
     }
 
