@@ -2,6 +2,34 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-appagents",
+   "response": "agents done",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "agents",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nconst list = await ws.app.agents.list();\nconst t = list.threads.find((x) => x.agentName === 'Target');\nout.list = [list.returned >= 1, Object.keys(t).join(','), t.link.startsWith('intent://local/'), t.markdownLink.startsWith('[Target](')];\nout.listBad = [await tryit(() => ws.app.agents.list({ workspaceId: '__chief__' })), await tryit(() => ws.app.agents.list({ cursor: -1 })), await tryit(() => ws.app.agents.list({ limit: 0 }))];\nconst paged = await ws.app.agents.list({ limit: 1, includeCompleted: true });\nout.paged = [paged.returned, paged.nextCursor === undefined ? 'none' : paged.nextCursor];\nconst conv = await ws.app.agents.readConversation(t.workspaceId, t.agentId, { lastN: 1 });\nout.conv = [conv.totalMessages, conv.returnedMessages, conv.startTurn, conv.endTurn, conv.messages.map((m) => m.role).join(','), conv.agentName, conv.includeToolCalls];\nconst conv2 = await ws.app.agents.readConversation(t.workspaceId, t.agentId, { startTurn: 1, endTurn: 2 });\nout.conv2 = [conv2.startTurn, conv2.endTurn, conv2.messages.map((m) => m.role).join(',')];\nout.convBad = [await tryit(() => ws.app.agents.readConversation('__chief__', t.agentId)), await tryit(() => ws.app.agents.readConversation(t.workspaceId, 'agent-nope')), await tryit(() => ws.app.agents.readConversation(t.workspaceId, t.agentId, { startTurn: 3, endTurn: 2 })), await tryit(() => ws.app.agents.readConversation(t.workspaceId))];\nconst first = conv2.messages[0];\nconst mb = await ws.app.agents.getMessageBlock(t.workspaceId, t.agentId, first.id, first.id + ':0');\nout.block = [mb.field, mb.block.type, mb.truncated];\nout.blockBad = [await tryit(() => ws.app.agents.getMessageBlock(t.workspaceId, t.agentId, first.id)), await tryit(() => ws.app.agents.getMessageBlock('__chief__', t.agentId, first.id, 'x'))];\nout.sendBad = [await tryit(() => ws.app.agents.send(t.agentId, '  ')), await tryit(() => ws.app.agents.send(t.agentId, 'x', 'later')), await tryit(() => ws.app.agents.send('agent-nope', 'x')), await tryit(() => ws.app.agents.send(undefined, 'x'))];\nconst sent = await ws.app.agents.send(t.agentId, 'quick hello from the assistant', 'queue');\nout.send = [sent.ok, sent.agentName, sent.workspaceId === t.workspaceId, sent.sourceUrl.startsWith('intent://local/__chief__/agent/'), typeof sent.queued];\nout.waitBad = [await tryit(() => ws.app.agents.waitFor({})), await tryit(() => ws.app.agents.waitFor({ agentIds: 'x' })), await tryit(() => ws.app.agents.waitFor({ agentIds: [] })), await tryit(() => ws.app.agents.waitFor({ agentIds: ['agent-nope'] })), await tryit(() => ws.app.agents.waitFor({ agentIds: [t.agentId], waitMode: 'soon' }))];\nconst asked = await ws.app.agents.ask(t.agentId, 'slow-target from the assistant', 'queue');\nout.ask = [asked.ok, asked.send.agentName, asked.watch.waitMode, asked.watch.results.length, typeof asked.watch.results[0].subscriptionId, asked.watch.results[0].groupId];\nout.waitDup = await tryit(() => ws.app.agents.waitFor({ agentIds: [t.agentId] }));\nreturn out;"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "chats",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nconst chats = await ws.app.chats.list();\nconst other = chats.chats.find((c) => c.agentName === 'Other');\nconst me = chats.chats.find((c) => c.isCurrent);\nout.list = [chats.total, chats.chats.map((c) => c.agentName + ':' + c.isCurrent).sort().join(','), Object.keys(other).join(',')];\nconst conv = await ws.app.chats.readConversation(other.agentId, { lastN: 5 });\nout.conv = [conv.workspaceId, conv.agentName, conv.returnedMessages, conv.messages.map((m) => m.role).join(',')];\nconst first = conv.messages[0];\nout.block = (await ws.app.chats.getMessageBlock(other.agentId, first.id, first.id + ':0')).block.type;\nout.rename = [await tryit(() => ws.app.chats.rename(other.agentId, '  ')), (await ws.app.chats.rename(other.agentId, ' Renamed ')).success];\nconst renamed = (await ws.app.chats.list()).chats.find((c) => c.agentId === other.agentId);\nout.renamed = renamed.agentName;\nout.deleteSelf = await tryit(() => ws.app.chats.delete(me.agentId));\nconst del = await ws.app.chats.delete(other.agentId);\nout.del = [del.success, del.scheduled, typeof del.deleteAt];\nout.pending = typeof (await ws.app.chats.list()).chats.find((c) => c.agentId === other.agentId).pendingDeleteAt;\nout.cancel = (await ws.app.chats.cancelDelete(other.agentId)).cancelled;\nout.bad = [await tryit(() => ws.app.chats.readConversation('agent-nope')), await tryit(() => ws.app.chats.rename(other.agentId)), await tryit(() => ws.app.chats.list({ limit: 0 }))];\nreturn out;"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "mcp",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst app = (m, args) => host({ method: 'app.' + m, args: args === undefined ? {} : args });\nconst out = {};\nout.bad = [await tryit(() => ws.app.mcp.createServer()), await tryit(() => ws.app.mcp.createServer({ id: 'x', enabled: 'yes' })), await tryit(() => ws.app.mcp.setServerEnabled('x')), await tryit(() => ws.app.mcp.updateServer(undefined, {}))];\nconst created = await ws.app.mcp.createServer({ id: 'probe-mcp', transport: 'stdio', command: '/bin/false', enabled: false });\nout.created = [Object.keys(created).join(','), created.server.id, created.server.enabled, typeof created.status];\nconst listed = await app('mcp.listServers');\nout.listed = (listed.servers || []).map((s) => s.id).join(',');\nconst updated = await ws.app.mcp.updateServer('probe-mcp', { id: 'probe-mcp', transport: 'stdio', command: '/bin/true', enabled: false });\nout.updated = [updated.server.command, typeof updated.status];\nout.status = Object.keys(await app('mcp.getServerStatus', { serverId: 'probe-mcp' })).join(',');\nout.unknown = await tryit(() => app('mcp.getServerStatus', { serverId: 'nope' }));\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-app",
    "response": "app done",
    "emitToolBlocks": true,

@@ -595,7 +595,7 @@ public final class CompletionWatches {
         String home = c.isEmpty() ? workspaceId : (String) c.getFirst().get("workspace_id");
         String targetWs = (String) t.getFirst().get("workspace_id");
         checkWatchScope(home, targetWs);
-        if ("idle".equals(t.getFirst().get("status")) && !isWaiting(target, true)) {
+        if ("idle".equals(t.getFirst().get("status")) && !idleTargetWaiting(target)) {
             throw RpcException.invalidParams("invalid params: agent "
                     + target
                     + " is idle with nothing pending (no "
@@ -835,6 +835,23 @@ public final class CompletionWatches {
      * The port of {@code agent_waiting_reasons} it can answer: a busy turn,
      * queued messages, live event subscriptions, outgoing completion watches.
      */
+    /**
+     * The {@code IdleTargetWatch} policy: {@link #isWaiting} plus an
+     * unresolved attention request, pending questions and an interrupted
+     * turn.
+     */
+    boolean idleTargetWaiting(String agentId) {
+        if (isWaiting(agentId, true)) {
+            return true;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT attention_request_kind, " + "(SELECT 1 FROM interrupted_agent WHERE agent_id = s.id AND resolution = 'pending') AS interrupted FROM agent_session s WHERE id = ?",
+                agentId));
+        if (!rows.isEmpty() && (rows.getFirst().get("attention_request_kind") != null || rows.getFirst().get("interrupted") != null)) {
+            return true;
+        }
+        return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
+    }
+
     boolean isWaiting(String agentId, boolean countBusy) {
         if (countBusy && runtime.isBusy(agentId)) {
             return true;

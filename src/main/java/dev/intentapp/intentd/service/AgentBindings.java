@@ -68,7 +68,7 @@ final class AgentBindings implements Bindings {
     // ---- app (bindings/app) ---------------------------------------------------------------------
 
     private Object app(String method, Object raw) {
-        return new AppBindings(runtime, session.workspaceId, session.id, (m, p) -> CallerAgent.runAs(session.id, () -> runtime.router.call(m, p, null)))
+        return new AppBindings(runtime, this, session.workspaceId, session.id, (m, p) -> CallerAgent.runAs(session.id, () -> runtime.router.call(m, p, null)))
                 .dispatch(method, raw);
     }
 
@@ -301,9 +301,32 @@ final class AgentBindings implements Bindings {
         if (!tid.equals(agent.get("workspaceId"))) {
             throw new HostError("agent " + agentId + " not found in workspace " + tid);
         }
-        Long lastN = a.get("lastN") instanceof Long n ? n : null;
-        Long startTurn = a.get("startTurn") instanceof Long n ? n : null;
-        Long endTurn = a.get("endTurn") instanceof Long n ? n : null;
+        return readConversationWindow(
+                tid,
+                target.get("title"),
+                agent,
+                agentId,
+                a,
+                a.get("lastN") instanceof Long n ? n : null,
+                a.get("startTurn") instanceof Long n ? n : null,
+                a.get("endTurn") instanceof Long n ? n : null);
+    }
+
+    /**
+     * {@code read_conversation_for_agent}: a turn window (lastN or
+     * startTurn..endTurn) of the slim conversation, tool blocks dropped unless
+     * asked for.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> readConversationWindow(
+            String tid,
+            Object title,
+            Map<String, Object> agent,
+            String agentId,
+            Map<?, ?> a,
+            Long lastN,
+            Long startTurn,
+            Long endTurn) {
         boolean includeToolCalls = Boolean.TRUE.equals(a.get("includeToolCalls"));
         if (lastN != null && lastN < 1) {
             throw new HostError("limit must be a positive integer");
@@ -367,7 +390,7 @@ final class AgentBindings implements Bindings {
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("workspaceId", tid);
-        out.put("workspaceTitle", target.get("title"));
+        out.put("workspaceTitle", title);
         out.put("agentId", agentId);
         out.put("agentName", agent.get("name"));
         out.put("status", agent.get("status"));

@@ -31,13 +31,15 @@ final class AppBindings {
     }
 
     private final AgentRuntime runtime;
+    private final AgentBindings bindings;
     private final String workspaceId;
     private final String agentId;
     private final Rpc rpc;
 
-    AppBindings(AgentRuntime runtime, String workspaceId, String agentId,
-                Rpc rpc) {
+    AppBindings(AgentRuntime runtime, AgentBindings bindings, String workspaceId,
+                String agentId, Rpc rpc) {
         this.runtime = runtime;
+        this.bindings = bindings;
         this.workspaceId = workspaceId;
         this.agentId = agentId;
         this.rpc = rpc;
@@ -79,6 +81,51 @@ final class AppBindings {
                         case "propose" -> specialistsPropose(args);
                         default -> unknown(method);
                     };
+            case "agents" -> {
+                Object out = switch (rest) {
+                    case "list" -> agentsList(args);
+                    case "readConversation" -> agentsReadConversation(args);
+                    case "getMessageBlock" -> agentsGetMessageBlock(args);
+                    case "send" -> agentsSend(args);
+                    case "ask" -> agentsAsk(args);
+                    case "waitFor" -> agentsWaitFor(args);
+                    default -> unknown(method);
+                };
+                Object copy = out == null ? null : Json.parse(Json.write(out));
+                AgentBindings.stripAgentHiddenFields(copy);
+                yield copy;
+            }
+            case "chats" -> {
+                Object out = switch (rest) {
+                    case "list" -> chatsList(args);
+                    case "readConversation" -> chatsReadConversation(args);
+                    case "getMessageBlock" -> chatsGetMessageBlock(args);
+                    case "rename" -> chatsRename(args);
+                    case "delete" -> chatsDelete(args);
+                    case "cancelDelete" -> chatsCancelDelete(args);
+                    default -> unknown(method);
+                };
+                Object copy = out == null ? null : Json.parse(Json.write(out));
+                AgentBindings.stripAgentHiddenFields(copy);
+                yield copy;
+            }
+            case "mcp" -> switch (rest) {
+                        case "listServers" -> daemon("mcp.servers.list", new LinkedHashMap<>());
+                        case "createServer" -> mcpCreate(args);
+                        case "updateServer" -> mcpUpdate(args);
+                        case "setServerEnabled" -> {
+                            String id = required(args, "serverId");
+                            if (!(args.get("enabled") instanceof Boolean enabled)) {
+                                throw new HostError("enabled is required and must be a boolean");
+                            }
+                            var p = new LinkedHashMap<String, Object>();
+                            p.put("serverId", id);
+                            p.put("enabled", enabled);
+                            yield daemon("mcp.servers.toggle", p);
+                        }
+                        case "getServerStatus" -> mcpStatus(required(args, "serverId"));
+                        default -> unknown(method);
+                    };
             case "settings" -> switch (rest) {
                         case "list" -> settingsList(args);
                         case "get" -> settingsGet(args);
@@ -96,7 +143,10 @@ final class AppBindings {
     /** The daemon error as intentd's {@code Error} renders it ({@code Display}). */
     static String domainText(RpcException e) {
         String text = AgentBindings.errorText(e);
-        if (e.code() == RpcException.INVALID_PARAMS && !text.startsWith("invalid params: ") && !text.startsWith("not found: ")) {
+        if (e.code() == RpcException.INVALID_PARAMS
+                && !isNotFound(e)
+                && !text.startsWith("invalid params: ")
+                && !text.startsWith("not found: ")) {
             return "invalid params: " + text;
         }
         return text;
@@ -413,6 +463,601 @@ final class AppBindings {
             f.put("multiline", true);
         }
         return f;
+    }
+
+    // ---- agents (bindings/app/agents.rs) ---------------------------------------------------------
+
+    static final long DEFAULT_LIST_LIMIT = 50;
+    static final long MAX_LIST_LIMIT = 200;
+    static final long DEFAULT_READ_LIMIT = 20;
+    static final long MAX_READ_LIMIT = 100;
+
+    /** {@code map_err}: the domain error's text. */
+    private Object daemon(String method, Map<String, Object> params) {
+        return call(method, params, AppBindings::domainText);
+    }
+
+    private static String str(Map<String, Object> args, String key) {
+        return args.get(key) instanceof String s ? s : null;
+    }
+
+    private static String required(Map<String, Object> args, String key) {
+        String v = str(args, key);
+        if (v == null) {
+            throw new HostError(key + " is required");
+        }
+        return v;
+    }
+
+    static long normalizeOffset(Long v) {
+        if (v == null) {
+            return 0;
+        }
+        if (v < 0) {
+            throw new HostError("cursor must be a non-negative integer offset");
+        }
+        return v;
+    }
+
+    static long normalizeLimit(Long v, long def, long max) {
+        if (v == null) {
+            return def;
+        }
+        if (v < 1) {
+            throw new HostError("limit must be a positive integer");
+        }
+        return Math.min(v, max);
+    }
+
+    /** {@code page_threads}: newest activity first, then an offset page. */
+    static Map<String, Object> pageThreads(List<Map<String, Object>> threads, long cursor, long limit,
+            String rowsKey) {
+        var sorted = new ArrayList<>(threads);
+        sorted.sort((a, b) -> threadTimestamp(b).compareTo(threadTimestamp(a)));
+        int total = sorted.size();
+        var page = sorted.stream()
+                         .skip(cursor)
+                         .limit(limit)
+                         .toList();
+        var out = new LinkedHashMap<String, Object>();
+        out.put(rowsKey, new ArrayList<Object>(page));
+        out.put("total", (long) total);
+        out.put("returned", (long) page.size());
+        if (cursor + page.size() < total) {
+            out.put("nextCursor", cursor + page.size());
+        }
+        return out;
+    }
+
+    private static String threadTimestamp(Map<String, Object> t) {
+        Object v = t.containsKey("lastActivity")
+                ? t.get("lastActivity")
+                : t.containsKey("updatedAt") ? t.get("updatedAt") : t.get("createdAt");
+        return v instanceof String s ? s : "";
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object agentsList(Map<String, Object> args) {
+        String filter = str(args, "workspaceId");
+        boolean includeCompleted = Boolean.TRUE.equals(args.get("includeCompleted"));
+        long cursor = normalizeOffset(optLong(args, "cursor"));
+        long limit = normalizeLimit(optLong(args, "limit"), DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
+        var workspaces = new ArrayList<Map<String, Object>>();
+        if (filter != null) {
+            if (WorkspaceService.CHIEF_ID.equals(filter)) {
+                throw new HostError("Assistant workspace has no agent threads");
+            }
+            var p = new LinkedHashMap<String, Object>();
+            p.put("workspaceId", filter);
+            var r = (Map<String, Object>) daemon("workspace.get", p);
+            workspaces.add((Map<String, Object>) r.get("workspace"));
+        } else {
+            var p = new LinkedHashMap<String, Object>();
+            p.put("includeArchived", true);
+            var r = (Map<String, Object>) daemon("workspace.list", p);
+            if (r.get("workspaces") instanceof List<?> l) {
+                for (Object w : l) {
+                    var m = (Map<String, Object>) w;
+                    if (!WorkspaceService.CHIEF_ID.equals(m.get("id")) && !"deleted".equalsIgnoreCase(String.valueOf(m.get("status")))) {
+                        workspaces.add(m);
+                    }
+                }
+            }
+        }
+        var threads = new ArrayList<Map<String, Object>>();
+        for (var w : workspaces) {
+            String wid = (String) w.get("id");
+            var p = new LinkedHashMap<String, Object>();
+            p.put("workspaceId", wid);
+            var r = (Map<String, Object>) daemon("agent.list", p);
+            if (!(r.get("agents") instanceof List<?> agents)) {
+                continue;
+            }
+            for (Object o : agents) {
+                var a = (Map<String, Object>) o;
+                String status = String.valueOf(a.get("status"));
+                boolean terminal = status.equals("completed") || status.equals("error") || status.equals("deleted");
+                if (!includeCompleted && terminal) {
+                    continue;
+                }
+                String name = a.get("name") instanceof String n ? n : "";
+                String[] links = AgentBindings.agentLinks(wid, (String) a.get("id"), name);
+                var t = new LinkedHashMap<String, Object>();
+                t.put("workspaceId", wid);
+                t.put("workspaceTitle", w.get("title"));
+                t.put("agentId", a.get("id"));
+                t.put("agentName", a.get("name"));
+                t.put("status", a.get("status"));
+                t.put("sessionStatus", a.get("status"));
+                t.put("messageCount", a.get("messageCount"));
+                t.put("taskNoteId", a.get("metadata") instanceof Map<?, ?> md ? md.get("taskNoteId") : null);
+                t.put("createdAt", a.get("createdAt"));
+                t.put("updatedAt", a.get("updatedAt"));
+                t.put("lastActivity", a.get("lastActivity"));
+                t.put("link", links[0]);
+                t.put("markdownLink", links[1]);
+                threads.add(t);
+            }
+        }
+        return pageThreads(threads, cursor, limit, "threads");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object>[] workspaceAndAgent(Map<String, Object> args) {
+        String wid = required(args, "workspaceId");
+        String aid = required(args, "agentId");
+        if (WorkspaceService.CHIEF_ID.equals(wid)) {
+            throw new HostError("Workspace not found: " + wid);
+        }
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", wid);
+        var w = (Map<String, Object>) ((Map<String, Object>) daemon("workspace.get", p)).get("workspace");
+        var ap = new LinkedHashMap<String, Object>();
+        ap.put("agentId", aid);
+        ap.put("workspaceId", wid);
+        var got = (Map<String, Object>) daemon("agent.get", ap);
+        var agent = got.get("agent") instanceof Map<?, ?> m ? (Map<String, Object>) m : got;
+        return new Map[] {w, agent};
+    }
+
+    private Object agentsReadConversation(Map<String, Object> args) {
+        var wa = workspaceAndAgent(args);
+        String wid = (String) args.get("workspaceId");
+        String aid = (String) args.get("agentId");
+        Long lastN = optLong(args, "lastN");
+        Long startTurn = optLong(args, "startTurn");
+        Long endTurn = optLong(args, "endTurn");
+        if (lastN == null && startTurn == null && endTurn == null) {
+            lastN = null;
+        }
+        return bindings.readConversationWindow(wid, wa[0].get("title"), wa[1], aid, args,
+                lastN, startTurn, endTurn);
+    }
+
+    private Object agentsGetMessageBlock(Map<String, Object> args) {
+        String wid = required(args, "workspaceId");
+        String aid = required(args, "agentId");
+        if (WorkspaceService.CHIEF_ID.equals(wid)) {
+            throw new HostError("Workspace not found: " + wid);
+        }
+        String messageId = required(args, "messageId");
+        String blockId = required(args, "blockId");
+        workspaceAndAgent(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", aid);
+        p.put("messageId", messageId);
+        p.put("blockId", blockId);
+        p.put("workspaceId", wid);
+        return daemon("agent.getMessageBlock", p);
+    }
+
+    private String sendPriority(Map<String, Object> args) {
+        Object pr = args.get("priority");
+        if (pr == null || "interrupt".equals(pr)) {
+            return "interrupt";
+        }
+        if ("queue".equals(pr)) {
+            return "normal";
+        }
+        throw new HostError("priority must be \"interrupt\" or \"queue\"");
+    }
+
+    private record Sent(Map<String, Object> result, String targetWorkspace, String targetName) {}
+
+    /**
+     * {@code app_agents_send_op}: an "Assistant" message linked to its source
+     * message.
+     */
+    private Sent sendAsAssistant(Map<String, Object> args) {
+        if (agentId == null) {
+            throw new HostError("No agent context available. This tool must be called by an agent.");
+        }
+        String target = required(args, "agentId");
+        String message = required(args, "message");
+        if (message.strip().isEmpty()) {
+            throw new HostError("message must not be empty");
+        }
+        String priority = sendPriority(args);
+        if (agentId.equals(target)) {
+            throw new HostError("invalid params: Assistant cannot send a message to itself");
+        }
+        var store = runtime.store;
+        var caller = store.tx(db -> store.rows(db, "SELECT status, retired_at, workspace_id, last_message_id FROM agent_session WHERE id = ?", agentId));
+        if (caller.isEmpty()
+                || "deleted".equals(caller.getFirst().get("status"))
+                || caller.getFirst().get("retired_at") != null
+                || !WorkspaceService.CHIEF_ID.equals(caller.getFirst()
+                        .get("workspace_id"))) {
+            throw new HostError("invalid params: caller agent " + agentId + " is not an active Assistant agent");
+        }
+        if (!(caller.getFirst().get("last_message_id") instanceof String sourceId)) {
+            throw new HostError("invalid params: Assistant conversation has no persisted source message to link");
+        }
+        var t = store.tx(db -> store.rows(db, "SELECT name, status, workspace_id FROM agent_session WHERE id = ?", target));
+        if (t.isEmpty()) {
+            throw new HostError("not found: agent session " + target);
+        }
+        if ("deleted".equals(t.getFirst().get("status"))) {
+            throw new HostError("invalid params: agent " + target + " is deleted");
+        }
+        String targetWs = (String) t.getFirst().get("workspace_id");
+        if (WorkspaceService.CHIEF_ID.equals(targetWs)) {
+            throw new HostError("invalid params: Assistant messages can only target agents outside the Assistant workspace");
+        }
+        String sourceUrl = "intent://local/" + workspaceId + "/agent/" + agentId + "/message/" + sourceId;
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("type", "chief_message");
+        metadata.put("fromAgentId", agentId);
+        metadata.put("fromAgentName", "Assistant");
+        metadata.put("fromWorkspaceId", workspaceId);
+        metadata.put("sourceMessageId", sourceId);
+        metadata.put("sourceUrl", sourceUrl);
+        String messageId = "user-msg-" + UUID.randomUUID();
+        Map<String, Object> outcome;
+        try {
+            outcome = CallerAgent.runAs(
+                    agentId,
+                    () -> runtime.service.sendFromAgent(targetWs, target, message, messageId, priority, metadata,
+                            agentId));
+        } catch (RpcException e) {
+            throw new HostError(domainText(e));
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", target);
+        out.put("agentName", t.getFirst().get("name"));
+        out.put("workspaceId", targetWs);
+        out.put("sourceMessageId", sourceId);
+        out.put("sourceUrl", sourceUrl);
+        out.putAll(outcome);
+        return new Sent(out, targetWs,
+                (String) t.getFirst().get("name"));
+    }
+
+    private Object agentsSend(Map<String, Object> args) {
+        return sendAsAssistant(args).result();
+    }
+
+    private Object agentsAsk(Map<String, Object> args) {
+        var sent = sendAsAssistant(args);
+        String target = (String) args.get("agentId");
+        var store = runtime.store;
+        var c = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", agentId));
+        String callerName = c.isEmpty() ? "" : String.valueOf(c.getFirst().get("name"));
+        String sub;
+        try {
+            sub = runtime.watches.register(workspaceId, sent.targetWorkspace(), agentId, callerName, target,
+                    true);
+        } catch (RpcException e) {
+            throw new HostError(domainText(e));
+        }
+        runtime.watches.publishSubscriptionsChanged(workspaceId, agentId);
+        var r = new LinkedHashMap<String, Object>();
+        r.put("agentId", target);
+        r.put("agentName", sent.targetName());
+        r.put("workspaceId", sent.targetWorkspace());
+        r.put("subscriptionId", sub);
+        r.put("groupId", null);
+        var watch = new LinkedHashMap<String, Object>();
+        watch.put("ok", true);
+        watch.put("waitMode", "immediate");
+        watch.put("results", new ArrayList<Object>(List.of(r)));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("send", sent.result());
+        out.put("watch", watch);
+        return out;
+    }
+
+    /** {@code app_agents_wait_op}: completion watches on several agents. */
+    private Object agentsWaitFor(Map<String, Object> args) {
+        if (agentId == null) {
+            throw new HostError("No agent context available. This tool must be called by an agent.");
+        }
+        Object raw = args.get("agentIds");
+        if (raw == null) {
+            throw new HostError("agentIds is required (an array of agent ids)");
+        }
+        if (!(raw instanceof List<?> items) || items.stream().anyMatch(i -> !(i instanceof String))) {
+            throw new HostError("agentIds must be an array of agent id strings");
+        }
+        if (items.isEmpty()) {
+            throw new HostError("agentIds must contain at least one agent id");
+        }
+        Object wm = args.get("waitMode");
+        if (wm != null && !"immediate".equals(wm) && !"after_all".equals(wm)) {
+            throw new HostError("invalid waitMode " + Json.write(wm) + " (expected \"immediate\" or \"after_all\")");
+        }
+        String waitMode = wm == null ? "immediate" : (String) wm;
+        var targets = new ArrayList<String>();
+        for (Object i : items) {
+            String id = ((String) i).strip();
+            if (!id.isEmpty() && !targets.contains(id)) {
+                targets.add(id);
+            }
+        }
+        if (targets.isEmpty()) {
+            throw new HostError("invalid params: agentIds must contain at least one agent id");
+        }
+        if (targets.contains(agentId)) {
+            throw new HostError("invalid params: agentIds must not include the caller agent itself");
+        }
+        var store = runtime.store;
+        var c = store.tx(db -> store.rows(db, "SELECT name, status, workspace_id FROM agent_session WHERE id = ?", agentId));
+        if (!c.isEmpty() && "deleted".equals(c.getFirst().get("status"))) {
+            throw new HostError("invalid params: caller agent " + agentId + " is deleted");
+        }
+        String callerName = c.isEmpty() ? "" : String.valueOf(c.getFirst().get("name"));
+        String home = c.isEmpty() ? workspaceId : (String) c.getFirst().get("workspace_id");
+        var watches = runtime.watches;
+        var resolved = new ArrayList<String[]>();
+        for (String target : targets) {
+            var t = store.tx(db -> store.rows(db, "SELECT name, status, workspace_id FROM agent_session WHERE id = ?", target));
+            if (t.isEmpty()) {
+                throw new HostError("invalid params: unknown agent id: " + target);
+            }
+            if ("deleted".equals(t.getFirst().get("status"))) {
+                throw new HostError("invalid params: agent " + target + " is deleted");
+            }
+            String tws = (String) t.getFirst().get("workspace_id");
+            try {
+                CompletionWatches.checkWatchScope(home, tws);
+            } catch (RpcException e) {
+                throw new HostError(domainText(e));
+            }
+            if ("idle".equals(t.getFirst().get("status")) && !watches.idleTargetWaiting(target)) {
+                throw new HostError("invalid params: agent " + target + " is idle with nothing pending (no active hooks, no PR monitors, no event subscriptions, no queued messages, no outgoing waits, no unresolved attention request or pending questions, no interrupted turn) — it has no future completion to watch. Wake it instead: agent.send delivers a message and auto-arms a completion watch on the sender, or agent.wakeOrCreate resumes its task");
+            }
+            if (watches.waitingForParent(target)
+                       .stream()
+                       .anyMatch(w -> w.childAgentId().equals(agentId))) {
+                throw new HostError("invalid params: agent " + target + " is already waiting on you (" + agentId + "): it holds a live completion watch on your completion, so watching it back would create a mutual wait where each agent waits for the other to settle. Finish your work and settle instead — agent.reportToParent (if it delegated you) or agent.send delivers your result and wakes it");
+            }
+            if (watches.forParent(agentId)
+                       .stream()
+                       .anyMatch(w -> w.childAgentId().equals(target))) {
+                throw new HostError("invalid params: already waiting on agent " + target + ": a completion watch for this (caller, target) pair is already active — at most one active watch per pair (cancel it via agent.cancelSubscriptions to re-register)");
+            }
+            resolved.add(new String[] {target, String.valueOf(t.getFirst().get("name")), tws});
+        }
+        var results = new ArrayList<Object>();
+        String gid = waitMode.equals("after_all") ? watches.getOrCreateGroup(home, agentId) : null;
+        for (String[] r : resolved) {
+            String sub;
+            if (gid != null) {
+                watches.enrollChild(gid, r[0]);
+                sub = watches.registerGrouped(home, r[2], agentId, callerName, r[0], gid);
+            } else {
+                sub = watches.register(home, r[2], agentId, callerName, r[0], true);
+            }
+            var row = new LinkedHashMap<String, Object>();
+            row.put("agentId", r[0]);
+            row.put("agentName", r[1]);
+            row.put("workspaceId", r[2]);
+            row.put("subscriptionId", sub);
+            row.put("groupId", gid);
+            results.add(row);
+        }
+        watches.publishSubscriptionsChanged(home, agentId);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("waitMode", waitMode);
+        out.put("results", results);
+        return out;
+    }
+
+    // ---- chats (bindings/app/chats.rs) -----------------------------------------------------------
+
+    static final long DELETE_GRACE_MS = 15_000;
+
+    /** {@code target_chat}: a live Assistant chat. */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> targetChat(Map<String, Object> args) {
+        String id = required(args, "agentId");
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", id);
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        var got = (Map<String, Object>) daemon("agent.get", p);
+        var agent = got.get("agent") instanceof Map<?, ?> m ? (Map<String, Object>) m : got;
+        if (!WorkspaceService.CHIEF_ID.equals(agent.get("workspaceId")) || "deleted".equals(agent.get("status"))) {
+            throw new HostError("Assistant chat not found");
+        }
+        return agent;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object chatsList(Map<String, Object> args) {
+        long cursor = normalizeOffset(optLong(args, "cursor"));
+        long limit = normalizeLimit(optLong(args, "limit"), DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        var r = (Map<String, Object>) daemon("agent.list", p);
+        var chats = new ArrayList<Map<String, Object>>();
+        if (r.get("agents") instanceof List<?> agents) {
+            for (Object o : agents) {
+                var a = (Map<String, Object>) o;
+                if (!WorkspaceService.CHIEF_ID.equals(a.get("workspaceId")) || "deleted".equals(a.get("status"))) {
+                    continue;
+                }
+                String name = a.get("name") instanceof String n ? n : "";
+                String[] links = AgentBindings.agentLinks(WorkspaceService.CHIEF_ID, (String) a.get("id"), name);
+                var row = new LinkedHashMap<String, Object>();
+                row.put("agentId", a.get("id"));
+                row.put("agentName", a.get("name"));
+                row.put("status", a.get("status"));
+                row.put("messageCount", a.get("messageCount"));
+                row.put("createdAt", a.get("createdAt"));
+                row.put("updatedAt", a.get("updatedAt"));
+                row.put("lastActivity",
+                        a.get("lastActivity") != null ? a.get("lastActivity") : a.get("updatedAt"));
+                row.put("isCurrent", a.get("id").equals(agentId));
+                row.put("link", links[0]);
+                row.put("markdownLink", links[1]);
+                if (a.get("pendingDeleteAt") != null) {
+                    row.put("pendingDeleteAt", a.get("pendingDeleteAt"));
+                }
+                chats.add(row);
+            }
+        }
+        return pageThreads(chats, cursor, limit, "chats");
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object chatsReadConversation(Map<String, Object> args) {
+        var agent = targetChat(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        var w = (Map<String, Object>) ((Map<String, Object>) daemon("workspace.get", p)).get("workspace");
+        return bindings.readConversationWindow(
+                WorkspaceService.CHIEF_ID,
+                w.get("title"),
+                agent,
+                (String) agent.get("id"),
+                args,
+                optLong(args, "lastN"),
+                optLong(args, "startTurn"),
+                optLong(args, "endTurn"));
+    }
+
+    private Object chatsGetMessageBlock(Map<String, Object> args) {
+        String messageId = required(args, "messageId");
+        String blockId = required(args, "blockId");
+        var agent = targetChat(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", agent.get("id"));
+        p.put("messageId", messageId);
+        p.put("blockId", blockId);
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        return daemon("agent.getMessageBlock", p);
+    }
+
+    private Object chatsRename(Map<String, Object> args) {
+        String name = required(args, "name").strip();
+        if (name.isEmpty()) {
+            throw new HostError("name must not be empty");
+        }
+        var agent = targetChat(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", agent.get("id"));
+        p.put("name", name);
+        return daemon("agent.rename", p);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object chatsDelete(Map<String, Object> args) {
+        if (agentId == null) {
+            throw new HostError("No agent context available. This tool must be called by an agent.");
+        }
+        String id = required(args, "agentId");
+        if (id.equals(agentId)) {
+            throw new HostError("Cannot delete the current Assistant chat");
+        }
+        var agent = targetChat(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", agent.get("id"));
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        p.put("undoDelayMs", DELETE_GRACE_MS);
+        var r = (Map<String, Object>) daemon("agent.delete", p);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("scheduled", true);
+        out.put("deleteAt", r.get("deleteAt"));
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object chatsCancelDelete(Map<String, Object> args) {
+        var agent = targetChat(args);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("agentId", agent.get("id"));
+        p.put("workspaceId", WorkspaceService.CHIEF_ID);
+        var r = (Map<String, Object>) daemon("agent.cancelDelete", p);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("cancelled", r.get("cancelled"));
+        return out;
+    }
+
+    // ---- mcp (bindings/app/mcp.rs) ---------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> configArg(Map<String, Object> args) {
+        if (!(args.get("config") instanceof Map<?, ?> config)) {
+            throw new HostError("config is required and must be an object");
+        }
+        if (config.containsKey("enabled") && !(config.get("enabled") instanceof Boolean)) {
+            throw new HostError("config.enabled must be a boolean");
+        }
+        return new LinkedHashMap<>((Map<String, Object>) config);
+    }
+
+    private Object mcpStatus(String id) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("serverId", id);
+        return daemon("mcp.servers.getStatus", p);
+    }
+
+    private static Map<String, Object> serverWithStatus(Object serverResult, Object statusResult) {
+        if (!(serverResult instanceof Map<?, ?> sr) || !(sr.get("server") instanceof Map<?, ?> server)) {
+            throw new HostError("mcp server API returned no server configuration");
+        }
+        if (!(statusResult instanceof Map<?, ?> st) || !(st.get("status") instanceof Map<?, ?> status)) {
+            throw new HostError("mcp server API returned no status");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("server", server);
+        out.put("status", status);
+        return out;
+    }
+
+    private Object mcpCreate(Map<String, Object> args) {
+        var config = configArg(args);
+        boolean enabled = !(config.get("enabled") instanceof Boolean b) || b;
+        config.put("enabled", enabled);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("config", config);
+        Object created = daemon("mcp.servers.create", p);
+        if (!(created instanceof Map<?, ?> c && c.get("server") instanceof Map<?, ?> server && server.get("id") instanceof String id)) {
+            throw new HostError("mcp.servers.create returned no server id");
+        }
+        Object status;
+        if (enabled) {
+            var t = new LinkedHashMap<String, Object>();
+            t.put("serverId", id);
+            t.put("enabled", true);
+            status = daemon("mcp.servers.toggle", t);
+        } else {
+            status = mcpStatus(id);
+        }
+        return serverWithStatus(created, status);
+    }
+
+    private Object mcpUpdate(Map<String, Object> args) {
+        String id = required(args, "serverId");
+        var p = new LinkedHashMap<String, Object>();
+        p.put("serverId", id);
+        p.put("config", configArg(args));
+        Object updated = daemon("mcp.servers.update", p);
+        return serverWithStatus(updated, mcpStatus(id));
     }
 
     // ---- settings ------------------------------------------------------------------------------

@@ -796,7 +796,8 @@ public final class AgentService {
         metadata.remove("fromPrincipalId");
         metadata.put("fromAgentId", caller);
         // A lineage message (crossWorkspace.send) carries its composed "name, workspace" sender.
-        if (!("lineage_message".equals(metadata.get("type")) && metadata.get("fromAgentName") instanceof String)) {
+        // So does an Assistant message (app.agents.send: "Assistant" with its source link).
+        if (!(("lineage_message".equals(metadata.get("type")) || "chief_message".equals(metadata.get("type"))) && metadata.get("fromAgentName") instanceof String)) {
             var cn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", caller));
             metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
         }
