@@ -24,7 +24,7 @@ def main():
                 return
 
     ws = call("workspace.create", title="Targets")["workspace"]["id"]
-    target = call("agent.create", workspaceId=ws, provider="mock", name="Target")["agent"]["id"]
+    target = call("agent.create", workspaceId=ws, provider="mock", name="AppTarget")["agent"]["id"]
     call("agent.sendMessage", agentId=target, workspaceId=ws, content="hello there")
     wait_idle(target)
     other = call("agent.create", workspaceId="__chief__", provider="mock", name="Other")["agent"]["id"]

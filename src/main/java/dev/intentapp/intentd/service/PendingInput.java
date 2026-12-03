@@ -37,6 +37,10 @@ final class PendingInput {
     private final EventBus events;
     private final AgentService agents;
     final TurnAttachments attachments = new TurnAttachments();
+
+    /** The Assistant's ws.rpc (its rpc-call cards resolve through it). */
+    volatile AgentRpc rpc;
+
     private final Object lock = new Object();
 
     PendingInput(Store store, EventBus events, AgentService agents) {
@@ -592,8 +596,21 @@ final class PendingInput {
         }
         String detail = p.get("detail") instanceof String d ? d : null;
         String ws = AgentService.requireWorkspace(p);
-        return resolveProposal(ws, agentId, proposalId, outcome, detail, null,
-                MAX_DETAIL_LEN);
+        var guard = rpc;
+        boolean claimed = guard != null && guard.guardPlainResolution(proposalId, outcome);
+        try {
+            var out = resolveProposal(ws, agentId, proposalId, outcome, detail, null,
+                    MAX_DETAIL_LEN);
+            if (claimed) {
+                guard.settleDismissed(agentId, proposalId, true);
+            }
+            return out;
+        } catch (RuntimeException e) {
+            if (claimed) {
+                guard.settleDismissed(agentId, proposalId, false);
+            }
+            throw e;
+        }
     }
 
     Map<String, Object> resolveProposal(
@@ -704,6 +721,22 @@ final class PendingInput {
             }
         }
         return proposalId;
+    }
+
+    /** The recorded outcome of {@code proposalId}, or null. */
+    String proposalOutcome(String agentId, String proposalId) {
+        var md = metadata(agentId);
+        if (md == null) {
+            return "unknown";
+        }
+        return resolutions(md).get(proposalId) instanceof String o ? o : null;
+    }
+
+    boolean isPendingProposal(String agentId, String proposalId) {
+        var md = metadata(agentId);
+        return md != null && pending(md)
+                .stream()
+                .anyMatch(e -> proposalId.equals(e.get("proposalId")));
     }
 
     /**

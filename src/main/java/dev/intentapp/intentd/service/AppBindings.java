@@ -3,11 +3,14 @@ package dev.intentapp.intentd.service;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -124,6 +127,19 @@ final class AppBindings {
                             yield daemon("mcp.servers.toggle", p);
                         }
                         case "getServerStatus" -> mcpStatus(required(args, "serverId"));
+                        default -> unknown(method);
+                    };
+            case "workspaces" -> switch (rest) {
+                        case "list" -> workspacesList(args);
+                        case "get" -> workspacesGet(args);
+                        case "search" -> throw new HostError("unsupported: ws.app.workspaces.search is not available in this daemon yet; use ws.app.workspaces.list({ filter: { query } })");
+                        case "transfer" -> throw new HostError("unsupported: ws.app.workspaces.transfer is not available in this daemon yet");
+                        case "create" -> workspacesCreate(raw);
+                        case "archive" -> bulkCard(List.of(requiredId(args)), false, true);
+                        case "delete" -> bulkCard(List.of(requiredId(args)), true, true);
+                        case "open" -> workspacesOpen(args);
+                        case "bulkArchive" -> bulkCard(idsArg(args), false, false);
+                        case "bulkDelete" -> bulkCard(idsArg(args), true, false);
                         default -> unknown(method);
                     };
             case "settings" -> switch (rest) {
@@ -1058,6 +1074,643 @@ final class AppBindings {
         p.put("config", configArg(args));
         Object updated = daemon("mcp.servers.update", p);
         return serverWithStatus(updated, mcpStatus(id));
+    }
+
+    // ---- workspaces (bindings/app/workspaces.rs) -------------------------------------------------
+
+    /** Every workspace row as the wire lists it (archived and retired included). */
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> allWorkspaces(boolean includeRetired) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("includeArchived", true);
+        p.put("includeRetired", includeRetired);
+        var r = (Map<String, Object>) daemon("workspace.list", p);
+        var out = new ArrayList<Map<String, Object>>();
+        if (r.get("workspaces") instanceof List<?> l) {
+            l.forEach(w -> out.add((Map<String, Object>) w));
+        }
+        return out;
+    }
+
+    private static String s(Map<String, Object> w, String key) {
+        return w.get(key) instanceof String v ? v : null;
+    }
+
+    /** {@code summarize_workspace}. */
+    static Map<String, Object> summarize(Map<String, Object> w) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", w.get("id"));
+        String title = s(w, "title");
+        m.put("title",
+                title == null || title.isEmpty()
+                        ? "Untitled"
+                        : title);
+        m.put("status", w.get("status"));
+        m.put("statusMessage", w.get("statusMessage"));
+        m.put("branch", w.get("branch") == null ? "" : w.get("branch"));
+        m.put("baseRef", w.get("baseRef"));
+        m.put("repositoryPath", w.get("repositoryPath"));
+        m.put("repositoryOwner", w.get("repositoryOwner"));
+        m.put("repositoryName", w.get("repositoryName"));
+        m.put("worktreePath", w.get("worktreePath"));
+        m.put("tags", w.get("tags") instanceof List<?> t ? t : new ArrayList<Object>());
+        m.put("createdAt", w.get("createdAt"));
+        m.put("updatedAt", w.get("updatedAt"));
+        m.put("lastActivity", w.get("lastActivity"));
+        return m;
+    }
+
+    static boolean repoEq(String o1, String n1, String o2,
+                          String n2) {
+        return o1 != null
+                && n1 != null
+                && o2 != null
+                && n2 != null
+                && o1.equalsIgnoreCase(o2)
+                && n1.equalsIgnoreCase(n2);
+    }
+
+    /** {@code repo_filter_matches}. */
+    static boolean repoFilterMatches(Map<String, Object> w, String owner, String name) {
+        String ro = s(w, "repositoryOwner");
+        String rn = s(w, "repositoryName");
+        if (owner == null && name == null) {
+            return true;
+        }
+        if (owner != null && name != null) {
+            return ro != null
+                    && !ro.isEmpty()
+                    && rn != null
+                    && !rn.isEmpty()
+                    && repoEq(owner, name, ro, rn);
+        }
+        if (owner != null) {
+            return ro != null && owner.equalsIgnoreCase(ro);
+        }
+        return rn != null && name.equalsIgnoreCase(rn);
+    }
+
+    private static List<String> strings(Object v) {
+        var out = new ArrayList<String>();
+        if (v instanceof List<?> l) {
+            l.forEach(x -> {
+                if (x instanceof String str) {
+                    out.add(str);
+                }
+            });
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object workspacesList(Map<String, Object> args) {
+        Map<String, Object> f = args.get("filter") instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        String query = f == null
+                ? null
+                : str(f, "query") != null ? str(f, "query") : str(f, "search");
+        List<String> statuses = null;
+        if (f != null && f.get("status") instanceof List<?> l) {
+            statuses = new ArrayList<>();
+            for (Object o : l) {
+                if (o instanceof String st) {
+                    statuses.add(st.toLowerCase(Locale.ROOT));
+                }
+            }
+        } else if (f != null && f.get("status") instanceof String st) {
+            statuses = List.of(st.toLowerCase(Locale.ROOT));
+        }
+        String repoPath = f == null ? null : str(f, "repositoryPath");
+        String owner = f == null ? null : str(f, "repositoryOwner");
+        String name = f == null ? null : str(f, "repositoryName");
+        String tag = f == null ? null : str(f, "tag");
+        List<String> tags = f == null || !(f.get("tags") instanceof List<?>)
+                ? null
+                : strings(f.get("tags"));
+        boolean includeDeleted = f != null && Boolean.TRUE.equals(f.get("includeDeleted"));
+        boolean includeRetired = false;
+        if (f != null && f.containsKey("includeRetired")) {
+            if (!(f.get("includeRetired") instanceof Boolean b)) {
+                throw new HostError("invalid params: `includeRetired` must be a boolean");
+            }
+            includeRetired = b;
+        }
+        var results = new ArrayList<Map<String, Object>>();
+        for (var w : allWorkspaces(includeRetired)) {
+            if (WorkspaceService.CHIEF_ID.equals(w.get("id"))) {
+                continue;
+            }
+            String status = String.valueOf(w.get("status")).toLowerCase(Locale.ROOT);
+            if (!includeDeleted && status.equals("deleted") && statuses == null) {
+                continue;
+            }
+            if (statuses != null && !statuses.contains(status)) {
+                continue;
+            }
+            if (repoPath != null && !repoPath.equals(w.get("repositoryPath"))) {
+                continue;
+            }
+            if (!repoFilterMatches(w, owner, name)) {
+                continue;
+            }
+            var wsTags = strings(w.get("tags"));
+            if (tag != null && !wsTags.contains(tag)) {
+                continue;
+            }
+            if (tags != null && !wsTags.containsAll(tags)) {
+                continue;
+            }
+            if (query != null) {
+                String q = query.toLowerCase(Locale.ROOT);
+                boolean hit = false;
+                for (String k : List.of("id", "title", "statusMessage", "branch", "repositoryPath", "repositoryOwner",
+                        "repositoryName")) {
+                    String v = s(w, k);
+                    if (v != null && v.toLowerCase(Locale.ROOT).contains(q)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    continue;
+                }
+            }
+            results.add(summarize(w));
+        }
+        if (args.containsKey("sort") && args.get("sort") != null) {
+            Object sort = args.get("sort");
+            String by;
+            String order;
+            if (sort instanceof String st) {
+                order = st.startsWith("-") ? "desc" : "asc";
+                by = st.replaceFirst("^-+", "");
+            } else {
+                Map<?, ?> so = sort instanceof Map<?, ?> m ? m : Map.of();
+                by = so.get("by") instanceof String b ? b : "updatedAt";
+                order = so.get("order") instanceof String o ? o : "desc";
+            }
+            results.sort(
+                    (a, b) -> {
+                        String l = a.get(by) instanceof String x ? x.toLowerCase(Locale.ROOT) : "";
+                        String r = b.get(by) instanceof String x ? x.toLowerCase(Locale.ROOT) : "";
+                        int c = l.compareTo(r);
+                        return order.equals("asc") ? c : -c;
+                    });
+        }
+        return results;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object workspacesGet(Map<String, Object> args) {
+        if (!(args.get("id") instanceof String id)) {
+            throw new HostError("id is required");
+        }
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", id);
+        var w = (Map<String, Object>) ((Map<String, Object>) daemon("workspace.get", p)).get("workspace");
+        if (WorkspaceService.CHIEF_ID.equals(w.get("id"))) {
+            throw new HostError("Workspace not found: " + id);
+        }
+        return summarize(w);
+    }
+
+    /** {@code assert_mutable_workspace_id}. */
+    static void assertMutable(String id) {
+        if (id.isEmpty()) {
+            throw new HostError("workspace id is required");
+        }
+        if (id.equals(WorkspaceService.CHIEF_ID)) {
+            throw new HostError("The Assistant virtual workspace cannot be modified");
+        }
+    }
+
+    private static String requiredId(Map<String, Object> args) {
+        if (!(args.get("id") instanceof String id)) {
+            throw new HostError("id is required");
+        }
+        assertMutable(id);
+        return id;
+    }
+
+    private static List<String> idsArg(Map<String, Object> args) {
+        if (!(args.get("ids") instanceof List<?> ids) || ids.isEmpty()) {
+            throw new HostError("ids must be a non-empty array");
+        }
+        var out = new ArrayList<String>();
+        for (Object o : ids) {
+            if (!(o instanceof String id)) {
+                throw new HostError("all ids must be strings");
+            }
+            assertMutable(id);
+            out.add(id);
+        }
+        return out;
+    }
+
+    /**
+     * {@code archive} / {@code delete} / {@code bulk_archive} / {@code
+     * bulk_delete}: a bulk-op card.
+     */
+    private Object bulkCard(List<String> ids, boolean delete, boolean single) {
+        var all = allWorkspaces(true);
+        var items = new ArrayList<Object>();
+        for (String id : ids) {
+            var w = all.stream()
+                       .filter(x -> id.equals(x.get("id")))
+                       .findFirst()
+                       .orElseThrow(() -> new HostError("Workspace not found: " + id));
+            String summary = s(w, "repositoryName") != null
+                    ? s(w, "repositoryName")
+                    : s(w, "repositoryPath") != null ? s(w, "repositoryPath") : String.valueOf(w.get("status"));
+            String title = s(w, "title");
+            var item = new LinkedHashMap<String, Object>();
+            item.put("id", id);
+            item.put("title",
+                    title == null || title.isEmpty()
+                            ? id
+                            : title);
+            item.put("summary", summary);
+            item.put("selected", true);
+            item.put("metadata", summarize(w));
+            items.add(item);
+        }
+        int count = ids.size();
+        String verb = delete ? "Delete" : "Archive";
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("operation", delete ? "workspace.bulkDelete" : "workspace.bulkArchive");
+        payload.put("ids", new ArrayList<Object>(ids));
+        var preview = new LinkedHashMap<String, Object>();
+        preview.put("title", single ? verb + " 1 workspace" : verb
+                + " "
+                + count
+                + " workspace"
+                + (count == 1 ? "" : "s"));
+        preview.put("summary", "Review the selected workspaces before " + (delete ? "deleting" : "archiving") + " them.");
+        preview.put("applyLabel", verb);
+        preview.put("bulkItems", items);
+        if (delete) {
+            preview.put("warnings", new ArrayList<Object>(List.of("Deleting workspaces is destructive. Confirm the selected workspaces before applying.")));
+        }
+        var proposal = new LinkedHashMap<String, Object>();
+        proposal.put("kind", "bulk-op");
+        proposal.put("applyToolCallId", "bulk-op-" + UUID.randomUUID());
+        proposal.put("payload", payload);
+        proposal.put("preview", preview);
+        return proposalResult(proposal);
+    }
+
+    private Object workspacesOpen(Map<String, Object> args) {
+        if (!(args.get("id") instanceof String id)) {
+            throw new HostError("id is required");
+        }
+        assertMutable(id);
+        boolean newWindow = Boolean.TRUE.equals(args.get("openInNewWindow"));
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", id);
+        daemon("workspace.get", p);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", id);
+        data.put("openInNewWindow", newWindow);
+        if (agentId != null) {
+            data.put("agentId", agentId);
+        }
+        runtime.events.publish("app:workspace-open", workspaceId, data);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("queued", true);
+        return out;
+    }
+
+    // ---- workspace-create card -------------------------------------------------------------------
+
+    private static String sv(Map<?, ?> params, String key) {
+        return params.get(key) instanceof String v && !v.strip().isEmpty()
+                ? v.strip()
+                : null;
+    }
+
+    static String stripGitSuffix(String s) {
+        return s.length() >= 4 && s.substring(s.length() - 4).equalsIgnoreCase(".git")
+                ? s.substring(0, s.length() - 4)
+                : s;
+    }
+
+    private static String stripPrefixCi(String s, String prefix) {
+        return s.length() >= prefix.length() && s.substring(0, prefix.length()).equalsIgnoreCase(prefix)
+                ? s.substring(prefix.length())
+                : null;
+    }
+
+    static boolean isOwnerRepoShorthand(String s) {
+        String[] parts = s.split("/", -1);
+        // Bug fix over intentd: "./repo" and "../repo" are relative paths, not owner "." or "..".
+        if (parts.length != 2
+                || parts[0].isEmpty()
+                || parts[1].isEmpty()
+                || parts[0].equals(".")
+                || parts[0].equals("..")) {
+            return false;
+        }
+        for (String part : parts) {
+            for (char c : part.toCharArray()) {
+                if (!(c < 128 && (Character.isLetterOrDigit(c) || "_.-".indexOf(c) >= 0))) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static List<String> nonEmptySegments(String path, String splitRegex) {
+        var out = new ArrayList<String>();
+        for (String seg : path.split(splitRegex)) {
+            if (!seg.isEmpty()) {
+                out.add(seg);
+            }
+        }
+        return out;
+    }
+
+    /** {@code repository_to_github_url}. */
+    static String repositoryToGithubUrl(String repository) {
+        String t = stripGitSuffix(repository.strip());
+        if (isOwnerRepoShorthand(t)) {
+            return "https://github.com/" + t;
+        }
+        String rest = stripPrefixCi(t, "https://github.com/");
+        if (rest == null) {
+            rest = stripPrefixCi(t, "http://github.com/");
+        }
+        if (rest != null) {
+            String path = rest.split("[?#]", -1)[0];
+            var segs = nonEmptySegments(path, "/");
+            return segs.size() >= 2 ? "https://github.com/" + segs.get(0) + "/" + stripGitSuffix(segs.get(1)) : null;
+        }
+        rest = stripPrefixCi(t, "git@github.com:");
+        if (rest != null) {
+            var segs = nonEmptySegments(rest, "/");
+            if (segs.size() >= 2) {
+                return "https://github.com/" + segs.get(0) + "/" + stripGitSuffix(segs.get(1));
+            }
+        }
+        return null;
+    }
+
+    /** {@code repository_to_local_path}. */
+    static String repositoryToLocalPath(String repository) {
+        String t = repository.strip();
+        if (t.isEmpty()) {
+            return null;
+        }
+        boolean drive = t.length() >= 3
+                && t.charAt(0) < 128
+                && Character.isLetter(t.charAt(0))
+                && t.charAt(1) == ':'
+                && (t.charAt(2) == '/' || t.charAt(2) == '\\');
+        if (t.startsWith("~")
+                || t.startsWith("./")
+                || t.startsWith("/")
+                || drive
+                || !t.contains("/")) {
+            return t;
+        }
+        return null;
+    }
+
+    /** {@code parse_github_pr_or_issue_url}: (repo url, pr number or null). */
+    static Object[] parseGithubPrOrIssueUrl(String url) {
+        String rest = stripPrefixCi(url.strip(), "https://");
+        if (rest == null || rest.indexOf('/') < 0) {
+            return null;
+        }
+        String host = rest.substring(0, rest.indexOf('/'));
+        String path = rest.substring(rest.indexOf('/') + 1);
+        if (!host.equalsIgnoreCase("github.com") && !host.equalsIgnoreCase("www.github.com")) {
+            return null;
+        }
+        var segs = nonEmptySegments(path.split("[?#]", -1)[0], "/");
+        if (segs.size() < 4 || !(segs.get(2).equals("pull") || segs.get(2).equals("issues"))) {
+            return null;
+        }
+        long n;
+        try {
+            n = Long.parseUnsignedLong(segs.get(3));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (n == 0) {
+            return null;
+        }
+        return new Object[] {
+            "https://github.com/" + segs.get(0) + "/" + stripGitSuffix(segs.get(1)),
+            segs.get(2).equals("pull") ? n : null
+        };
+    }
+
+    /** {@code lookup_known_repo_local_path}: a unique local checkout of the repo. */
+    private String knownRepoLocalPath(String githubUrl) {
+        var wanted = GitRemoteUrl.github(githubUrl);
+        if (wanted == null) {
+            return null;
+        }
+        var strict = new TreeSet<String>();
+        var nameOnly = new TreeSet<String>();
+        var basenameOnly = new TreeSet<String>();
+        for (var w : allWorkspaces(false)) {
+            if ("deleted".equalsIgnoreCase(String.valueOf(w.get("status")))) {
+                continue;
+            }
+            String path = s(w, "repositoryPath");
+            if (path == null
+                    || path.isEmpty()
+                    || path.contains("/.clones/")
+                    || path.contains("\\.clones\\")) {
+                continue;
+            }
+            String owner = s(w, "repositoryOwner") == null || s(w, "repositoryOwner").isEmpty()
+                    ? null
+                    : s(w, "repositoryOwner");
+            String name = s(w, "repositoryName") == null || s(w, "repositoryName").isEmpty()
+                    ? null
+                    : s(w, "repositoryName");
+            String[] parts = path.split("[/\\\\]");
+            String basename = parts.length == 0 ? null : parts[parts.length - 1];
+            if (name != null && repoEq(wanted.owner(), stripGitSuffix(name), wanted.owner(),
+                    wanted.name())) {
+                if (owner != null && repoEq(owner, stripGitSuffix(name), wanted.owner(),
+                        wanted.name())) {
+                    strict.add(path);
+                } else if (owner == null) {
+                    nameOnly.add(path);
+                }
+            } else if (owner == null && basename != null && repoEq(wanted.owner(), stripGitSuffix(basename), wanted.owner(),
+                    wanted.name())) {
+                basenameOnly.add(path);
+            }
+        }
+        if (strict.size() == 1) {
+            return strict.first();
+        }
+        if (!strict.isEmpty()) {
+            return null;
+        }
+        if (nameOnly.size() == 1) {
+            return nameOnly.first();
+        }
+        return basenameOnly.size() == 1 ? basenameOnly.first() : null;
+    }
+
+    private static boolean baseRefResolves(Path repo, String ref, String remote) {
+        if (ref.isEmpty()) {
+            return true;
+        }
+        for (String spec : List.of("refs/remotes/" + remote + "/" + ref, "refs/heads/" + ref, ref)) {
+            if (GitCli.run(repo, "rev-parse", "--verify", "-q", spec + "^{commit}").ok()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object workspacesCreate(Object raw) {
+        var params = raw instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<String, Object>();
+        String titleSuffix = params.get("title") instanceof String t ? ": " + t : "";
+        Map<?, ?> initialAgent = params.get("initialAgent") instanceof Map<?, ?> ia ? ia : null;
+        String repository = sv(params, "repository");
+        String ownerNameUrl = sv(params, "repositoryOwner") != null && sv(params, "repositoryName") != null
+                ? "https://github.com/" + sv(params, "repositoryOwner") + "/" + stripGitSuffix(sv(params, "repositoryName"))
+                : null;
+        Object[] ghParsed = sv(params, "githubUrl") == null ? null : parseGithubPrOrIssueUrl(sv(params, "githubUrl"));
+        Object[] prParsed = sv(params, "prUrl") == null ? null : parseGithubPrOrIssueUrl(sv(params, "prUrl"));
+        String githubUrl = ghParsed != null
+                ? (String) ghParsed[0]
+                : sv(params, "githubUrl");
+        if (githubUrl == null && repository != null) {
+            githubUrl = repositoryToGithubUrl(repository);
+        }
+        if (githubUrl == null) {
+            githubUrl = ownerNameUrl;
+        }
+        if (githubUrl == null && prParsed != null) {
+            githubUrl = (String) prParsed[0];
+        }
+        Long prNumber = ghParsed != null ? (Long) ghParsed[1] : null;
+        if (prNumber == null
+                && ghParsed == null
+                && prParsed != null
+                && prParsed[0].equals(githubUrl)) {
+            prNumber = (Long) prParsed[1];
+        }
+        String repoPath = sv(params, "repositoryPath") != null ? sv(params, "repositoryPath") : sv(params, "repoPath");
+        if (repoPath == null && githubUrl == null && repository != null) {
+            repoPath = repositoryToLocalPath(repository);
+        }
+        String repoType = githubUrl != null
+                ? "github"
+                : params.get("environmentConfig") instanceof Map<?, ?> ? "remote" : "local";
+        String initialPrompt = initialAgent != null && sv(initialAgent, "prompt") != null
+                ? sv(initialAgent, "prompt")
+                : sv(params, "initialMessage") != null
+                        ? sv(params, "initialMessage")
+                        : sv(params, "initialPrompt") != null ? sv(params, "initialPrompt") : sv(params, "prompt");
+        String clonePath = sv(params, "clonePath") != null
+                ? sv(params, "clonePath")
+                : githubUrl != null ? repoPath : null;
+        String branch = sv(params, "branch") != null ? sv(params, "branch") : sv(params, "baseRef");
+        boolean isNewRepo = Boolean.TRUE.equals(params.get("isNewRepo"));
+        String scope = sv(params, "scope");
+        String specialist = initialAgent != null && sv(initialAgent, "specialist") != null
+                ? sv(initialAgent, "specialist")
+                : sv(params, "specialist");
+        if (repoPath == null && githubUrl != null) {
+            String known = knownRepoLocalPath(githubUrl);
+            if (known != null) {
+                repoPath = known;
+                if (clonePath == null) {
+                    clonePath = known;
+                }
+            }
+        }
+        var warnings = new ArrayList<Object>();
+        String resolvedDefault = null;
+        String localRepo = repoPath != null && Files.exists(Path.of(repoPath))
+                ? repoPath
+                : null;
+        if (branch != null && localRepo != null) {
+            String canonical = WorkspaceService.canonicaliseBaseRef(branch);
+            String remote = sv(params, "remote") != null ? sv(params, "remote") : "origin";
+            var path = Path.of(localRepo);
+            if (GitCli.run(path, "rev-parse", "--git-dir").ok() && !baseRefResolves(path, canonical, remote)) {
+                warnings.add("Base branch '" + branch + "' does not exist in " + localRepo + "; the default branch will be preselected in the dialog");
+            }
+        } else if (branch == null && localRepo != null) {
+            try {
+                resolvedDefault = WorkspaceService.repoDefaultBranch(Path.of(localRepo));
+                branch = resolvedDefault;
+            } catch (RuntimeException e) {
+                branch = "main";
+            }
+        } else if (branch == null) {
+            branch = "main";
+        }
+        params.remove("title");
+        params.remove("statusMessage");
+        if (githubUrl != null) {
+            params.put("githubUrl", githubUrl);
+        }
+        if (prNumber != null) {
+            params.put("prNumber", prNumber);
+        }
+        if (repoPath != null) {
+            params.put("repositoryPath", repoPath);
+        }
+        if (clonePath != null) {
+            params.put("clonePath", clonePath);
+        }
+        if (resolvedDefault != null) {
+            params.put("baseRef", resolvedDefault);
+        }
+        var wc = new LinkedHashMap<String, Object>();
+        if (initialPrompt != null) {
+            wc.put("initialPrompt", initialPrompt);
+        }
+        if (repoPath != null) {
+            wc.put("repoPath", repoPath);
+        }
+        wc.put("repoType", repoType);
+        if (githubUrl != null) {
+            wc.put("githubUrl", githubUrl);
+        }
+        if (prNumber != null) {
+            wc.put("prNumber", prNumber);
+        }
+        if (clonePath != null) {
+            wc.put("clonePath", clonePath);
+        }
+        wc.put("branch", branch == null ? "main" : branch);
+        wc.put("isNewRepo", isNewRepo);
+        if (scope != null) {
+            wc.put("scope", scope);
+        }
+        if (specialist != null) {
+            wc.put("specialist", specialist);
+        }
+        var preview = new LinkedHashMap<String, Object>();
+        preview.put("title", "Create workspace" + titleSuffix);
+        preview.put("summary", "Review and adjust workspace creation details before creating a new space.");
+        preview.put("workspaceCreate", wc);
+        if (!warnings.isEmpty()) {
+            preview.put("warnings", warnings);
+        }
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("operation", "workspace.create");
+        payload.put("params", params);
+        var proposal = new LinkedHashMap<String, Object>();
+        proposal.put("kind", "workspace-create");
+        proposal.put("applyToolCallId", "workspace-create-" + UUID.randomUUID());
+        proposal.put("payload", payload);
+        proposal.put("preview", preview);
+        return proposalResult(proposal);
     }
 
     // ---- settings ------------------------------------------------------------------------------

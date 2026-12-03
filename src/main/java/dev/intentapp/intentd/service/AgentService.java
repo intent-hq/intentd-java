@@ -1441,6 +1441,9 @@ public final class AgentService {
     private final ConversationGoals goals;
     final PendingInput pending;
 
+    /** The Assistant's ws.rpc surface. */
+    volatile AgentRpc rpc;
+
     public AgentService(Store store, EventBus events) {
         this.store = store;
         this.events = events;
@@ -1518,6 +1521,9 @@ public final class AgentService {
         router.register("agent.setGoal", (p, c) -> goals.setGoal(p.raw()));
         router.register("agent.dismissQuestions", (p, c) -> pending.dismissQuestions(p.raw()));
         router.register("agent.resolveProposal", (p, c) -> pending.resolveProposal(p.raw()));
+        rpc = new AgentRpc(router, this);
+        rpc.register(router);
+        pending.rpc = rpc;
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));

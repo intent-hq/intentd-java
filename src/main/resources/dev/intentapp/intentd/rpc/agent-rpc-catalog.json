@@ -1,0 +1,2798 @@
+{
+ "methods": [
+  {
+   "method": "accept-changes.addRemote",
+   "class": "mutation",
+   "reason": "Adds a git remote."
+  },
+  {
+   "method": "accept-changes.execute",
+   "class": "mutation",
+   "reason": "Commits, pushes and opens the PR as the primary user."
+  },
+  {
+   "method": "accept-changes.getStatus",
+   "class": "read",
+   "reason": "Accept-changes progress for one workspace."
+  },
+  {
+   "method": "accept-changes.mergePR",
+   "class": "mutation",
+   "reason": "Merges a PR on the forge."
+  },
+  {
+   "method": "accept-changes.prepare",
+   "class": "mutation",
+   "reason": "Stages the accept-changes plan."
+  },
+  {
+   "method": "accept-changes.reconcile",
+   "class": "mutation",
+   "reason": "Reconciles accept-changes state with the forge."
+  },
+  {
+   "method": "accept-changes.release",
+   "class": "mutation",
+   "reason": "Releases the accept-changes lease."
+  },
+  {
+   "method": "agent.appendMessage",
+   "class": "mutation",
+   "reason": "Appends a conversation row."
+  },
+  {
+   "method": "agent.cancelDelete",
+   "class": "mutation",
+   "reason": "Cancels a pending agent deletion."
+  },
+  {
+   "method": "agent.cancelSubscriptions",
+   "class": "mutation",
+   "reason": "Cancels an agent's event subscriptions."
+  },
+  {
+   "method": "agent.completeOnce",
+   "class": "mutation",
+   "reason": "One-shot model completion; spends tokens."
+  },
+  {
+   "method": "agent.create",
+   "class": "mutation",
+   "reason": "Creates an agent."
+  },
+  {
+   "method": "agent.delegate",
+   "class": "mutation",
+   "reason": "Creates and starts a delegated agent."
+  },
+  {
+   "method": "agent.delete",
+   "class": "mutation",
+   "reason": "Deletes an agent."
+  },
+  {
+   "method": "agent.diagnostics",
+   "class": "read",
+   "reason": "Agent status, queue and subscription digest."
+  },
+  {
+   "method": "agent.dismissQuestions",
+   "class": "mutation",
+   "reason": "Dismisses pending structured questions."
+  },
+  {
+   "method": "agent.editAndRegenerate",
+   "class": "mutation",
+   "reason": "Edits a user message and regenerates."
+  },
+  {
+   "method": "agent.editQueuedMessage",
+   "class": "mutation",
+   "reason": "Edits a queued message."
+  },
+  {
+   "method": "agent.enhancePrompt",
+   "class": "mutation",
+   "reason": "Rewrites a prompt with a model; spends tokens."
+  },
+  {
+   "method": "agent.get",
+   "class": "read",
+   "reason": "One agent record."
+  },
+  {
+   "method": "agent.getConversation",
+   "class": "read",
+   "reason": "One paginated transcript page."
+  },
+  {
+   "method": "agent.getCreationPreferences",
+   "class": "read",
+   "reason": "Workspace specialist preference."
+  },
+  {
+   "method": "agent.getMessageBlock",
+   "class": "read",
+   "reason": "One content block, capped at 480,000 bytes per page and paged by offset / nextOffset."
+  },
+  {
+   "method": "agent.getModels",
+   "class": "read",
+   "reason": "Model options for one agent."
+  },
+  {
+   "method": "agent.getQueue",
+   "class": "read",
+   "reason": "One agent's pending queue."
+  },
+  {
+   "method": "agent.getSession",
+   "class": "read",
+   "reason": "One ACP session summary."
+  },
+  {
+   "method": "agent.getSessionStats",
+   "class": "read",
+   "reason": "Token and turn counters."
+  },
+  {
+   "method": "agent.getSubscriptions",
+   "class": "read",
+   "reason": "One agent's event subscriptions."
+  },
+  {
+   "method": "agent.importSession",
+   "class": "mutation",
+   "reason": "Imports a provider session as a new agent with its history."
+  },
+  {
+   "method": "agent.importableSessions.list",
+   "class": "mutation",
+   "reason": "Starts each provider's adapter to list its sessions (side effect); page capped at 200."
+  },
+  {
+   "method": "agent.list",
+   "class": "read",
+   "reason": "Agents of one workspace."
+  },
+  {
+   "method": "agent.listActive",
+   "class": "read",
+   "reason": "Active agents across workspaces."
+  },
+  {
+   "method": "agent.listInterrupted",
+   "class": "read",
+   "reason": "Agents interrupted by a restart."
+  },
+  {
+   "method": "agent.listUserMessages",
+   "class": "read",
+   "reason": "User rows of one conversation (prompt history)."
+  },
+  {
+   "method": "agent.markSeen",
+   "class": "mutation",
+   "reason": "Clears the unseen marker."
+  },
+  {
+   "method": "agent.memoryUsage",
+   "class": "read",
+   "reason": "Per-agent memory counters."
+  },
+  {
+   "method": "agent.pendingPermissions",
+   "class": "read",
+   "reason": "Outstanding permission prompts."
+  },
+  {
+   "method": "agent.queueMessage",
+   "class": "mutation",
+   "reason": "Queues a message."
+  },
+  {
+   "method": "agent.removeQueuedMessage",
+   "class": "mutation",
+   "reason": "Retracts a queued message."
+  },
+  {
+   "method": "agent.rename",
+   "class": "mutation",
+   "reason": "Renames an agent."
+  },
+  {
+   "method": "agent.replaceMessages",
+   "class": "mutation",
+   "reason": "Replaces conversation rows."
+  },
+  {
+   "method": "agent.reportToParent",
+   "class": "mutation",
+   "reason": "Posts a report to the parent agent."
+  },
+  {
+   "method": "agent.resolveInterrupted",
+   "class": "mutation",
+   "reason": "Resumes or dismisses an interrupted agent."
+  },
+  {
+   "method": "agent.resolveProposal",
+   "class": "mutation",
+   "reason": "Applies or rejects an agent proposal."
+  },
+  {
+   "method": "agent.resolveRpcProposal",
+   "class": "mutation",
+   "reason": "Approves (runs) or rejects the Assistant's held daemon calls."
+  },
+  {
+   "method": "agent.respondPermission",
+   "class": "mutation",
+   "reason": "Answers a permission prompt."
+  },
+  {
+   "method": "agent.restore",
+   "class": "mutation",
+   "reason": "Restores a retired agent."
+  },
+  {
+   "method": "agent.retire",
+   "class": "mutation",
+   "reason": "Retires an agent."
+  },
+  {
+   "method": "agent.retry",
+   "class": "mutation",
+   "reason": "Retries a failed turn."
+  },
+  {
+   "method": "agent.retrySetup",
+   "class": "mutation",
+   "reason": "Runs a remote agent's failed setup again."
+  },
+  {
+   "method": "agent.rpcMethods",
+   "class": "read",
+   "reason": "This daemon's agent classes for the Assistant's ws.rpc."
+  },
+  {
+   "method": "agent.sendMessage",
+   "class": "mutation",
+   "reason": "Sends a message and starts a turn."
+  },
+  {
+   "method": "agent.sendQueuedMessageNow",
+   "class": "mutation",
+   "reason": "Promotes a queued message."
+  },
+  {
+   "method": "agent.sendQueuedMessagesNow",
+   "class": "mutation",
+   "reason": "Sends the queue as one batch."
+  },
+  {
+   "method": "agent.sendToTask",
+   "class": "mutation",
+   "reason": "Messages a task's agent."
+  },
+  {
+   "method": "agent.setGoal",
+   "class": "mutation",
+   "reason": "Sets or removes the conversation goal."
+  },
+  {
+   "method": "agent.setModel",
+   "class": "mutation",
+   "reason": "Switches the agent model."
+  },
+  {
+   "method": "agent.stop",
+   "class": "mutation",
+   "reason": "Stops the running turn."
+  },
+  {
+   "method": "agent.subscribe",
+   "class": "subscription",
+   "reason": "Registers an agent event or collection subscription; the seq-0 snapshot is listed in SNAPSHOT_CHANNELS."
+  },
+  {
+   "method": "agent.summary",
+   "class": "read",
+   "reason": "Short summary of one agent's work."
+  },
+  {
+   "method": "agent.unsubscribe",
+   "class": "subscription",
+   "reason": "Drops an agent subscription."
+  },
+  {
+   "method": "agent.update",
+   "class": "mutation",
+   "reason": "Updates agent metadata."
+  },
+  {
+   "method": "agent.wakeOrCreate",
+   "class": "mutation",
+   "reason": "Resumes or creates a task agent."
+  },
+  {
+   "method": "agent.workers.list",
+   "class": "read",
+   "reason": "Background workers of one agent."
+  },
+  {
+   "method": "agent.workers.stop",
+   "class": "mutation",
+   "reason": "Stops a background worker."
+  },
+  {
+   "method": "agent.workers.subscribe",
+   "class": "subscription",
+   "reason": "Registers a worker subscription; the seq-0 snapshot is listed in SNAPSHOT_CHANNELS."
+  },
+  {
+   "method": "app.approve",
+   "class": "mutation",
+   "reason": "Approves an app for its installed bundle hash."
+  },
+  {
+   "method": "app.audit.list",
+   "class": "read",
+   "reason": "One page of an app's audit rows (at most 500, each with a summary of at most 1024 chars)."
+  },
+  {
+   "method": "app.complete",
+   "class": "mutation",
+   "reason": "App one-shot model completion; spends tokens."
+  },
+  {
+   "method": "app.exec.run",
+   "class": "mutation",
+   "reason": "Runs one command for an app (M3); stdout and stderr are capped at 1 MiB each."
+  },
+  {
+   "method": "app.fs.delete",
+   "class": "mutation",
+   "reason": "Deletes a path inside an app's granted roots."
+  },
+  {
+   "method": "app.fs.list",
+   "class": "read",
+   "reason": "One page of a directory listing (at most 1000 entries)."
+  },
+  {
+   "method": "app.fs.mkdir",
+   "class": "mutation",
+   "reason": "Creates a directory inside an app's granted roots."
+  },
+  {
+   "method": "app.fs.read",
+   "class": "read",
+   "reason": "One file range for an app, at most 16 MiB before base64."
+  },
+  {
+   "method": "app.fs.stat",
+   "class": "read",
+   "reason": "One path's metadata."
+  },
+  {
+   "method": "app.fs.write",
+   "class": "mutation",
+   "reason": "Writes a file inside an app's granted roots (at most 16 MiB)."
+  },
+  {
+   "method": "app.get",
+   "class": "read",
+   "reason": "One installed app record."
+  },
+  {
+   "method": "app.install",
+   "class": "mutation",
+   "reason": "Installs or replaces an app bundle in the library."
+  },
+  {
+   "method": "app.list",
+   "class": "read",
+   "reason": "The installed app records."
+  },
+  {
+   "method": "app.models.list",
+   "class": "read",
+   "reason": "The one-shot providers and their cached models, for an app."
+  },
+  {
+   "method": "app.network.fetch",
+   "class": "mutation",
+   "reason": "One HTTP request for an app (M3) in its granted origins; the body is capped at 16 MiB."
+  },
+  {
+   "method": "app.notify",
+   "class": "mutation",
+   "reason": "Validates and rate-limits an app notification."
+  },
+  {
+   "method": "app.pendingPermissions",
+   "class": "read",
+   "reason": "The open app permission prompts (at most 2 per app)."
+  },
+  {
+   "method": "app.readBundle",
+   "class": "read",
+   "reason": "One installed bundle file, whole (at most 16 MiB before base64)."
+  },
+  {
+   "method": "app.respondPermission",
+   "class": "mutation",
+   "reason": "Answers an app permission prompt."
+  },
+  {
+   "method": "app.revoke",
+   "class": "mutation",
+   "reason": "Revokes an app approval and ends its session."
+  },
+  {
+   "method": "app.secrets.dismiss",
+   "class": "mutation",
+   "reason": "Ends a pending app secret request without a value."
+  },
+  {
+   "method": "app.secrets.forget",
+   "class": "mutation",
+   "reason": "Drops provided app secret values."
+  },
+  {
+   "method": "app.secrets.list",
+   "class": "read",
+   "reason": "The granted secret names of an app (at most 16), never a value."
+  },
+  {
+   "method": "app.secrets.provide",
+   "class": "mutation",
+   "reason": "Stores an app secret value in memory."
+  },
+  {
+   "method": "app.secrets.request",
+   "class": "mutation",
+   "reason": "Asks the user for an app secret value."
+  },
+  {
+   "method": "app.session.attach",
+   "class": "mutation",
+   "reason": "Narrows a fresh connection to an app principal."
+  },
+  {
+   "method": "app.session.close",
+   "class": "mutation",
+   "reason": "Ends an app session."
+  },
+  {
+   "method": "app.session.grantPath",
+   "class": "mutation",
+   "reason": "Adds a session-only path grant for an app."
+  },
+  {
+   "method": "app.session.open",
+   "class": "mutation",
+   "reason": "Opens an app session and mints its token."
+  },
+  {
+   "method": "app.storage.delete",
+   "class": "mutation",
+   "reason": "Deletes one app storage key."
+  },
+  {
+   "method": "app.storage.get",
+   "class": "read",
+   "reason": "One app storage value (at most 256 KiB)."
+  },
+  {
+   "method": "app.storage.list",
+   "class": "read",
+   "reason": "One page of app storage keys (at most 1000 of 256 bytes)."
+  },
+  {
+   "method": "app.storage.set",
+   "class": "mutation",
+   "reason": "Writes one app storage key."
+  },
+  {
+   "method": "app.uninstall",
+   "class": "mutation",
+   "reason": "Removes an app, its files and its storage."
+  },
+  {
+   "method": "backends.report",
+   "class": "mutation",
+   "reason": "An owner app reports the backends it holds credentials for (no tokens)."
+  },
+  {
+   "method": "browser.closeTab",
+   "class": "mutation",
+   "reason": "Closes a tab."
+  },
+  {
+   "method": "browser.exec",
+   "class": "mutation",
+   "reason": "Reverse RPC that drives the client browser."
+  },
+  {
+   "method": "browser.listTabs",
+   "class": "read",
+   "reason": "Browser tab registry."
+  },
+  {
+   "method": "browser.navigateTab",
+   "class": "mutation",
+   "reason": "Navigates a tab."
+  },
+  {
+   "method": "browser.removeTab",
+   "class": "mutation",
+   "reason": "Removes a tab record."
+  },
+  {
+   "method": "browser.syncTabs",
+   "class": "mutation",
+   "reason": "Replaces the tab registry."
+  },
+  {
+   "method": "browser.upsertTab",
+   "class": "mutation",
+   "reason": "Writes a tab record."
+  },
+  {
+   "method": "client.hello",
+   "class": "mutation",
+   "reason": "Binds the connection to a client id."
+  },
+  {
+   "method": "client.list",
+   "class": "read",
+   "reason": "Connected clients."
+  },
+  {
+   "method": "cloudMachines.configure",
+   "class": "mutation",
+   "reason": "Saves the E2B provider after testing its key."
+  },
+  {
+   "method": "cloudMachines.kill",
+   "class": "mutation",
+   "reason": "Final-stops a cloud machine's agents and deletes its sandbox."
+  },
+  {
+   "method": "cloudMachines.list",
+   "class": "read",
+   "reason": "The cloud machine providers and live cloud machines."
+  },
+  {
+   "method": "cloudMachines.pause",
+   "class": "mutation",
+   "reason": "Pauses a cloud machine's sandbox."
+  },
+  {
+   "method": "cloudMachines.remove",
+   "class": "mutation",
+   "reason": "Removes the E2B provider and its sandboxes."
+  },
+  {
+   "method": "comment.add",
+   "class": "mutation",
+   "reason": "Adds a comment."
+  },
+  {
+   "method": "comment.delete",
+   "class": "mutation",
+   "reason": "Deletes a comment."
+  },
+  {
+   "method": "comment.getThread",
+   "class": "read",
+   "reason": "One comment thread."
+  },
+  {
+   "method": "comment.list",
+   "class": "read",
+   "reason": "Comment threads of one note."
+  },
+  {
+   "method": "comment.resolveThread",
+   "class": "mutation",
+   "reason": "Resolves a thread."
+  },
+  {
+   "method": "comment.respond",
+   "class": "mutation",
+   "reason": "Replies in a thread."
+  },
+  {
+   "method": "crossWorkspace.listNotes",
+   "class": "read",
+   "reason": "Notes of a sibling workspace."
+  },
+  {
+   "method": "crossWorkspace.listSiblings",
+   "class": "read",
+   "reason": "Sibling workspaces of one repository."
+  },
+  {
+   "method": "crossWorkspace.readNote",
+   "class": "read",
+   "reason": "One note of a sibling workspace."
+  },
+  {
+   "method": "debug.sampleStacks",
+   "class": "read",
+   "reason": "Point-in-time sample of daemon thread stacks."
+  },
+  {
+   "method": "desktop.getState",
+   "class": "read",
+   "reason": "Desktop control state."
+  },
+  {
+   "method": "desktop.respondPermission",
+   "class": "mutation",
+   "reason": "Answers a desktop-control consent prompt."
+  },
+  {
+   "method": "desktop.revoke",
+   "class": "mutation",
+   "reason": "Revokes desktop control."
+  },
+  {
+   "method": "desktop.setPermission",
+   "class": "mutation",
+   "reason": "Sets desktop-control permission."
+  },
+  {
+   "method": "discussion.conversations",
+   "class": "read",
+   "reason": "Discussion conversations page."
+  },
+  {
+   "method": "discussion.delete",
+   "class": "mutation",
+   "reason": "Deletes a discussion."
+  },
+  {
+   "method": "discussion.list",
+   "class": "read",
+   "reason": "One discussion's message page."
+  },
+  {
+   "method": "discussion.react",
+   "class": "mutation",
+   "reason": "Toggles a reaction."
+  },
+  {
+   "method": "discussion.recipients",
+   "class": "read",
+   "reason": "Addressable discussion recipients."
+  },
+  {
+   "method": "discussion.rename",
+   "class": "mutation",
+   "reason": "Renames a discussion."
+  },
+  {
+   "method": "discussion.retryAgent",
+   "class": "mutation",
+   "reason": "Retries an agent reply."
+  },
+  {
+   "method": "discussion.send",
+   "class": "mutation",
+   "reason": "Posts a message."
+  },
+  {
+   "method": "discussion.stopAgent",
+   "class": "mutation",
+   "reason": "Stops an agent reply."
+  },
+  {
+   "method": "drafts.clear",
+   "class": "mutation",
+   "reason": "Clears a draft."
+  },
+  {
+   "method": "drafts.get",
+   "class": "read",
+   "reason": "One composer draft."
+  },
+  {
+   "method": "drafts.set",
+   "class": "mutation",
+   "reason": "Writes a draft."
+  },
+  {
+   "method": "event.agentActivity",
+   "class": "read",
+   "reason": "Activity events in a time window."
+  },
+  {
+   "method": "event.query",
+   "class": "read",
+   "reason": "Filtered activity events."
+  },
+  {
+   "method": "event.workspaceSummary",
+   "class": "read",
+   "reason": "Aggregated activity summary."
+  },
+  {
+   "method": "events.fence",
+   "class": "subscription",
+   "reason": "Event-stream barrier on the connection."
+  },
+  {
+   "method": "events.subscribe",
+   "class": "subscription",
+   "reason": "Registers an event-stream subscription; it sends no seq-0 snapshot."
+  },
+  {
+   "method": "events.unsubscribe",
+   "class": "subscription",
+   "reason": "Drops an event-stream subscription."
+  },
+  {
+   "method": "executor.invite.create",
+   "class": "mutation",
+   "reason": "Mints a single-use node invite for another backend."
+  },
+  {
+   "method": "executor.list",
+   "class": "read",
+   "reason": "Backends with access to this machine (active executor credentials)."
+  },
+  {
+   "method": "executor.mint",
+   "class": "mutation",
+   "reason": "Mints an executor credential for a backend."
+  },
+  {
+   "method": "executor.revoke",
+   "class": "mutation",
+   "reason": "Revokes an executor credential."
+  },
+  {
+   "method": "file-tracking.getAgentLocks",
+   "class": "read",
+   "reason": "Per-agent file locks."
+  },
+  {
+   "method": "file-tracking.getChanges",
+   "class": "read",
+   "reason": "Tracked file changes."
+  },
+  {
+   "method": "file-tracking.loadCommits",
+   "class": "read",
+   "reason": "Commit list for the tracking view."
+  },
+  {
+   "method": "file-tracking.stage",
+   "class": "mutation",
+   "reason": "Stages files."
+  },
+  {
+   "method": "file-tracking.unstage",
+   "class": "mutation",
+   "reason": "Unstages files."
+  },
+  {
+   "method": "file.attachmentUpload.abort",
+   "class": "mutation",
+   "reason": "Aborts an attachment upload."
+  },
+  {
+   "method": "file.attachmentUpload.begin",
+   "class": "mutation",
+   "reason": "Starts an attachment upload."
+  },
+  {
+   "method": "file.attachmentUpload.chunk",
+   "class": "mutation",
+   "reason": "Uploads one attachment chunk."
+  },
+  {
+   "method": "file.attachmentUpload.commit",
+   "class": "mutation",
+   "reason": "Completes an attachment upload."
+  },
+  {
+   "method": "file.delete",
+   "class": "mutation",
+   "reason": "Deletes a file."
+  },
+  {
+   "method": "file.exists",
+   "class": "read",
+   "reason": "Whether one path exists."
+  },
+  {
+   "method": "file.getAttachmentInfo",
+   "class": "read",
+   "reason": "Metadata for one attachment."
+  },
+  {
+   "method": "file.list",
+   "class": "read",
+   "reason": "One directory listing."
+  },
+  {
+   "method": "file.mkdir",
+   "class": "mutation",
+   "reason": "Creates a directory."
+  },
+  {
+   "method": "file.placeAttachment",
+   "class": "mutation",
+   "reason": "Copies an attachment into the worktree."
+  },
+  {
+   "method": "file.read",
+   "class": "read",
+   "reason": "One UTF-8 file; with maxBytes (the app always sends it) capped at the object read cap, and the whole file goes through file.readChunk. Older callers without maxBytes get the whole file."
+  },
+  {
+   "method": "file.readChunk",
+   "class": "read",
+   "reason": "Offset-windowed binary read; length is capped at the transfer chunk size before base64."
+  },
+  {
+   "method": "file.rename",
+   "class": "mutation",
+   "reason": "Renames a file."
+  },
+  {
+   "method": "file.stat",
+   "class": "read",
+   "reason": "Metadata for one path."
+  },
+  {
+   "method": "file.tree",
+   "class": "read",
+   "reason": "Worktree file tree."
+  },
+  {
+   "method": "file.write",
+   "class": "mutation",
+   "reason": "Writes a file."
+  },
+  {
+   "method": "git.agentCommit",
+   "class": "mutation",
+   "reason": "Commits on behalf of an agent."
+  },
+  {
+   "method": "git.branchDiff",
+   "class": "read",
+   "reason": "Diff of a branch against its base."
+  },
+  {
+   "method": "git.branchStatus",
+   "class": "read",
+   "reason": "Ahead/behind status of a branch."
+  },
+  {
+   "method": "git.changes",
+   "class": "read",
+   "reason": "Changed files of the worktree."
+  },
+  {
+   "method": "git.checkMergeConflicts",
+   "class": "read",
+   "reason": "Merge-conflict probe."
+  },
+  {
+   "method": "git.checkoutBranch",
+   "class": "mutation",
+   "reason": "Checks out a branch."
+  },
+  {
+   "method": "git.clone",
+   "class": "mutation",
+   "reason": "Clones a repository."
+  },
+  {
+   "method": "git.commitDetails",
+   "class": "read",
+   "reason": "One commit with its files."
+  },
+  {
+   "method": "git.commits",
+   "class": "read",
+   "reason": "Commit log page."
+  },
+  {
+   "method": "git.createBranch",
+   "class": "mutation",
+   "reason": "Creates a branch."
+  },
+  {
+   "method": "git.diffs",
+   "class": "read",
+   "reason": "Worktree diffs."
+  },
+  {
+   "method": "git.discard",
+   "class": "mutation",
+   "reason": "Discards changes."
+  },
+  {
+   "method": "git.fetch",
+   "class": "mutation",
+   "reason": "Fetches from a remote and updates refs."
+  },
+  {
+   "method": "git.getBranches",
+   "class": "read",
+   "reason": "Local and remote branches."
+  },
+  {
+   "method": "git.getConfig",
+   "class": "read",
+   "reason": "Git config values."
+  },
+  {
+   "method": "git.getRemoteUrl",
+   "class": "read",
+   "reason": "One remote URL."
+  },
+  {
+   "method": "git.numstat",
+   "class": "read",
+   "reason": "Per-file additions and deletions."
+  },
+  {
+   "method": "git.pull",
+   "class": "mutation",
+   "reason": "Pulls from a remote."
+  },
+  {
+   "method": "git.push",
+   "class": "mutation",
+   "reason": "Pushes to a remote."
+  },
+  {
+   "method": "git.removeLockFile",
+   "class": "mutation",
+   "reason": "Removes a stale index lock."
+  },
+  {
+   "method": "git.renameBranch",
+   "class": "mutation",
+   "reason": "Renames a branch."
+  },
+  {
+   "method": "git.showFile",
+   "class": "read",
+   "reason": "One blob at a ref; with maxBytes (the app always sends it) capped at the object read cap, and the whole blob goes through git.showFileChunk. Older callers without maxBytes get the whole blob."
+  },
+  {
+   "method": "git.showFileChunk",
+   "class": "read",
+   "reason": "Offset-windowed blob read at a ref; length is capped at the transfer chunk size before base64."
+  },
+  {
+   "method": "git.stage",
+   "class": "mutation",
+   "reason": "Stages files."
+  },
+  {
+   "method": "git.stageHunk",
+   "class": "mutation",
+   "reason": "Stages one hunk."
+  },
+  {
+   "method": "git.status",
+   "class": "read",
+   "reason": "Worktree status."
+  },
+  {
+   "method": "git.unstage",
+   "class": "mutation",
+   "reason": "Unstages files."
+  },
+  {
+   "method": "git.unstageHunk",
+   "class": "mutation",
+   "reason": "Unstages one hunk."
+  },
+  {
+   "method": "gitRoot.list",
+   "class": "read",
+   "reason": "Registered git roots."
+  },
+  {
+   "method": "github.authStatus",
+   "class": "read",
+   "reason": "Local GitHub credential status."
+  },
+  {
+   "method": "github.branches.list",
+   "class": "read",
+   "reason": "Repository branches. One GitHub page."
+  },
+  {
+   "method": "github.branches.listCached",
+   "class": "read",
+   "reason": "Cached branch names for one repository. Single object, no page."
+  },
+  {
+   "method": "github.cancelAuth",
+   "class": "mutation",
+   "reason": "Cancels a GitHub sign-in flow."
+  },
+  {
+   "method": "github.connect",
+   "class": "mutation",
+   "reason": "Starts a GitHub sign-in flow."
+  },
+  {
+   "method": "github.getReviewThreads",
+   "class": "read",
+   "reason": "PR review threads. One GitHub page."
+  },
+  {
+   "method": "github.getUser",
+   "class": "read",
+   "reason": "The signed-in GitHub user. Single object, no page."
+  },
+  {
+   "method": "github.identityProof.create",
+   "class": "mutation",
+   "reason": "Creates an identity-proof gist."
+  },
+  {
+   "method": "github.identityProof.delete",
+   "class": "mutation",
+   "reason": "Deletes an identity-proof gist."
+  },
+  {
+   "method": "github.issues.get",
+   "class": "read",
+   "reason": "One issue. Single object, no page."
+  },
+  {
+   "method": "github.issues.list",
+   "class": "read",
+   "reason": "Repository issues. One GitHub page."
+  },
+  {
+   "method": "github.issues.search",
+   "class": "read",
+   "reason": "Issue search results. One GitHub page."
+  },
+  {
+   "method": "github.listReviewComments",
+   "class": "read",
+   "reason": "PR review comments. One GitHub page."
+  },
+  {
+   "method": "github.pulls.checks",
+   "class": "read",
+   "reason": "Check runs of one PR head. Single object, no page."
+  },
+  {
+   "method": "github.pulls.create",
+   "class": "mutation",
+   "reason": "Opens a PR."
+  },
+  {
+   "method": "github.pulls.files",
+   "class": "read",
+   "reason": "Changed files of a PR. One GitHub page."
+  },
+  {
+   "method": "github.pulls.get",
+   "class": "read",
+   "reason": "One PR. Single object, no page."
+  },
+  {
+   "method": "github.pulls.list",
+   "class": "read",
+   "reason": "Repository PRs. One GitHub page."
+  },
+  {
+   "method": "github.pulls.merge",
+   "class": "mutation",
+   "reason": "Merges a PR."
+  },
+  {
+   "method": "github.pulls.reviews",
+   "class": "read",
+   "reason": "PR reviews. One GitHub page."
+  },
+  {
+   "method": "github.pulls.search",
+   "class": "read",
+   "reason": "PR search results. One GitHub page."
+  },
+  {
+   "method": "github.pulls.updateBranch",
+   "class": "mutation",
+   "reason": "Updates a PR branch."
+  },
+  {
+   "method": "github.relatedRepos.list",
+   "class": "read",
+   "reason": "Fork and upstream of one repository. Single object, no page."
+  },
+  {
+   "method": "github.replyReviewComment",
+   "class": "mutation",
+   "reason": "Replies to a review comment."
+  },
+  {
+   "method": "github.repoConfig.get",
+   "class": "read",
+   "reason": "Repository config file at a ref. Single object, no page."
+  },
+  {
+   "method": "github.repos.create",
+   "class": "mutation",
+   "reason": "Creates a GitHub repository with an initial commit."
+  },
+  {
+   "method": "github.repos.get",
+   "class": "read",
+   "reason": "One repository. Single object, no page."
+  },
+  {
+   "method": "github.repos.list",
+   "class": "read",
+   "reason": "Accessible repositories. One GitHub page."
+  },
+  {
+   "method": "github.repos.owners",
+   "class": "read",
+   "reason": "The user and its organizations, at most 10 GitHub pages."
+  },
+  {
+   "method": "github.repos.search",
+   "class": "read",
+   "reason": "Repository search results. One GitHub page."
+  },
+  {
+   "method": "github.resolveThread",
+   "class": "mutation",
+   "reason": "Resolves a review thread."
+  },
+  {
+   "method": "github.revoke",
+   "class": "mutation",
+   "reason": "Revokes the GitHub token."
+  },
+  {
+   "method": "github.unresolveThread",
+   "class": "mutation",
+   "reason": "Unresolves a review thread."
+  },
+  {
+   "method": "github.users.search",
+   "class": "read",
+   "reason": "User search results. One GitHub page."
+  },
+  {
+   "method": "hook.cancel",
+   "class": "mutation",
+   "reason": "Cancels a hook."
+  },
+  {
+   "method": "hook.list",
+   "class": "read",
+   "reason": "Active hooks."
+  },
+  {
+   "method": "hook.runNow",
+   "class": "mutation",
+   "reason": "Runs a hook now."
+  },
+  {
+   "method": "host.checkAuggie",
+   "class": "read",
+   "reason": "Auggie availability probe."
+  },
+  {
+   "method": "host.checkGh",
+   "class": "read",
+   "reason": "gh availability probe."
+  },
+  {
+   "method": "host.checkGit",
+   "class": "read",
+   "reason": "git availability probe."
+  },
+  {
+   "method": "host.checkNode",
+   "class": "read",
+   "reason": "Node availability probe."
+  },
+  {
+   "method": "host.createDirectory",
+   "class": "mutation",
+   "reason": "Creates a host directory."
+  },
+  {
+   "method": "host.directoryStatus",
+   "class": "read",
+   "reason": "Status of one host directory."
+  },
+  {
+   "method": "host.env",
+   "class": "read",
+   "reason": "Host environment summary."
+  },
+  {
+   "method": "host.exec",
+   "class": "mutation",
+   "reason": "Runs a host command."
+  },
+  {
+   "method": "host.execStream",
+   "class": "mutation",
+   "reason": "Starts a streamed host command."
+  },
+  {
+   "method": "host.execStream.cancel",
+   "class": "mutation",
+   "reason": "Cancels a streamed command."
+  },
+  {
+   "method": "host.execStream.write",
+   "class": "mutation",
+   "reason": "Writes streamed command input."
+  },
+  {
+   "method": "host.executionContext",
+   "class": "read",
+   "reason": "Host execution context summary."
+  },
+  {
+   "method": "host.findApp",
+   "class": "read",
+   "reason": "Host app lookup."
+  },
+  {
+   "method": "host.findBinary",
+   "class": "read",
+   "reason": "Host binary lookup."
+  },
+  {
+   "method": "host.invite.create",
+   "class": "mutation",
+   "reason": "Creates a host invite."
+  },
+  {
+   "method": "host.invite.list",
+   "class": "read",
+   "reason": "Pending host invites."
+  },
+  {
+   "method": "host.invite.revoke",
+   "class": "mutation",
+   "reason": "Revokes a host invite."
+  },
+  {
+   "method": "host.invite.searchAccounts",
+   "class": "read",
+   "reason": "Account search for invites."
+  },
+  {
+   "method": "host.listDirectory",
+   "class": "read",
+   "reason": "One host directory listing."
+  },
+  {
+   "method": "host.listInstalledEditors",
+   "class": "read",
+   "reason": "Installed editors."
+  },
+  {
+   "method": "host.members.list",
+   "class": "read",
+   "reason": "Host members."
+  },
+  {
+   "method": "host.members.remove",
+   "class": "mutation",
+   "reason": "Removes a host member."
+  },
+  {
+   "method": "host.openInEditor",
+   "class": "mutation",
+   "reason": "Opens a path in an editor."
+  },
+  {
+   "method": "host.prepareProviderAdapters",
+   "class": "mutation",
+   "reason": "Installs provider adapters."
+  },
+  {
+   "method": "host.providerAuthStatus",
+   "class": "read",
+   "reason": "Provider sign-in status."
+  },
+  {
+   "method": "host.providerDiscovery",
+   "class": "read",
+   "reason": "Installed provider discovery."
+  },
+  {
+   "method": "host.providerTestPrompt",
+   "class": "mutation",
+   "reason": "Sends a provider test prompt; spends tokens."
+  },
+  {
+   "method": "host.status",
+   "class": "read",
+   "reason": "Host status."
+  },
+  {
+   "method": "host.toolAvailability",
+   "class": "read",
+   "reason": "Host tool availability."
+  },
+  {
+   "method": "identity.authStatus",
+   "class": "read",
+   "reason": "Local identity credential status."
+  },
+  {
+   "method": "identity.cancelAuth",
+   "class": "mutation",
+   "reason": "Cancels an identity sign-in."
+  },
+  {
+   "method": "identity.connect",
+   "class": "mutation",
+   "reason": "Starts an identity sign-in."
+  },
+  {
+   "method": "identity.getUser",
+   "class": "read",
+   "reason": "The selected identity."
+  },
+  {
+   "method": "identity.revoke",
+   "class": "mutation",
+   "reason": "Revokes an identity."
+  },
+  {
+   "method": "identity.select",
+   "class": "mutation",
+   "reason": "Selects the active identity."
+  },
+  {
+   "method": "input.autocomplete",
+   "class": "mutation",
+   "reason": "Draft continuation from a model; spends tokens."
+  },
+  {
+   "method": "invite.accept",
+   "class": "mutation",
+   "reason": "Accepts an invite."
+  },
+  {
+   "method": "invite.challenge",
+   "class": "mutation",
+   "reason": "Issues an invite challenge."
+  },
+  {
+   "method": "invite.inspect",
+   "class": "read",
+   "reason": "One invite preview."
+  },
+  {
+   "method": "invite.prove",
+   "class": "mutation",
+   "reason": "Proves an invite challenge."
+  },
+  {
+   "method": "linear.authStatus",
+   "class": "read",
+   "reason": "Local Linear credential status."
+  },
+  {
+   "method": "linear.createIssue",
+   "class": "mutation",
+   "reason": "Creates a Linear issue."
+  },
+  {
+   "method": "linear.getIssue",
+   "class": "read",
+   "reason": "One Linear issue. Single object, no page."
+  },
+  {
+   "method": "linear.listIssues",
+   "class": "read",
+   "reason": "Linear issues. One Linear page."
+  },
+  {
+   "method": "linear.listLabels",
+   "class": "read",
+   "reason": "Linear labels. One Linear page."
+  },
+  {
+   "method": "linear.listProjects",
+   "class": "read",
+   "reason": "Linear projects. One Linear page."
+  },
+  {
+   "method": "linear.listTeams",
+   "class": "read",
+   "reason": "Linear teams. One Linear page."
+  },
+  {
+   "method": "linear.listWorkflowStates",
+   "class": "read",
+   "reason": "Linear workflow states. One Linear page."
+  },
+  {
+   "method": "linear.searchIssues",
+   "class": "read",
+   "reason": "Linear issue search results. One Linear page."
+  },
+  {
+   "method": "linear.updateIssue",
+   "class": "mutation",
+   "reason": "Updates a Linear issue."
+  },
+  {
+   "method": "linear.viewer",
+   "class": "read",
+   "reason": "The signed-in Linear user. Single object, no page."
+  },
+  {
+   "method": "mcp.oauth.delete",
+   "class": "mutation",
+   "reason": "Deletes MCP OAuth state."
+  },
+  {
+   "method": "mcp.oauth.get",
+   "class": "read",
+   "reason": "One MCP OAuth record."
+  },
+  {
+   "method": "mcp.oauth.list",
+   "class": "read",
+   "reason": "MCP OAuth records."
+  },
+  {
+   "method": "mcp.oauth.set",
+   "class": "mutation",
+   "reason": "Stores MCP OAuth state."
+  },
+  {
+   "method": "mcp.servers.create",
+   "class": "mutation",
+   "reason": "Creates an MCP server."
+  },
+  {
+   "method": "mcp.servers.delete",
+   "class": "mutation",
+   "reason": "Deletes an MCP server."
+  },
+  {
+   "method": "mcp.servers.getStatus",
+   "class": "read",
+   "reason": "MCP server status."
+  },
+  {
+   "method": "mcp.servers.list",
+   "class": "read",
+   "reason": "Configured MCP servers."
+  },
+  {
+   "method": "mcp.servers.restart",
+   "class": "mutation",
+   "reason": "Restarts an MCP server."
+  },
+  {
+   "method": "mcp.servers.toggle",
+   "class": "mutation",
+   "reason": "Enables or disables an MCP server."
+  },
+  {
+   "method": "mcp.servers.update",
+   "class": "mutation",
+   "reason": "Updates an MCP server."
+  },
+  {
+   "method": "mcp.testConnection",
+   "class": "mutation",
+   "reason": "Spawns an MCP server to test it."
+  },
+  {
+   "method": "metrics.getAgentStats",
+   "class": "read",
+   "reason": "Daemon-wide agent metrics."
+  },
+  {
+   "method": "models.list",
+   "class": "read",
+   "reason": "Model catalog."
+  },
+  {
+   "method": "note.add",
+   "class": "mutation",
+   "reason": "Appends to a note."
+  },
+  {
+   "method": "note.create",
+   "class": "mutation",
+   "reason": "Creates a note."
+  },
+  {
+   "method": "note.delete",
+   "class": "mutation",
+   "reason": "Deletes a note."
+  },
+  {
+   "method": "note.edit",
+   "class": "mutation",
+   "reason": "Edits a note."
+  },
+  {
+   "method": "note.editLines",
+   "class": "mutation",
+   "reason": "Edits note lines."
+  },
+  {
+   "method": "note.get",
+   "class": "read",
+   "reason": "One note."
+  },
+  {
+   "method": "note.getVersion",
+   "class": "read",
+   "reason": "One note version."
+  },
+  {
+   "method": "note.lineAttribution.computeNow",
+   "class": "mutation",
+   "reason": "Recomputes line attribution."
+  },
+  {
+   "method": "note.lineAttribution.load",
+   "class": "read",
+   "reason": "Line attribution of one note."
+  },
+  {
+   "method": "note.list",
+   "class": "read",
+   "reason": "Notes of one workspace."
+  },
+  {
+   "method": "note.listTasks",
+   "class": "read",
+   "reason": "Checkbox tasks of one note."
+  },
+  {
+   "method": "note.listVersions",
+   "class": "read",
+   "reason": "Version list of one note."
+  },
+  {
+   "method": "note.presence.update",
+   "class": "mutation",
+   "reason": "Updates note presence."
+  },
+  {
+   "method": "note.readAsset",
+   "class": "read",
+   "reason": "One asset as base64; with maxBytes (the app always sends it) a larger asset is sent without its bytes, which go through note.readAssetChunk. Older callers without maxBytes get the whole asset."
+  },
+  {
+   "method": "note.readAssetChunk",
+   "class": "read",
+   "reason": "Offset-windowed asset read; length is capped at the transfer chunk size before base64."
+  },
+  {
+   "method": "note.restoreVersion",
+   "class": "mutation",
+   "reason": "Restores a note version."
+  },
+  {
+   "method": "note.saveAsset",
+   "class": "mutation",
+   "reason": "Saves a note asset."
+  },
+  {
+   "method": "note.setContent",
+   "class": "mutation",
+   "reason": "Replaces note content."
+  },
+  {
+   "method": "note.update",
+   "class": "mutation",
+   "reason": "Updates a note."
+  },
+  {
+   "method": "note.updateMetadata",
+   "class": "mutation",
+   "reason": "Updates note title and tags."
+  },
+  {
+   "method": "pairing.getInfo",
+   "class": "read",
+   "reason": "Pairing info."
+  },
+  {
+   "method": "pairing.getSelfInfo",
+   "class": "read",
+   "reason": "This host's pairing info."
+  },
+  {
+   "method": "plugin.install",
+   "class": "mutation",
+   "reason": "Installs a plugin from a folder or git URL."
+  },
+  {
+   "method": "plugin.list",
+   "class": "read",
+   "reason": "Installed plugins."
+  },
+  {
+   "method": "plugin.toggle",
+   "class": "mutation",
+   "reason": "Enables or disables a plugin."
+  },
+  {
+   "method": "plugin.uninstall",
+   "class": "mutation",
+   "reason": "Removes a plugin."
+  },
+  {
+   "method": "plugin.update",
+   "class": "mutation",
+   "reason": "Updates a plugin from its source."
+  },
+  {
+   "method": "pr.refresh",
+   "class": "mutation",
+   "reason": "Refreshes cached PR state from the forge."
+  },
+  {
+   "method": "prMonitor.cancel",
+   "class": "mutation",
+   "reason": "Cancels a PR monitor."
+  },
+  {
+   "method": "prMonitor.flush",
+   "class": "mutation",
+   "reason": "Flushes a PR monitor."
+  },
+  {
+   "method": "prMonitor.list",
+   "class": "read",
+   "reason": "PR monitors."
+  },
+  {
+   "method": "presence.snapshot",
+   "class": "read",
+   "reason": "Current presence."
+  },
+  {
+   "method": "presence.update",
+   "class": "mutation",
+   "reason": "Updates presence."
+  },
+  {
+   "method": "primitive.addAgentAction",
+   "class": "mutation",
+   "reason": "Adds a rich note block."
+  },
+  {
+   "method": "primitive.addCli",
+   "class": "mutation",
+   "reason": "Adds a rich note block."
+  },
+  {
+   "method": "primitive.addPatch",
+   "class": "mutation",
+   "reason": "Adds a rich note block."
+  },
+  {
+   "method": "primitive.addReference",
+   "class": "mutation",
+   "reason": "Adds a rich note block."
+  },
+  {
+   "method": "principal.list",
+   "class": "read",
+   "reason": "Known principals."
+  },
+  {
+   "method": "principal.me",
+   "class": "read",
+   "reason": "The calling principal."
+  },
+  {
+   "method": "principal.revokeSelf",
+   "class": "mutation",
+   "reason": "Revokes the caller's own access."
+  },
+  {
+   "method": "providers.catalog",
+   "class": "read",
+   "reason": "Provider catalog."
+  },
+  {
+   "method": "providers.profiles.create",
+   "class": "mutation",
+   "reason": "Writes provider profiles."
+  },
+  {
+   "method": "providers.profiles.delete",
+   "class": "mutation",
+   "reason": "Writes provider profiles."
+  },
+  {
+   "method": "providers.profiles.list",
+   "class": "read",
+   "reason": "Provider profiles."
+  },
+  {
+   "method": "providers.profiles.reorder",
+   "class": "mutation",
+   "reason": "Writes provider profiles."
+  },
+  {
+   "method": "providers.profiles.update",
+   "class": "mutation",
+   "reason": "Writes provider profiles."
+  },
+  {
+   "method": "providers.profiles.updateDefault",
+   "class": "mutation",
+   "reason": "Writes provider profiles."
+  },
+  {
+   "method": "push.createLink",
+   "class": "mutation",
+   "reason": "Registers with the push relay and mints a link token."
+  },
+  {
+   "method": "push.revokeLink",
+   "class": "mutation",
+   "reason": "Revokes the caller's push relay links."
+  },
+  {
+   "method": "push.status",
+   "class": "read",
+   "reason": "Push relay status for the caller."
+  },
+  {
+   "method": "remoteLinkTraffic.snapshot",
+   "class": "read",
+   "reason": "Captured executor-link traffic, bounded."
+  },
+  {
+   "method": "remoteLinkTraffic.start",
+   "class": "mutation",
+   "reason": "Starts capturing executor-link traffic."
+  },
+  {
+   "method": "remoteLinkTraffic.stop",
+   "class": "mutation",
+   "reason": "Stops and clears the executor-link traffic capture."
+  },
+  {
+   "method": "remoteMachines.add",
+   "class": "mutation",
+   "reason": "Adds an exposed machine after probing it."
+  },
+  {
+   "method": "remoteMachines.backendInfo",
+   "class": "read",
+   "reason": "This backend's id, name and certificate pin."
+  },
+  {
+   "method": "remoteMachines.claim",
+   "class": "mutation",
+   "reason": "Claims a node invite link and adds the machine."
+  },
+  {
+   "method": "remoteMachines.list",
+   "class": "read",
+   "reason": "Machines exposed to this backend."
+  },
+  {
+   "method": "remoteMachines.models",
+   "class": "read",
+   "reason": "Exposed machines' providers, sign-in status and model lists."
+  },
+  {
+   "method": "remoteMachines.order",
+   "class": "read",
+   "reason": "The user's order of the places agents run."
+  },
+  {
+   "method": "remoteMachines.refresh",
+   "class": "mutation",
+   "reason": "Dials a machine and refreshes its capabilities report."
+  },
+  {
+   "method": "remoteMachines.remove",
+   "class": "mutation",
+   "reason": "Removes an exposed machine."
+  },
+  {
+   "method": "remoteMachines.setOrder",
+   "class": "mutation",
+   "reason": "Saves the user's order of the places agents run."
+  },
+  {
+   "method": "remoteMachines.setStrategy",
+   "class": "mutation",
+   "reason": "Saves whether agents start in the user's order or on the least busy place."
+  },
+  {
+   "method": "repo.list",
+   "class": "read",
+   "reason": "Known repositories."
+  },
+  {
+   "method": "repo.remove",
+   "class": "mutation",
+   "reason": "Removes a repository."
+  },
+  {
+   "method": "repo.warmCache",
+   "class": "mutation",
+   "reason": "Warms a repository cache."
+  },
+  {
+   "method": "repoConfig.ensureDir",
+   "class": "mutation",
+   "reason": "Creates the repo config directory."
+  },
+  {
+   "method": "repoConfig.get",
+   "class": "read",
+   "reason": "Repo config of one workspace."
+  },
+  {
+   "method": "repoConfig.has",
+   "class": "read",
+   "reason": "Whether a repo config exists."
+  },
+  {
+   "method": "repoConfig.save",
+   "class": "mutation",
+   "reason": "Saves the repo config."
+  },
+  {
+   "method": "rules.get",
+   "class": "read",
+   "reason": "One rules file."
+  },
+  {
+   "method": "rules.list",
+   "class": "read",
+   "reason": "Rules files."
+  },
+  {
+   "method": "rules.update",
+   "class": "mutation",
+   "reason": "Updates a rules file."
+  },
+  {
+   "method": "script.archive",
+   "class": "mutation",
+   "reason": "Archives scripts."
+  },
+  {
+   "method": "script.create",
+   "class": "mutation",
+   "reason": "Creates a script."
+  },
+  {
+   "method": "script.get",
+   "class": "read",
+   "reason": "One script definition."
+  },
+  {
+   "method": "script.list",
+   "class": "read",
+   "reason": "Scripts of one workspace."
+  },
+  {
+   "method": "script.output",
+   "class": "read",
+   "reason": "Script output buffer page (maxLines, paginated)."
+  },
+  {
+   "method": "script.remove",
+   "class": "mutation",
+   "reason": "Removes a script."
+  },
+  {
+   "method": "script.restart",
+   "class": "mutation",
+   "reason": "Restarts a script."
+  },
+  {
+   "method": "script.restore",
+   "class": "mutation",
+   "reason": "Restores scripts."
+  },
+  {
+   "method": "script.run",
+   "class": "mutation",
+   "reason": "Runs a script."
+  },
+  {
+   "method": "script.start",
+   "class": "mutation",
+   "reason": "Starts a script."
+  },
+  {
+   "method": "script.status",
+   "class": "read",
+   "reason": "Script runtime state."
+  },
+  {
+   "method": "script.stop",
+   "class": "mutation",
+   "reason": "Stops a script."
+  },
+  {
+   "method": "scriptMonitor.cancel",
+   "class": "mutation",
+   "reason": "Cancels a script monitor."
+  },
+  {
+   "method": "scriptMonitor.cancelRun",
+   "class": "mutation",
+   "reason": "Cancels a monitored run."
+  },
+  {
+   "method": "scriptMonitor.get",
+   "class": "read",
+   "reason": "One script monitor."
+  },
+  {
+   "method": "scriptMonitor.list",
+   "class": "read",
+   "reason": "Script monitors."
+  },
+  {
+   "method": "search.cancel",
+   "class": "mutation",
+   "reason": "Cancels a running search."
+  },
+  {
+   "method": "search.codebase",
+   "class": "read",
+   "reason": "Codebase search hits."
+  },
+  {
+   "method": "search.events",
+   "class": "read",
+   "reason": "Event search hits."
+  },
+  {
+   "method": "search.fileNames",
+   "class": "read",
+   "reason": "File-name search hits."
+  },
+  {
+   "method": "search.inFiles",
+   "class": "read",
+   "reason": "In-file search hits."
+  },
+  {
+   "method": "search.messages",
+   "class": "read",
+   "reason": "Message search hits."
+  },
+  {
+   "method": "search.notes",
+   "class": "read",
+   "reason": "Note search hits."
+  },
+  {
+   "method": "secret.dismiss",
+   "class": "mutation",
+   "reason": "Dismisses a secret request."
+  },
+  {
+   "method": "secret.forget",
+   "class": "mutation",
+   "reason": "Forgets a secret."
+  },
+  {
+   "method": "secret.list",
+   "class": "read",
+   "reason": "Secret names, never values."
+  },
+  {
+   "method": "secret.provide",
+   "class": "mutation",
+   "reason": "Provides a secret."
+  },
+  {
+   "method": "sentry.assignIssue",
+   "class": "mutation",
+   "reason": "Assigns a Sentry issue."
+  },
+  {
+   "method": "sentry.authStatus",
+   "class": "read",
+   "reason": "Local Sentry credential status."
+  },
+  {
+   "method": "sentry.getIssue",
+   "class": "read",
+   "reason": "One Sentry issue. Single object, no page."
+  },
+  {
+   "method": "sentry.ignoreIssue",
+   "class": "mutation",
+   "reason": "Ignores a Sentry issue."
+  },
+  {
+   "method": "sentry.listIssues",
+   "class": "read",
+   "reason": "Sentry issues. One Sentry page."
+  },
+  {
+   "method": "sentry.listProjects",
+   "class": "read",
+   "reason": "Sentry projects. One Sentry page."
+  },
+  {
+   "method": "sentry.resolveIssue",
+   "class": "mutation",
+   "reason": "Resolves a Sentry issue."
+  },
+  {
+   "method": "sentry.searchIssues",
+   "class": "read",
+   "reason": "Sentry issue search results. One Sentry page."
+  },
+  {
+   "method": "server.pairingInfo",
+   "class": "read",
+   "reason": "Server pairing info."
+  },
+  {
+   "method": "server.rotateToken",
+   "class": "mutation",
+   "reason": "Rotates the server token."
+  },
+  {
+   "method": "settings.get",
+   "class": "read",
+   "reason": "One setting."
+  },
+  {
+   "method": "settings.list",
+   "class": "read",
+   "reason": "All settings."
+  },
+  {
+   "method": "settings.reset",
+   "class": "mutation",
+   "reason": "Resets settings."
+  },
+  {
+   "method": "settings.update",
+   "class": "mutation",
+   "reason": "Updates settings."
+  },
+  {
+   "method": "skill.list",
+   "class": "read",
+   "reason": "Available skills."
+  },
+  {
+   "method": "sourceControl.authStatus",
+   "class": "read",
+   "reason": "Local forge credential status."
+  },
+  {
+   "method": "sourceControl.cancelAuth",
+   "class": "mutation",
+   "reason": "Cancels a forge sign-in."
+  },
+  {
+   "method": "sourceControl.checkout.branches",
+   "class": "read",
+   "reason": "Forge branches. One forge page."
+  },
+  {
+   "method": "sourceControl.checkout.capture",
+   "class": "mutation",
+   "reason": "Leases a checkout read session."
+  },
+  {
+   "method": "sourceControl.checkout.createProject",
+   "class": "mutation",
+   "reason": "Creates a GitLab project with an initial commit."
+  },
+  {
+   "method": "sourceControl.checkout.namespaces",
+   "class": "read",
+   "reason": "Forge namespaces. One forge page."
+  },
+  {
+   "method": "sourceControl.checkout.project",
+   "class": "read",
+   "reason": "One forge project. Single object, no page."
+  },
+  {
+   "method": "sourceControl.checkout.projects",
+   "class": "read",
+   "reason": "Forge projects. One forge page."
+  },
+  {
+   "method": "sourceControl.checkout.release",
+   "class": "mutation",
+   "reason": "Releases a checkout read session."
+  },
+  {
+   "method": "sourceControl.checkout.repoConfig",
+   "class": "read",
+   "reason": "Repository config at a fixed SHA. Single object, no page."
+  },
+  {
+   "method": "sourceControl.checkout.warm",
+   "class": "mutation",
+   "reason": "Warms a checkout cache."
+  },
+  {
+   "method": "sourceControl.connect",
+   "class": "mutation",
+   "reason": "Starts a forge sign-in."
+  },
+  {
+   "method": "sourceControl.getUser",
+   "class": "read",
+   "reason": "The signed-in forge user. Single object, no page."
+  },
+  {
+   "method": "sourceControl.gitlab.childGit.get",
+   "class": "read",
+   "reason": "The GitLab child-git setting."
+  },
+  {
+   "method": "sourceControl.gitlab.childGit.set",
+   "class": "mutation",
+   "reason": "Sets the GitLab child-git setting."
+  },
+  {
+   "method": "sourceControl.identityProof.create",
+   "class": "mutation",
+   "reason": "Creates a forge identity proof."
+  },
+  {
+   "method": "sourceControl.identityProof.delete",
+   "class": "mutation",
+   "reason": "Deletes a forge identity proof."
+  },
+  {
+   "method": "sourceControl.read.capture",
+   "class": "mutation",
+   "reason": "Leases a review read session."
+  },
+  {
+   "method": "sourceControl.read.captureScoped",
+   "class": "mutation",
+   "reason": "Leases a scoped review read session."
+  },
+  {
+   "method": "sourceControl.read.detail",
+   "class": "read",
+   "reason": "One PR or MR. Single object, no page."
+  },
+  {
+   "method": "sourceControl.read.detailScoped",
+   "class": "read",
+   "reason": "One scoped PR or MR. Single object, no page."
+  },
+  {
+   "method": "sourceControl.read.discussions",
+   "class": "read",
+   "reason": "PR or MR discussions. One forge page."
+  },
+  {
+   "method": "sourceControl.read.list",
+   "class": "read",
+   "reason": "Forge PRs or MRs. One forge page."
+  },
+  {
+   "method": "sourceControl.read.release",
+   "class": "mutation",
+   "reason": "Releases a review read session."
+  },
+  {
+   "method": "sourceControl.read.releaseScoped",
+   "class": "mutation",
+   "reason": "Releases a scoped review read session."
+  },
+  {
+   "method": "sourceControl.read.resolveKnownRepository",
+   "class": "read",
+   "reason": "Resolves a repository against known roots."
+  },
+  {
+   "method": "sourceControl.revoke",
+   "class": "mutation",
+   "reason": "Revokes a forge credential."
+  },
+  {
+   "method": "specialist.create",
+   "class": "mutation",
+   "reason": "Creates a specialist."
+  },
+  {
+   "method": "specialist.delete",
+   "class": "mutation",
+   "reason": "Deletes a specialist."
+  },
+  {
+   "method": "specialist.edit",
+   "class": "mutation",
+   "reason": "Edits a specialist."
+  },
+  {
+   "method": "specialist.get",
+   "class": "read",
+   "reason": "One specialist."
+  },
+  {
+   "method": "specialist.list",
+   "class": "read",
+   "reason": "Specialist catalog."
+  },
+  {
+   "method": "stats.getRateHistory",
+   "class": "read",
+   "reason": "Rate-limit history."
+  },
+  {
+   "method": "stats.getUsage",
+   "class": "read",
+   "reason": "Usage counters."
+  },
+  {
+   "method": "system.capabilities",
+   "class": "read",
+   "reason": "Daemon capability flags."
+  },
+  {
+   "method": "system.gitCredential",
+   "class": "read",
+   "reason": "One scoped git credential for the helper."
+  },
+  {
+   "method": "system.requestUpdate",
+   "class": "mutation",
+   "reason": "Requests a daemon update."
+  },
+  {
+   "method": "system.shutdown",
+   "class": "mutation",
+   "reason": "Shuts the daemon down."
+  },
+  {
+   "method": "system.startupStatus",
+   "class": "read",
+   "reason": "Startup progress."
+  },
+  {
+   "method": "system.status",
+   "class": "read",
+   "reason": "Daemon status."
+  },
+  {
+   "method": "task.assignAgent",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.convertBlocks",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.createPrerequisite",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.get",
+   "class": "read",
+   "reason": "One task."
+  },
+  {
+   "method": "task.getMyTask",
+   "class": "read",
+   "reason": "One task with metadata."
+  },
+  {
+   "method": "task.linkAgent",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.list",
+   "class": "read",
+   "reason": "Tasks of one workspace."
+  },
+  {
+   "method": "task.listAgentLinks",
+   "class": "read",
+   "reason": "Task-agent links."
+  },
+  {
+   "method": "task.markAsTask",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.removeAgentFromAllTasks",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.setRelations",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.unlinkAgent",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.update",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.updateNoteStatus",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "task.updateStatus",
+   "class": "mutation",
+   "reason": "Writes task state."
+  },
+  {
+   "method": "terminal.create",
+   "class": "mutation",
+   "reason": "Spawns a terminal."
+  },
+  {
+   "method": "terminal.getBuffer",
+   "class": "read",
+   "reason": "Scrollback replay on every terminal open or reconnect, so a normal operation, not a download. maxBytes keeps the tail, but an omitted or negative maxBytes returns the whole ring, which defaults to 512 KiB and an ACP terminal's outputByteLimit sets without a clamp. A known budget offender until maxBytes gets a default and maximum."
+  },
+  {
+   "method": "terminal.kill",
+   "class": "mutation",
+   "reason": "Kills a terminal."
+  },
+  {
+   "method": "terminal.list",
+   "class": "read",
+   "reason": "Terminals of one workspace."
+  },
+  {
+   "method": "terminal.readOutput",
+   "class": "read",
+   "reason": "Terminal output page (maxLines, paginated)."
+  },
+  {
+   "method": "terminal.resize",
+   "class": "mutation",
+   "reason": "Resizes a terminal."
+  },
+  {
+   "method": "terminal.write",
+   "class": "mutation",
+   "reason": "Writes terminal input."
+  },
+  {
+   "method": "unsloth.status",
+   "class": "read",
+   "reason": "Local model server status."
+  },
+  {
+   "method": "unsloth.stop",
+   "class": "mutation",
+   "reason": "Stops local model servers, or one model's server."
+  },
+  {
+   "method": "voice.getWorkspaceVocabulary",
+   "class": "read",
+   "reason": "Workspace vocabulary hints."
+  },
+  {
+   "method": "voice.transcribe",
+   "class": "mutation",
+   "reason": "Transcribes audio with a model; spends tokens."
+  },
+  {
+   "method": "workspace.archive",
+   "class": "mutation",
+   "reason": "Archives a workspace."
+  },
+  {
+   "method": "workspace.cancelDelete",
+   "class": "mutation",
+   "reason": "Cancels a workspace deletion."
+  },
+  {
+   "method": "workspace.cleanup",
+   "class": "mutation",
+   "reason": "Cleans up workspace files."
+  },
+  {
+   "method": "workspace.create",
+   "class": "mutation",
+   "reason": "Creates a workspace."
+  },
+  {
+   "method": "workspace.delete",
+   "class": "mutation",
+   "reason": "Deletes a workspace."
+  },
+  {
+   "method": "workspace.detectProjectType",
+   "class": "read",
+   "reason": "Detected project type."
+  },
+  {
+   "method": "workspace.diskUsage",
+   "class": "read",
+   "reason": "Workspace disk usage."
+  },
+  {
+   "method": "workspace.dismissAttention",
+   "class": "mutation",
+   "reason": "Clears an attention flag."
+  },
+  {
+   "method": "workspace.export.abort",
+   "class": "mutation",
+   "reason": "Aborts an export."
+  },
+  {
+   "method": "workspace.export.finalize",
+   "class": "mutation",
+   "reason": "Finalizes an export."
+  },
+  {
+   "method": "workspace.export.read",
+   "class": "read",
+   "reason": "One export chunk; seq only selects which chunk. The server cuts chunks at the fixed transfer chunk cap before base64, and no request param changes it."
+  },
+  {
+   "method": "workspace.export.start",
+   "class": "mutation",
+   "reason": "Starts an export."
+  },
+  {
+   "method": "workspace.findByPullRequest",
+   "class": "read",
+   "reason": "Workspaces for one PR."
+  },
+  {
+   "method": "workspace.findRepositories",
+   "class": "read",
+   "reason": "Repositories under a path."
+  },
+  {
+   "method": "workspace.generateSetupScript",
+   "class": "read",
+   "reason": "Template setup script draft; not persisted."
+  },
+  {
+   "method": "workspace.get",
+   "class": "read",
+   "reason": "One workspace."
+  },
+  {
+   "method": "workspace.getAutoCommit",
+   "class": "read",
+   "reason": "Auto-commit setting."
+  },
+  {
+   "method": "workspace.getBrowserClient",
+   "class": "read",
+   "reason": "Pinned browser client."
+  },
+  {
+   "method": "workspace.getContext",
+   "class": "read",
+   "reason": "Workspace context."
+  },
+  {
+   "method": "workspace.getSetupScript",
+   "class": "read",
+   "reason": "Saved setup script."
+  },
+  {
+   "method": "workspace.getTokenUsage",
+   "class": "read",
+   "reason": "Workspace token usage."
+  },
+  {
+   "method": "workspace.getUiContext",
+   "class": "read",
+   "reason": "Workspace UI context."
+  },
+  {
+   "method": "workspace.import.abort",
+   "class": "mutation",
+   "reason": "Aborts an import."
+  },
+  {
+   "method": "workspace.import.begin",
+   "class": "mutation",
+   "reason": "Starts an import."
+  },
+  {
+   "method": "workspace.import.chunk",
+   "class": "mutation",
+   "reason": "Uploads one import chunk."
+  },
+  {
+   "method": "workspace.import.commit",
+   "class": "mutation",
+   "reason": "Completes an import."
+  },
+  {
+   "method": "workspace.initializeRepository",
+   "class": "mutation",
+   "reason": "Initializes a repository."
+  },
+  {
+   "method": "workspace.invite.create",
+   "class": "mutation",
+   "reason": "Creates a workspace invite."
+  },
+  {
+   "method": "workspace.invite.list",
+   "class": "read",
+   "reason": "Workspace invites."
+  },
+  {
+   "method": "workspace.invite.revoke",
+   "class": "mutation",
+   "reason": "Revokes a workspace invite."
+  },
+  {
+   "method": "workspace.list",
+   "class": "read",
+   "reason": "Workspaces."
+  },
+  {
+   "method": "workspace.localChanges",
+   "class": "read",
+   "reason": "Local change summary."
+  },
+  {
+   "method": "workspace.markSeen",
+   "class": "mutation",
+   "reason": "Marks a workspace seen."
+  },
+  {
+   "method": "workspace.members.add",
+   "class": "mutation",
+   "reason": "Adds a member."
+  },
+  {
+   "method": "workspace.members.leave",
+   "class": "mutation",
+   "reason": "Leaves a workspace."
+  },
+  {
+   "method": "workspace.members.list",
+   "class": "read",
+   "reason": "Workspace members."
+  },
+  {
+   "method": "workspace.members.remove",
+   "class": "mutation",
+   "reason": "Removes a member."
+  },
+  {
+   "method": "workspace.members.setRole",
+   "class": "mutation",
+   "reason": "Sets a member role."
+  },
+  {
+   "method": "workspace.repositoryContext",
+   "class": "read",
+   "reason": "Repository context of one workspace."
+  },
+  {
+   "method": "workspace.repositoryContext.capture",
+   "class": "mutation",
+   "reason": "Leases a repository-context session."
+  },
+  {
+   "method": "workspace.repositoryContext.release",
+   "class": "mutation",
+   "reason": "Releases a repository-context session."
+  },
+  {
+   "method": "workspace.repositorySelection.capture",
+   "class": "mutation",
+   "reason": "Leases a repository-selection session."
+  },
+  {
+   "method": "workspace.repositorySelection.reconcile",
+   "class": "mutation",
+   "reason": "Reconciles the repository selection."
+  },
+  {
+   "method": "workspace.repositorySelection.release",
+   "class": "mutation",
+   "reason": "Releases a repository-selection session."
+  },
+  {
+   "method": "workspace.repositorySelection.reset",
+   "class": "mutation",
+   "reason": "Resets the repository selection."
+  },
+  {
+   "method": "workspace.repositorySelection.save",
+   "class": "mutation",
+   "reason": "Saves the repository selection."
+  },
+  {
+   "method": "workspace.restore",
+   "class": "mutation",
+   "reason": "Restores a workspace."
+  },
+  {
+   "method": "workspace.retire",
+   "class": "mutation",
+   "reason": "Retires a workspace."
+  },
+  {
+   "method": "workspace.saveSetupScript",
+   "class": "mutation",
+   "reason": "Saves the setup script."
+  },
+  {
+   "method": "workspace.setAutoCommit",
+   "class": "mutation",
+   "reason": "Sets auto-commit."
+  },
+  {
+   "method": "workspace.setBrowserClient",
+   "class": "mutation",
+   "reason": "Pins the browser client."
+  },
+  {
+   "method": "workspace.setHome",
+   "class": "mutation",
+   "reason": "Starts a move of the workspace's home."
+  },
+  {
+   "method": "workspace.transfer.plan",
+   "class": "read",
+   "reason": "Transfer plan preview."
+  },
+  {
+   "method": "workspace.unarchive",
+   "class": "mutation",
+   "reason": "Unarchives a workspace."
+  },
+  {
+   "method": "workspace.update",
+   "class": "mutation",
+   "reason": "Updates a workspace."
+  },
+  {
+   "method": "workspace.updateContext",
+   "class": "mutation",
+   "reason": "Updates workspace context."
+  },
+  {
+   "method": "workspace.updateUiContext",
+   "class": "mutation",
+   "reason": "Updates UI context."
+  }
+ ],
+ "forbidden": {
+  "agent.dismissQuestions": "Answers the user's pending question cards.",
+  "agent.resolveProposal": "Answers an approval card.",
+  "agent.resolveRpcProposal": "Approves the Assistant's own held calls.",
+  "agent.respondPermission": "Answers a permission prompt.",
+  "agent.setGoal": "The conversation goal is the user's; one agent cannot set another agent's goal.",
+  "backends.report": "Only owner apps report their own backends.",
+  "browser.closeTab": "Owner browser surface; agents use ws.browser.",
+  "browser.exec": "Owner browser surface; agents use ws.browser.",
+  "browser.listTabs": "Owner browser surface; agents use ws.browser.",
+  "browser.navigateTab": "Owner browser surface; agents use ws.browser.",
+  "browser.removeTab": "Owner browser surface; agents use ws.browser.",
+  "browser.syncTabs": "Owner browser surface; agents use ws.browser.",
+  "browser.upsertTab": "Owner browser surface; agents use ws.browser.",
+  "cloudMachines.configure": "Stores a provider API key.",
+  "desktop.getState": "Owner desktop-control surface; agents use ws.desktop.",
+  "desktop.respondPermission": "Answers a desktop-control consent prompt.",
+  "desktop.revoke": "Owner desktop-control surface; agents use ws.desktop.",
+  "desktop.setPermission": "Grants desktop-control consent.",
+  "executor.invite.create": "Mints a node invite (access administration).",
+  "executor.mint": "Mints an executor credential.",
+  "executor.revoke": "Revokes an executor credential.",
+  "github.cancelAuth": "Drives a forge sign-in flow.",
+  "github.connect": "Connects a forge credential.",
+  "github.identityProof.create": "Creates a forge identity proof.",
+  "github.identityProof.delete": "Deletes a forge identity proof.",
+  "github.repos.create": "Creating a repository is a host owner's action (repo-create-owner-only).",
+  "github.repos.owners": "Repository creation is a host owner's action (repo-create-owner-only).",
+  "github.revoke": "Revokes a forge credential.",
+  "host.exec": "Owner shell surface; agents use ws.host.",
+  "host.execStream": "Owner shell surface; agents use ws.host.",
+  "host.execStream.cancel": "Owner shell surface; agents use ws.host.",
+  "host.execStream.write": "Owner shell surface; agents use ws.host.",
+  "host.invite.create": "Mints a host invite (access administration).",
+  "host.invite.list": "Returns live invite links (access credentials).",
+  "host.invite.revoke": "Revokes a host invite (access administration).",
+  "host.members.remove": "Removes a host member (access administration).",
+  "identity.cancelAuth": "Drives a sign-in flow.",
+  "identity.connect": "Connects an account credential.",
+  "identity.revoke": "Revokes an account credential.",
+  "identity.select": "Switches the account credential.",
+  "mcp.oauth.delete": "Deletes stored MCP OAuth credentials.",
+  "mcp.oauth.get": "Reads stored MCP OAuth credentials.",
+  "mcp.oauth.list": "Lists stored MCP OAuth credentials.",
+  "mcp.oauth.set": "Writes stored MCP OAuth credentials.",
+  "pairing.getInfo": "Returns pairing credentials.",
+  "pairing.getSelfInfo": "Returns pairing credentials.",
+  "principal.revokeSelf": "Revokes a principal credential.",
+  "providers.profiles.create": "Stores provider credentials.",
+  "providers.profiles.update": "Stores provider credentials.",
+  "push.createLink": "Mints a push credential.",
+  "push.revokeLink": "Revokes a push credential.",
+  "remoteMachines.add": "Stores a remote machine credential.",
+  "remoteMachines.claim": "Redeems a remote machine invite.",
+  "secret.dismiss": "Answers a secret request.",
+  "secret.forget": "Deletes a stored secret.",
+  "secret.provide": "Answers a secret request with a secret value.",
+  "server.pairingInfo": "Returns pairing credentials.",
+  "server.rotateToken": "Rotates the access token.",
+  "settings.reset": "Changes agent features, approval or safety settings.",
+  "settings.update": "Changes agent features, approval or safety settings.",
+  "sourceControl.cancelAuth": "Drives a forge sign-in flow.",
+  "sourceControl.connect": "Connects a forge credential (a PAT would ride the card).",
+  "sourceControl.gitlab.childGit.set": "Changes which credential child git uses.",
+  "sourceControl.identityProof.create": "Creates a forge identity proof.",
+  "sourceControl.identityProof.delete": "Deletes a forge identity proof.",
+  "sourceControl.revoke": "Revokes a forge credential.",
+  "system.gitCredential": "Returns a git credential.",
+  "terminal.write": "Raw terminal input; agents use ws.terminal.",
+  "workspace.invite.create": "Mints a workspace invite (access administration).",
+  "workspace.invite.list": "Returns live invite links (access credentials).",
+  "workspace.invite.revoke": "Revokes a workspace invite (access administration).",
+  "workspace.members.add": "Adds a workspace member (access administration).",
+  "workspace.members.remove": "Removes a workspace member (access administration).",
+  "workspace.members.setRole": "Changes a member role (access administration)."
+ },
+ "unsupported": {
+  "app.session.attach": "Binds an app connection (first request only).",
+  "client.hello": "Binds a client connection.",
+  "drafts.clear": "Needs a client.hello binding.",
+  "drafts.get": "Needs a client.hello binding.",
+  "drafts.set": "Needs a client.hello binding.",
+  "invite.accept": "Unauthenticated invite endpoint only.",
+  "invite.challenge": "Unauthenticated invite endpoint only.",
+  "invite.inspect": "Unauthenticated invite endpoint only.",
+  "invite.prove": "Unauthenticated invite endpoint only.",
+  "note.presence.update": "Connection presence lease.",
+  "presence.update": "Connection presence lease."
+ }
+}

@@ -17,6 +17,7 @@ import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
+import dev.intentapp.intentd.service.AgentRpc.CallSpec;
 
 /**
  * The daemon side of an agent's {@code workspace_api} frames (intent-acp
@@ -55,6 +56,7 @@ final class AgentBindings implements Bindings {
             case "crossWorkspace" -> crossWorkspace(rest, a);
             case "primitive" -> primitive(rest, a);
             case "app" -> app(rest, args);
+            case "rpc" -> rpc(rest, args);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -63,6 +65,63 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- rpc (bindings/rpc.rs) --------------------------------------------------------------------
+
+    static final String RPC_ASSISTANT_ONLY = "ws.rpc is only available to the top-level Assistant agent";
+
+    @SuppressWarnings("unchecked")
+    private Object rpc(String method, Object raw) {
+        Map<String, Object> a = raw instanceof Map<?, ?> m ? (Map<String, Object>) m : new LinkedHashMap<>();
+        if (!WorkspaceService.CHIEF_ID.equals(session.workspaceId) || session.parentAgentId != null) {
+            throw new HostError("host: " + RPC_ASSISTANT_ONLY);
+        }
+        var surface = runtime.service.rpc;
+        Duration remaining = WorkspaceMcpServer.remainingBudget();
+        Duration budget = remaining != null ? remaining : WorkspaceMcpServer.evalBudget();
+        try {
+            return switch (method) {
+                case "info", "methods", "backends" -> {
+                    var args = new LinkedHashMap<String, Object>(a);
+                    args.put("budgetMs", budget.toMillis());
+                    yield surface.describe(session.workspaceId, method, args);
+                }
+                case "call" -> {
+                    if (!(a.get("method") instanceof String m) || m.strip().isEmpty()) {
+                        throw new HostError("method is required");
+                    }
+                    var spec = new CallSpec(m, a.get("params"),
+                            a.get("backend") instanceof String b ? b : null);
+                    yield surface.call(session.workspaceId, session.id, List.of(spec), false,
+                            a.get("title") instanceof String t ? t : null, budget);
+                }
+                case "batch" -> {
+                    if (!(a.get("calls") instanceof List<?> calls)) {
+                        throw new HostError("calls must be an array of { method, params?, backend? }");
+                    }
+                    var specs = new ArrayList<CallSpec>();
+                    for (int i = 0; i < calls.size(); i++) {
+                        if (!(calls.get(i) instanceof Map<?, ?> c)) {
+                            throw new HostError("calls[" + i + "]: invalid type: " + jsonTypeName(calls.get(i)) + ", expected struct AgentRpcCallSpec");
+                        }
+                        if (!(c.get("method") instanceof String m)) {
+                            throw new HostError(c.containsKey("method") ? "calls[" + i + "]: invalid type: " + jsonTypeName(c.get("method")) + ", expected a string" : "calls[" + i + "]: missing field `method`");
+                        }
+                        Object backend = c.get("backend");
+                        if (backend != null && !(backend instanceof String)) {
+                            throw new HostError("calls[" + i + "]: invalid type: " + jsonTypeName(backend) + ", expected a string");
+                        }
+                        specs.add(new CallSpec(m, c.get("params"), backend));
+                    }
+                    yield surface.call(session.workspaceId, session.id, specs, true,
+                            a.get("title") instanceof String t ? t : null, budget);
+                }
+                default -> throw new HostError("host: unknown method `rpc." + method + "`");
+            };
+        } catch (RpcException e) {
+            throw new HostError(AppBindings.domainText(e));
+        }
     }
 
     // ---- app (bindings/app) ---------------------------------------------------------------------

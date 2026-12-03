@@ -91,6 +91,11 @@ public final class Router {
         return result == JSON_NULL ? null : result;
     }
 
+    /** Whether {@code method} has a registered handler. */
+    public boolean has(String method) {
+        return handlers.containsKey(method);
+    }
+
     public Router register(String method, Handler handler) {
         handlers.put(method, handler);
         return this;

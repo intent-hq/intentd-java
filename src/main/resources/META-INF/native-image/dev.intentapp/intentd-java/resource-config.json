@@ -33,6 +33,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/app/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/rpc/.*"
       }
     ]
   }
