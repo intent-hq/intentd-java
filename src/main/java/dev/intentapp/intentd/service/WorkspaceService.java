@@ -71,7 +71,8 @@ public final class WorkspaceService {
                             "",
                             "markdown",
                             List.of("spec"),
-                            false,
+                            // intentd's ensure_spec_note seeds the spec pinned.
+                            true,
                             false,
                             true,
                             null,
@@ -90,6 +91,12 @@ public final class WorkspaceService {
         data.put("workspaceId", row.id());
         data.put("workspace", workspace);
         events.publish("workspace:created", row.id(), data);
+        // ensure_spec_note announces the seeded spec after the workspace.
+        var spec = new LinkedHashMap<String, Object>();
+        spec.put("noteId", "spec");
+        spec.put("title", "Spec");
+        spec.put("action", "create");
+        events.publish("note:created", row.id(), spec);
         return Map.of("workspace", workspace);
     }
 

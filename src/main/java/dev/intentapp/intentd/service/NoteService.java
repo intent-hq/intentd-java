@@ -7,6 +7,7 @@ import java.time.format.DateTimeParseException;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -100,6 +101,7 @@ public final class NoteService {
         }
         int pageLimit = (int) Math.clamp(limit == null ? NoteReadBounds.NOTE_LIST_DEFAULT_LIMIT : limit, 1, NoteReadBounds.NOTE_LIST_MAX_LIMIT);
         workspaces.require(workspaceId);
+        ensureSpec(workspaceId);
         var page = notePage(workspaceId, slim, null, pageLimit, (String) tokenRaw);
         var result = new LinkedHashMap<String, Object>();
         result.put("notes", page.getKey());
@@ -116,7 +118,12 @@ public final class NoteService {
     private Entry<List<Object>, String> notePage(String workspaceId, boolean slim, Long maxContentBytes,
             int limit, String token) {
         String scope = "note.list:" + workspaceId;
-        var notes = new ArrayList<>(store.tx(db -> store.listNotes(db, workspaceId)));
+        var listed = store.tx(db -> store.listNotes(db, workspaceId));
+        Map<String, String> statuses = statusById(listed);
+        var notes = new ArrayList<NoteRow>();
+        for (NoteRow n : listed) {
+            notes.add(projectUnmet(n, statuses));
+        }
         notes.sort(Comparator.comparing(NoteRow::createdAt).thenComparing(NoteRow::id));
         if (token != null) {
             String[] cursor = NoteReadBounds.parsePageToken(token, scope);
@@ -225,7 +232,7 @@ public final class NoteService {
                             return null;
                         }
                         String key = "note:created".equals(event.get("type")) ? "added" : "updated";
-                        delta = Map.of(key, List.of(noteRow(note.get(), slim, maxContentBytes)));
+                        delta = Map.of(key, List.of(noteRow(projectUnmet(note.get(), workspaceId), slim, maxContentBytes)));
                     }
                     return subscriptionPush(id[0], "delta", seq.getAndIncrement(), "delta", delta,
                             false, null);
@@ -254,6 +261,7 @@ public final class NoteService {
         Long maxContentBytes = NoteReadBounds.optPositive(p.raw().get("maxContentBytes"), "maxContentBytes");
         Long offset = NoteReadBounds.optPositive(p.raw().get("contentOffset"), "contentOffset");
         NoteRow note = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> RpcException.notFound("Note not found"));
+        note = projectUnmet(note, workspaceId);
         return Map.of(
                 "note",
                 NoteReadBounds.noteGetRow(note, maxContentBytes, offset == null ? 0 : offset,
@@ -660,6 +668,99 @@ public final class NoteService {
             return l;
         }
         throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** intentd's {@code task_status_by_id}: task note id → status word. */
+    static Map<String, String> statusById(List<NoteRow> notes) {
+        var out = new HashMap<String, String>();
+        for (NoteRow n : notes) {
+            TaskMeta t = TaskMeta.parse(n.taskJson());
+            if (t != null) {
+                out.put(n.id(), t.status());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * intentd's {@code project_unmet_depends_on}: a task with {@code dependsOn}
+     * reads its computed unmet subset.
+     */
+    static NoteRow projectUnmet(NoteRow n, Map<String, String> statuses) {
+        TaskMeta t = TaskMeta.parse(n.taskJson());
+        if (t == null || t.dependsOn().isEmpty()) {
+            return n;
+        }
+        return withTaskJson(n, Json.write(t.withUnmet(t.unmet(statuses)).toWire()));
+    }
+
+    /**
+     * {@link #projectUnmet} for one note, reading the workspace's task statuses
+     * only when needed.
+     */
+    private NoteRow projectUnmet(NoteRow n, String workspaceId) {
+        TaskMeta t = TaskMeta.parse(n.taskJson());
+        if (t == null || t.dependsOn().isEmpty()) {
+            return n;
+        }
+        return projectUnmet(n, statusById(store.tx(db -> store.listNotes(db, workspaceId))));
+    }
+
+    static NoteRow withTaskJson(NoteRow n, String taskJson) {
+        return new NoteRow(
+                n.id(),
+                n.workspaceId(),
+                n.title(),
+                n.content(),
+                n.contentType(),
+                n.tags(),
+                n.isPinned(),
+                n.isArchived(),
+                n.isDefault(),
+                n.parentId(),
+                n.visibility(),
+                taskJson,
+                n.rev(),
+                n.createdAt(),
+                n.updatedAt());
+    }
+
+    /**
+     * intentd's {@code ensure_spec_note} on {@code note.list}: a workspace
+     * without its {@code spec} note gets the pinned seed back, with a
+     * system-authored version and {@code note:created}.
+     */
+    private void ensureSpec(String workspaceId) {
+        String now = Ids.now();
+        var seed = new NoteRow(
+                "spec",
+                workspaceId,
+                "Spec",
+                "",
+                "markdown",
+                List.of("spec"),
+                true,
+                false,
+                true,
+                null,
+                "workspace",
+                null,
+                0,
+                now,
+                now);
+        boolean inserted = store.tx(db -> {
+            if (store.findNote(db, workspaceId, "spec")
+                     .filter(n -> n.id().equals("spec"))
+                     .isPresent()) {
+                return false;
+            }
+            store.insertNote(db, seed);
+            store.appendNoteVersion(db, seed, now, VersionAuthor.SYSTEM);
+            return true;
+        });
+        if (inserted) {
+            publishChange("note:created", seed, "create");
+        }
     }
 
     /** intentd's {@code require_ws_note}: a non-empty string. */
@@ -1093,7 +1194,7 @@ public final class NoteService {
      * pending one, so a burst coalesces into one persist and one {@code
      * line-attribution:updated}.
      */
-    private void scheduleAttribution(NoteRow note) {
+    void scheduleAttribution(NoteRow note) {
         String key = note.workspaceId() + "\u0000" + note.id();
         ScheduledFuture<?> next = attributionTimers.schedule(() -> {
             try {
@@ -1234,7 +1335,7 @@ public final class NoteService {
     }
 
     /** The intentd {@code note_change_event} payload. */
-    private void publishChange(String type, NoteRow note, String action) {
+    void publishChange(String type, NoteRow note, String action) {
         var data = new LinkedHashMap<String, Object>();
         data.put("noteId", note.id());
         data.put("title", note.title());
@@ -1249,6 +1350,10 @@ public final class NoteService {
      * intentd's {@code reject_numbered_read_presentation} (the param name is
      * not in the message).
      */
+    static void rejectNumbered(String content) {
+        rejectLineNumbered(content, "content");
+    }
+
     private static void rejectLineNumbered(String content, String param) {
         if (isNumberedReadPresentation(content)) {
             throw RpcException.invalidParams("Content looks like the line-numbered display returned by note.read (lines prefixed with `   N | `). Writing it back would corrupt the note's Markdown, so it was rejected and the note is unchanged. Use the `rawContent` field from note.read (or remove the `   N | ` prefixes) and retry; wrap intentionally numbered text in a code fence.");
@@ -1323,7 +1428,7 @@ public final class NoteService {
         m.put("parentId", n.parentId());
         m.put("visibility", n.visibility());
         if (n.taskJson() != null) {
-            m.put("metadata", Map.of("task", Json.parse(n.taskJson())));
+            m.put("metadata", Map.of("task", TaskMeta.parse(n.taskJson()).toWire()));
         }
         m.put("createdAt", n.createdAt());
         m.put("rev", n.rev());

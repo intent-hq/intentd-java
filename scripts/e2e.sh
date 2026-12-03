@@ -283,6 +283,28 @@ tasks_huge="$(python3 -I "$root/scripts/noteprobe.py" "$sock" tasks 2>&1 || true
 check "a task line over the budget is split and resumed by textOffset" \
   '"pages": 3, "lines": [1, 2, 2, 3], "rebuilt": true, "firstCut": {"textTruncated": true, "textOffset": null}' "$tasks_huge"
 
+# ---- Tasks: model, reads, status and relations (§5.4) ----
+tp="$(python3 -I "$root/scripts/taskprobe.py" "$sock" 2>&1 || true)"
+check "task.markAsTask answers ok and emits note:updated then task:created" '"mark": {"ok": true, "noteId": "A", "status": "not_started"}, "markEvents": ["note:created", "note:created", "note:updated", "task:created",' "$tp"
+check "task.get serves the WorkspaceTask projection" '"get": {"id": "A", "title": "Task A", "status": "not_started", "updatedAt": "' "$tp"
+check "metadata.task keeps intentd's field order (acceptance criteria from a JSON string)" '"meta": {"status": "not_started", "acceptanceCriteria": ["one", "two"], "estimatedEffort": "small"}' "$tp"
+check "dependsOn may not name the task itself or a non-task" '"relErrors": ["dependsOn cannot reference the task itself (A)", "dependsOn references nope which is not a task note in this workspace"]' "$tp"
+check "task.setRelations dedups and echoes the relations" '"rel": {"ok": true, "noteId": "A", "dependsOn": ["B"], "conflictsWith": []}' "$tp"
+check "a dependency cycle is refused with its path" '"cycle": "dependsOn would create a cycle: B -> A -> B"' "$tp"
+check "note.get projects the computed unmetDependsOn" '"unmetGet": ["B"]' "$tp"
+check "task.list rows carry dependsOn and unmetDependsOn" '"specLinked": false, "dependsOn": ["B"], "unmetDependsOn": ["B"]}' "$tp"
+check "a dependsOn change emits task:ready-tasks-changed with reason relations-changed" '"relEvents": [["note:updated", null], ["task:ready-tasks-changed", "relations-changed"]]' "$tp"
+check "task.createPrerequisite strips markdown from the title and emits note:created and task:created" '"pre": {"title": "Bold pre", "dependent": "spec"}, "preEvents": ["note:created", "task:created"]' "$tp"
+check "task stats count the spec's linked children" '"stats": {"total": 1, "completed": 1, "inProgress": 0}, "linked": [false, true]' "$tp"
+check "task.updateNoteStatus returns the note with its pre-write rev and completedAt" '"done": {"status": "complete", "rev": true, "completedAt": true}' "$tp"
+check "a status change emits status-changed, ready-tasks, the dependent's note:updated, then materializes linked checkboxes" \
+  '"statusEvents": [["task:status-changed", "complete"], ["task:ready-tasks-changed", ["A"]], ["note:updated", "A"], ["note:updated", "spec"], ["note:updated", "C"]]' "$tp"
+check "linked checkboxes follow the task status, written by the system author" '"cContent": "- [x] [B](intent://local/task/B)\n- [ ] other", "cAuthor": "system", "unmetAfter": null' "$tp"
+check "task.getMyTask serves status, subtasks and agents" '"mine": {"noteId": "B", "status": "complete", "subtasks": [], "assignedAgents": []}' "$tp"
+check "task.list pages with limit and nextToken, rows stamped with workspaceId" '"paged": {"rows": 1, "workspaceId": true, "next": true, "page2": 1}' "$tp"
+check "task errors follow intentd" '"errors": {"badStatus": "Invalid status: done. Must be one of: not_started, waiting, discussion_needed, blocked, in_progress, review_required, complete, cancelled", "notTask": "Note is not a task. Use markAsTask() first.", "stale": -32005, "markBad": "Invalid status: nope", "getMissing": "Task not found", "listBad": "Invalid status: nope. Must be one of:' "$tp"
+check "missing dependent and missing task note messages" '"preMissing": "Dependent note not found: nope", "myMissing": "not found: task note nope"}' "$tp"
+
 # ---- Truncated note reads and bounded reads (§5.2) ----
 notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }
 check "client.hello advertises noteTruncatedRead and boundedReads" '"capabilities":{"noteTruncatedRead":1,"boundedReads":1}' "$(call client.hello '{}')"
@@ -326,8 +348,8 @@ check "positional params are coerced to {}" '"running":true' "$(raw '{"jsonrpc":
 events() { python3 -I "$root/scripts/eventprobe.py" "$sock" "$@" 2>&1 || true; }
 flow="$(events flow)"
 check "events.subscribe returns a ws-sub id" '"subscriptionId": "ws-sub-' "$flow"
-check "workspace and note mutations arrive in order" \
-  '"events": "workspace:created,note:created:create,note:updated:update,note:deleted:delete"' "$flow"
+check "workspace, spec seed and note mutations arrive in order" \
+  '"events": "workspace:created,note:created:create,note:created:create,note:updated:update,note:deleted:delete"' "$flow"
 check "events.event carries exactly type/workspaceId/id/timestamp/actor/data, a UUIDv7 id and the system actor" \
   '"shape": "ok"' "$flow"
 check "workspace:created carries workspaceId and workspace" '"workspacePayload": true' "$flow"

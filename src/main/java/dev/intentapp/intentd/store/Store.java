@@ -609,6 +609,23 @@ public final class Store implements AutoCloseable {
         }
     }
 
+    /**
+     * intentd's full-row metadata write: title, tags, task_json, updated_at and
+     * rev.
+     */
+    public void updateNoteMetadata(Connection c, NoteRow n) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE note SET title=?, tags=?, task_json=?, rev=?, updated_at=? WHERE workspace_id=? AND id=?")) {
+            ps.setString(1, n.title());
+            ps.setString(2, Json.write(n.tags()));
+            ps.setString(3, n.taskJson());
+            ps.setLong(4, n.rev());
+            ps.setString(5, n.updatedAt());
+            ps.setString(6, n.workspaceId());
+            ps.setString(7, n.id());
+            ps.executeUpdate();
+        }
+    }
+
     public boolean deleteNote(Connection c, String workspaceId, String id) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("DELETE FROM note WHERE workspace_id=? AND id=?")) {
             ps.setString(1, workspaceId);

@@ -108,6 +108,10 @@ final class NoteTasks {
      * {@code find_task_link}: the first {@code
      * [label](intent://local/task/<id>)} as {label, id}.
      */
+    static String[] findTaskLinkPublic(String s) {
+        return findTaskLink(s);
+    }
+
     private static String[] findTaskLink(String s) {
         final String prefix = "](intent://local/task/";
         for (int i = 0; i < s.length(); i++) {

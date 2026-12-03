@@ -17,6 +17,8 @@ import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SystemService;
+import dev.intentapp.intentd.service.TaskService;
+import dev.intentapp.intentd.service.TaskWriteService;
 import dev.intentapp.intentd.service.WorkspaceService;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
@@ -102,9 +104,12 @@ public final class Main {
             new EventService(events).register(router);
             var workspaces = new WorkspaceService(store, events);
             workspaces.register(router);
-            new NoteService(store, workspaces, events).register(router);
+            var notes = new NoteService(store, workspaces, events);
+            notes.register(router);
             // intentd's assets root: <data-dir>/assets.
             new AssetService(dataDir.resolve("assets")).register(router);
+            new TaskService(store).register(router);
+            new TaskWriteService(store, events, notes).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);
