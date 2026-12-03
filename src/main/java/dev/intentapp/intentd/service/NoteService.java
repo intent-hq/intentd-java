@@ -13,12 +13,14 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
+import dev.intentapp.intentd.store.Store.NoteVersionRow;
 
 /**
  * {@code note.list / get / create / update / delete} (protocol §5.2). Wire
- * shapes follow intentd's {@code intent_core::model::Note}. Not ported: version
- * history, three-way merge, {@code @@@task} conversion, truncated and paged
- * reads, events.
+ * shapes follow intentd's {@code intent_core::model::Note}. Version history
+ * ({@code note.listVersions / getVersion / restoreVersion}) keeps one full
+ * snapshot per content write, newest 50. Not ported: {@code note.setContent} and
+ * its three-way merge, {@code @@@task} conversion, truncated and paged reads.
  */
 public final class NoteService {
     private static final int PREVIEW_CHARS = 500;
@@ -41,6 +43,9 @@ public final class NoteService {
         router.register("note.create", (p, c) -> create(p));
         router.register("note.update", (p, c) -> update(p));
         router.register("note.delete", (p, c) -> delete(p));
+        router.register("note.listVersions", (p, c) -> listVersions(p));
+        router.register("note.getVersion", (p, c) -> getVersion(p));
+        router.register("note.restoreVersion", (p, c) -> restoreVersion(p));
     }
 
     private Map<String, Object> list(Params p) {
@@ -100,6 +105,7 @@ public final class NoteService {
                 throw RpcException.notFound("Parent note not found: " + parentId);
             }
             store.insertNote(db, row);
+            store.appendNoteVersion(db, row, now);
             return null;
         });
         publishChange("note:created", row, "create");
@@ -152,6 +158,9 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
+                    if (content != null) {
+                        store.appendNoteVersion(db, next, next.updatedAt());
+                    }
                     return next;
                 });
         publishChange("note:updated", updated, "update");
@@ -179,6 +188,99 @@ public final class NoteService {
         result.put("noteId", deleted.id());
         result.put("deleted", true);
         return result;
+    }
+
+    private List<Object> listVersions(Params p) {
+        NoteRow note = require(p);
+        var out = new ArrayList<Object>();
+        for (var v : store.tx(db -> store.listNoteVersions(db, note.workspaceId(), note.id()))) {
+            Map<String, Object> m = versionHead(v);
+            m.put("contentLength", v.contentLength());
+            out.add(m);
+        }
+        return out;
+    }
+
+    private Map<String, Object> getVersion(Params p) {
+        NoteRow note = require(p);
+        long v = requireInt(p, "v");
+        var version = store.tx(db -> store.findNoteVersion(db, note.workspaceId(), note.id(), v)).orElseThrow(() -> versionNotFound(note, v));
+        Map<String, Object> m = versionHead(version);
+        m.put("content", version.content());
+        return m;
+    }
+
+    /**
+     * Resets title and content to version {@code v}, bumps {@code rev} and
+     * appends a new version.
+     */
+    private Map<String, Object> restoreVersion(Params p) {
+        String workspaceId = p.requireString("workspaceId");
+        String noteId = p.requireString("noteId");
+        long v = requireInt(p, "v");
+        long[] newV = new long[1];
+        NoteRow restored = store.tx(
+                db -> {
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+                    var version = store.findNoteVersion(db, workspaceId, cur.id(), v).orElseThrow(() -> versionNotFound(cur, v));
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            version.title(),
+                            version.content(),
+                            cur.contentType(),
+                            cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            cur.parentId(),
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    newV[0] = store.appendNoteVersion(db, next, next.updatedAt());
+                    return next;
+                });
+        publishChange("note:updated", restored, "update");
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", restored.id());
+        result.put("restoredFrom", v);
+        result.put("v", newV[0]);
+        result.put("note", toWire(restored));
+        return result;
+    }
+
+    private static Map<String, Object> versionHead(NoteVersionRow v) {
+        var author = new LinkedHashMap<String, Object>();
+        author.put("id", v.authorId());
+        author.put("name", v.authorName());
+        author.put("type", v.authorType());
+        var m = new LinkedHashMap<String, Object>();
+        m.put("type", "snapshot");
+        m.put("v", v.v());
+        m.put("date", v.date());
+        m.put("author", author);
+        m.put("title", v.title());
+        return m;
+    }
+
+    private static RpcException versionNotFound(NoteRow note, long v) {
+        return RpcException.notFound("note version " + note.id() + "@" + v);
+    }
+
+    /**
+     * intentd's {@code require_int_param}: anything but an integer literal
+     * (even {@code 2.0}) counts as missing.
+     */
+    private static long requireInt(Params p, String name) {
+        Object value = p.raw().get(name);
+        if (value instanceof Long l) {
+            return l;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + name);
     }
 
     /** The intentd {@code note_change_event} payload. */

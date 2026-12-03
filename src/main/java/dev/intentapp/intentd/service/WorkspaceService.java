@@ -62,24 +62,25 @@ public final class WorkspaceService {
                             now,
                             now);
                     store.insertWorkspace(db, w);
-                    store.insertNote(
-                            db,
-                            new NoteRow(
-                                    Ids.random("note-", 8),
-                                    id,
-                                    "Spec",
-                                    "",
-                                    "markdown",
-                                    List.of("spec"),
-                                    false,
-                                    false,
-                                    true,
-                                    null,
-                                    "workspace",
-                                    null,
-                                    0,
-                                    now,
-                                    now));
+                    var spec = new NoteRow(
+                            Ids.random("note-", 8),
+                            id,
+                            "Spec",
+                            "",
+                            "markdown",
+                            List.of("spec"),
+                            false,
+                            false,
+                            true,
+                            null,
+                            "workspace",
+                            null,
+                            0,
+                            now,
+                            now);
+                    store.insertNote(db, spec);
+                    // intentd seeds the spec with its first version (insert_note_with_version_if_absent).
+                    store.appendNoteVersion(db, spec, now);
                     return w;
                 });
         Map<String, Object> workspace = toWire(row);

@@ -25,7 +25,11 @@ public final class Router {
 
     @FunctionalInterface
     public interface Handler {
-        Map<String, Object> handle(Params params, Connection connection);
+        /**
+         * A JSON value: usually a {@code Map}; a {@code List} for bare-array
+         * results; null means {@code {}}.
+         */
+        Object handle(Params params, Connection connection);
     }
 
     /** Per-connection state visible to handlers. */
@@ -126,7 +130,7 @@ public final class Router {
             return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
         }
         try {
-            Map<String, Object> result = handler.handle(new Params(params), connection);
+            Object result = handler.handle(new Params(params), connection);
             if (isNotification) {
                 return null;
             }

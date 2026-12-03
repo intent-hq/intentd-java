@@ -58,7 +58,27 @@ public final class Store implements AutoCloseable {
           last_seen  TEXT NOT NULL
         );
         """,
+        // intent-store 0021 + 0030 + 0121: one full snapshot per content write, newest 50 kept.
+        """
+        CREATE TABLE note_version (
+          note_id      TEXT NOT NULL REFERENCES note(id) ON DELETE CASCADE,
+          workspace_id TEXT NOT NULL,
+          v            INTEGER NOT NULL,
+          date         TEXT NOT NULL,
+          author_id    TEXT NOT NULL,
+          author_name  TEXT NOT NULL,
+          author_type  TEXT NOT NULL,
+          title        TEXT NOT NULL,
+          content      TEXT NOT NULL,
+          rev          INTEGER NULL,
+          PRIMARY KEY (workspace_id, note_id, v)
+        );
+        CREATE INDEX idx_note_version_rev ON note_version(workspace_id, note_id, rev);
+        """,
     };
+
+    /** intentd's {@code MAX_NOTE_VERSIONS}. */
+    public static final int MAX_NOTE_VERSIONS = 50;
 
     private final Connection db;
     private final ReentrantLock lock = new ReentrantLock();
@@ -252,6 +272,107 @@ public final class Store implements AutoCloseable {
             ps.setString(6, n.workspaceId());
             ps.setString(7, n.id());
             ps.executeUpdate();
+        }
+    }
+
+    /**
+     * Appends a snapshot of {@code n} (title, content, post-write rev) as the
+     * next version, stamped with the system author, and prunes to the newest
+     * {@link #MAX_NOTE_VERSIONS}. Returns its {@code v}.
+     */
+    public long appendNoteVersion(Connection c, NoteRow n, String date) throws SQLException {
+        long v;
+        try (PreparedStatement ps = c.prepareStatement("SELECT COALESCE(MAX(v), 0) + 1 FROM note_version WHERE note_id=? AND workspace_id=?")) {
+            ps.setString(1, n.id());
+            ps.setString(2, n.workspaceId());
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                v = rs.getLong(1);
+            }
+        }
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note_version (note_id, workspace_id, v, date, author_id, author_name, author_type, title, content, rev) VALUES (?,?,?,?,'system','intentd','system',?,?,?)")) {
+            ps.setString(1, n.id());
+            ps.setString(2, n.workspaceId());
+            ps.setLong(3, v);
+            ps.setString(4, date);
+            ps.setString(5, n.title());
+            ps.setString(6, n.content());
+            ps.setLong(7, n.rev());
+            ps.executeUpdate();
+        }
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM note_version WHERE note_id=? AND workspace_id=? AND v <= ?")) {
+            ps.setString(1, n.id());
+            ps.setString(2, n.workspaceId());
+            ps.setLong(3, v - MAX_NOTE_VERSIONS);
+            ps.executeUpdate();
+        }
+        return v;
+    }
+
+    /**
+     * A stored version; {@code content} is null and {@code contentLength} set
+     * for list summaries.
+     */
+    public record NoteVersionRow(
+            long v,
+            String date,
+            String authorId,
+            String authorName,
+            String authorType,
+            String title,
+            String content,
+            long contentLength) {}
+
+    /**
+     * Version summaries ascending by {@code v}; {@code contentLength} is SQL
+     * {@code LENGTH}, as in intentd.
+     */
+    public List<NoteVersionRow> listNoteVersions(Connection c, String workspaceId, String noteId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT v, date, author_id, author_name, author_type, title, LENGTH(content) FROM note_version WHERE note_id=? AND workspace_id=? ORDER BY v")) {
+            ps.setString(1, noteId);
+            ps.setString(2, workspaceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<NoteVersionRow>();
+                while (rs.next()) {
+                    out.add(
+                            new NoteVersionRow(
+                                    rs.getLong(1),
+                                    rs.getString(2),
+                                    rs.getString(3),
+                                    rs.getString(4),
+                                    rs.getString(5),
+                                    rs.getString(6),
+                                    null,
+                                    rs.getLong(7)));
+                }
+                return out;
+            }
+        }
+    }
+
+    public Optional<NoteVersionRow> findNoteVersion(Connection c, String workspaceId, String noteId,
+            long v)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT v, date, author_id, author_name, author_type, title, content FROM note_version WHERE note_id=? AND workspace_id=? AND v=?")) {
+            ps.setString(1, noteId);
+            ps.setString(2, workspaceId);
+            ps.setLong(3, v);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                String content = rs.getString(7);
+                return Optional.of(
+                        new NoteVersionRow(
+                                rs.getLong(1),
+                                rs.getString(2),
+                                rs.getString(3),
+                                rs.getString(4),
+                                rs.getString(5),
+                                rs.getString(6),
+                                content,
+                                content.codePointCount(0, content.length())));
+            }
         }
     }
 

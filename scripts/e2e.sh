@@ -94,6 +94,37 @@ check "note.delete removes the note" '"deleted":true' "$(call note.delete "{\"wo
 check "note.get after delete is not-found" '"code":"not-found"' "$(call note.get "{\"workspaceId\":\"java-port\",\"noteId\":\"$note_id\"}")"
 check "spec note cannot be deleted" 'cannot be deleted' "$(call note.delete '{"workspaceId":"java-port","noteId":"spec"}')"
 
+# ---- Note version history (§5.2) ----
+nv() { printf '{"workspaceId":"java-port","noteId":"%s"%s}' "$1" "${2:+,$2}"; }
+vid="$(call note.create '{"workspaceId":"java-port","title":"History","content":"one"}' | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["note"]["id"])')"
+check "note.create records version 1 as a bare array" '[{"type":"snapshot","v":1,"date":"' "$(call note.listVersions "$(nv "$vid")")"
+check "versions carry the system author and contentLength" '"author":{"id":"system","name":"intentd","type":"system"},"title":"History","contentLength":3}' \
+  "$(call note.listVersions "$(nv "$vid")")"
+call note.update "$(nv "$vid" '"content":"two words"')" >/dev/null
+call note.update "$(nv "$vid" '"title":"Renamed"')" >/dev/null
+versions="$(call note.listVersions "$(nv "$vid")")"
+check "a content update adds version 2" '"v":2,' "$versions"
+check "a title-only update adds no version" 'ok' "$([[ "$versions" != *'"v":3'* ]] && echo ok)"
+check "note.getVersion returns the snapshot content" '"v":1,"date":"' "$(call note.getVersion "$(nv "$vid" '"v":1')")"
+check "note.getVersion content is the old text" '"title":"History","content":"one"}' "$(call note.getVersion "$(nv "$vid" '"v":1')")"
+check "a missing version is not-found" '"code":"not-found"' "$(call note.getVersion "$(nv "$vid" '"v":99')")"
+check "a string v is invalid-params" 'Missing required parameter: v' "$(call note.getVersion "$(nv "$vid" '"v":"1"')")"
+check "a non-integer v (1.0) is invalid-params" 'Missing required parameter: v' "$(call note.getVersion "$(nv "$vid" '"v":1.0')")"
+restored="$(call note.restoreVersion "$(nv "$vid" '"v":1')")"
+check "note.restoreVersion reports restoredFrom and the new v" '"ok":true,"noteId":"'"$vid"'","restoredFrom":1,"v":3,' "$restored"
+check "restore resets title and content and bumps rev" '"title":"History","content":"one"' "$restored"
+check "restore bumps rev" '"rev":3' "$restored"
+check "restore appends version 3 with the restored state" '"v":3,"date":"' "$(call note.listVersions "$(nv "$vid")")"
+check "restoreVersion of a missing version is not-found and writes nothing" '"rev":3' \
+  "$(call note.restoreVersion "$(nv "$vid" '"v":42')" >/dev/null; call note.get "$(nv "$vid")")"
+check "the spec alias reaches the spec's version 1" '[{"type":"snapshot","v":1,' "$(call note.listVersions "$(nv spec)")"
+for i in $(seq 1 52); do call note.update "$(nv "$vid" "\"content\":\"edit $i\"")" >/dev/null; done
+check "history keeps the newest 50 versions (v6..v55)" '50 6 55' \
+  "$(call note.listVersions "$(nv "$vid")" | python3 -I -c 'import json,sys; a=json.load(sys.stdin); print(len(a), a[0]["v"], a[-1]["v"])')"
+call note.delete "$(nv "$vid")" >/dev/null
+check "deleting a note deletes its versions" '0' \
+  "$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("select count(*) from note_version where note_id=?", (sys.argv[2],)).fetchone()[0])' "$data/intentd.db" "$vid")"
+
 check "unknown method is -32601" '"code":-32601' "$(call nope.nope)"
 check "wrong jsonrpc version is -32600" '"code":-32600' "$(raw '{"jsonrpc":"1.0","id":1,"method":"system.status"}')"
 check "top-level array is -32600" '"code":-32600' "$(raw '[{"jsonrpc":"2.0","id":1,"method":"system.status"}]')"
@@ -120,6 +151,9 @@ unsub="$(events unsubscribe)"
 check "events.unsubscribe succeeds, then stops delivery" '"first": {"success": true}' "$unsub"
 check "a second events.unsubscribe is success:false" '"again": {"success": false}' "$unsub"
 check "nothing arrives after unsubscribe" '"afterwards": 0' "$unsub"
+restore_ev="$(events restore)"
+check "note.restoreVersion emits one note:updated" 'ok' \
+  "$([[ "${restore_ev% expected *}" == "${restore_ev#* expected }" ]] && echo "ok: $restore_ev")"
 check "another connection cannot unsubscribe it" '"success": false' "$(events foreign)"
 check "empty eventTypes is invalid-params" '"code": "invalid-params"' "$(events call events.subscribe '{"eventTypes":[]}')"
 check "missing eventTypes is invalid-params" 'eventTypes must be a non-empty array' "$(events call events.subscribe '{}')"

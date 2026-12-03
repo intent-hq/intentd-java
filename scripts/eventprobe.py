@@ -116,6 +116,17 @@ def unsubscribe(path):
     print(json.dumps({"first": first, "again": again, "afterwards": len(sub.events())}))
 
 
+def restore(path):
+    """note.restoreVersion announces the restored note with note:updated."""
+    sub, other = Conn(path), Conn(path)
+    ws = other.call("workspace.create", {"title": "Restore"})["result"]["workspace"]["id"]
+    note = other.call("note.create", {"workspaceId": ws, "title": "R", "content": "a"})["result"]["note"]["id"]
+    other.call("note.update", {"workspaceId": ws, "noteId": note, "content": "b"})
+    sub.call("events.subscribe", {"eventTypes": ["note:*"], "workspaceId": ws})
+    other.call("note.restoreVersion", {"workspaceId": ws, "noteId": note, "v": 1})
+    print(",".join(label(p) + "@" + p["event"]["data"]["noteId"] for p in sub.events()) + " expected note:updated:update@" + note)
+
+
 def foreign(path):
     """A connection cannot remove another connection's subscription."""
     owner, intruder = Conn(path), Conn(path)
@@ -173,6 +184,8 @@ def main():
         filters(path)
     elif cmd == "unsubscribe":
         unsubscribe(path)
+    elif cmd == "restore":
+        restore(path)
     elif cmd == "foreign":
         foreign(path)
     elif cmd == "reply-first":

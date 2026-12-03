@@ -18,12 +18,13 @@ fast-starting native binary.
 | `system.status`, `system.shutdown` | Partial | Core fields plus `nativeImage`; shutdown is UDS-only |
 | `workspace.create/get/list` | Minimal | Metadata only; no git worktree, repository, or agents |
 | `note.list/get/create/update/delete` (§5.2) | Partial | Wire shape of `intent_core::model::Note`, `spec` alias, `rev` + `expectedVersion` → `-32005`, slim projection, line-numbered-content guard |
+| Note version history (§5.2) | Ported | `note.listVersions` (bare array) / `getVersion` / `restoreVersion`: one full snapshot per content write (create, content update, restore, the spec at workspace creation) in `note_version` with the note's `rev`, newest 50 kept, system author, cascade on delete. Notes from before this schema start their history at the next content write |
 | Events (§6.1–6.5) | Partial | `events.subscribe` / `events.unsubscribe` with exact and `prefix:*` filters, `workspaceId` scope, `replaceGroup`, `ws-sub-<n>` ids, per-connection lifetime, reply before the first event. Emits `workspace:created` and `note:created/updated/deleted` with intentd's payloads, UUIDv7 ids and the system actor, on both transports. In memory only: no `event.query`, no replay, no `lossRecovery` (ignored, as on a server without `eventStreamRecovery`); a subscriber more than 4096 events behind loses events |
 | SQLite store | Partial | Same table/column names as `intent-store/migrations/0001_init.sql` for the ported subset |
 
 Not ported (the other ~95%): `/tunnel`, `/invite` and `/node/*` endpoints, principals and multiplayer credentials, the Tailcat tunnel, event persistence and the other event types,
 agents and providers (ACP), PTY/terminals, git and source control, scripts and hooks,
-note version history and three-way merge, `@@@task` conversion, tasks, comments, search,
+`note.setContent` and its three-way merge, `@@@task` conversion, tasks, comments, search,
 MCP, voice, nodes and remote execution, the embedded JS runtime, and the sitter.
 
 `protocolVersion` reports `18.1` (the envelope version this follows) with an empty
