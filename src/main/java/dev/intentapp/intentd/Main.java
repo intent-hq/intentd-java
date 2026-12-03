@@ -136,6 +136,7 @@ public final class Main {
             var settings = new SettingsService(config, secrets, store, events, pins);
             settings.onServerChanges(server::check, server::apply);
             settings.register(router);
+            workspaces.useSettings(settings);
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");

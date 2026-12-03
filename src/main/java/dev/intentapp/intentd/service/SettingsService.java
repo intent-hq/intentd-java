@@ -343,6 +343,14 @@ public final class SettingsService {
         return config.has(path) ? "file" : "default";
     }
 
+    /**
+     * The effective value of a registry setting (pin, file, default), for other
+     * services.
+     */
+    public Object effective(String path) {
+        return registryValue(path);
+    }
+
     /** The registry's effective value: pin, else file, else schema default. */
     private Object registryValue(String path) {
         if (pins.containsKey(path)) {

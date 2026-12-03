@@ -31,7 +31,9 @@ def main():
     up(attention="review_required")
     review = c.call("workspace.get", {"workspaceId": ws})["result"]["workspace"]["displayStatus"]
     dismissed = c.call("workspace.dismissAttention", {"workspaceId": ws})["result"]["workspace"]
-    attention_events = [p["event"]["data"] for p in sub.events(0.5) if p["event"]["type"] == "workspace:attention-changed"]
+    # The workspace id is random (intentd's adjective-animal slug); report it as "life".
+    attention_events = [{**p["event"]["data"], "workspaceId": "life" if p["event"]["data"]["workspaceId"] == ws else "other"}
+                        for p in sub.events(0.5) if p["event"]["type"] == "workspace:attention-changed"]
     sched = c.call("workspace.delete", {"workspaceId": ws, "undoDelayMs": 30000})["result"]
     pending = "pendingDeleteAt" in c.call("workspace.get", {"workspaceId": ws})["result"]["workspace"]
     cancel = c.call("workspace.cancelDelete", {"workspaceId": ws})["result"]

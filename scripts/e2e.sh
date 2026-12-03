@@ -9,6 +9,8 @@ report="$root/target/e2e-report.md"
 data="$(mktemp -d)"
 sock="$data/intentd.sock"
 pass=0
+# Never provision under the real ~/intent/workspaces.
+export INTENTD_WORKSPACES_DIR="$data/workspaces"
 export INTENTD_HEARTBEAT_INTERVAL_MS=300 INTENTD_HEARTBEAT_TIMEOUT_MS=1000
 export INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS=400  # intentd waits 5 s; the e2e need not
 
@@ -73,9 +75,9 @@ check "client.hello mints a clientId" '"clientId":"cli-' "$(call client.hello '{
 check "client.hello keeps a given clientId" '"clientId":"cli-fixed"' "$(call client.hello '{"clientId":"cli-fixed"}')"
 check "system.status runs as native image" '"nativeImage":true' "$(call system.status)"
 
-ws="$(call workspace.create '{"title":"Java Port"}')"
-check "workspace.create slugs the id" '"id":"java-port"' "$ws"
-check "workspace.create avoids id collisions" '"id":"java-port-2"' "$(call workspace.create '{"title":"Java Port"}')"
+ws="$(call workspace.create '{"title":"Java Port","initialAgent":{"prompt":"Java port"}}')"
+check "workspace.create slugs the id from the initial prompt" '"id":"java-port"' "$ws"
+check "workspace.create avoids id collisions" '"id":"java-port-2"' "$(call workspace.create '{"title":"Java Port","initialAgent":{"prompt":"Java port"}}')"
 check "workspace.list returns both" '"java-port-2"' "$(call workspace.list)"
 
 check "spec note exists for a new workspace" '"isDefault":true' "$(call note.get '{"workspaceId":"java-port","noteId":"spec"}')"
@@ -404,6 +406,20 @@ check "each lifecycle flip publishes one workspace:updated" '"lifecycle": [["wor
 check "markSeen and dismissAttention clear the flag; review_required reads needs_attention" '"seen": "none", "review": "needs_attention", "dismissed": "none", "attentionEvents": [{"workspaceId": "life", "attention": "none"}, {"workspaceId": "life", "attention": "none"}]' "$lp"
 check "delete with an undo window, cancelDelete, immediate delete" '"sched": {"scheduled": true, "deleteAt": true}, "pending": true, "cancel": [{"cancelled": true}, {"cancelled": false}], "gone": {"success": true}, "after": "Workspace not found", "delEvents": ["workspace:delete-scheduled", "workspace:delete-cancelled", "workspace:deleted"]' "$lp"
 check "workspace.update errors follow intentd" '"errors": {"plainFolder": "invalid params: plainFolder is set only by workspace.create and cannot be changed", "parent": "invalid params: parentWorkspaceId is set only by workspace.create and cannot be changed", "retired": "workspace.update: status \"Retired\" is set only by workspace.retire", "disagree": "workspace.update: `archived` and `status` disagree", "emptyLabel": "workspace.update: `label` must not be empty (pass null to clear it)", "longLabel": "workspace.update: `label` must be at most 64 characters", "badStatus": "invalid params: unknown variant `Gone`, expected one of `Active`, `Inactive`, `Archived`, `Retired`, `Deleted`", "badTitle": "invalid params: invalid type: integer `3`, expected a string", "badDelay": "Invalid parameter: undoDelayMs must be a non-negative integer", "chiefArchiveOpt": "workspace.update: `autoArchiveDisabled` does not apply to the Chief workspace"}' "$lp"
+
+# ---- workspace.create with git worktrees (§5.1) ----
+gscratch="$data/git-scratch"; mkdir -p "$gscratch"
+gp="$(python3 -I "$root/scripts/gitprobe.py" "$sock" "$INTENTD_WORKSPACES_DIR" "$gscratch" 2>&1 || true)"
+check "a create on a local repo provisions <root>/<id>/<repo-slug> on a prompt-slug branch" '"first": {"id": "login-fix", "branch": "login-fix", "title": "Fix it", "checkoutMode": "worktree", "worktree": true, "onBranch": "login-fix", "baseIsHead": true, "meta": ["intentd", "login-fix", [], [], []]}' "$gp"
+check "ids and branches are uniquified; an omitted title is empty" '"second": {"id": "login-fix-2", "branch": "login-fix-2", "title": ""}' "$gp"
+check "a remote baseRef is canonicalised and fetched before checkout" '"fetched": {"baseRef": "main", "branch": "feature/x", "baseIsRemoteTip": true, "worktreeHead": true}' "$gp"
+check "an unresolvable baseRef is base-ref-unresolvable" '"unresolvable": [-32602, "invalid params: cannot resolve base ref '"'"'nope'"'"'", {"code": "base-ref-unresolvable", "baseRef": "nope"}]' "$gp"
+check "a branch checked out elsewhere is refused, leaving no folder behind" '"checkedOut": [-32602, "branch '"'"'feature/x'"'"' is already checked out in another worktree; choose a different branch or remove the conflicting worktree", {"code": "invalid-params"}], "noLeftover": true' "$gp"
+check "a failed base fetch is base-refresh-failed with a category" '"refresh": [-32603, "Couldn'"'"'t update main from origin: fatal: '"'"'<scratch>/missing.git'"'"' does not appear to be a git repository", {"code": "base-refresh-failed", "category": "repo-not-found", "baseRef": "main", "remote": "origin"}, true]' "$gp"
+check "skipBaseRefresh starts from the last-fetched remote branch" '"skipped": {"baseIsLastFetched": true, "checkoutMode": "worktree"}' "$gp"
+check "deleted ids are never reused; no repository means no worktree" '"plain": {"id": "login-fix-3", "branch": "login-fix", "noWorktree": true}' "$gp"
+check "delete removes the worktree, the generated branch and the folder, and keeps a named branch" '"cleaned": {"dirGone": true, "branchGone": true, "worktreeUnlisted": true, "explicitBranchKept": true}' "$gp"
+check "create errors follow intentd" '"errors": {"parent": [-32602, "invalid params: parent workspace ghost not found", {"code": "parent-workspace-not-found", "parentWorkspaceId": "ghost"}], "blankParent": [-32602, "parentWorkspaceId must be a non-blank string", {"code": "invalid-params"}], "badTitle": [-32602, "invalid params: invalid type: integer `3`, expected a string", {"code": "invalid-params"}], "remoteNoWorktree": true}' "$gp"
 
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"

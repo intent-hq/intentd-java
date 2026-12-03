@@ -1,12 +1,18 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -496,30 +502,290 @@ public final class WorkspaceService {
         return new String[] {c, id};
     }
 
-    private Map<String, Object> create(Params p) {
-        String title = p.requireString("title").strip();
-        if (title.isEmpty()) {
-            throw RpcException.invalidParams("title must not be empty");
+    // ---- create ------------------------------------------------------------------------------
+
+    private SettingsService settings;
+    private Path bootRoot = defaultWorkspacesRoot();
+    private boolean rootPinned = System.getenv("INTENTD_WORKSPACES_DIR") != null;
+
+    /** Ids chosen by in-flight creates, so two creates never pick the same one. */
+    private final Set<String> reservedIds = ConcurrentHashMap.newKeySet();
+
+    /** intentd's per-repository provisioning lock. */
+    private final Map<Path, Object> repoLocks = new ConcurrentHashMap<>();
+
+    /** Late wiring: the settings registry is built after this service. */
+    public void useSettings(SettingsService settings) {
+        this.settings = settings;
+    }
+
+    /**
+     * {@code default_workspaces_root}: {@code $INTENTD_WORKSPACES_DIR}, else
+     * {@code ~/intent/workspaces}.
+     */
+    static Path defaultWorkspacesRoot() {
+        String dir = System.getenv("INTENTD_WORKSPACES_DIR");
+        if (dir != null) {
+            return Path.of(dir);
         }
-        List<String> tags = p.optStringList("tags");
+        String home = System.getProperty("user.home");
+        return Path.of(home == null ? System.getProperty("java.io.tmpdir") : home, "intent",
+                "workspaces");
+    }
+
+    private Object setting(String path) {
+        return settings == null ? null : settings.effective(path);
+    }
+
+    static String expandTilde(String path) {
+        if (path.equals("~") || path.startsWith("~/")) {
+            return System.getProperty("user.home") + path.substring(1);
+        }
+        return path;
+    }
+
+    /** {@code resolve_workspaces_parent}. */
+    Path workspacesParent() {
+        String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
+        if (rootPinned || location.isEmpty()) {
+            return bootRoot;
+        }
+        var dir = Path.of(expandTilde(location));
+        if (!dir.isAbsolute()) {
+            throw new RpcException(RpcException.INTERNAL, "workspace.worktreesLocation must be an absolute path, got `" + location + "`", null);
+        }
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            throw new RpcException(RpcException.INTERNAL, "cannot create workspace.worktreesLocation directory " + dir + ": " + e.getMessage(), null);
+        }
+        return dir;
+    }
+
+    /** {@code canonicalise_base_ref}. */
+    static String canonicaliseBaseRef(String raw) {
+        for (String prefix : List.of("origin/", "upstream/", "fork/")) {
+            if (raw.startsWith(prefix) && raw.length() > prefix.length()) {
+                return raw.substring(prefix.length());
+            }
+        }
+        return raw;
+    }
+
+    /** Typed reads of the serde {@code WorkspaceCreate} fields. */
+    private static String createString(Map<String, Object> raw, String key) {
+        Object v = raw.get(key);
+        if (v == null || v instanceof String) {
+            return (String) v;
+        }
+        throw invalidField(key, "a string", v);
+    }
+
+    private static boolean createBool(Map<String, Object> raw, String key) {
+        Object v = raw.get(key);
+        if (v == null || v instanceof Boolean) {
+            return Boolean.TRUE.equals(v);
+        }
+        throw invalidField(key, "a boolean", v);
+    }
+
+    private static String nonEmpty(String s) {
+        return s == null || s.isEmpty()
+                ? null
+                : s;
+    }
+
+    /**
+     * {@code derive_workspace_id}: prompt slug or a random pair, never an id
+     * used before.
+     */
+    private String deriveId(String prompt, Path root) {
+        String slug = prompt == null ? null : Slugs.fromPrompt(prompt);
+        String base = slug != null ? slug : Slugs.generate();
+        for (int n = 1; ; n++) {
+            String candidate = n == 1 ? base : Slugs.withSuffix(base, n);
+            boolean used = store.tx(db -> store.workspaceIdEverUsed(db, candidate));
+            if (!used && !Files.exists(root.resolve(candidate)) && reservedIds.add(candidate)) {
+                return candidate;
+            }
+        }
+    }
+
+    private Map<String, Object> create(Params p) {
+        Map<String, Object> raw = p.raw();
+        String title = createString(raw, "title");
+        String statusMessage = createString(raw, "statusMessage");
+        String explicitBranch = nonEmpty(createString(raw, "branch"));
+        String baseRef = createString(raw, "baseRef");
+        String baseCommitSha = createString(raw, "baseCommitSha");
+        Object tagsRaw = raw.get("tags");
+        if (tagsRaw != null && !(tagsRaw instanceof List<?> l && l.stream().allMatch(String.class::isInstance))) {
+            throw invalidField("tags", "a sequence", tagsRaw instanceof List<?> ? "a string" : tagsRaw);
+        }
+        @SuppressWarnings("unchecked")
+        List<String> tags = tagsRaw == null ? List.of() : (List<String>) tagsRaw;
+        String path = createString(raw, "path");
+        String repositoryPath = createString(raw, "repositoryPath");
+        String repositoryOwner = createString(raw, "repositoryOwner");
+        String repositoryName = createString(raw, "repositoryName");
+        String worktreePath = createString(raw, "worktreePath");
+        String scope = createString(raw, "scope");
+        boolean skipIsolation = raw.containsKey("skipIsolation") ? createBool(raw, "skipIsolation") : createBool(raw, "skipWorktree");
+        boolean isRemote = createBool(raw, "isRemote");
+        String defaultModel = createString(raw, "defaultModel");
+        String remote = createString(raw, "remote");
+        boolean skipBaseRefresh = createBool(raw, "skipBaseRefresh");
+        String prompt = null;
+        if (raw.get("initialAgent") instanceof Map<?, ?> agent && agent.get("prompt") instanceof String s) {
+            prompt = s;
+        }
+        String parentId = null;
+        if (raw.get("parentWorkspaceId") != null) {
+            parentId = createString(raw, "parentWorkspaceId").strip();
+            if (parentId.isEmpty()) {
+                throw RpcException.invalidParams("parentWorkspaceId must be a non-blank string");
+            }
+            String pid = parentId;
+            if (!CHIEF_ID.equals(pid) && store.tx(db -> store.findWorkspace(db, pid)).isEmpty()) {
+                throw new RpcException(RpcException.INVALID_PARAMS, "invalid params: parent workspace " + pid + " not found",
+                        GitCli.ordered("code", "parent-workspace-not-found", "parentWorkspaceId", pid));
+            }
+        }
+        if (repositoryPath != null) {
+            repositoryPath = expandTilde(repositoryPath);
+        }
+        Path root = workspacesParent();
+        String id = deriveId(prompt, root);
+        try {
+            return createWith(
+                    id,
+                    root,
+                    title,
+                    statusMessage,
+                    explicitBranch,
+                    baseRef,
+                    baseCommitSha,
+                    tags,
+                    path,
+                    repositoryPath,
+                    repositoryOwner,
+                    repositoryName,
+                    worktreePath,
+                    scope,
+                    skipIsolation,
+                    isRemote,
+                    defaultModel,
+                    remote,
+                    skipBaseRefresh,
+                    prompt,
+                    parentId);
+        } finally {
+            reservedIds.remove(id);
+        }
+    }
+
+    private Map<String, Object> createWith(
+            String id,
+            Path root,
+            String title,
+            String statusMessage,
+            String explicitBranch,
+            String baseRef,
+            String baseCommitSha,
+            List<String> tags,
+            String path,
+            String repositoryPath,
+            String repositoryOwner,
+            String repositoryName,
+            String worktreePath,
+            String scope,
+            boolean skipIsolation,
+            boolean isRemote,
+            String defaultModel,
+            String remote,
+            boolean skipBaseRefresh,
+            String prompt,
+            String parentId) {
+        Path gitRepo = nonEmpty(repositoryPath) == null ? null : Path.of(repositoryPath);
+        if (gitRepo != null && !GitCli.isRepo(gitRepo)) {
+            gitRepo = null;
+        }
+        // Branch naming: an explicit branch wins; else <prefix><slug>, unique in the repo.
+        boolean branchAutoGenerated = explicitBranch == null;
+        String branch;
+        if (explicitBranch != null) {
+            branch = explicitBranch;
+        } else {
+            String slug = prompt == null ? null : Slugs.fromPrompt(prompt);
+            String prefix = setting("workspace.branchPrefix") instanceof String s ? s : "";
+            if (nonEmpty(repositoryPath) != null) {
+                String repoPrefix = RepoConfigFile.branchPrefix(Path.of(repositoryPath));
+                if (nonEmpty(repoPrefix) != null) {
+                    prefix = repoPrefix;
+                }
+            }
+            String desired = prefix + (slug != null ? slug : Slugs.generate());
+            branch = gitRepo != null ? GitCli.uniqueBranch(gitRepo, desired) : desired;
+        }
         String now = Ids.now();
-        WorkspaceRow row = store.tx(
-                db -> {
-                    String base = p.has("id") ? p.requireString("id") : Ids.slug(title);
-                    String id = base;
-                    for (int n = 2; store.findWorkspace(db, id).isPresent(); n++) {
-                        if (p.has("id")) {
-                            throw RpcException.invalidParams("workspace id already exists: " + base);
-                        }
-                        id = base + "-" + n;
+        var cols = new LinkedHashMap<String, Object>();
+        cols.put("status_message", statusMessage);
+        cols.put("base_ref", baseRef == null ? null : canonicaliseBaseRef(baseRef));
+        cols.put("base_commit_sha", baseCommitSha);
+        cols.put("last_activity", now);
+        cols.put("path", path);
+        cols.put("repository_path", repositoryPath);
+        cols.put("repository_owner", repositoryOwner);
+        cols.put("repository_name", repositoryName);
+        cols.put("worktree_path", worktreePath);
+        cols.put("scope", scope);
+        cols.put("skip_worktree", skipIsolation ? 1L : 0L);
+        cols.put("is_remote", isRemote ? 1L : 0L);
+        cols.put("default_model", defaultModel);
+        cols.put("parent_workspace_id", parentId);
+        WorkspaceRow row = newRow(id, title == null ? "" : title.strip(),
+                branch, tags, now)
+                .with(cols);
+        // Provision the checkout: <root>/<id>/<repo-slug> as a linked worktree on the branch.
+        if (gitRepo != null
+                && !isRemote
+                && !skipIsolation
+                && nonEmpty(worktreePath) == null) {
+            Path wsDir = root.resolve(id);
+            Path wt = wsDir.resolve(GitCli.folderSlug(GitCli.repoName(repositoryName, repositoryPath)));
+            String rem = nonEmpty(remote) == null ? "origin" : remote;
+            String base = row.str("base_ref");
+            Path repo = gitRepo;
+            String sha;
+            try {
+                synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                        k -> new Object())) {
+                    if (!skipBaseRefresh) {
+                        GitCli.refreshBase(repo, base, rem, GitCli.FETCH_TIMEOUT);
                     }
-                    var w = newRow(
-                            id,
-                            title,
-                            p.has("branch") ? p.requireString("branch") : id,
-                            tags == null ? List.of() : tags,
-                            now);
-                    store.insertWorkspace(db, w);
+                    sha = GitCli.provisionWorktree(repo, wt, branch, base, rem);
+                }
+            } catch (RuntimeException e) {
+                removeDirIfEmpty(wsDir);
+                throw e;
+            }
+            var provisioned = new LinkedHashMap<String, Object>();
+            provisioned.put("worktree_path", wt.toString());
+            provisioned.put("checkout_mode", "worktree");
+            if (row.str("base_commit_sha") == null) {
+                provisioned.put("base_commit_sha", sha);
+            }
+            row = row.with(provisioned);
+        }
+        Boolean autoCommit = setting("git.autoCommit") instanceof Boolean b ? b : Boolean.TRUE;
+        WorkspaceRow inserted = row;
+        store.tx(
+                db -> {
+                    store.insertWorkspace(db, inserted);
+                    store.setAutoCommitEnabled(db, id, autoCommit);
+                    if (branchAutoGenerated) {
+                        store.setBranchAutoGenerated(db, id, true);
+                    }
                     var spec = new NoteRow(
                             // intentd's workspace spec has the literal id "spec".
                             "spec",
@@ -541,20 +807,45 @@ public final class WorkspaceService {
                     store.insertNote(db, spec);
                     // intentd seeds the spec with its first version (insert_note_with_version_if_absent).
                     store.appendNoteVersion(db, spec, now, VersionAuthor.SYSTEM);
-                    return w;
+                    return null;
                 });
-        Map<String, Object> workspace = toWire(row, null, false);
+        Map<String, Object> workspace = toWire(inserted, null, false);
+        writeMetadataFile(root, id, workspace);
         var data = new LinkedHashMap<String, Object>();
-        data.put("workspaceId", row.id());
+        data.put("workspaceId", id);
         data.put("workspace", workspace);
-        events.publish("workspace:created", row.id(), data);
+        events.publish("workspace:created", id, data);
         // ensure_spec_note announces the seeded spec after the workspace.
         var spec = new LinkedHashMap<String, Object>();
         spec.put("noteId", "spec");
         spec.put("title", "Spec");
         spec.put("action", "create");
-        events.publish("note:created", row.id(), spec);
+        events.publish("note:created", id, spec);
         return Map.of("workspace", workspace);
+    }
+
+    private static void removeDirIfEmpty(Path dir) {
+        try {
+            Files.deleteIfExists(dir);
+        } catch (IOException ignored) {
+            // Not empty, or already gone.
+        }
+    }
+
+    /** {@code write_workspace_metadata_file}: best effort, as in intentd. */
+    private static void writeMetadataFile(Path root, String id, Map<String, Object> workspace) {
+        var value = new LinkedHashMap<>(workspace);
+        value.putIfAbsent("changesets", List.of());
+        value.putIfAbsent("timeline", List.of());
+        value.putIfAbsent("conversationInfo", List.of());
+        value.put("managedBy", "intentd");
+        try {
+            var dir = root.resolve(id).resolve(".workspace");
+            Files.createDirectories(dir);
+            Files.writeString(dir.resolve("workspace.json"), Json.writePretty(value));
+        } catch (IOException e) {
+            System.getLogger("intentd.workspaces").log(Level.WARNING, "workspace.create: failed to write .workspace/workspace.json: " + e.getMessage());
+        }
     }
 
     // ---- lifecycle -----------------------------------------------------------------------------
@@ -569,7 +860,7 @@ public final class WorkspaceService {
 
     private static RpcException retired(String id) {
         return new RpcException(RpcException.INVALID_PARAMS, "workspace " + id + " is retired; its folder on disk was deleted",
-                Map.of("code", "workspace-retired", "workspaceId", id));
+                GitCli.ordered("code", "workspace-retired", "workspaceId", id));
     }
 
     private void publishUpdated(String id, Map<String, Object> changes) {
@@ -745,8 +1036,82 @@ public final class WorkspaceService {
         if (pending != null) {
             pending.timer().cancel(false);
         }
-        store.tx(db -> store.deleteWorkspace(db, id));
+        WorkspaceRow gone = store.tx(db -> store.findWorkspace(db, id)).orElse(null);
+        boolean branchAuto = store.tx(db -> store.branchAutoGenerated(db, id));
+        store.tx(db -> store.deleteWorkspace(db, id, Ids.now()));
         events.publish("workspace:deleted", id, Map.of("workspaceId", id));
+        if (gone != null) {
+            Thread.ofVirtual()
+                    .name("workspace-cleanup-" + id)
+                    .start(() -> cleanUp(gone, branchAuto));
+        }
+    }
+
+    /**
+     * intentd's background delete cleanup: detach the worktree (and delete the
+     * branch when the daemon named it), then remove the workspace folders,
+     * unless a new workspace with this id reuses the folder.
+     */
+    private void cleanUp(WorkspaceRow w, boolean branchAutoGenerated) {
+        try {
+            var recreated = store.tx(db -> store.findWorkspace(db, w.id())).orElse(null);
+            String wt = nonEmpty(w.str("worktree_path"));
+            if (recreated != null && Objects.equals(recreated.str("worktree_path"), w.str("worktree_path"))) {
+                return;
+            }
+            Path root = workspacesParent();
+            String repoPath = nonEmpty(w.str("repository_path"));
+            if (!w.flag("plain_folder")
+                    && repoPath != null
+                    && wt != null
+                    && !w.flag("skip_worktree")
+                    && !w.flag("is_remote")) {
+                var repo = Path.of(repoPath);
+                var worktree = Path.of(wt);
+                synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                        k -> new Object())) {
+                    GitCli.removeWorktree(repo, worktree, w.str("branch"), branchAutoGenerated);
+                }
+            }
+            for (Path dir : dirCandidates(w.id(), wt, bootRoot, root)) {
+                deleteTree(dir);
+            }
+        } catch (RuntimeException e) {
+            System.getLogger("intentd.workspaces").log(Level.WARNING, "workspace.delete cleanup failed: " + e.getMessage());
+        }
+    }
+
+    /** {@code workspace_dir_candidates}. */
+    static List<Path> dirCandidates(String id, String worktreePath, Path bootRoot,
+            Path location) {
+        var dirs = new ArrayList<Path>();
+        if (worktreePath != null) {
+            var parent = Path.of(worktreePath).getParent();
+            if (parent != null && parent.getFileName() != null && parent.getFileName()
+                    .toString()
+                    .equals(id)) {
+                dirs.add(parent);
+            }
+        }
+        for (var dir : List.of(bootRoot.resolve(id), location.resolve(id))) {
+            if (!dirs.contains(dir)) {
+                dirs.add(dir);
+            }
+        }
+        return dirs;
+    }
+
+    private static void deleteTree(Path dir) {
+        if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try (var walk = Files.walk(dir)) {
+            for (var path : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(path);
+            }
+        } catch (IOException | UncheckedIOException e) {
+            System.getLogger("intentd.workspaces").log(Level.WARNING, "workspace.delete: cannot remove " + dir + ": " + e.getMessage());
+        }
     }
 
     private Map<String, Object> cancelDelete(String id) {
