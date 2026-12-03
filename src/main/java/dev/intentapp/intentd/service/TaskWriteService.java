@@ -1,5 +1,7 @@
 package dev.intentapp.intentd.service;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -19,6 +21,7 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.CheckboxLines.LineUpdate;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -26,7 +29,8 @@ import dev.intentapp.intentd.store.Store.VersionAuthor;
 /**
  * Task status and relation writes (protocol §5.4), ported from intentd: {@code
  * task.markAsTask}, {@code task.setRelations}, {@code task.updateNoteStatus},
- * {@code task.createPrerequisite}, with the ready set ({@code
+ * {@code task.createPrerequisite}, the checkbox writes {@code
+ * task.updateStatus} / {@code task.update}, with the ready set ({@code
  * compute_ready_task_ids}), the task events and linked-checkbox
  * materialization. Callers over the wire carry no agent, so events use the
  * system actor and intentd's agent-only guards (the terminal-status guard,
@@ -49,6 +53,8 @@ public final class TaskWriteService {
         router.register("task.setRelations", (p, c) -> setRelations(p));
         router.register("task.updateNoteStatus", (p, c) -> updateNoteStatus(p));
         router.register("task.createPrerequisite", (p, c) -> createPrerequisite(p));
+        router.register("task.updateStatus", (p, c) -> updateStatus(p));
+        router.register("task.update", (p, c) -> update(p));
     }
 
     // ---- params ------------------------------------------------------------------------------
@@ -743,6 +749,188 @@ public final class TaskWriteService {
         result.put("noteId", u.wire().id());
         result.put("status", status);
         result.put("note", NoteService.toWire(u.wire()));
+        return result;
+    }
+
+    // ---- checkbox writes ---------------------------------------------------------------------
+
+    /**
+     * intentd's {@code redirected_task_status}: the task status a checkbox word
+     * on a linked line moves the task to, or null when it already projects
+     * that word ({@code todo} reopens only {@code complete} / {@code
+     * in_progress}).
+     */
+    static String redirectedStatus(String word, String current) {
+        String next = switch (word) {
+            case "done" -> "complete";
+            case "in-progress" -> "in_progress";
+            default -> current.equals("complete") || current.equals("in_progress")
+                    ? "not_started"
+                    : null;
+        };
+        return next == null || next.equals(current)
+                ? null
+                : next;
+    }
+
+    /**
+     * {@code note} with new content, the next rev and a fresh {@code
+     * updatedAt}.
+     */
+    private static NoteRow withContent(NoteRow note, String content) {
+        return new NoteRow(
+                note.id(),
+                note.workspaceId(),
+                note.title(),
+                content,
+                note.contentType(),
+                note.tags(),
+                note.isPinned(),
+                note.isArchived(),
+                note.isDefault(),
+                note.parentId(),
+                note.visibility(),
+                note.taskJson(),
+                note.rev() + 1,
+                note.createdAt(),
+                Ids.now());
+    }
+
+    /**
+     * intentd's {@code resolve_linked_task}: the metadata of task note {@code
+     * id}, or null.
+     */
+    private TaskMeta linkedTask(Connection db, String workspaceId, String id) throws SQLException {
+        return id == null ? null : store.findNote(db, workspaceId, id)
+                .map(n -> TaskMeta.parse(n.taskJson()))
+                .orElse(null);
+    }
+
+    /**
+     * {@code task.updateStatus}: set the checkbox of the line(s) matching
+     * {@code taskText}. A line that links a task note redirects the write to
+     * that task's status, and materialization then rewrites the line. Edge
+     * whitespace is kept ({@code LineStable}).
+     */
+    private Map<String, Object> updateStatus(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        String taskText = requireStr(p, "taskText");
+        String status = requireStr(p, "status");
+        if (taskText.isEmpty()) {
+            throw SetContentRules.internal("Task text is required to identify the task");
+        }
+        String checkbox = CheckboxLines.checkboxFor(status);
+        if (checkbox == null) {
+            throw SetContentRules.internal("Status must be 'done', 'todo', or 'in-progress'");
+        }
+        String normalized = SetContentRules.trimUnicode(taskText);
+        record Outcome(NoteRow note, String taskId, String taskStatus) {}
+        Outcome o = store.tx(
+                db -> {
+                    NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    String linkedId = CheckboxLines.linkedTaskForText(note.content(), normalized);
+                    TaskMeta linked = linkedTask(db, workspaceId, linkedId);
+                    if (linked != null) {
+                        return new Outcome(note, linkedId, linked.status());
+                    }
+                    NoteRow next = withContent(note, CheckboxLines.applyStatus(note.content(), normalized, checkbox));
+                    store.updateNote(db, next);
+                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    return new Outcome(next, null, null);
+                });
+        if (o.taskId() != null) {
+            String next = redirectedStatus(status, o.taskStatus());
+            if (next != null) {
+                setNoteStatus(workspaceId, o.taskId(), next, null);
+            } else {
+                materializeLinkedCheckboxes(workspaceId, o.taskId(), all(workspaceId));
+            }
+        } else {
+            notes.scheduleAttribution(o.note());
+            notes.publishChange("note:updated", o.note(), "update");
+        }
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", o.note().id());
+        result.put("taskText", normalized);
+        result.put("status", status);
+        return result;
+    }
+
+    /**
+     * {@code task.update}: rewrite checkbox line {@code line} (text and/or
+     * status, guarded by {@code expected}). On a line that links a task note
+     * the marker projects that task's status: a status word is redirected to
+     * the task, and the parent is written only for a text edit or to heal a
+     * drifted marker. Read and write share one transaction, so intentd's
+     * re-derive loop is not needed.
+     */
+    private Map<String, Object> update(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        Object lineRaw = p.raw().get("line");
+        if (lineRaw == null) {
+            throw RpcException.invalidParams("Missing required parameter: line");
+        }
+        long line = NoteService.intLoose(lineRaw);
+        String text = optStr(p, "text");
+        String status = optStr(p, "status");
+        String expected = optStr(p, "expected");
+        if (text == null && status == null) {
+            throw SetContentRules.internal("Either text or status (or both) must be provided");
+        }
+        if (line < 1) {
+            throw SetContentRules.internal("Line number must be a positive integer");
+        }
+        if (status != null && CheckboxLines.checkboxFor(status) == null) {
+            throw SetContentRules.internal("Status must be 'todo', 'in-progress', or 'done'");
+        }
+        record Derived(NoteRow note, LineUpdate update, String taskId,
+                       String next, boolean wrote) {}
+        Derived d = store.tx(
+                db -> {
+                    NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    // The link is read from the post-edit line: `text` may retarget it.
+                    var postEdit = CheckboxLines.applyLineUpdate(note.content(), line, text, null, expected);
+                    String linkedId = CheckboxLines.linkedTaskAtLine(postEdit.content(), line);
+                    TaskMeta task = linkedTask(db, workspaceId, linkedId);
+                    String next = null;
+                    String lineStatus = status;
+                    if (task != null) {
+                        next = status == null ? null : redirectedStatus(status, task.status());
+                        lineStatus = CheckboxLines.statusWordFor(next != null ? next : task.status());
+                    }
+                    var update = CheckboxLines.applyLineUpdate(note.content(), line, text, lineStatus, expected);
+                    boolean write = task == null
+                            || text != null
+                            || (next == null && !update.content().equals(note.content()));
+                    if (!write) {
+                        return new Derived(note, update, task == null ? null : linkedId,
+                                next, false);
+                    }
+                    NoteRow written = withContent(note, update.content());
+                    store.updateNote(db, written);
+                    store.appendNoteVersion(db, written, written.updatedAt(), VersionAuthor.USER);
+                    return new Derived(written, update, task == null ? null : linkedId,
+                            next, true);
+                });
+        if (d.wrote()) {
+            notes.publishChange("note:updated", d.note(), "update");
+        }
+        if (d.taskId() != null && d.next() != null) {
+            setNoteStatus(workspaceId, d.taskId(), d.next(), null);
+        }
+        if (d.wrote()) {
+            notes.scheduleAttribution(d.note());
+        }
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", d.note().id());
+        result.put("lineNumber", line);
+        result.put("previousText", d.update().previousText());
+        result.put("newText", d.update().newText());
+        result.put("status", d.update().statusWord());
         return result;
     }
 

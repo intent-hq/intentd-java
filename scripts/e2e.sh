@@ -304,6 +304,17 @@ check "task.getMyTask serves status, subtasks and agents" '"mine": {"noteId": "B
 check "task.list pages with limit and nextToken, rows stamped with workspaceId" '"paged": {"rows": 1, "workspaceId": true, "next": true, "page2": 1}' "$tp"
 check "task errors follow intentd" '"errors": {"badStatus": "Invalid status: done. Must be one of: not_started, waiting, discussion_needed, blocked, in_progress, review_required, complete, cancelled", "notTask": "Note is not a task. Use markAsTask() first.", "stale": -32005, "markBad": "Invalid status: nope", "getMissing": "Task not found", "listBad": "Invalid status: nope. Must be one of:' "$tp"
 check "missing dependent and missing task note messages" '"preMissing": "Dependent note not found: nope", "myMissing": "not found: task note nope"}' "$tp"
+check "task.updateStatus sets a plain checkbox by its text and emits note:updated" '"plain": {"ok": true, "noteId": "D", "taskText": "alpha", "status": "done"}, "plainEvents": [["note:updated", "D"]]' "$tp"
+check "task.update rewrites one line's text and status, guarded by expected" \
+  '"lineUpd": {"ok": true, "noteId": "D", "lineNumber": 2, "previousText": "beta", "newText": "gamma", "status": "in-progress"}, "lineUpdEvents": [["note:updated", "D"]], "plainContent": "- [x] alpha\n  - [/] gamma\n\nplain text"' "$tp"
+check "task.updateStatus on a linked line moves the task, then materializes the line" \
+  '"redirect": {"ok": true, "noteId": "E", "taskText": "A link", "status": "in-progress"}, "redirectEvents": [["task:status-changed", "A"], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "aStatus": "in_progress", "eAfter": "- [/] [A link](intent://local/task/A)"' "$tp"
+check "task.update with only a status on a linked line writes the task, not the parent" \
+  '"lineRedirect": {"ok": true, "noteId": "E", "lineNumber": 1, "previousText": "[A link](intent://local/task/A)", "newText": "[A link](intent://local/task/A)", "status": "done"}, "lineRedirectEvents": [["task:status-changed", "A"], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "eDone": "- [x] [A link](intent://local/task/A)"' "$tp"
+check "note.listTasks mirrors the linked task's dependsOn" '"rows": [{"lineNumber": 1, "text": "A link", "status": "done", "taskNoteId": "A", "linkedTaskNoteId": "A", "dependsOn": ["B"]}]' "$tp"
+check "checkbox write errors follow intentd" \
+  '"checkboxErrors": {"noText": "Task text is required to identify the task", "badWord": "Status must be '"'"'done'"'"', '"'"'todo'"'"', or '"'"'in-progress'"'"'", "missingText": "Task not found: \"zzz\". Make sure the task text matches exactly.", "noLine": "Missing required parameter: line", "neither": "Either text or status (or both) must be provided", "zero": "Line number must be a positive integer", "past": "Line 9 does not exist. Note has 4 lines.", "notTask": "Line 4 is not a task. Expected format: \"- [ ] task text\". Found: \"plain text\""' "$tp"
+check "a stale expected text and a missing note are refused" '"expected": "Conflict detected: Task content has changed.\nExpected: \"nope\"\nActual: \"alpha\"\nAnother agent may have modified this task. Please re-read the note and try again.", "noNote": "Note not found: nope"}' "$tp"
 
 # ---- Truncated note reads and bounded reads (§5.2) ----
 notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }

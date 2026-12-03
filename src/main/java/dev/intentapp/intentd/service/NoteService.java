@@ -30,6 +30,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.NoteTasks.Row;
 import dev.intentapp.intentd.service.SetContentRules.Outcome;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
@@ -882,8 +883,27 @@ public final class NoteService {
         }
         NoteRow note = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
         int pageLimit = (int) Math.clamp(limit == null ? NoteTasks.DEFAULT_LIMIT : limit, 1, NoteTasks.MAX_LIMIT);
-        return NoteTasks.page(NoteTasks.parse(note.content()), workspaceId, noteId, pageLimit,
-                (String) token, NoteReadBounds.BUDGET);
+        List<Row> rows = NoteTasks.parse(note.content());
+        if (rows.stream().anyMatch(r -> r.taskNoteId() != null)) {
+            // Mirror each linked task note's relations onto its row.
+            List<NoteRow> all = store.tx(db -> store.listNotes(db, workspaceId));
+            Map<String, String> statuses = statusById(all);
+            var tasks = new HashMap<String, TaskMeta>();
+            for (NoteRow n : all) {
+                TaskMeta t = TaskMeta.parse(n.taskJson());
+                if (t != null) {
+                    tasks.putIfAbsent(n.id(), t);
+                }
+            }
+            rows = rows.stream()
+                       .map(r ->
+                               r.taskNoteId() != null && tasks.containsKey(r.taskNoteId())
+                                       ? r.withRelations(tasks.get(r.taskNoteId()), statuses)
+                                       : r)
+                       .toList();
+        }
+        return NoteTasks.page(rows, workspaceId, noteId, pageLimit, (String) token,
+                NoteReadBounds.BUDGET);
     }
 
     /** intentd's {@code opt_str}: a string, else absent. */
@@ -1136,7 +1156,7 @@ public final class NoteService {
      * intentd's {@code parse_int_loose}: an integer, a float truncated, a
      * string's leading integer, else 0.
      */
-    private static long intLoose(Object value) {
+    static long intLoose(Object value) {
         if (value instanceof Long l) {
             return l;
         }

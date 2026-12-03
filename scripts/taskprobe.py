@@ -50,6 +50,37 @@ def main():
     mine = call("task.getMyTask", taskNoteId=b)["result"]
     paged = call("task.list", limit=1)["result"]
     page2 = call("task.list", limit=1, nextToken=paged["nextToken"])["result"]
+    # checkbox writes: a plain checklist is written directly; a linked line redirects to the task
+    d_note = new("Plain", "- [ ] alpha\n  - [ ] beta\n\nplain text")
+    e_note = new("Linked", f"- [ ] [A link](intent://local/task/{a})")
+    sub.events(0.5)
+    get = lambda nid: call("note.get", noteId=nid)["result"]["note"]["content"]
+    kinds = lambda: [[p["event"]["type"], p["event"]["data"].get("noteId", p["event"]["data"].get("newStatus"))] for p in sub.events(0.8)]
+    plain = call("task.updateStatus", noteId=d_note, taskText=" alpha ", status="done")["result"]
+    plain_events = kinds()
+    line_upd = call("task.update", noteId=d_note, line=2, text=" gamma ", status="in-progress", expected="beta")["result"]
+    line_upd_events = kinds()
+    plain_content = get(d_note)
+    redirect = call("task.updateStatus", noteId=e_note, taskText="A link", status="in-progress")["result"]
+    redirect_events = kinds()
+    a_status = call("task.get", taskNoteId=a)["result"]["task"]["status"]
+    e_after = get(e_note)
+    line_redirect = call("task.update", noteId=e_note, line="1", status="done")["result"]
+    line_redirect_events = kinds()
+    e_done = get(e_note)
+    rows = call("note.listTasks", noteId=e_note)["result"]["tasks"]
+    checkbox_errors = {
+        "noText": call("task.updateStatus", noteId=d_note, taskText="", status="done").get("error", {}).get("message"),
+        "badWord": call("task.updateStatus", noteId=d_note, taskText="x", status="complete").get("error", {}).get("message"),
+        "missingText": call("task.updateStatus", noteId=d_note, taskText="zzz", status="done").get("error", {}).get("message"),
+        "noLine": call("task.update", noteId=d_note, status="done").get("error", {}).get("message"),
+        "neither": call("task.update", noteId=d_note, line=1).get("error", {}).get("message"),
+        "zero": call("task.update", noteId=d_note, line=0, status="done").get("error", {}).get("message"),
+        "past": call("task.update", noteId=d_note, line=9, status="done").get("error", {}).get("message"),
+        "notTask": call("task.update", noteId=d_note, line=4, status="done").get("error", {}).get("message"),
+        "expected": call("task.update", noteId=d_note, line=1, text="y", expected="nope").get("error", {}).get("message"),
+        "noNote": call("task.update", noteId="nope", line=1, status="done").get("error", {}).get("message"),
+    }
     errors = {
         "badStatus": call("task.updateNoteStatus", noteId=a, status="done").get("error", {}).get("message"),
         "notTask": call("task.updateNoteStatus", noteId=c_note, status="complete").get("error", {}).get("message"),
@@ -73,8 +104,12 @@ def main():
         "specNotTask": my, "mine": {k: mine[k] for k in ("noteId", "status", "subtasks", "assignedAgents")},
         "paged": {"rows": len(paged["tasks"]), "workspaceId": paged["tasks"][0].get("workspaceId") == ws, "next": paged["nextToken"] is not None, "page2": len(page2["tasks"])},
         "errors": errors,
+        "plain": plain, "plainEvents": plain_events, "lineUpd": line_upd, "lineUpdEvents": line_upd_events, "plainContent": plain_content,
+        "redirect": redirect, "redirectEvents": redirect_events, "aStatus": a_status, "eAfter": e_after,
+        "lineRedirect": line_redirect, "lineRedirectEvents": line_redirect_events, "eDone": e_done,
+        "rows": rows, "checkboxErrors": checkbox_errors,
     })
-    for name, nid in (("A", a), ("B", b), ("C", c_note), ("PRE", pre["prerequisiteNoteId"])):
+    for name, nid in (("A", a), ("B", b), ("C", c_note), ("D", d_note), ("E", e_note), ("PRE", pre["prerequisiteNoteId"])):
         out = out.replace(nid, name)
     print(out)
 

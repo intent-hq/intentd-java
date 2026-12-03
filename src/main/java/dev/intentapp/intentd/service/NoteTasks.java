@@ -11,9 +11,9 @@ import dev.intentapp.intentd.rpc.RpcException;
 /**
  * {@code note.listTasks}: intentd's {@code note_ops::parse_tasks} (checkbox
  * rows) and {@code note_read_bounds::note_tasks_page} (paging, including a row
- * whose text alone overflows the budget). Not ported: the linked task note's
- * {@code dependsOn} / {@code conflictsWith} / {@code unmetDependsOn}, which
- * need task notes.
+ * whose text alone overflows the budget). {@link NoteService} mirrors a linked
+ * task note's {@code dependsOn} / {@code conflictsWith} / {@code
+ * unmetDependsOn} onto its row.
  */
 final class NoteTasks {
     static final int DEFAULT_LIMIT = 1_000;
@@ -21,9 +21,23 @@ final class NoteTasks {
 
     private NoteTasks() {}
 
-    /** One checkbox line. */
-    record Row(long lineNumber, String text, String status,
-               String taskNoteId) {
+    /**
+     * One checkbox line; the relation lists are empty unless the linked task
+     * note has them.
+     */
+    record Row(
+            long lineNumber,
+            String text,
+            String status,
+            String taskNoteId,
+            List<String> dependsOn,
+            List<String> conflictsWith,
+            List<String> unmetDependsOn) {
+        Row withRelations(TaskMeta task, Map<String, String> statusById) {
+            return new Row(lineNumber, text, status, taskNoteId, task.dependsOn(),
+                    task.conflictsWith(), task.unmet(statusById));
+        }
+
         Map<String, Object> toWire(String servedText) {
             var m = new LinkedHashMap<String, Object>();
             m.put("lineNumber", lineNumber);
@@ -31,6 +45,15 @@ final class NoteTasks {
             m.put("status", status);
             m.put("taskNoteId", taskNoteId);
             m.put("linkedTaskNoteId", taskNoteId);
+            if (!dependsOn.isEmpty()) {
+                m.put("dependsOn", dependsOn);
+            }
+            if (!conflictsWith.isEmpty()) {
+                m.put("conflictsWith", conflictsWith);
+            }
+            if (!unmetDependsOn.isEmpty()) {
+                m.put("unmetDependsOn", unmetDependsOn);
+            }
             return m;
         }
     }
@@ -65,8 +88,15 @@ final class NoteTasks {
                 default -> "todo";
             };
             String text = link != null ? link[0] : SetContentRules.trimUnicode(stripAgentComments(taskText));
-            rows.add(new Row(i + 1, text, status,
-                    link != null ? link[1] : null));
+            rows.add(
+                    new Row(
+                            i + 1,
+                            text,
+                            status,
+                            link != null ? link[1] : null,
+                            List.of(),
+                            List.of(),
+                            List.of()));
         }
         return rows;
     }
