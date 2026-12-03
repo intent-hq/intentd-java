@@ -17,6 +17,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.service.Ids;
 import dev.intentapp.intentd.store.Store;
@@ -116,6 +117,12 @@ public final class EventBus {
 
     private void publish(String type, String workspaceId, Map<String, Object> actor,
                          String sessionId, Map<String, Object> data, boolean transientOnly) {
+        publishAttributed(type, workspaceId, attributeToCaller(actor), sessionId, data,
+                transientOnly);
+    }
+
+    private void publishAttributed(String type, String workspaceId, Map<String, Object> actor,
+            String sessionId, Map<String, Object> data, boolean transientOnly) {
         var event = new LinkedHashMap<String, Object>();
         event.put("type", type);
         event.put("workspaceId", workspaceId);
@@ -207,6 +214,56 @@ public final class EventBus {
      */
     static boolean typeMatches(String type, String pattern) {
         return pattern.endsWith(":*") ? type.startsWith(pattern.substring(0, pattern.length() - 1)) : type.equals(pattern);
+    }
+
+    /**
+     * {@code attribute_to_caller}: inside a wire request, a non-agent actor
+     * becomes the bound principal {@code {type: "user", id, name}}; the name
+     * is the login, else the display name, else the id.
+     */
+    private Map<String, Object> attributeToCaller(Map<String, Object> actor) {
+        String principalId = Caller.principalId();
+        if (principalId == null || "agent".equals(actor.get("type"))) {
+            return actor;
+        }
+        var user = new LinkedHashMap<String, Object>();
+        user.put("type", "user");
+        user.put("id", principalId);
+        user.put("name", attributionName(principalId));
+        return user;
+    }
+
+    /** {@code ATTRIBUTION_NAME_TTL}. */
+    private static final long ATTRIBUTION_NAME_TTL_NANOS = 2_000_000_000L;
+
+    private record CachedName(long loadedAt, String name) {}
+
+    private final Map<String, CachedName> attributionNames = new ConcurrentHashMap<>();
+
+    /**
+     * {@code principal_attribution_name}, reused for 2 s; the id when the
+     * principal cannot be read.
+     */
+    private String attributionName(String principalId) {
+        long now = System.nanoTime();
+        CachedName cached = attributionNames.get(principalId);
+        if (cached != null && now - cached.loadedAt() < ATTRIBUTION_NAME_TTL_NANOS) {
+            return cached.name();
+        }
+        Map<String, Object> p;
+        try {
+            p = store == null ? null : store.principal(principalId);
+        } catch (RuntimeException e) {
+            p = null;
+        }
+        if (p == null) {
+            return principalId;
+        }
+        String name = p.get("login") instanceof String login
+                ? login
+                : p.get("display_name") instanceof String display ? display : principalId;
+        attributionNames.put(principalId, new CachedName(now, name));
+        return name;
     }
 
     /** An RFC 9562 version 7 UUID, the format of intentd event ids. */

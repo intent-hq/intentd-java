@@ -754,15 +754,28 @@ final class AgentRuntime {
         m.put("id", id);
         m.put("role", role);
         m.put("content", content);
+        m.put("metadata", metadata);
         return m;
     }
 
-    void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message) {
+    /**
+     * {@code publish_agent_message_events}: {@code agent:message} and
+     * {@code agent:last-message} for a stored row. A user row also carries its
+     * correlation ids and the resolved {@code author}.
+     */
+    void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message,
+            String turnId) {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("agentId", agentId);
         payload.put("messageId", message.get("id"));
         payload.put("role", message.get("role"));
-        events.publishSession("agent:message", workspaceId, agentId, payload);
+        if (turnId != null) {
+            payload.put("turnId", turnId);
+        }
+        Map<?, ?> metadata = message.get("metadata") instanceof Map<?, ?> md ? md : null;
+        if (metadata != null && metadata.get("queueInfo") instanceof Map<?, ?> qi && qi.get("queuedMessageId") instanceof String qid) {
+            payload.put("queuedMessageId", qid);
+        }
         var last = new LinkedHashMap<String, Object>(payload);
         String role = (String) message.get("role");
         if (role.equals("user") || role.equals("assistant")) {
@@ -778,16 +791,29 @@ final class AgentRuntime {
                 last.put("lastToolUse", toolUse);
             }
         }
+        if (role.equals("user")) {
+            for (String field : List.of("submissionIds", "recoverySources")) {
+                if (metadata != null && metadata.containsKey(field)) {
+                    payload.put(field, metadata.get(field));
+                }
+            }
+            var author = Principals.author(store, workspaceId, metadata);
+            if (author != null) {
+                payload.put("author", author);
+                last.put("author", author);
+            }
+        }
+        events.publishSession("agent:message", workspaceId, agentId, payload);
         events.publishSession("agent:last-message", workspaceId, agentId, last);
     }
 
     // ---- turns ----------------------------------------------------------------------------------
 
     /** Runs one prompt turn on a virtual thread. */
-    void startTurn(Session s, String text) {
+    void startTurn(Session s, String text, String turnId) {
         Thread.ofVirtual()
                 .name("agent-turn-" + s.id)
-                .start(() -> runTurn(s, text));
+                .start(() -> runTurn(s, text, turnId));
     }
 
     /**
@@ -811,12 +837,12 @@ final class AgentRuntime {
         events.publishAgent("agent:status-changed", s.workspaceId, s.id, data);
     }
 
-    private void runTurn(Session s, String text) {
+    private void runTurn(Session s, String text, String turnId) {
         Live l;
         try {
             l = ensureLive(s);
         } catch (Failure f) {
-            failed(s, f.getMessage());
+            failed(s, f.getMessage(), turnId);
             return;
         }
         l.turn.lock();
@@ -848,7 +874,7 @@ final class AgentRuntime {
                     return;
                 }
                 setStatus(s, "error", false, false);
-                failed(s, f.getMessage());
+                failed(s, f.getMessage(), turnId);
                 return;
             }
             if (!release(l, t)) {
@@ -867,13 +893,16 @@ final class AgentRuntime {
                     meta.put("finishReason", stop);
                 }
                 var message = appendMessage(s.id, t.messageId, "assistant", t.blocks, meta, ended);
-                publishMessageEvents(s.workspaceId, s.id, message);
+                publishMessageEvents(s.workspaceId, s.id, message, turnId);
                 persisted = true;
             }
             var end = new LinkedHashMap<String, Object>();
             end.put("agentId", s.id);
             if (persisted) {
                 end.put("messageId", t.messageId);
+            }
+            if (turnId != null) {
+                end.put("turnId", turnId);
             }
             if (abnormal) {
                 end.put("finishReason", stop);
@@ -889,8 +918,7 @@ final class AgentRuntime {
             if (summary != null) {
                 idle.put("lastResponseSummary", summary);
             }
-            idle.put("agentName", s.name);
-            idle.put("isBackground", s.isBackground);
+            stampSessionSummary(s.id, idle);
             idle.put("isWaitingForOtherAgents", false);
             events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
             setStatus(s, "idle", false, false);
@@ -918,10 +946,13 @@ final class AgentRuntime {
         return text;
     }
 
-    private void failed(Session s, String error) {
+    private void failed(Session s, String error, String turnId) {
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("error", error);
+        if (turnId != null) {
+            data.put("turnId", turnId);
+        }
         events.publishAgent("agent:failed", s.workspaceId, s.id, data);
     }
 
@@ -977,7 +1008,7 @@ final class AgentRuntime {
             meta.put("status", "interrupted");
             meta.put("interruptReason", "user_stop");
             var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
-            publishMessageEvents(s.workspaceId, s.id, message);
+            publishMessageEvents(s.workspaceId, s.id, message, null);
             interruptedId = t.messageId;
             texts.addAll(AgentPreview.textBlocks(blocks));
         }
@@ -998,24 +1029,33 @@ final class AgentRuntime {
         }
         AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(texts));
         events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
-        var fresh = store.tx(db -> store.rows(db, "SELECT name, is_background, notifications_muted, completion_report FROM agent_session WHERE id = ?", s.id));
         var idle = new LinkedHashMap<String, Object>();
         idle.put("agentId", s.id);
         idle.put("reason", "interrupted");
         idle.put("status", "idle");
-        if (!fresh.isEmpty()) {
-            var row = fresh.getFirst();
-            idle.put("agentName", row.get("name"));
-            idle.put("isBackground", Long.valueOf(1).equals(row.get("is_background")));
-            if (Long.valueOf(1).equals(row.get("notifications_muted"))) {
-                idle.put("notificationsMuted", true);
-            }
-            if (row.get("completion_report") instanceof String report) {
-                idle.put("completionReport", report);
-                idle.put("report", report);
-            }
-        }
+        stampSessionSummary(s.id, idle);
         events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+    }
+
+    /**
+     * The session fields {@code agent:idle} carries: name, background flag,
+     * a muted flag and the completion report when set.
+     */
+    private void stampSessionSummary(String agentId, Map<String, Object> idle) {
+        var fresh = store.tx(db -> store.rows(db, "SELECT name, is_background, notifications_muted, completion_report FROM agent_session WHERE id = ?", agentId));
+        if (fresh.isEmpty()) {
+            return;
+        }
+        var row = fresh.getFirst();
+        idle.put("agentName", row.get("name"));
+        idle.put("isBackground", Long.valueOf(1).equals(row.get("is_background")));
+        if (Long.valueOf(1).equals(row.get("notifications_muted"))) {
+            idle.put("notificationsMuted", true);
+        }
+        if (row.get("completion_report") instanceof String report) {
+            idle.put("completionReport", report);
+            idle.put("report", report);
+        }
     }
 
     /** Stops every live process (shutdown). */

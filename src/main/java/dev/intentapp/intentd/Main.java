@@ -129,6 +129,7 @@ public final class Main {
             var uds = new UdsServer(socket, router);
             var events = new EventBus();
             events.persistTo(store);
+            router.bindCaller(store::primaryPrincipalId);
             new EventService(events).register(router);
             new EventLogService(store).register(router);
             var workspaces = new WorkspaceService(store, events);

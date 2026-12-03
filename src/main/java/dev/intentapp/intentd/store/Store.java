@@ -652,6 +652,68 @@ public final class Store implements AutoCloseable {
           WHERE id = new.agent_id;
         END;
         """,
+        // intent-store 0125 + 0126 + 0130 (+ 0171's role set): principals, the minted primary
+        // principal, workspace owners and membership.
+        """
+        CREATE TABLE principal (
+          id              TEXT PRIMARY KEY,
+          github_user_id  INTEGER UNIQUE,
+          login           TEXT,
+          display_name    TEXT,
+          avatar_url      TEXT,
+          is_primary      INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+          created_at      TEXT NOT NULL,
+          updated_at      TEXT NOT NULL
+        , identity_provider TEXT, instance_host TEXT, external_user_id TEXT);
+        CREATE UNIQUE INDEX principal_primary_uq ON principal (is_primary) WHERE is_primary = 1;
+        CREATE UNIQUE INDEX principal_identity_uq
+            ON principal (identity_provider, instance_host, external_user_id)
+         WHERE identity_provider IS NOT NULL;
+        CREATE TABLE workspace_member (
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          principal_id TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+          role TEXT NOT NULL CHECK (role IN ('owner', 'collaborator', 'manager')),
+          added_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, principal_id)
+        );
+        CREATE INDEX workspace_member_principal_idx ON workspace_member (principal_id);
+        CREATE UNIQUE INDEX workspace_member_owner_uq ON workspace_member (workspace_id) WHERE role = 'owner';
+        ALTER TABLE workspace ADD COLUMN legacy_author_principal_id TEXT;
+        ALTER TABLE workspace ADD COLUMN owner_principal_id TEXT;
+        INSERT INTO principal (id, github_user_id, login, display_name, avatar_url, is_primary, created_at, updated_at)
+        SELECT
+          lower(
+            hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2)
+            || '-' || substr('89ab', (abs(random()) % 4) + 1, 1) || substr(hex(randomblob(2)), 2)
+            || '-' || hex(randomblob(6))
+          ),
+          NULL, NULL, NULL, NULL, 1,
+          strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+          strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE NOT EXISTS (SELECT 1 FROM principal WHERE is_primary = 1);
+        UPDATE workspace
+        SET owner_principal_id = (SELECT id FROM principal WHERE is_primary = 1)
+        WHERE owner_principal_id IS NULL;
+        UPDATE workspace
+        SET legacy_author_principal_id = (SELECT id FROM principal WHERE is_primary = 1)
+        WHERE legacy_author_principal_id IS NULL;
+        INSERT OR IGNORE INTO workspace_member (workspace_id, principal_id, role, added_at)
+        SELECT w.id, p.id, 'owner', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        FROM workspace w, principal p
+        WHERE p.is_primary = 1;
+        CREATE TRIGGER workspace_owner_default_ai
+        AFTER INSERT ON workspace
+        BEGIN
+          UPDATE workspace
+          SET owner_principal_id = (SELECT id FROM principal WHERE is_primary = 1)
+          WHERE id = NEW.id AND owner_principal_id IS NULL;
+
+          INSERT OR IGNORE INTO workspace_member (workspace_id, principal_id, role, added_at)
+          SELECT NEW.id, p.id, 'owner', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          FROM principal p
+          WHERE p.id = COALESCE(NEW.owner_principal_id, (SELECT id FROM principal WHERE is_primary = 1));
+        END;
+        """,
     };
 
     /**
@@ -1331,6 +1393,37 @@ public final class Store implements AutoCloseable {
      * Rows of {@code sql} as column → value maps (TEXT as String, INTEGER as
      * Long).
      */
+    private volatile String primaryPrincipal;
+
+    /** {@code get_primary_principal().id} (minted by the principals migration). */
+    public String primaryPrincipalId() {
+        String id = primaryPrincipal;
+        if (id == null) {
+            id = tx(db -> {
+                var r = rows(db, "SELECT id FROM principal WHERE is_primary = 1");
+                return r.isEmpty() ? null : (String) r.getFirst().get("id");
+            });
+            primaryPrincipal = id;
+        }
+        return id;
+    }
+
+    /** A {@code principal} row, or null; safe inside a running {@link #tx}. */
+    public Map<String, Object> principal(String id) {
+        Work<Map<String, Object>> read = db -> {
+            var r = rows(db, "SELECT * FROM principal WHERE id = ?", id);
+            return r.isEmpty() ? null : r.getFirst();
+        };
+        if (lock.isHeldByCurrentThread()) {
+            try {
+                return read.run(db);
+            } catch (SQLException e) {
+                throw new StoreException(e);
+            }
+        }
+        return tx(read);
+    }
+
     public List<Map<String, Object>> rows(Connection c, String sql, Object... args) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             for (int i = 0; i < args.length; i++) {

@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
@@ -60,6 +61,14 @@ public final class Router {
     }
 
     private final Map<String, Handler> handlers = new HashMap<>();
+
+    /** The principal every wire connection is bound to (the primary principal). */
+    private volatile Supplier<String> principal = () -> null;
+
+    /** Binds each request to {@code principal} ({@link Caller}). */
+    public void bindCaller(Supplier<String> principal) {
+        this.principal = principal;
+    }
 
     public Router register(String method, Handler handler) {
         handlers.put(method, handler);
@@ -136,7 +145,7 @@ public final class Router {
             return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
         }
         try {
-            Object result = handler.handle(new Params(params), connection);
+            Object result = Caller.with(principal.get(), () -> handler.handle(new Params(params), connection));
             if (isNotification) {
                 return null;
             }

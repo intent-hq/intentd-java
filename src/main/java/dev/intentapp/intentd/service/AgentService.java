@@ -10,6 +10,7 @@ import java.util.UUID;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -521,21 +522,89 @@ public final class AgentService {
             throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
         }
         String messageId = p.get("messageId") instanceof String m ? m : "user-msg-" + UUID.randomUUID();
+        Map<String, Object> metadata = stampPrincipalAttribution(p.get("messageMetadata"));
+        metadata = stampDirectCorrelation(metadata, messageId);
         var block = new LinkedHashMap<String, Object>();
         block.put("type", "text");
         block.put("text", content);
         var blocks = new ArrayList<Map<String, Object>>();
         blocks.add(block);
         String now = Ids.now();
-        var message = runtime.appendMessage(id, messageId, "user", blocks, null, now);
+        String turnId = "user-msg-" + UUID.randomUUID();
+        var message = runtime.appendMessage(id, messageId, "user", blocks, metadata, now);
         store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
-        runtime.publishMessageEvents(s.workspaceId, id, message);
-        runtime.startTurn(s, content);
+        runtime.publishMessageEvents(s.workspaceId, id, message, turnId);
+        runtime.startTurn(s, content, turnId);
         var out = new LinkedHashMap<String, Object>();
         out.put("success", true);
         out.put("queued", false);
         out.put("messageId", messageId);
         out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        out.put("turnId", turnId);
+        return out;
+    }
+
+    /**
+     * {@code stamp_principal_attribution}: a user send's metadata carries the
+     * bound caller's {@code fromPrincipalId}; client-supplied correlation,
+     * author and agent-sender keys are dropped. Non-object metadata is
+     * refused.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> stampPrincipalAttribution(Object raw) {
+        String principal = Caller.principalId();
+        Map<String, Object> obj;
+        if (raw == null) {
+            if (principal == null) {
+                return null;
+            }
+            obj = new LinkedHashMap<>();
+        } else if (raw instanceof Map<?, ?> m) {
+            obj = new LinkedHashMap<>((Map<String, Object>) m);
+        } else {
+            throw RpcException.invalidParams("invalid params: messageMetadata must be an object");
+        }
+        if (obj.containsKey("mergedMessageMetadata")) {
+            if (!(obj.get("mergedMessageMetadata") instanceof List<?> entries)) {
+                throw RpcException.invalidParams("invalid params: mergedMessageMetadata must be an array of objects or null");
+            }
+            var stamped = new ArrayList<Object>();
+            for (Object e : entries) {
+                if (e instanceof Map<?, ?> contribution) {
+                    var c = new LinkedHashMap<>((Map<String, Object>) contribution);
+                    c.remove("mergedMessageMetadata");
+                    stampObject(c, principal);
+                    stamped.add(c);
+                } else if (e == null) {
+                    stamped.add(null);
+                } else {
+                    throw RpcException.invalidParams("invalid params: mergedMessageMetadata must be an array of objects or null");
+                }
+            }
+            obj.put("mergedMessageMetadata", stamped);
+        }
+        stampObject(obj, principal);
+        return obj;
+    }
+
+    private static void stampObject(Map<String, Object> obj, String principal) {
+        obj.remove("submissionIds");
+        obj.remove("recoverySources");
+        obj.remove("humanAuthor");
+        if (principal != null) {
+            obj.remove("fromAgentId");
+            obj.remove("fromAgentName");
+            obj.put("fromPrincipalId", principal);
+        } else {
+            obj.remove("fromPrincipalId");
+        }
+    }
+
+    /** {@code stamp_direct_correlation}: the row's own id as its submission. */
+    static Map<String, Object> stampDirectCorrelation(Map<String, Object> metadata, String id) {
+        var out = metadata == null ? new LinkedHashMap<String, Object>() : metadata;
+        out.remove("recoverySources");
+        out.put("submissionIds", new ArrayList<Object>(List.of(id)));
         return out;
     }
 

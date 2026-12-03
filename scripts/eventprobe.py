@@ -79,7 +79,7 @@ def flow(path):
     got = sub.events()
     bad = [p for p in got if p["subscriptionId"] != sid or list(p["event"]) != EVENT_KEYS
            or not UUID_V7.match(p["event"]["id"]) or p["event"]["workspaceId"] != ws
-           or p["event"]["actor"] != {"type": "system", "id": "system", "name": "System"}]
+           or not (p["event"]["actor"]["type"] == "user" and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", p["event"]["actor"]["id"]) and p["event"]["actor"]["name"] == p["event"]["actor"]["id"] and list(p["event"]["actor"]) == ["type", "id", "name"])]
     created = got[0]["event"]["data"] if got else {}
     print(json.dumps({
         "subscriptionId": sid,

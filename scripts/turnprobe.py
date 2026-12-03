@@ -30,6 +30,8 @@ def main():
             text = text.replace(i, "<" + k + ">")
         text = re.sub(r'"(createdAt|updatedAt|lastActivity|turnStartedAt|turnEndedAt)": "[^"]+"', r'"\1": "<t>"', text)
         text = re.sub(r'"timestamp": \d+', '"timestamp": "<ms>"', text)
+        text = re.sub(r'user-msg-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '<turn>', text)
+        text = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', '<principal>', text)
         return json.loads(text)
 
     sub.events(0.3)
