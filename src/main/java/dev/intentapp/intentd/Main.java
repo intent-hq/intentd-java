@@ -138,12 +138,20 @@ public final class Main {
             files.register(router);
             new AttachmentService(store, files, workspaces).register(router);
             var pty = new PtyHost();
-            Runtime.getRuntime().addShutdownHook(new Thread(pty::killAll));
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
             workspaces.onRetire(terminals::killWorkspace);
             workspaces.onDelete(terminals::killWorkspace);
-            new ScriptService(store, events, files).register(router);
+            var scripts = new ScriptService(store, events, files, pty, dataDir);
+            scripts.register(router);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                scripts.stopAll();
+                pty.killAll();
+            }));
+            workspaces.onRetire(scripts::closeWorkspace);
+            workspaces.onDelete(scripts::closeWorkspace);
+            workspaces.onArchive(scripts::stopForArchive);
+            workspaces.onUnarchive(ws -> Thread.ofVirtual().start(() -> scripts.startAutoStart(ws)));
             new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
@@ -160,6 +168,8 @@ public final class Main {
             workspaces.useSettings(settings);
             new RulesService(store, settings).register(router);
             git.use(settings, events);
+            scripts.useSettings(settings);
+            scripts.restoreAtBoot();
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
@@ -186,6 +196,9 @@ public final class Main {
             stopped.await();
             wss.stop();
             uds.close();
+            // Before the store closes: supervisors persist their final state.
+            scripts.stopAll();
+            pty.killAll();
             System.err.println("intentd-java stopped");
         }
     }

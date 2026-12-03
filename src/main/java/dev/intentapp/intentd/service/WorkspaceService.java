@@ -1600,6 +1600,20 @@ public final class WorkspaceService {
 
     private final List<Consumer<String>> deleteHooks = new CopyOnWriteArrayList<>();
 
+    private final List<Consumer<String>> archiveHooks = new CopyOnWriteArrayList<>();
+
+    private final List<Consumer<String>> unarchiveHooks = new CopyOnWriteArrayList<>();
+
+    /** Late wiring: called once an archive has been persisted. */
+    public void onArchive(Consumer<String> hook) {
+        archiveHooks.add(hook);
+    }
+
+    /** Late wiring: called once a plain unarchive has been persisted. */
+    public void onUnarchive(Consumer<String> hook) {
+        unarchiveHooks.add(hook);
+    }
+
     /** Late wiring: called with the workspace id once its row is deleted. */
     public void onDelete(Consumer<String> hook) {
         deleteHooks.add(hook);
@@ -1854,6 +1868,7 @@ public final class WorkspaceService {
         changes.put("status", "Archived");
         changes.put("archivedAt", now);
         publishUpdated(id, changes);
+        archiveHooks.forEach(h -> h.accept(id));
         return plain(stored);
     }
 
@@ -1885,6 +1900,9 @@ public final class WorkspaceService {
         changes.put("status", stored.str("status"));
         changes.put("archivedAt", null);
         publishUpdated(id, changes);
+        if (w.archived()) {
+            unarchiveHooks.forEach(h -> h.accept(id));
+        }
         return plain(stored);
     }
 

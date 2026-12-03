@@ -11,11 +11,13 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -995,6 +997,120 @@ public final class Store implements AutoCloseable {
             }
         }
         return true;
+    }
+
+    // ---- script runs (script_repo.rs) ---------------------------------------------------------
+
+    private static int update(Connection c, String sql, Object... args) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                ps.setObject(i + 1,
+                        args[i] instanceof Boolean b ? (b ? 1L : 0L) : args[i]);
+            }
+            return ps.executeUpdate();
+        }
+    }
+
+    /** {@code admit_script_run}: false for an unknown script. */
+    public boolean admitScriptRun(Connection c, String ws, String id,
+            String token)
+            throws SQLException {
+        return update(c, "UPDATE script SET pending_run_id = ?, latest_run_id = ?, latest_run_result = NULL, pending_started_at = NULL, was_running = CASE WHEN mode = 'command' THEN 1 ELSE was_running END WHERE workspace_id = ? AND id = ?",
+                token, token, ws, id)
+                > 0;
+    }
+
+    public void startScriptRun(Connection c, String ws, String id,
+            String token, String started)
+            throws SQLException {
+        update(c, "UPDATE script SET pending_started_at = ?, was_running = 1 WHERE workspace_id = ? AND id = ? AND pending_run_id = ?",
+                started, ws, id, token);
+    }
+
+    /**
+     * {@code settle_script_run}: compare-and-set on the pending token; false
+     * when another run owns the row.
+     */
+    public boolean settleScriptRun(Connection c, String ws, String id,
+            String token, Map<String, Object> result, boolean recovery)
+            throws SQLException {
+        String encoded = Json.write(result);
+        return update(c, "UPDATE script SET last_run = CASE WHEN mode = 'command' THEN ? ELSE last_run END, latest_run_result = ?, archived_at = CASE WHEN purpose = 'oneOff' THEN coalesce(archived_at, ?) ELSE archived_at END, pending_run_id = NULL, pending_started_at = NULL, was_running = CASE WHEN ? THEN CASE WHEN mode = 'command' THEN 1 ELSE was_running END ELSE 0 END WHERE workspace_id = ? AND id = ? AND pending_run_id = ?",
+                encoded, encoded, result.get("stoppedAt"), recovery, ws, id, token)
+                > 0;
+    }
+
+    /** {@code pending_script_runs}: (workspace, id, token, startedAt). */
+    public List<String[]> pendingScriptRuns(Connection c) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT workspace_id, id, pending_run_id, pending_started_at FROM script WHERE pending_run_id IS NOT NULL");
+             ResultSet rs = ps.executeQuery()) {
+            var out = new ArrayList<String[]>();
+            while (rs.next()) {
+                out.add(new String[] {rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4)});
+            }
+            return out;
+        }
+    }
+
+    public void setScriptWasRunning(Connection c, String ws, String id,
+            boolean wasRunning)
+            throws SQLException {
+        update(c, "UPDATE script SET was_running = ? WHERE id = ? AND workspace_id = ?",
+                wasRunning, id, ws);
+    }
+
+    public boolean setScriptAutoStart(Connection c, String ws, String id,
+            Boolean autoStart, String updatedAt)
+            throws SQLException {
+        return update(
+                c,
+                "UPDATE script SET auto_start = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                autoStart == null ? null : (Object) (autoStart ? 1L : 0L),
+                updatedAt,
+                id,
+                ws)
+                > 0;
+    }
+
+    /** {@code list_was_running_script_ids}: "ws\0id" keys. */
+    public Set<String> wasRunningScripts(Connection c) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT workspace_id, id FROM script WHERE was_running = 1");
+             ResultSet rs = ps.executeQuery()) {
+            var out = new HashSet<String>();
+            while (rs.next()) {
+                out.add(rs.getString(1) + "\0" + rs.getString(2));
+            }
+            return out;
+        }
+    }
+
+    /** The latest run token and, once settled, its result. */
+    public record LatestRun(String token, Map<String, Object> result) {}
+
+    /** {@code latest_script_run}. */
+    @SuppressWarnings("unchecked")
+    public Optional<LatestRun> latestScriptRun(Connection c, String ws, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT latest_run_id, pending_run_id, latest_run_result FROM script WHERE workspace_id=? AND id=? AND latest_run_id IS NOT NULL")) {
+            ps.setString(1, ws);
+            ps.setString(2, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                String token = rs.getString(1);
+                String pending = rs.getString(2);
+                String result = rs.getString(3);
+                Map<String, Object> parsed = null;
+                if (pending == null
+                        && result != null
+                        && Json.parse(result) instanceof Map<?, ?> m
+                        && token.equals(m.get("runId"))) {
+                    parsed = (Map<String, Object>) m;
+                }
+                return Optional.of(new LatestRun(token, parsed));
+            }
+        }
     }
 
     /** An {@code attachments} row. */
