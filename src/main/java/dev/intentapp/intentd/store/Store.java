@@ -145,6 +145,18 @@ public final class Store implements AutoCloseable {
           PRIMARY KEY (workspace_id, idempotency_key)
         );
         CREATE INDEX idx_idempotency_created ON idempotency_key(created_at);
+        """,
+        // intent-store 0028 + 0030: one line-attribution row per note, cascading with it.
+        """
+        CREATE TABLE note_line_attribution (
+          note_id           TEXT NOT NULL,
+          workspace_id      TEXT NOT NULL,
+          computed_at       TEXT NOT NULL,
+          attributions_json TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, note_id),
+          FOREIGN KEY (note_id, workspace_id) REFERENCES note(id, workspace_id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_note_line_attribution_workspace ON note_line_attribution(workspace_id);
         """,};
 
     /**
@@ -522,6 +534,54 @@ public final class Store implements AutoCloseable {
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
             }
+        }
+    }
+
+    /** Every stored version of a note with its content, oldest first. */
+    public List<NoteVersionRow> listNoteVersionsFull(Connection c, String workspaceId, String noteId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT v, date, author_id, author_name, author_type, title, content FROM note_version WHERE note_id=? AND workspace_id=? ORDER BY v")) {
+            ps.setString(1, noteId);
+            ps.setString(2, workspaceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<NoteVersionRow>();
+                while (rs.next()) {
+                    String content = rs.getString(7);
+                    out.add(
+                            new NoteVersionRow(
+                                    rs.getLong(1),
+                                    rs.getString(2),
+                                    rs.getString(3),
+                                    rs.getString(4),
+                                    rs.getString(5),
+                                    rs.getString(6),
+                                    content,
+                                    content.codePointCount(0, content.length())));
+                }
+                return out;
+            }
+        }
+    }
+
+    /** {computed_at, attributions_json} of a note's line attribution, if computed. */
+    public Optional<String[]> findLineAttribution(Connection c, String workspaceId, String noteId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT computed_at, attributions_json FROM note_line_attribution WHERE workspace_id=? AND note_id=?")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, noteId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(new String[] {rs.getString(1), rs.getString(2)}) : Optional.empty();
+            }
+        }
+    }
+
+    public void upsertLineAttribution(Connection c, String workspaceId, String noteId,
+            String computedAt, String attributionsJson)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note_line_attribution (note_id, workspace_id, computed_at, attributions_json) VALUES (?,?,?,?) ON CONFLICT(workspace_id, note_id) DO UPDATE SET computed_at=excluded.computed_at, attributions_json=excluded.attributions_json")) {
+            ps.setString(1, noteId);
+            ps.setString(2, workspaceId);
+            ps.setString(3, computedAt);
+            ps.setString(4, attributionsJson);
+            ps.executeUpdate();
         }
     }
 

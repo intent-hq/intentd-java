@@ -10,6 +10,7 @@ data="$(mktemp -d)"
 sock="$data/intentd.sock"
 pass=0
 export INTENTD_HEARTBEAT_INTERVAL_MS=300 INTENTD_HEARTBEAT_TIMEOUT_MS=1000
+export INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS=400  # intentd waits 5 s; the e2e need not
 
 [[ -x "$bin" ]] || { echo "missing native binary: $bin (run: mvn -Pnative package)" >&2; exit 2; }
 
@@ -242,6 +243,22 @@ check "bad base64 is -32603 with the base64 crate's message" '"code":-32603,"mes
 check "a missing asset is -32603" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"nope.png"}')"
 check "an asset id cannot leave the workspace folder" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"../../intentd.db"}')"
 check "a malformed workspace-asset url is -32603" 'Invalid workspace-asset URL format: workspace-asset://x' "$(call note.readAsset '{"workspaceId":"java-port","asset":"workspace-asset://x"}')"
+
+# ---- Line attribution (§5.2.1) ----
+la="$(python3 -I "$root/scripts/noteprobe.py" "$sock" attribution 2>&1 || true)"
+check "lineAttribution.load is null before the first computation" '"before": null' "$la"
+check "computeNow answers ok" '"computeNow": {"ok": true}' "$la"
+check "each line is attributed to the version that last changed it" '"lineVersions": {"1": 2, "2": 3, "3": 3}' "$la"
+check "attributions carry the version author and a millisecond timestamp" '"author": {"id": "user", "name": "User", "type": "user"}' "$la"
+check "attribution keys are in intentd's string order" '"keyOrder": ["1", "10", "11", "2", "3"' "$la"
+check "maxLines pages with truncated and nextStartLine" '"page": {"keys": ["1", "2"], "truncated": true, "nextStartLine": 3}' "$la"
+check "startLine reads on" '"fromLine10": ["10", "11"]' "$la"
+check "a content write recomputes after the debounce and emits line-attribution:updated" '"debounced": true, "event": "line-attribution:updated"' "$la"
+check "a metadata write schedules no recompute" '"metadataOnly": true' "$la"
+check "startLine 0 is invalid-params" 'startLine must be a positive integer' "$(op note.lineAttribution.load "$m" '"startLine":0')"
+check "lineAttribution on a missing note is not-found" '"code":-32602,"message":"not found: note nope","data":{"code":"not-found"}' "$(op note.lineAttribution.load nope)"
+check "version methods on a missing note say intentd's not-found" '"message":"not found: note nope"' "$(op note.listVersions nope)"
+check "a missing version says intentd's not-found" "\"message\":\"not found: note version $m@99\"" "$(op note.getVersion "$m" '"v":99')"
 
 # ---- note.updateMetadata and note.listTasks (§5.2) ----
 md="$(newnote Meta 'body')"

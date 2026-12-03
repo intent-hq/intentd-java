@@ -23,6 +23,12 @@ public final class Router {
     private static final Logger LOG = System.getLogger("intentd.rpc");
     private static final ScopedValue<List<Runnable>> AFTER_REPLY = ScopedValue.newInstance();
 
+    /**
+     * A handler result that is sent as JSON {@code null} (a plain {@code null}
+     * result is sent as {@code {}}).
+     */
+    public static final Object JSON_NULL = new Object();
+
     @FunctionalInterface
     public interface Handler {
         /**
@@ -137,7 +143,10 @@ public final class Router {
             var response = new LinkedHashMap<String, Object>();
             response.put("jsonrpc", "2.0");
             response.put("id", id);
-            response.put("result", result == null ? Map.of() : result);
+            response.put("result",
+                    result == JSON_NULL
+                            ? null
+                            : result == null ? Map.of() : result);
             String serialized = Json.write(response);
             if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_MESSAGE_BYTES) {
                 return error(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));

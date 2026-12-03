@@ -1,12 +1,22 @@
 package dev.intentapp.intentd.service;
 
+import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -58,6 +68,8 @@ public final class NoteService {
         router.register("note.editLines", (p, c) -> editLines(p));
         router.register("note.updateMetadata", (p, c) -> updateMetadata(p));
         router.register("note.listTasks", (p, c) -> listTasks(p));
+        router.register("note.lineAttribution.load", (p, c) -> loadAttribution(p));
+        router.register("note.lineAttribution.computeNow", (p, c) -> computeAttributionNow(p));
     }
 
     /**
@@ -150,7 +162,7 @@ public final class NoteService {
     private NoteRow require(Params p) {
         String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
-        return store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+        return store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> noteNotFound(noteId));
     }
 
     private Map<String, Object> create(Params p) {
@@ -214,6 +226,7 @@ public final class NoteService {
             return stored;
         }
         publishChange("note:created", row, "create");
+        scheduleAttribution(row);
         return result;
     }
 
@@ -234,7 +247,7 @@ public final class NoteService {
         }
         NoteRow updated = store.tx(
                 db -> {
-                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> noteNotFound(noteId));
                     if (expected != null && expected != cur.rev()) {
                         throw RpcException.conflict(toWire(cur));
                     }
@@ -269,6 +282,9 @@ public final class NoteService {
                     return next;
                 });
         publishChange("note:updated", updated, "update");
+        if (content != null) {
+            scheduleAttribution(updated);
+        }
         return Map.of("note", toWire(updated));
     }
 
@@ -277,7 +293,7 @@ public final class NoteService {
         String noteId = p.requireString("noteId");
         Long expected = p.optLong("expectedVersion");
         NoteRow deleted = store.tx(db -> {
-            NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+            NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
             if (cur.isDefault()) {
                 throw RpcException.invalidParams("The spec note cannot be deleted");
             }
@@ -326,7 +342,7 @@ public final class NoteService {
         long[] newV = new long[1];
         NoteRow restored = store.tx(
                 db -> {
-                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> noteNotFound(noteId));
                     var version = store.findNoteVersion(db, workspaceId, cur.id(), v).orElseThrow(() -> versionNotFound(cur, v));
                     var next = new NoteRow(
                             cur.id(),
@@ -349,6 +365,7 @@ public final class NoteService {
                     return next;
                 });
         publishChange("note:updated", restored, "update");
+        scheduleAttribution(restored);
         var result = new LinkedHashMap<String, Object>();
         result.put("ok", true);
         result.put("noteId", restored.id());
@@ -432,6 +449,7 @@ public final class NoteService {
         NoteRow before = rows[0];
         NoteRow after = rows[1];
         publishChange("note:updated", after, "update");
+        scheduleAttribution(after);
         var result = new LinkedHashMap<String, Object>();
         result.put("ok", true);
         result.put("noteId", after.id());
@@ -496,8 +514,16 @@ public final class NoteService {
         return m;
     }
 
+    /**
+     * intentd's {@code fetch_note} miss: {@code -32602} not-found "not found:
+     * note <id>".
+     */
+    private static RpcException noteNotFound(String noteId) {
+        return RpcException.notFound("not found: note " + noteId);
+    }
+
     private static RpcException versionNotFound(NoteRow note, long v) {
-        return RpcException.notFound("note version " + note.id() + "@" + v);
+        return RpcException.notFound("not found: note version " + note.id() + "@" + v);
     }
 
     /**
@@ -681,6 +707,7 @@ public final class NoteService {
                     return new Written<>(cur, next, applied.info());
                 });
         publishChange("note:updated", written.after(), "update");
+        scheduleAttribution(written.after());
         return written;
     }
 
@@ -911,6 +938,175 @@ public final class NoteService {
             }
         }
         return 0;
+    }
+
+    // ---- line attribution (§5.2.1) ----------------------------------------------------------
+
+    /**
+     * intentd's {@code LINE_ATTRIBUTION_DEBOUNCE} (5 s); {@code
+     * INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS} shortens it for tests.
+     */
+    private static final long ATTRIBUTION_DEBOUNCE_MS = Long.getLong("intentd.lineAttributionDebounceMs", envLong("INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS", 5_000));
+
+    private static long envLong(String name, long fallback) {
+        try {
+            String v = System.getenv(name);
+            return v == null ? fallback : Long.parseLong(v);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private final ScheduledExecutorService attributionTimers = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual()
+            .name("line-attribution")
+            .factory());
+
+    private final Map<String, ScheduledFuture<?>> attributionPending = new ConcurrentHashMap<>();
+
+    /**
+     * intentd's {@code schedule_line_attribution_recompute}: every content
+     * write schedules a recompute after the debounce; a newer write cancels the
+     * pending one, so a burst coalesces into one persist and one {@code
+     * line-attribution:updated}.
+     */
+    private void scheduleAttribution(NoteRow note) {
+        String key = note.workspaceId() + "\u0000" + note.id();
+        ScheduledFuture<?> next = attributionTimers.schedule(() -> {
+            try {
+                computeAttribution(note.workspaceId(), note.id());
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.notes").log(Level.WARNING, "line-attribution recompute failed for " + note.id() + ": " + e.getMessage());
+            }
+        },
+                ATTRIBUTION_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+        ScheduledFuture<?> prev = attributionPending.put(key, next);
+        if (prev != null) {
+            prev.cancel(false);
+        }
+    }
+
+    /**
+     * intentd's {@code iso_to_epoch_ms}: milliseconds since the epoch, 0 when
+     * unparsable.
+     */
+    private static long isoToEpochMs(String iso) {
+        try {
+            return Instant.parse(iso).toEpochMilli();
+        } catch (DateTimeParseException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * intentd's {@code compute_and_persist_line_attribution}: attributes every
+     * line, stores the row and emits the transient {@code
+     * line-attribution:updated}. Returns the {@code LineAttributionData}.
+     */
+    private Map<String, Object> computeAttribution(String workspaceId, String noteId) {
+        Map<String, Object> data = store.tx(
+                db -> {
+                    NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> noteNotFound(noteId));
+                    var versions = store.listNoteVersionsFull(db, workspaceId, note.id());
+                    NoteVersionRow[] attributed = LineAttribution.attribute(note.content(), versions);
+                    // A BTreeMap<String, _> in intentd: keys in string order ("1", "10", "2").
+                    var attributions = new TreeMap<String, Object>();
+                    for (int i = 0; i < attributed.length; i++) {
+                        NoteVersionRow v = attributed[i];
+                        if (v == null) {
+                            continue;
+                        }
+                        var author = new LinkedHashMap<String, Object>();
+                        author.put("id", v.authorId());
+                        author.put("name", v.authorName());
+                        author.put("type", v.authorType());
+                        var info = new LinkedHashMap<String, Object>();
+                        info.put("timestamp", isoToEpochMs(v.date()));
+                        info.put("author", author);
+                        attributions.put(Integer.toString(i + 1), info);
+                    }
+                    var d = new LinkedHashMap<String, Object>();
+                    d.put("noteId", note.id());
+                    d.put("workspaceId", note.workspaceId());
+                    d.put("computedAt", Ids.now());
+                    d.put("attributions", attributions);
+                    store.upsertLineAttribution(db, note.workspaceId(), note.id(),
+                            (String) d.get("computedAt"), Json.write(attributions));
+                    return d;
+                });
+        var event = new LinkedHashMap<String, Object>();
+        event.put("workspaceId", data.get("workspaceId"));
+        event.put("noteId", data.get("noteId"));
+        event.put("attributions", data.get("attributions"));
+        events.publish("line-attribution:updated", (String) data.get("workspaceId"), event);
+        return data;
+    }
+
+    private Map<String, Object> computeAttributionNow(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        computeAttribution(workspaceId, noteId);
+        return Map.of("ok", true);
+    }
+
+    /**
+     * {@code note.lineAttribution.load} with intentd's {@code
+     * line_attribution_page}: attributed lines from {@code startLine}, at most
+     * {@code maxLines}, within the read budget; JSON {@code null} before the
+     * first computation.
+     */
+    private Object loadAttribution(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        Long startLine = NoteReadBounds.optPositive(p.raw().get("startLine"), "startLine");
+        Long maxLines = NoteReadBounds.optPositive(p.raw().get("maxLines"), "maxLines");
+        var row = store.tx(db -> {
+            NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> noteNotFound(noteId));
+            return store.findLineAttribution(db, workspaceId, note.id()).map(r -> new String[] {note.id(), note.workspaceId(), r[0], r[1]});
+        });
+        if (row.isEmpty()) {
+            return Router.JSON_NULL;
+        }
+        @SuppressWarnings("unchecked")
+        var stored = (Map<String, Object>) Json.parse(row.get()[3]);
+        long start = Math.max(1, startLine == null ? 1 : startLine);
+        long max = Math.max(1, maxLines == null ? Long.MAX_VALUE : maxLines);
+        var entries = new ArrayList<Entry<Long, Entry<String, Object>>>();
+        for (var e : stored.entrySet()) {
+            if (e.getKey().matches("\\+?[0-9]+")) {
+                try {
+                    entries.add(Map.entry(Long.parseLong(e.getKey()), e));
+                } catch (NumberFormatException ignored) {
+                    // Not a usize in intentd either: dropped.
+                }
+            }
+        }
+        entries.sort(Entry.comparingByKey());
+        var kept = new TreeMap<String, Object>();
+        long used = 2;
+        Long nextStartLine = null;
+        for (var e : entries) {
+            if (e.getKey() < start) {
+                continue;
+            }
+            long cost = NoteReadBounds.jsonLen(e.getValue().getKey()) + 1 + NoteReadBounds.jsonLen(e.getValue().getValue()) + 1;
+            if (kept.size() >= max || (!kept.isEmpty() && used + cost > NoteReadBounds.BUDGET)) {
+                nextStartLine = e.getKey();
+                break;
+            }
+            used += cost;
+            kept.put(e.getValue().getKey(),
+                    e.getValue().getValue());
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("noteId", row.get()[0]);
+        data.put("workspaceId", row.get()[1]);
+        data.put("computedAt", row.get()[2]);
+        data.put("attributions", kept);
+        if (kept.size() < stored.size()) {
+            data.put("truncated", true);
+            data.put("nextStartLine", nextStartLine);
+        }
+        return data;
     }
 
     /** The intentd {@code note_change_event} payload. */

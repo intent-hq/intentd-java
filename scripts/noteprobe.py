@@ -168,6 +168,58 @@ def tasks(path):
     }))
 
 
+def attribution(path):
+    """note.lineAttribution: per-version attribution, key order, paging, the debounced recompute and its event."""
+    c = Conn(path)
+    nid = note_with(c, "attr", "a\nb")
+    before = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": nid})["result"]
+    __import__("time").sleep(0.02)  # distinct version timestamps
+    c.call("note.update", {"workspaceId": WS, "noteId": nid, "content": "a\nB\nc"})
+    versions = c.call("note.listVersions", {"workspaceId": WS, "noteId": nid})["result"]
+    now = c.call("note.lineAttribution.computeNow", {"workspaceId": WS, "noteId": nid})["result"]
+    data = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": nid})["result"]
+    from datetime import datetime
+    def ms(iso):  # intentd's iso_to_epoch_ms: whole milliseconds, fraction of any length
+        whole, _, frac = iso.rstrip("Z").partition(".")
+        base = int(datetime.fromisoformat(whole + "+00:00").timestamp()) * 1000
+        return base + int((frac + "000")[:3])
+    by_ms = {}
+    for v in versions:
+        by_ms[ms(v["date"])] = v["v"]  # a later version in the same millisecond wins
+    line_versions = {k: by_ms.get(a["timestamp"]) for k, a in data["attributions"].items()}
+    big = note_with(c, "attr-big", "\n".join(f"line {i}" for i in range(1, 12)))
+    c.call("note.lineAttribution.computeNow", {"workspaceId": WS, "noteId": big})
+    full = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": big})["result"]
+    page = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": big, "maxLines": 2})["result"]
+    tail = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": big, "startLine": 10})["result"]
+    sub = Conn(path)
+    sub.call("events.subscribe", {"eventTypes": ["line-attribution:updated"], "workspaceId": WS})
+    fresh = note_with(c, "attr-debounce", "x\ny")
+    import time
+    time.sleep(1.2)
+    debounced = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": fresh})["result"]
+    events = [p["event"] for p in sub.events(timeout=1.0) if p["event"]["data"]["noteId"] == fresh]
+    meta_only = note_with(c, "attr-meta", "m")
+    time.sleep(1.0)
+    c.call("note.lineAttribution.computeNow", {"workspaceId": WS, "noteId": meta_only})
+    stamp = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": meta_only})["result"]["computedAt"]
+    c.call("note.updateMetadata", {"workspaceId": WS, "noteId": meta_only, "title": "renamed"})
+    time.sleep(1.0)
+    stamp_after = c.call("note.lineAttribution.load", {"workspaceId": WS, "noteId": meta_only})["result"]["computedAt"]
+    print(json.dumps({
+        "before": before,
+        "computeNow": now,
+        "lineVersions": line_versions,
+        "author": data["attributions"]["1"]["author"],
+        "keyOrder": list(full["attributions"]),
+        "page": {"keys": list(page["attributions"]), "truncated": page.get("truncated"), "nextStartLine": page.get("nextStartLine")},
+        "fromLine10": list(tail["attributions"]),
+        "debounced": debounced is not None and len(debounced["attributions"]) == 2,
+        "event": events[0]["type"] if events else None,
+        "metadataOnly": stamp == stamp_after,
+    }))
+
+
 def main():
     path, cmd = sys.argv[1], sys.argv[2]
     if cmd == "fixtures":
@@ -178,6 +230,8 @@ def main():
         listing(path)
     elif cmd == "tasks":
         tasks(path)
+    elif cmd == "attribution":
+        attribution(path)
     else:
         sys.exit(f"unknown command {cmd}")
 
