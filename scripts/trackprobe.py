@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Agent change attribution: an ACP fs write in a git workspace records a tracked change (stage,
 status, line stats, agent attribution), file-tracking.getChanges filters, getAgentLocks,
-metrics.getAgentStats, file-tracking.stage / unstage (git index and row stage) and their errors, and an agent commit without files (only attributed paths, the Agent-Id trailer, rows moved to committed) and the idle auto-commit of a ws.file.write.
+metrics.getAgentStats, file-tracking.stage / unstage (git index and row stage) and their errors, and an agent commit without files (only attributed paths, the Agent-Id trailer, rows moved to committed) the idle auto-commit of a ws.file.write and file-tracking.loadCommits.
 Args: sock, scratch dir."""
 import json
 import os
@@ -56,7 +56,12 @@ def main():
     out["unstage"] = call("file-tracking.unstage", workspaceId=ws, paths="notes/a.txt")
     out["afterUnstage"] = [ch["stage"] for ch in call("file-tracking.getChanges", workspaceId=ws)["changes"]]
     out["errors"] = [call("file-tracking.stage", workspaceId=ws), call("file-tracking.stage", workspaceId=ws, paths=[" "])]
+    locks_sub = Conn(sys.argv[1])
+    locks_sub.call("events.subscribe", {"eventTypes": ["changes:agent-locks"]})
     call("workspace.setAutoCommit", workspaceId=ws, enabled=True)
+    # Turning auto-commit on moves the locks snapshot: changes:agent-locks carries it.
+    time.sleep(1.5)
+    out["lockEvents"] = [[e["event"]["data"]["lockedFilePaths"], e["event"]["data"]["autoCommitEnabled"]] for e in locks_sub.events(1.0)]
     # An agent commit without files commits only its attributed paths, with the Agent-Id trailer.
     with open(os.path.join(repo, "unrelated.txt"), "w") as f:
         f.write("not the agent's\n")
@@ -80,6 +85,11 @@ def main():
     last = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%s%n%b", "--name-only"], capture_output=True, text=True).stdout.split("\n")
     out["auto"] = [line for line in last if line and not line.startswith("Agent-Id")] + [any(line == "Agent-Id: " + agent for line in last)]
     out["autoRows"] = sorted([ch["relativePath"], ch["stage"]] for ch in call("file-tracking.getChanges", workspaceId=ws)["changes"])
+    page = call("file-tracking.loadCommits", workspaceId=ws)
+    out["commits"] = [[cm["message"], cm["isPushed"], cm.get("agentId") == agent] for cm in page["commits"]] + [page["nextToken"], page["boundarySha"]]
+    first = call("file-tracking.loadCommits", workspaceId=ws, limit=1)
+    second = call("file-tracking.loadCommits", workspaceId=ws, limit=1, nextToken=first["nextToken"])
+    out["paged"] = [first["commits"][0]["message"], second["commits"][0]["message"], bool(first["nextToken"])]
     print(json.dumps(out).replace(ws, "WS").replace(agent, "AGENT"))
 
 

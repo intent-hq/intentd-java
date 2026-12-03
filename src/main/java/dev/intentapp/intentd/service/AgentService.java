@@ -1559,6 +1559,8 @@ public final class AgentService {
         tracking.register(router);
         runtime.fileTracking = tracking;
         tracking.startAutoCommit(router);
+        tracking.startLocksLoop();
+        tracking.startSweep();
     }
 
     public void useGit(GitService git) {

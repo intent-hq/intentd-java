@@ -176,23 +176,32 @@ final class GitHistory {
 
     /** {@code history_since(worktree, None, limit, false)}. */
     static List<Commit> history(Path repo, long limit) {
+        return history(repo, limit, "HEAD");
+    }
+
+    /**
+     * {@code history_bounded}: first-parent, non-merge commits newest first,
+     * from HEAD down to (not including) {@code boundary}; with {@code
+     * includeOlder}, from the boundary itself down.
+     */
+    static List<Commit> historyBounded(Path repo, String boundary, long limit,
+            boolean includeOlder) {
+        if (boundary == null) {
+            return history(repo, limit, "HEAD");
+        }
+        return includeOlder ? history(repo, limit, boundary) : history(repo, limit, "HEAD", "^" + boundary);
+    }
+
+    static List<Commit> history(Path repo, long limit, String... revs) {
         var out = new ArrayList<Commit>();
         if (limit <= 0 || GitCli.commitOf(repo, "HEAD") == null) {
             return out;
         }
-        Result r = GitCli.run(
-                repo,
-                "-c",
-                "log.showSignature=false",
-                "log",
-                "--first-parent",
-                "--no-merges",
-                "--no-color",
-                "-n",
-                Long.toString(limit),
-                "--format=" + FIELDS,
-                "HEAD",
-                "--");
+        var args = new ArrayList<>(List.of("-c", "log.showSignature=false", "log", "--first-parent", "--no-merges", "--no-color",
+                "-n", Long.toString(limit), "--format=" + FIELDS));
+        args.addAll(List.of(revs));
+        args.add("--");
+        Result r = GitCli.run(repo, args.toArray(String[]::new));
         if (!r.ok()) {
             throw RpcException.internal(r.err().strip());
         }

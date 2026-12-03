@@ -1021,6 +1021,41 @@ public final class Store implements AutoCloseable {
           updated_at    TEXT NOT NULL
         );
         """,
+        // usage statistics (0056/0057/0059/0069/0083/0087/0201): the global hourly
+        // usage buckets behind stats.getUsage and the per-minute token rate behind
+        // stats.getRateHistory.
+        """
+        CREATE TABLE IF NOT EXISTS usage_stats_hourly (
+          bucket_utc            TEXT NOT NULL,
+          model                 TEXT NOT NULL,
+          provider              TEXT NOT NULL DEFAULT 'unknown',
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+          runs                  INTEGER NOT NULL DEFAULT 0,
+          sessions_started      INTEGER NOT NULL DEFAULT 0,
+          longest_run_ms        INTEGER NOT NULL DEFAULT 0,
+          lines_added           INTEGER NOT NULL DEFAULT 0,
+          lines_deleted         INTEGER NOT NULL DEFAULT 0,
+          local_date            TEXT,
+          local_hour            INTEGER,
+          thought_tokens        INTEGER NOT NULL DEFAULT 0,
+          tool_calls            INTEGER NOT NULL DEFAULT 0,
+          tool_calls_failed     INTEGER NOT NULL DEFAULT 0,
+          total_run_ms          INTEGER NOT NULL DEFAULT 0,
+          sub_agent_sessions_started INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (bucket_utc, model, provider)
+        );
+        CREATE TABLE IF NOT EXISTS usage_rate_minutely (
+          bucket_utc            TEXT NOT NULL PRIMARY KEY,
+          input_tokens          INTEGER NOT NULL DEFAULT 0,
+          output_tokens         INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+          cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+          thought_tokens        INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+        """,
     };
 
     /**

@@ -52,6 +52,7 @@ public final class FileTracking {
     public void register(Router router) {
         router.register("file-tracking.getChanges", (p, c) -> getChanges(p));
         router.register("file-tracking.getAgentLocks", (p, c) -> locks(GitService.requireWorkspace(p)));
+        router.register("file-tracking.loadCommits", (p, c) -> loadCommits(p));
         router.register("file-tracking.stage", (p, c) -> stageOp(p, false));
         router.register("file-tracking.unstage", (p, c) -> stageOp(p, true));
         router.register("metrics.getAgentStats", (p, c) -> agentStats(GitService.requireStr(p, "agentId")));
@@ -400,6 +401,126 @@ public final class FileTracking {
     static final int SUBJECT_MAX_CHARS = 72;
     static final String DEFAULT_SUBJECT = "Agent changes";
 
+    // ---- stale-row sweep (tracked_changes_sweep.rs, intent#7266) ----------------------------------
+
+    static final long SWEEP_INITIAL_DELAY_MS = 120_000;
+    static final long SWEEP_INTERVAL_MS = 30 * 60_000;
+
+    /** Rows judged clean by the previous pass: (id, updated_at). */
+    private Set<String> previouslyClean = new HashSet<>();
+
+    /**
+     * {@code spawn_tracked_changes_sweep}: a working-stage row whose path git
+     * reports clean on two consecutive passes (same updated_at) is deleted.
+     */
+    public void startSweep() {
+        Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(SWEEP_INITIAL_DELAY_MS);
+                while (true) {
+                    try {
+                        sweepOnce();
+                    } catch (RuntimeException e) {
+                        // a failed pass deletes nothing
+                    }
+                    Thread.sleep(SWEEP_INTERVAL_MS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    synchronized int sweepOnce() {
+        var clean = new HashSet<String>();
+        int deleted = 0;
+        var byWorkspace = new TreeMap<String, List<Map<String, Object>>>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id, workspace_id, path, stage, updated_at FROM tracked_changes WHERE stage IN ('unstaged', 'staged')"))) {
+            byWorkspace.computeIfAbsent((String) r.get("workspace_id"), k -> new ArrayList<>()).add(r);
+        }
+        for (var e : byWorkspace.entrySet()) {
+            var w = store.tx(db -> store.findWorkspace(db, e.getKey())).orElse(null);
+            Path worktree = w == null || w.flag("is_remote")
+                    ? null
+                    : GitService.worktreePath(w);
+            if (worktree == null || !Files.isDirectory(worktree)) {
+                continue;
+            }
+            var st = GitCli.run(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all");
+            if (!st.ok()) {
+                continue;
+            }
+            var dirty = new HashSet<String>(GitService.changedPaths(worktree));
+            for (var r : e.getValue()) {
+                String path = normalizePath((String) r.get("path"));
+                if (dirty.contains(path)) {
+                    continue;
+                }
+                String key = r.get("id") + "\0" + r.get("updated_at");
+                if (previouslyClean.contains(key)) {
+                    deleted += store.tx(db -> store.exec(db, "DELETE FROM tracked_changes WHERE id = ? AND updated_at = ? AND stage IN ('unstaged', 'staged')",
+                            r.get("id"), r.get("updated_at")));
+                } else {
+                    clean.add(key);
+                }
+            }
+            if (deleted > 0) {
+                recomputeMetrics(e.getKey());
+            }
+        }
+        previouslyClean = clean;
+        return deleted;
+    }
+
+    static final List<String> LOCK_EVENTS = List.of(
+            "agent:started",
+            "agent:idle",
+            "agent:status-changed",
+            "agent:completed",
+            "agent:failed",
+            "agent:deleted",
+            "agent:retired",
+            "agent:restored",
+            "task:status-changed",
+            "workspace:updated",
+            "changes:git-status",
+            "changes:metrics-changed");
+    private final Set<String> lockRefreshPending = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code spawn_agent_locks_loop}: agent, task and auto-commit changes
+     * recompute the workspace's locks (500 ms batches) and publish a moved set.
+     */
+    public void startLocksLoop() {
+        events.listen(event -> {
+            if (!(event.get("type") instanceof String type) || !LOCK_EVENTS.contains(type) || !(event.get("workspaceId") instanceof String ws)) {
+                return;
+            }
+            if (type.equals("workspace:updated") && !(event.get("data") instanceof Map<?, ?> d && d.get("changes") instanceof Map<?, ?> ch && ch.containsKey("autoCommitEnabled"))) {
+                return;
+            }
+            if (!lockRefreshPending.add(ws)) {
+                return;
+            }
+            Thread.ofVirtual().start(() -> {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                lockRefreshPending.remove(ws);
+                try {
+                    if (!lastLocks.containsKey(ws) && store.tx(db -> store.rows(db, "SELECT 1 FROM tracked_changes WHERE workspace_id = ? LIMIT 1", ws)).isEmpty()) {
+                        return;
+                    }
+                    refreshLocks(ws);
+                } catch (RuntimeException e) {
+                    // locks are a UI guard: never worth failing over
+                }
+            });
+        });
+    }
+
     /**
      * {@code spawn_auto_commit_loop}: every normally finished idle commits the
      * agent's attributed paths.
@@ -611,6 +732,101 @@ public final class FileTracking {
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", true);
+        return out;
+    }
+
+    // ---- commits -------------------------------------------------------------------------------
+
+    /**
+     * {@code resolve_workspace_boundary}: merge-base with the base ref, else an
+     * ancestor base commit.
+     */
+    static String resolveBoundary(Path worktree, String baseRef, String baseCommitSha) {
+        if (GitCli.commitOf(worktree, "HEAD") == null) {
+            return null;
+        }
+        if (baseRef != null && !baseRef.isEmpty()) {
+            for (String ref : List.of("origin/" + baseRef, baseRef)) {
+                if (GitCli.commitOf(worktree, ref) != null) {
+                    var mb = GitCli.run(worktree, "merge-base", "HEAD", ref);
+                    if (mb.ok() && !mb.out().isBlank()) {
+                        return mb.out().strip();
+                    }
+                }
+            }
+        }
+        if (baseCommitSha != null && !baseCommitSha.isEmpty()) {
+            String full = GitCli.commitOf(worktree, baseCommitSha);
+            if (full != null && GitCli.run(worktree, "merge-base", "--is-ancestor", full, "HEAD").ok()) {
+                return full;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code file_tracking_load_commits}: the workspace's commits since its
+     * boundary, paged.
+     */
+    private Map<String, Object> loadCommits(Params p) {
+        String ws = GitService.requireWorkspace(p);
+        Long rawLimit = p.raw().get("limit") instanceof Long l
+                ? l
+                : p.raw().get("limit") instanceof Double d ? (long) (double) d : null;
+        int limit = Pagination.clampLimit(rawLimit);
+        long skip = GitService.parseOffset(p.raw().get("nextToken") instanceof String t ? t : null);
+        boolean includeOlder = Boolean.TRUE.equals(p.raw().get("includeOlder"));
+        var empty = new LinkedHashMap<String, Object>();
+        empty.put("commits", new ArrayList<Object>());
+        empty.put("nextToken", null);
+        empty.put("boundarySha", null);
+        var w = store.tx(db -> store.findWorkspace(db, ws)).orElse(null);
+        if (w == null || w.flag("is_remote")) {
+            return empty;
+        }
+        Path worktree = GitService.worktreePath(w);
+        if (worktree == null || !Files.exists(worktree.resolve(".git"))) {
+            return empty;
+        }
+        String baseRef = w.str("base_ref");
+        String baseCommit = w.str("base_commit_sha");
+        String boundary = resolveBoundary(worktree, baseRef, baseCommit);
+        if ((baseRef != null || baseCommit != null) && boundary == null) {
+            return empty;
+        }
+        long pageEnd = skip + limit;
+        var commits = GitHistory.historyBounded(worktree, boundary, pageEnd + 1, includeOlder);
+        String upstream = GitCli.commitOf(worktree, "@{upstream}");
+        boolean chainPushed = false;
+        var values = new ArrayList<Object>();
+        for (int i = 0;
+             i < commits.size() && i < pageEnd;
+             i++) {
+            var c = commits.get(i);
+            if (upstream != null && !chainPushed) {
+                chainPushed = c.hash().equals(upstream) || GitCli.run(worktree, "merge-base", "--is-ancestor", c.hash(), upstream).ok();
+            }
+            if (i < skip) {
+                continue;
+            }
+            var m = new LinkedHashMap<String, Object>();
+            m.put("hash", c.hash());
+            m.put("message", c.message());
+            m.put("author", c.author());
+            m.put("date", c.date());
+            m.put("isPushed", upstream != null && chainPushed);
+            if (c.agentId() != null) {
+                m.put("agentId", c.agentId());
+            }
+            if (c.linkedNoteId() != null) {
+                m.put("linkedNoteId", c.linkedNoteId());
+            }
+            values.add(m);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("commits", values);
+        out.put("nextToken", commits.size() > pageEnd ? GitService.offsetToken(pageEnd) : null);
+        out.put("boundarySha", boundary);
         return out;
     }
 
