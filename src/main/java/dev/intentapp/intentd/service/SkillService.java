@@ -626,6 +626,14 @@ public final class SkillService {
         return s.substring(0, b);
     }
 
+    static String rustTrimStart(String s) {
+        int a = 0;
+        while (a < s.length() && Plugins.rustWhitespace(s.codePointAt(a))) {
+            a += Character.charCount(s.codePointAt(a));
+        }
+        return s.substring(a);
+    }
+
     static String rustTrim(String s) {
         int a = 0;
         int b = s.length();

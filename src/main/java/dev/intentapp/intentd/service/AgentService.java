@@ -276,7 +276,8 @@ public final class AgentService {
         String name = optStr(p, "name");
         String model = optStr(p, "model");
         Boolean nameExplicit = optBoolStrict(p, "nameExplicitlySet");
-        optBoolStrict(p, "rememberSpecialist");
+        boolean rememberSpecialist = Boolean.TRUE.equals(optBoolStrict(p, "rememberSpecialist"));
+        String specialistId = optStr(p, "specialistId");
         String providerId = optNonEmpty(p, "provider");
         String effort = optStr(p, "reasoningEffort");
         Object metadata = p.get("metadata");
@@ -293,8 +294,15 @@ public final class AgentService {
             model = null;
         }
         String method = "agent.create";
-        // Name: caller's, else "Agent <6 hex>".
+        // Specialist: canonical id (aliases resolved, unknown refused) and its display name as the default name.
+        Path specWp = workspacePath(ws);
+        String specialist = specialistId == null || specialists == null
+                ? specialistId
+                : specialists.canonicalIdOrErr(specialistId, specWp);
         boolean explicit = nameExplicit != null ? nameExplicit : name != null;
+        if (name == null && specialist != null && specialists != null) {
+            name = specialists.displayName(specialist, specWp);
+        }
         if (name == null) {
             name = "Agent " + UUID.randomUUID()
                                   .toString()
@@ -333,6 +341,15 @@ public final class AgentService {
                     + " (known providers: "
                     + String.join(", ", ids)
                     + ")");
+        }
+        if (providerId == null
+                && model == null
+                && specialist != null
+                && specialists != null
+                && specialists.resolve(specialist, specWp) instanceof Map<?, ?> specDef
+                && specDef.get("codingAgent") instanceof String coding
+                && !coding.isEmpty()) {
+            providerId = coding;
         }
         String effective = providerId != null ? providerId : derivedDefaultProvider();
         if (effective == null) {
@@ -373,13 +390,39 @@ public final class AgentService {
         s.fileBlocks = fileBlocks;
         s.isBackground = background;
         s.metadata = meta != null ? meta : metadata;
+        s.specialist = specialist;
+        if (specialist != null && specialists != null) {
+            var injection = specialists.promptInjection(specialist, specWp, w.flag("plain_folder"));
+            var obj = s.metadata instanceof Map<?, ?> mm ? new LinkedHashMap<String, Object>((Map<String, Object>) mm) : new LinkedHashMap<String, Object>();
+            if (injection != null) {
+                boolean override = obj.get("behaviorPrompt") instanceof String bp && !SkillService.rustTrim(bp).isEmpty();
+                if (!override && injection.behaviorPrompt() != null) {
+                    obj.put("specialistGeneratedBehaviorPrompt", injection.behaviorPrompt());
+                    obj.put("behaviorPrompt", injection.behaviorPrompt());
+                }
+                obj.put("specialistName", injection.name());
+                if (injection.roleReminder() != null) {
+                    obj.put("specialistRoleReminder", injection.roleReminder());
+                } else {
+                    CatalogPage.swapRemove(obj, "specialistRoleReminder");
+                }
+            }
+            obj.put("specialistIsOrchestrator", specialists.isOrchestrator(specialist, specWp));
+            s.metadata = obj;
+        }
         s.harnessVersion = HARNESS_VERSION;
         s.harnessFeatures = featuresSnapshot();
         s.createdAt = Ids.now();
         s.updatedAt = s.createdAt;
         boolean taskGraph = Boolean.TRUE.equals(((Map<String, Object>) s.harnessFeatures).get("taskGraph"));
+        boolean rememberNow = rememberSpecialist && manualForeground(s);
         store.tx(db -> {
             store.insertRow(db, "agent_session", row(s, taskGraph));
+            if (rememberNow) {
+                var pref = new LinkedHashMap<String, Object>();
+                pref.put("specialistId", s.specialist);
+                store.setSetting(db, "workspace.agentCreationPreferences:" + ws, Json.write(pref));
+            }
             return null;
         });
         var data = new LinkedHashMap<String, Object>();

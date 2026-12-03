@@ -14,7 +14,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
@@ -779,6 +781,149 @@ public final class SpecialistService {
             return state.equals("orchestrator");
         }
         return id.equals("spec-writer") || id.equals("coordinator");
+    }
+
+    /**
+     * The prompt copies the plain-folder pass compares against (v3.8 developer
+     * / pr-reviewer, v3.18 / v3.19 developer).
+     */
+    private static final List<String[]> PLAIN_FOLDER_CANDIDATES = List.of(
+            new String[] {"developer", "v3.8-developer.md"},
+            new String[] {"pr-reviewer", "v3.8-pr-reviewer.md"},
+            new String[] {"developer", "v3.18-developer.md"},
+            new String[] {"developer", "v3.19-developer.md"});
+
+    private static String versionedResource(String name) {
+        try (InputStream in = SpecialistService.class.getResourceAsStream("/dev/intentapp/intentd/specialists-versions/" + name)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new IllegalStateException("versioned specialist: " + e, e);
+        }
+    }
+
+    /**
+     * The injection a session snapshots: behavior prompt (or null), name, role
+     * reminder (or null).
+     */
+    record Injection(String behaviorPrompt, String name, String roleReminder) {}
+
+    /** {@code resolve_prompt_injection_in}. */
+    Injection promptInjection(String id, Path workspace, boolean plainFolder) {
+        Tiers t = tiers();
+        var resolved = resolve(id, workspace);
+        if (resolved == null) {
+            return null;
+        }
+        var def = new LinkedHashMap<String, Object>(resolved);
+        boolean baseReplaced = t.embedded().isEmpty();
+        if (plainFolder && !baseReplaced && "bundled".equals(def.get("source"))) {
+            for (String[] c : PLAIN_FOLDER_CANDIDATES) {
+                var fm = parseFrontmatter(versionedResource(c[1]));
+                if (!c[0].equals(def.get("id")) || !fm.body().equals(def.get("behaviorPrompt"))) {
+                    continue;
+                }
+                String body;
+                if (c[0].equals("developer")) {
+                    body = String.join("\n",
+                            SkillService.lines(fm.body())
+                                    .stream()
+                                    .filter(line -> !line.startsWith("At the start of the conversation, when you've figured out the nature of the task, rename the branch") && !line.startsWith("- Commit your changes") && !line.startsWith("- Only open pull requests"))
+                                    .toList());
+                } else {
+                    body = fm.body()
+                             .replace("PR review specialist conducting a code review for a pull request", "review specialist reviewing changes in this folder")
+                             .replace("PR changes", "changes")
+                             .replace("locations in the PR", "locations in the changes")
+                             .replace("PR Review #[PR_NUMBER]", "Review findings");
+                }
+                def.put("behaviorPrompt", body);
+                if (c[0].equals("pr-reviewer") && Objects.equals(def.get("name"),
+                        fm.fields().get("name"))) {
+                    def.put("name", "Reviewer");
+                }
+            }
+        }
+        String behavior = def.get("behaviorPrompt") instanceof String b && !SkillService.rustTrim(b).isEmpty()
+                ? SkillService.rustTrim(b)
+                : null;
+        String name = def.get("name") instanceof String n && !n.isEmpty()
+                ? n
+                : id;
+        String reminder = def.get("roleReminder") instanceof String r && !r.isEmpty()
+                ? r
+                : null;
+        if (reminder == null) {
+            String auto = autoRoleReminder(behavior == null ? "" : behavior);
+            reminder = auto.isEmpty() ? null : auto;
+        }
+        return new Injection(behavior, name, reminder);
+    }
+
+    /** {@code first_hard_rule}. */
+    static String firstHardRule(String prompt) {
+        boolean inSection = false;
+        for (String line : prompt.split("\n", -1)) {
+            String trimmed = SkillService.rustTrim(line);
+            if (!inSection) {
+                if (trimmed.startsWith("##") && SkillService.rustTrim(trimmed.substring(2))
+                        .toLowerCase(Locale.ROOT)
+                        .startsWith("hard rules")) {
+                    inSection = true;
+                }
+                continue;
+            }
+            if (trimmed.startsWith("##")) {
+                break;
+            }
+            int digits = 0;
+            while (digits < trimmed.length() && trimmed.charAt(digits) >= '0' && trimmed.charAt(digits) <= '9') {
+                digits++;
+            }
+            if (digits == 0 || digits >= trimmed.length() || trimmed.charAt(digits) != '.') {
+                continue;
+            }
+            String afterNum = SkillService.rustTrimStart(trimmed.substring(digits + 1));
+            if (!afterNum.startsWith("**")) {
+                continue;
+            }
+            String afterOpen = afterNum.substring(2);
+            int end = afterOpen.indexOf("**");
+            if (end < 0) {
+                continue;
+            }
+            String inner = afterOpen.substring(0, end);
+            if (inner.isEmpty() || inner.contains("*")) {
+                continue;
+            }
+            return SkillService.rustTrim(inner);
+        }
+        return null;
+    }
+
+    /** {@code auto_generate_role_reminder}. */
+    static String autoRoleReminder(String prompt) {
+        if (prompt.isEmpty()) {
+            return "";
+        }
+        String first = "";
+        for (String line : prompt.split("\n", -1)) {
+            String trimmed = SkillService.rustTrim(line);
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            if (trimmed.startsWith("**") && trimmed.endsWith("**")) {
+                continue;
+            }
+            String stripped = trimmed.startsWith("**") ? trimmed.substring(2) : trimmed;
+            stripped = stripped.endsWith("**") ? stripped.substring(0, stripped.length() - 2) : stripped;
+            first = SkillService.rustTrim(stripped);
+            break;
+        }
+        String rule = firstHardRule(prompt);
+        if (rule != null) {
+            return first.isEmpty() ? rule : first + " " + rule + ".";
+        }
+        return first;
     }
 
     /** {@code resolve_display_name}: the frontmatter {@code name}, or null. */

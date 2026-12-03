@@ -191,6 +191,25 @@ def main():
         "unknown": up(specialist="bogus"),
         "retiredRalph": up(specialist="ralph"),
     })
+    ws2 = call("workspace.create", title="Specialists")["workspace"]["id"]
+    extra["<ws2>"] = ws2
+    made = call("agent.create", workspaceId=ws2, provider="mock", specialistId="product-manager", rememberSpecialist=True)
+    if isinstance(made, dict):
+        extra["<pm>"] = made["agent"]["id"]
+        sess = call("agent.getSession", agentId=made["agent"]["id"])["session"]
+        meta = sess.get("metadata") or {}
+        snap = {k: (len(v) if k in ("behaviorPrompt", "specialistGeneratedBehaviorPrompt") else v) for k, v in meta.items()}
+    else:
+        sess, snap = {}, made
+    out["specialistCreate"] = hide({
+        "name": made["agent"]["name"] if isinstance(made, dict) else made,
+        "nameExplicitlySet": made["agent"]["nameExplicitlySet"] if isinstance(made, dict) else None,
+        "specialist": sess.get("specialist"),
+        "metadata": snap,
+        "preferences": call("agent.getCreationPreferences", workspaceId=ws2),
+        "unknown": call("agent.create", workspaceId=ws2, provider="mock", specialistId="bogus"),
+        "named": call("agent.create", workspaceId=ws2, provider="mock", specialistId="developer", name="Dev")["agent"]["name"],
+    })
     print(json.dumps(out))
 
 
