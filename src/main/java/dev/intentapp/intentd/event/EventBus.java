@@ -11,6 +11,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router.Connection;
@@ -58,6 +60,23 @@ public final class EventBus {
      */
     public Subscription subscribe(Connection connection, List<String> eventTypes, String workspaceId,
             String replaceGroup) {
+        return subscribe(connection, eventTypes, workspaceId, replaceGroup, null, null);
+    }
+
+    /**
+     * A snapshot+delta channel (§6.9): like {@link #subscribe}, but {@link
+     * Subscription#start()} first queues {@code initial} (the seq-0 snapshot),
+     * and each matching event becomes {@code frameFor(event)} (null: no frame).
+     * Both run on the connection's writer, in order, so a delta re-reads its
+     * entity after the snapshot, as intentd's forwarder does.
+     */
+    public Subscription subscribeChannel(Connection connection, List<String> eventTypes, String workspaceId,
+            String replaceGroup, Supplier<String> initial, Function<Map<String, Object>, String> frameFor) {
+        return subscribe(connection, eventTypes, workspaceId, replaceGroup, initial, frameFor);
+    }
+
+    private Subscription subscribe(Connection connection, List<String> eventTypes, String workspaceId,
+            String replaceGroup, Supplier<String> initial, Function<Map<String, Object>, String> frameFor) {
         Subscriber subscriber = subscribers.get(connection);
         if (subscriber == null) {
             var fresh = new Subscriber(connection);
@@ -76,8 +95,8 @@ public final class EventBus {
         if (replaceGroup != null) {
             subscriber.subscriptions.removeIf(s -> replaceGroup.equals(s.replaceGroup));
         }
-        var subscription = new Subscription("ws-sub-" + subscriptionCounter.incrementAndGet(),
-                List.copyOf(eventTypes), workspaceId, replaceGroup, subscriber);
+        var subscription = new Subscription("ws-sub-" + subscriptionCounter.incrementAndGet(), List.copyOf(eventTypes), workspaceId, replaceGroup,
+                subscriber, initial, frameFor);
         subscriber.subscriptions.add(subscription);
         return subscription;
     }
@@ -129,27 +148,62 @@ public final class EventBus {
         private final String workspaceId;
         private final String replaceGroup;
         private final Subscriber subscriber;
-        private final List<String> held = new ArrayList<>();
+        private final Supplier<String> initial;
+        private final Function<Map<String, Object>, String> frameFor;
+        private final List<Supplier<String>> held = new ArrayList<>();
         private boolean started;
 
-        Subscription(String id, List<String> eventTypes, String workspaceId,
-                     String replaceGroup, Subscriber subscriber) {
+        Subscription(
+                String id,
+                List<String> eventTypes,
+                String workspaceId,
+                String replaceGroup,
+                Subscriber subscriber,
+                Supplier<String> initial,
+                Function<Map<String, Object>, String> frameFor) {
             this.id = id;
             this.eventTypes = eventTypes;
             this.workspaceId = workspaceId;
             this.replaceGroup = replaceGroup;
             this.subscriber = subscriber;
+            this.initial = initial;
+            this.frameFor = frameFor;
         }
 
         public String id() {
             return id;
         }
 
-        /** Releases held events and delivers later ones as they are published. */
+        /**
+         * Queues the initial frame, if any, then the held events, and delivers
+         * later ones as published.
+         */
         public synchronized void start() {
             started = true;
+            if (initial != null) {
+                subscriber.enqueue(live(initial));
+            }
             held.forEach(subscriber::enqueue);
             held.clear();
+        }
+
+        /**
+         * A frame that is skipped if this subscription was removed before the
+         * writer reached it.
+         */
+        private Supplier<String> live(Supplier<String> frame) {
+            return () -> subscriber.subscriptions.contains(this) ? frame.get() : null;
+        }
+
+        private String eventFrame(Map<String, Object> event) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("subscriptionId", id);
+            params.put("event", event);
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("jsonrpc", "2.0");
+            frame.put("method", "events.event");
+            frame.put("params", params);
+            return Json.write(frame);
         }
 
         boolean matches(Map<String, Object> event) {
@@ -163,18 +217,17 @@ public final class EventBus {
         }
 
         synchronized void deliver(Map<String, Object> event) {
-            var params = new LinkedHashMap<String, Object>();
-            params.put("subscriptionId", id);
-            params.put("event", event);
-            var frame = new LinkedHashMap<String, Object>();
-            frame.put("jsonrpc", "2.0");
-            frame.put("method", "events.event");
-            frame.put("params", params);
-            String text = Json.write(frame);
+            Supplier<String> frame;
+            if (frameFor == null) {
+                String text = eventFrame(event);
+                frame = live(() -> text);
+            } else {
+                frame = live(() -> frameFor.apply(event));
+            }
             if (started) {
-                subscriber.enqueue(text);
+                subscriber.enqueue(frame);
             } else if (held.size() < QUEUE_LIMIT) {
-                held.add(text);
+                held.add(frame);
             }
         }
     }
@@ -182,7 +235,7 @@ public final class EventBus {
     /** A connection's subscriptions and its single, ordered writer. */
     static final class Subscriber {
         final List<Subscription> subscriptions = new CopyOnWriteArrayList<>();
-        private final LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
+        private final LinkedBlockingQueue<Supplier<String>> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
         private final Thread writer;
         private boolean warned;
 
@@ -192,7 +245,17 @@ public final class EventBus {
                     .start(() -> {
                         try {
                             while (true) {
-                                connection.send(queue.take());
+                                Supplier<String> next = queue.take();
+                                String frame;
+                                try {
+                                    frame = next.get();
+                                } catch (RuntimeException e) {
+                                    LOG.log(Level.WARNING, "dropping a subscription frame: " + e.getMessage());
+                                    continue;
+                                }
+                                if (frame != null) {
+                                    connection.send(frame);
+                                }
                             }
                         } catch (InterruptedException e) {
                             // Connection closed.
@@ -208,7 +271,7 @@ public final class EventBus {
             }
         }
 
-        void enqueue(String frame) {
+        void enqueue(Supplier<String> frame) {
             if (!queue.offer(frame) && !warned) {
                 warned = true;
                 LOG.log(Level.WARNING, "event backlog over " + QUEUE_LIMIT + "; dropping events for a slow subscriber");

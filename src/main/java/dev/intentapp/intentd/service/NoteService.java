@@ -4,6 +4,7 @@ import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -17,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -25,6 +27,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.merge.NoteMerge;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.SetContentRules.Outcome;
 import dev.intentapp.intentd.store.Store;
@@ -68,6 +71,8 @@ public final class NoteService {
         router.register("note.editLines", (p, c) -> editLines(p));
         router.register("note.updateMetadata", (p, c) -> updateMetadata(p));
         router.register("note.listTasks", (p, c) -> listTasks(p));
+        router.register("note.subscribe", this::subscribe);
+        router.register("note.unsubscribe", this::unsubscribe);
         router.register("note.lineAttribution.load", (p, c) -> loadAttribution(p));
         router.register("note.lineAttribution.computeNow", (p, c) -> computeAttributionNow(p));
     }
@@ -95,27 +100,146 @@ public final class NoteService {
         }
         int pageLimit = (int) Math.clamp(limit == null ? NoteReadBounds.NOTE_LIST_DEFAULT_LIMIT : limit, 1, NoteReadBounds.NOTE_LIST_MAX_LIMIT);
         workspaces.require(workspaceId);
+        var page = notePage(workspaceId, slim, null, pageLimit, (String) tokenRaw);
+        var result = new LinkedHashMap<String, Object>();
+        result.put("notes", page.getKey());
+        result.put("nextToken", page.getValue());
+        return result;
+    }
+
+    /**
+     * intentd's {@code note_list_page}: {rows, nextToken} of the workspace's
+     * notes in {@code (createdAt, id)} order after {@code token}, shared by
+     * {@code note.list} and the {@code note.subscribe} snapshot (the same token
+     * scope).
+     */
+    private Entry<List<Object>, String> notePage(String workspaceId, boolean slim, Long maxContentBytes,
+            int limit, String token) {
         String scope = "note.list:" + workspaceId;
         var notes = new ArrayList<>(store.tx(db -> store.listNotes(db, workspaceId)));
         notes.sort(Comparator.comparing(NoteRow::createdAt).thenComparing(NoteRow::id));
-        if (tokenRaw instanceof String token) {
+        if (token != null) {
             String[] cursor = NoteReadBounds.parsePageToken(token, scope);
             notes.removeIf(n -> {
                 int c = n.createdAt().compareTo(cursor[0]);
                 return c < 0 || (c == 0 && n.id().compareTo(cursor[1]) <= 0);
             });
         }
-        var page = NoteReadBounds.takePage(
-                notes,
-                pageLimit,
-                NoteReadBounds.BUDGET,
-                n -> slim ? toSlimWire(n) : toWire(n),
+        var page = NoteReadBounds.takePage(notes, limit, NoteReadBounds.BUDGET, n -> noteRow(n, slim, maxContentBytes),
                 (n, room) -> slim ? toSlimWire(n) : NoteReadBounds.rowWithin(n, room));
-        var result = new LinkedHashMap<String, Object>();
-        result.put("notes", page.rows());
         NoteRow last = page.last() < 0 ? null : notes.get(page.last());
-        result.put("nextToken", last == null ? null : NoteReadBounds.pageToken(scope, last.createdAt(), last.id()));
-        return result;
+        var rows = new ArrayList<>(page.rows());
+        return new SimpleEntry<>(rows, last == null ? null : NoteReadBounds.pageToken(scope, last.createdAt(), last.id()));
+    }
+
+    /**
+     * intentd's {@code note_row} for a list or channel row: slim, cut by {@code
+     * maxContentBytes}, or full.
+     */
+    private static Map<String, Object> noteRow(NoteRow n, boolean slim, Long maxContentBytes) {
+        if (slim) {
+            return toSlimWire(n);
+        }
+        return maxContentBytes != null ? NoteReadBounds.boundedRow(n, maxContentBytes) : toWire(n);
+    }
+
+    // ---- note.subscribe / note.unsubscribe (§6.9) ---------------------------------------------
+
+    private static String subscriptionPush(
+            String subscriptionId,
+            String kind,
+            long seq,
+            String key,
+            Object value,
+            boolean withNextToken,
+            String nextToken) {
+        var params = new LinkedHashMap<String, Object>();
+        params.put("subscriptionId", subscriptionId);
+        params.put("kind", kind);
+        params.put("seq", seq);
+        params.put(key, value);
+        if (withNextToken) {
+            params.put("nextToken", nextToken);
+        }
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("jsonrpc", "2.0");
+        frame.put("method", "subscription.push");
+        frame.put("params", params);
+        return Json.write(frame);
+    }
+
+    /**
+     * {@code note.subscribe}: acks {@code { subscriptionId }}, then pushes the
+     * seq-0 snapshot (the first {@code note.list} page in the subscription's
+     * projection, cut by {@code maxContentBytes}, with {@code nextToken}), then
+     * one delta per note event, re-reading the note ({@code note:created} →
+     * {@code added}, {@code note:updated} → {@code updated}, {@code
+     * note:deleted} → {@code removedIds}). Events from subscribe time on are
+     * delivered after the snapshot.
+     */
+    private Map<String, Object> subscribe(Params p, Connection connection) {
+        if (!(p.raw().get("workspaceId") instanceof String workspaceId) || workspaceId.isEmpty()) {
+            throw RpcException.invalidParams("workspaceId is required");
+        }
+        String replaceGroup = optStr(p, "replaceGroup");
+        Object projection = p.raw().get("projection");
+        if (projection != null && !"slim".equals(projection) && !"full".equals(projection)) {
+            throw RpcException.invalidParams("projection must be \"slim\" or \"full\"");
+        }
+        boolean slim = "slim".equals(projection);
+        Long maxContentBytes = NoteReadBounds.optPositive(p.raw().get("maxContentBytes"), "maxContentBytes");
+        // intentd's snapshot_limit_param: an unsigned integer (not a float) of at least 1, capped at 500.
+        Object limitRaw = p.raw().get("limit");
+        int limit = NoteReadBounds.NOTE_LIST_DEFAULT_LIMIT;
+        if (limitRaw != null) {
+            if (!(limitRaw instanceof Long l) || l < 1) {
+                throw RpcException.invalidParams("limit must be a positive integer");
+            }
+            limit = (int) Math.min(l, NoteReadBounds.NOTE_LIST_MAX_LIMIT);
+        }
+        int snapshotLimit = limit;
+        String[] id = new String[1];
+        var seq = new AtomicLong(1);
+        var subscription = events.subscribeChannel(
+                connection,
+                List.of("note:created", "note:updated", "note:deleted"),
+                workspaceId,
+                replaceGroup,
+                () -> {
+                    var page = notePage(workspaceId, slim, maxContentBytes, snapshotLimit, null);
+                    return subscriptionPush(id[0], "snapshot", 0, "snapshot", page.getKey(),
+                            true, page.getValue());
+                },
+                event -> {
+                    @SuppressWarnings("unchecked")
+                    var data = (Map<String, Object>) event.get("data");
+                    if (!(data.get("noteId") instanceof String noteId)) {
+                        return null;
+                    }
+                    Map<String, Object> delta;
+                    if ("note:deleted".equals(event.get("type"))) {
+                        delta = Map.of("removedIds", List.of(noteId));
+                    } else {
+                        var note = store.tx(db -> store.findNote(db, workspaceId, noteId));
+                        if (note.isEmpty()) {
+                            return null;
+                        }
+                        String key = "note:created".equals(event.get("type")) ? "added" : "updated";
+                        delta = Map.of(key, List.of(noteRow(note.get(), slim, maxContentBytes)));
+                    }
+                    return subscriptionPush(id[0], "delta", seq.getAndIncrement(), "delta", delta,
+                            false, null);
+                });
+        id[0] = subscription.id();
+        Router.afterReply(subscription::start);
+        return Map.of("subscriptionId", subscription.id());
+    }
+
+    private Map<String, Object> unsubscribe(Params p, Connection connection) {
+        if (!(p.raw().get("subscriptionId") instanceof String id) || id.isEmpty()) {
+            throw RpcException.invalidParams("subscriptionId is required");
+        }
+        return Map.of("success", events.unsubscribe(connection, id));
     }
 
     /**

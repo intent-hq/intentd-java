@@ -176,6 +176,51 @@ def reply_first(path, seconds):
     print(f"rounds={rounds} events={delivered} early={early}")
 
 
+def channel(path):
+    """note.subscribe: ack, paged seq-0 snapshot, ordered deltas, projection, maxContentBytes, unsubscribe."""
+    sub, other = Conn(path), Conn(path)
+    ws = other.call("workspace.create", {"title": "Channel"})["result"]["workspace"]["id"]
+    for i in range(2):
+        other.call("note.create", {"workspaceId": ws, "title": f"n{i}", "content": f"body {i}"})
+    rid = sub.send("note.subscribe", {"workspaceId": ws, "limit": 2})
+    first = sub.recv(5)
+    second = sub.recv(5)
+    sid = first["result"]["subscriptionId"]
+    snap = second["params"]
+    rest = other.call("note.list", {"workspaceId": ws, "nextToken": snap["nextToken"]})["result"]["notes"]
+    nid = other.call("note.create", {"workspaceId": ws, "title": "live", "content": "x"})["result"]["note"]["id"]
+    other.call("note.update", {"workspaceId": ws, "noteId": nid, "content": "y"})
+    other.call("note.delete", {"workspaceId": ws, "noteId": nid})
+    deltas = [f["params"] for f in iter(lambda: sub.recv(1.0), None) if f.get("method") == "subscription.push"]
+    slim = Conn(path)
+    slim.call("note.subscribe", {"workspaceId": ws, "projection": "slim"})
+    slim_snap = slim.recv(5)["params"]["snapshot"][0]
+    cut = Conn(path)
+    cut_id = cut.call("note.subscribe", {"workspaceId": ws, "maxContentBytes": 3})["result"]["subscriptionId"]
+    cut.recv(5)
+    nid2 = other.call("note.create", {"workspaceId": ws, "title": "cut", "content": "abcdef"})["result"]["note"]["id"]
+    cut_row = cut.recv(5)["params"]["delta"]["added"][0]
+    unsub = cut.call("note.unsubscribe", {"subscriptionId": cut_id})["result"]
+    other.call("note.update", {"workspaceId": ws, "noteId": nid2, "content": "zz"})
+    after_unsub = cut.recv(1.0)
+    via_events = sub.call("events.unsubscribe", {"subscriptionId": sid})["result"]
+    errs = Conn(path)
+    bad = [errs.call("note.subscribe", params).get("error", {}).get("message") for params in (
+        {}, {"workspaceId": ws, "projection": "x"}, {"workspaceId": ws, "limit": 1.5}, {"workspaceId": ws, "maxContentBytes": 0})]
+    print(json.dumps({
+        "ackFirst": first.get("id") == rid and sid.startswith("ws-sub-"),
+        "snapshot": {"kind": snap["kind"], "seq": snap["seq"], "rows": len(snap["snapshot"]), "hasNext": snap["nextToken"] is not None},
+        "pagedRest": len(rest),
+        "deltas": [(d["seq"], d["kind"], sorted(d["delta"])[0]) for d in deltas],
+        "removed": deltas[-1]["delta"].get("removedIds") == [nid] if deltas else False,
+        "slimKeys": [k for k in ("content", "contentPreview", "contentLength") if k in slim_snap],
+        "cutRow": {k: cut_row.get(k) for k in ("content", "contentTruncated", "contentBytes")},
+        "unsubscribe": unsub, "afterUnsubscribe": after_unsub,
+        "eventsUnsubscribeRemovesChannel": via_events,
+        "errors": bad,
+    }))
+
+
 def main():
     path, cmd = sys.argv[1], sys.argv[2]
     if cmd == "flow":
@@ -184,6 +229,8 @@ def main():
         filters(path)
     elif cmd == "unsubscribe":
         unsubscribe(path)
+    elif cmd == "channel":
+        channel(path)
     elif cmd == "restore":
         restore(path)
     elif cmd == "foreign":
