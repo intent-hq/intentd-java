@@ -140,6 +140,32 @@ def listing(path):
     }, ensure_ascii=False))
 
 
+def tasks(path):
+    """note.listTasks with one checkbox line larger than the read budget: split and resumed in its text."""
+    c = Conn(path)
+    text = "é" * 300_000  # 600,000 bytes
+    nid = note_with(c, "huge task", "- [ ] small\n- [x] " + text + "\n- [ ] after")
+    pages, rows, token = 0, [], None
+    while True:
+        params = {"workspaceId": WS, "noteId": nid}
+        if token:
+            params["nextToken"] = token
+        r = c.call("note.listTasks", params)["result"]
+        pages += 1
+        rows += r["tasks"]
+        token = r["nextToken"]
+        if token is None or pages > 10:
+            break
+    line2 = [r for r in rows if r["lineNumber"] == 2]
+    print(json.dumps({
+        "pages": pages,
+        "lines": [r["lineNumber"] for r in rows],
+        "rebuilt": "".join(r["text"] for r in line2) == text,
+        "firstCut": {k: line2[0].get(k) for k in ("textTruncated", "textOffset")},
+        "resumeOffset": line2[1].get("textOffset") if len(line2) > 1 else None,
+    }))
+
+
 def main():
     path, cmd = sys.argv[1], sys.argv[2]
     if cmd == "fixtures":
@@ -148,6 +174,8 @@ def main():
         bounded(path)
     elif cmd == "listing":
         listing(path)
+    elif cmd == "tasks":
+        tasks(path)
     else:
         sys.exit(f"unknown command {cmd}")
 

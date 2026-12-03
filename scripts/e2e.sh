@@ -205,6 +205,29 @@ check "a surgical write to a missing note is -32603" '"code":-32603,"message":"N
 check "each successful surgical write adds a version (failed ones add none)" '"v":3,"date":"' "$(call note.listVersions "$(nv "$ln")")"
 check "note methods require workspaceId" '"message":"workspaceId is required"' "$(call note.add '{"noteId":"spec","content":"x"}')"
 
+# ---- note.updateMetadata and note.listTasks (§5.2) ----
+md="$(newnote Meta 'body')"
+check "note.updateMetadata sets title and tags and bumps rev" '"ok":true,"noteId":"'"$md"'","title":"Renamed","tags":["a","b"],"updatedAt":"' \
+  "$(op note.updateMetadata "$md" '"title":"Renamed","tags":" a, b ,,"')"
+check "note.updateMetadata reports the new rev" '"rev":2}' "$(op note.updateMetadata "$md" '"tags":["c",5," "]')"
+check "array tags keep trimmed non-empty strings" '"tags":["c"]' "$(op note.get "$md")"
+check "metadata writes add no version" '[{"type":"snapshot","v":1,' "$(call note.listVersions "$(nv "$md")")"
+check "a stale expectedVersion is -32005" '"code":-32005' "$(op note.updateMetadata "$md" '"title":"x","expectedVersion":0')"
+check "the spec title cannot change" '{"ok":true,"noteId":"spec","skipped":true,"reason":"spec title cannot be modified"}' \
+  "$(op note.updateMetadata spec '"title":"Other"')"
+check "the spec tags can change" '"title":"Spec","tags":["spec","x"],' "$(op note.updateMetadata spec '"title":"Other","tags":"spec,x"')"
+check "updateMetadata needs a title or tags" '"code":-32603,"message":"At least one of title or tags must be provided"' "$(op note.updateMetadata "$md" '')"
+tk="$(newnote Tasks '- [ ] one\n* [x] two\n  - [/] three\ntext\n- [X] [Label](intent://local/task/t-1) more\n- [ ] keep <!--agent:a1--> me\n- [ ]\n-[x]nospace')"
+check "note.listTasks parses checkbox lines, links and agent comments" \
+  '{"tasks":[{"lineNumber":1,"text":"one","status":"todo","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":2,"text":"two","status":"done","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":3,"text":"three","status":"in-progress","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":5,"text":"Label","status":"done","taskNoteId":"t-1","linkedTaskNoteId":"t-1"},{"lineNumber":6,"text":"keep  me","status":"todo","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":8,"text":"nospace","status":"done","taskNoteId":null,"linkedTaskNoteId":null}],"nextToken":null}' \
+  "$(op note.listTasks "$tk")"
+tok="$(op note.listTasks "$tk" '"limit":2' | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["nextToken"]))')"
+check "note.listTasks pages by line with nextToken" '{"tasks":[{"lineNumber":3,' "$(op note.listTasks "$tk" "\"limit\":2,\"nextToken\":$tok")"
+check "a note.listTasks token for another note is invalid" 'invalid nextToken' "$(op note.listTasks "$md" "\"nextToken\":$tok")"
+tasks_huge="$(python3 -I "$root/scripts/noteprobe.py" "$sock" tasks 2>&1 || true)"
+check "a task line over the budget is split and resumed by textOffset" \
+  '"pages": 3, "lines": [1, 2, 2, 3], "rebuilt": true, "firstCut": {"textTruncated": true, "textOffset": null}' "$tasks_huge"
+
 # ---- Truncated note reads and bounded reads (§5.2) ----
 notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }
 check "client.hello advertises noteTruncatedRead and boundedReads" '"capabilities":{"noteTruncatedRead":1,"boundedReads":1}' "$(call client.hello '{}')"

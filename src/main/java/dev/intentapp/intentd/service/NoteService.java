@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.stream.Stream;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -54,6 +55,8 @@ public final class NoteService {
         router.register("note.add", (p, c) -> add(p));
         router.register("note.edit", (p, c) -> edit(p));
         router.register("note.editLines", (p, c) -> editLines(p));
+        router.register("note.updateMetadata", (p, c) -> updateMetadata(p));
+        router.register("note.listTasks", (p, c) -> listTasks(p));
     }
 
     /**
@@ -160,7 +163,7 @@ public final class NoteService {
         rejectLineNumbered(content, "content");
         // intentd's new_note_content.
         content = SetContentRules.trimNoteEdges(content);
-        List<String> tags = p.optStringList("tags");
+        List<String> tags = optTags(p);
         String parentId = p.optString("parentId");
         String now = Ids.now();
         var row = new NoteRow(
@@ -202,7 +205,7 @@ public final class NoteService {
         String noteId = p.requireString("noteId");
         String content = p.optString("content");
         String title = p.optString("title");
-        List<String> tags = p.optStringList("tags");
+        List<String> tags = optTags(p);
         Long expected = lenientInt(p.raw().get("expectedVersion"));
         Long baseContentBytes = baseContentBytes(p.raw().get("baseContentBytes"));
         if (content == null && title == null && tags == null) {
@@ -509,6 +512,110 @@ public final class NoteService {
             return s;
         }
         throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /**
+     * intentd's {@code opt_tags}: an array keeps its trimmed, non-empty strings
+     * (other items are dropped); a string is split on commas; anything else is
+     * absent.
+     */
+    private static List<String> optTags(Params p) {
+        Object raw = p.raw().get("tags");
+        Stream<String> items;
+        if (raw instanceof List<?> list) {
+            items = list.stream()
+                        .filter(String.class::isInstance)
+                        .map(String.class::cast);
+        } else if (raw instanceof String s) {
+            items = Stream.of(s.split(",", -1));
+        } else {
+            return null;
+        }
+        return items.map(SetContentRules::trimUnicode)
+                    .filter(t -> !t.isEmpty())
+                    .toList();
+    }
+
+    /**
+     * {@code note.updateMetadata}: a title and/or tags write with no version
+     * snapshot; the spec's title cannot change ({@code skipped} when nothing
+     * else does). Bumps {@code rev} and emits {@code note:updated}.
+     */
+    private Map<String, Object> updateMetadata(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        String title = optStr(p, "title");
+        List<String> tags = optTags(p);
+        Long expected = lenientInt(p.raw().get("expectedVersion"));
+        if (title == null && tags == null) {
+            throw SetContentRules.internal("At least one of title or tags must be provided");
+        }
+        NoteRow written = store.tx(
+                db -> {
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    // intentd's spec has the literal id "spec"; here the spec is the default note.
+                    String newTitle = title != null && !cur.isDefault()
+                            ? title
+                            : cur.title();
+                    boolean changed = (title != null && !cur.isDefault()) || tags != null;
+                    if (!changed) {
+                        return null;
+                    }
+                    if (expected != null && expected != cur.rev()) {
+                        throw RpcException.conflict(toWire(cur));
+                    }
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            newTitle,
+                            cur.content(),
+                            cur.contentType(),
+                            tags != null ? tags : cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            cur.parentId(),
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    return next;
+                });
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        if (written == null) {
+            result.put("noteId", noteId);
+            result.put("skipped", true);
+            result.put("reason", "spec title cannot be modified");
+            return result;
+        }
+        publishChange("note:updated", written, "update");
+        result.put("noteId", written.id());
+        result.put("title", written.title());
+        result.put("tags", written.tags());
+        result.put("updatedAt", written.updatedAt());
+        result.put("rev", written.rev());
+        return result;
+    }
+
+    /**
+     * {@code note.listTasks}: one bounded page of the note's checkbox rows (see
+     * {@link NoteTasks}).
+     */
+    private Map<String, Object> listTasks(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        Long limit = NoteReadBounds.optPositive(p.raw().get("limit"), "limit");
+        Object token = p.raw().get("nextToken");
+        if (token != null && !(token instanceof String s && !s.isEmpty())) {
+            throw RpcException.invalidParams("nextToken must be a non-empty string");
+        }
+        NoteRow note = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+        int pageLimit = (int) Math.clamp(limit == null ? NoteTasks.DEFAULT_LIMIT : limit, 1, NoteTasks.MAX_LIMIT);
+        return NoteTasks.page(NoteTasks.parse(note.content()), workspaceId, noteId, pageLimit,
+                (String) token, NoteReadBounds.BUDGET);
     }
 
     /** intentd's {@code opt_str}: a string, else absent. */
