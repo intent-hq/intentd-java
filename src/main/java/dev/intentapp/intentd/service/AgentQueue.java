@@ -140,6 +140,18 @@ final class AgentQueue {
         }
     }
 
+    /** {@code peek_ready_turn_id}: the first ready entry's turn id, or null. */
+    String peekReadyTurnId(String agentId) {
+        synchronized (lock) {
+            return live.getOrDefault(agentId, List.of())
+                       .stream()
+                       .filter(QueuedMessage::readyToSend)
+                       .map(m -> m.turnId)
+                       .findFirst()
+                       .orElse(null);
+        }
+    }
+
     /** {@code has_ready_to_send}. */
     boolean hasReadyToSend(String agentId) {
         synchronized (lock) {

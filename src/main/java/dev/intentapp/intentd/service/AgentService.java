@@ -1531,6 +1531,9 @@ public final class AgentService {
         router.register("agent.getSessionStats", (p, c) -> sessionStats(p.raw()));
         router.register("agent.summary", (p, c) -> summary(p.raw()));
         router.register("agent.delegate", (p, c) -> wireDelegate(p.raw()));
+        router.register("agent.retry", (p, c) -> retry(p.raw()));
+        router.register("agent.sendQueuedMessagesNow", (p, c) -> sendQueuedMessagesNow(p.raw()));
+        router.register("agent.editAndRegenerate", (p, c) -> editAndRegenerate(p.raw()));
         router.register(
                 "task.removeAgentFromAllTasks",
                 (p, c) -> {
@@ -1741,6 +1744,163 @@ public final class AgentService {
             return s;
         }
         throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /**
+     * {@code agent_edit_and_regenerate}: replace a user message and everything
+     * after it with an edited message, on a fresh provider session. The
+     * target must be a user message of this agent's transcript.
+     */
+    @SuppressWarnings("unchecked")
+    private Object editAndRegenerate(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String messageId = requireStrParam(p, "messageId");
+        String content = requireStrParam(p, "content");
+        String ws = requireWorkspace(p);
+        String model = p.get("model") instanceof String m ? m : null;
+        if (model != null && model.contains(":")) {
+            throw RpcException.invalidParams("invalid params: model must be a bare model id without ':' (got \"" + model + "\"); pass the provider separately alongside the bare model");
+        }
+        Session s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT id, seq, role FROM agent_message WHERE agent_id = ? ORDER BY seq", id));
+        Map<String, Object> target = null;
+        int idx = -1;
+        for (int i = 0; i < rows.size(); i++) {
+            if (messageId.equals(rows.get(i).get("id"))) {
+                target = rows.get(i);
+                idx = i;
+                break;
+            }
+        }
+        if (target == null) {
+            throw RpcException.invalidParams("invalid params: agent.editAndRegenerate: messageId " + messageId + " not found in transcript");
+        }
+        if (!"user".equals(target.get("role"))) {
+            throw RpcException.invalidParams("invalid params: agent.editAndRegenerate: messageId " + messageId + " is not a user message (role: " + target.get("role") + ")");
+        }
+        if (runtime.isBusy(id)) {
+            runtime.interrupt(id);
+        }
+        runtime.stop(id);
+        if (!queue.snapshot(id).isEmpty()) {
+            queue.drop(id);
+            queue.persistAndPublish(id, s.workspaceId);
+        }
+        if (model != null) {
+            var sm = new LinkedHashMap<String, Object>();
+            sm.put("agentId", id);
+            sm.put("workspaceId", ws);
+            sm.put("modelId", model);
+            runtime.router.call("agent.setModel", sm, null);
+        }
+        long firstDropped = (Long) target.get("seq");
+        int remaining = idx;
+        int truncated = store.tx(db -> store.exec(db, "DELETE FROM agent_message WHERE agent_id = ? AND seq >= ?", id, firstDropped));
+        refreshMessagePreviews(id);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("truncatedCount", (long) truncated);
+        data.put("remainingCount", (long) remaining);
+        events.publishSession("agent:updated", s.workspaceId, id, data);
+        var send = new LinkedHashMap<String, Object>();
+        send.put("agentId", id);
+        send.put("workspaceId", ws);
+        send.put("content", content);
+        if (p.get("imageBlocks") != null) {
+            send.put("imageBlocks", p.get("imageBlocks"));
+        }
+        if (p.get("fileBlocks") != null) {
+            send.put("fileBlocks", p.get("fileBlocks"));
+        }
+        Object result = runtime.router.call("agent.sendMessage", send, null);
+        if (result instanceof Map<?, ?> rm) {
+            var out = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
+            out.put("truncatedCount", (long) truncated);
+            return out;
+        }
+        return result;
+    }
+
+    /**
+     * The session's message preview columns from its newest user and
+     * assistant rows ({@code truncate_agent_messages_from}).
+     */
+    private void refreshMessagePreviews(String id) {
+        var newest = new ArrayList<Map<String, Object>>();
+        for (String role : List.of("assistant", "user")) {
+            var r = store.tx(db -> store.rows(db, "SELECT id, seq, role, content FROM agent_message WHERE agent_id = ? AND role = ? ORDER BY seq DESC LIMIT 1",
+                    id, role));
+            if (!r.isEmpty()) {
+                newest.add(r.getFirst());
+            }
+        }
+        newest.sort((a, b) -> Long.compare((Long) a.get("seq"), (Long) b.get("seq")));
+        String assistantPreview = null;
+        String userPreview = null;
+        String lastRole = null;
+        String lastId = null;
+        Object lastTool = null;
+        for (var m : newest) {
+            Object blocks = Json.parse((String) m.get("content"));
+            String role = (String) m.get("role");
+            if (role.equals("assistant")) {
+                assistantPreview = AgentPreview.previewColumn("assistant", blocks);
+            } else {
+                userPreview = AgentPreview.previewColumn("user", blocks);
+            }
+            lastRole = role;
+            lastId = (String) m.get("id");
+            lastTool = AgentPreview.lastToolUse(blocks);
+        }
+        String ap = assistantPreview;
+        String up = userPreview;
+        String lr = lastRole;
+        String li = lastId;
+        String lt = lastTool == null ? null : Json.write(lastTool);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET last_assistant_preview = ?, last_user_preview = ?, last_message_role = ?, last_message_id = ?, last_tool_use_preview = ? WHERE id = ?",
+                ap, up, lr, li, lt, id));
+    }
+
+    /**
+     * {@code agent_retry}: lift a failed agent's park (status pending when
+     * queued messages wait, else idle; stop reason cleared) and drain its
+     * queue. The failed prompt itself is not replayed.
+     */
+    private Map<String, Object> retry(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        requireWorkspace(p);
+        Session s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before retrying");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        var row = store.tx(db -> store.rows(db, "SELECT status FROM agent_session WHERE id = ?", id));
+        if (row.isEmpty() || !"error".equals(row.getFirst().get("status"))) {
+            out.put("ok", false);
+            return out;
+        }
+        if (runtime.isBusy(id)) {
+            runtime.drain(s);
+            out.put("ok", true);
+            out.put("redriven", true);
+            return out;
+        }
+        boolean redriven = queue.hasReadyToSend(id);
+        runtime.setStatus(s, redriven ? "pending" : "idle", false, true);
+        String turnId = redriven ? queue.peekReadyTurnId(id) : null;
+        runtime.drain(s);
+        out.put("ok", true);
+        out.put("redriven", redriven);
+        if (turnId != null && !turnId.isEmpty()) {
+            out.put("turnId", turnId);
+        }
+        return out;
     }
 
     /** Wire {@code agent.delegate}: the FE front door (no parent). */
@@ -4000,6 +4160,74 @@ public final class AgentService {
      * entry goes back to the head of the queue. Steering ({@code mode:
      * "steer"}) is not ported and delivers like {@code "interrupt"}.
      */
+    /**
+     * {@code send_queued_messages_now}: deliver the selected queued entries
+     * now as one turn, preempting a running one; requeued in front when the
+     * slot cannot be taken.
+     */
+    Map<String, Object> sendQueuedMessagesNow(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        requireWorkspace(p);
+        Object raw = p.get("messageIds");
+        if (raw == null) {
+            throw RpcException.invalidParams("messageIds is required");
+        }
+        if (!(raw instanceof List<?> list)) {
+            throw RpcException.invalidParams("invalid type: " + RepoConfigFile.unexpected(raw) + ", expected a sequence");
+        }
+        var ids = new ArrayList<String>();
+        for (Object o : list) {
+            if (!(o instanceof String str)) {
+                throw RpcException.invalidParams("invalid type: " + RepoConfigFile.unexpected(o) + ", expected a string");
+            }
+            ids.add(str);
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        var taken = new ArrayList<QueuedMessage>();
+        for (String mid : ids) {
+            var e = queue.take(id, mid);
+            if (e == null) {
+                for (int i = taken.size() - 1; i >= 0; i--) {
+                    queue.requeueFront(id, taken.get(i));
+                }
+                queue.finishDraining(id);
+                queue.persistAndPublish(id, s.workspaceId);
+                throw RpcException.invalidParams("invalid params: queued message not found");
+            }
+            taken.add(e);
+        }
+        if (taken.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: queued message not found");
+        }
+        var by = new LinkedHashMap<String, Object>();
+        by.put("kind", "user");
+        if (runtime.isBusy(id)) {
+            runtime.interrupt(id, "preempted_by_message", by);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        if (!runtime.tryBegin(id)) {
+            for (int i = taken.size() - 1; i >= 0; i--) {
+                taken.get(i).userOrigin = true;
+                queue.requeueFront(id, taken.get(i));
+            }
+            queue.finishDraining(id);
+            queue.persistAndPublish(id, s.workspaceId);
+            out.put("queued", true);
+            out.put("messageIds", ids);
+            return out;
+        }
+        String turnId = taken.getFirst().turnId;
+        runtime.flush(s, taken);
+        out.put("queued", false);
+        out.put("messageIds", ids);
+        out.put("turnId", turnId);
+        return out;
+    }
+
     Map<String, Object> sendQueuedMessageNow(Map<String, Object> p) {
         String id = requireAgentId(p);
         if (!(p.get("messageId") instanceof String messageId)) {

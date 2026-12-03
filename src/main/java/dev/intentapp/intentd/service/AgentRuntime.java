@@ -1817,8 +1817,8 @@ final class AgentRuntime {
      * publishes {@code agent:status-changed}; {@code clearStop} also clears
      * the stop reason (a new turn).
      */
-    private void setStatus(Session s, String status, boolean active,
-                           boolean clearStop) {
+    void setStatus(Session s, String status, boolean active,
+                   boolean clearStop) {
         String ts = Ids.now();
         store.tx(db -> store.exec(db, clearStop ? "UPDATE agent_session SET status = ?, is_active = ?, updated_at = ?, stop_reason = NULL, stop_reason_timestamp = NULL WHERE id = ?" : "UPDATE agent_session SET status = ?, is_active = ?, updated_at = ? WHERE id = ?",
                 status, active ? 1 : 0, ts, s.id));
@@ -2177,7 +2177,7 @@ final class AgentRuntime {
      * {@code prepare_flush_turn_claimed}: one combined turn, one stored row per
      * entry.
      */
-    private void flush(Session s, List<QueuedMessage> entries) {
+    void flush(Session s, List<QueuedMessage> entries) {
         queue.persist(s.id);
         for (var e : entries) {
             annotateDequeueWait(e);

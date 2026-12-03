@@ -2,6 +2,17 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "fail-turn",
+   "response": "never",
+   "promptRpcError": {
+    "code": -32603,
+    "message": "Internal error",
+    "data": {
+     "details": "boom"
+    }
+   }
+  },
+  {
    "ifPromptContains": "wsapi-monitor",
    "response": "monitoring",
    "emitToolBlocks": true,
