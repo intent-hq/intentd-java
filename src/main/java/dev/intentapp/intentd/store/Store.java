@@ -376,6 +376,24 @@ public final class Store implements AutoCloseable {
         }
     }
 
+    /**
+     * intentd's {@code get_note_version_content_by_rev}: the content of the
+     * newest snapshot whose rev is at most {@code rev}, the base a writer at
+     * that rev read.
+     */
+    public Optional<String> findNoteVersionContentByRev(Connection c, String workspaceId, String noteId,
+            long rev)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT content FROM note_version WHERE workspace_id=? AND note_id=? AND rev IS NOT NULL AND rev <= ? ORDER BY rev DESC, v DESC LIMIT 1")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, noteId);
+            ps.setLong(3, rev);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
     public boolean deleteNote(Connection c, String workspaceId, String id) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("DELETE FROM note WHERE workspace_id=? AND id=?")) {
             ps.setString(1, workspaceId);

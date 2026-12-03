@@ -33,7 +33,8 @@ public final class RpcException extends RuntimeException {
         var data = new LinkedHashMap<String, Object>();
         data.put("code", "conflict");
         data.put("current", current);
-        return new RpcException(CONFLICT, "Conflict: expectedVersion is stale", data);
+        // intentd's domain_to_rpc sends the bare message "Conflict".
+        return new RpcException(CONFLICT, "Conflict", data);
     }
 
     public int code() {

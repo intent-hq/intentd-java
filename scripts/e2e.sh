@@ -125,6 +125,44 @@ call note.delete "$(nv "$vid")" >/dev/null
 check "deleting a note deletes its versions" '0' \
   "$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("select count(*) from note_version where note_id=?", (sys.argv[2],)).fetchone()[0])' "$data/intentd.db" "$vid")"
 
+# ---- note.setContent and the three-way merge (§5.2) ----
+newnote() { call note.create "{\"workspaceId\":\"java-port\",\"title\":\"$1\",\"content\":\"$2\"}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["note"]["id"])'; }
+sc() { call note.setContent "{\"workspaceId\":\"java-port\",\"noteId\":\"$1\"${2:+,$2}}"; }
+m="$(newnote Merge 'line one\nline two\nline three')"
+exact="$(sc "$m" '"content":"line one\nline 2\nline three","expectedVersion":0')"
+check "setContent at the current rev replaces the text" '"newContent":"line one\nline 2\nline three",' "$exact"
+check "setContent reports oldContent, previousTitle and the new rev" '"previousTitle":"Merge",' "$exact"
+check "setContent returns the conversion fields and rev 1" '"convertedCount":0,"createdTaskNoteIds":[],"createdTasks":[],"warnings":[],"rev":1}' "$exact"
+check "a stale write merges onto the current text" '"newContent":"line one\nline 2\nline 3",' \
+  "$(sc "$m" '"content":"line one\nline two\nline 3","expectedVersion":0')"
+sc "$m" '"content":"line XY\nline 2\nline 3","expectedVersion":2' >/dev/null
+check "overlapping edits keep current then incoming text" '"newContent":"line XYZ\nline 2\nline 3",' \
+  "$(sc "$m" '"content":"line Z\nline 2\nline 3","expectedVersion":2')"
+check "every setContent appends a version" '"v":5,' "$(call note.listVersions "$(nv "$m")")"
+check "an expectedVersion above the stored rev is -32005 with the current note" '"code":-32005,"message":"Conflict","data":{"code":"conflict","current":{' \
+  "$(sc "$m" '"content":"x","expectedVersion":99')"
+check "with no snapshot at or below the rev, the write lands as sent" '"newContent":"fresh text one\nfresh text two",' \
+  "$(sc "$m" '"content":"fresh text one\nfresh text two","expectedVersion":-1')"
+cb="$(newnote Checks '- [ ] task one\n- [ ] task two')"
+sc "$cb" '"content":"- [x] task one\n- [ ] task two","expectedVersion":0' >/dev/null
+check "a conflicting checkbox marker is repaired to the current marker" '"newContent":"- [x] task one\n- [ ] task two",' \
+  "$(sc "$cb" '"content":"- [/] task one\n- [ ] task two","expectedVersion":0')"
+long="$(newnote Long 'aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd eeeeeeeeee')"
+check "a write over 50% shorter needs confirmReplacement" 'CONTENT REDUCTION DETECTED: Your new content (5 chars) is 91% shorter than the existing content (54 chars)' \
+  "$(sc "$long" '"content":"short"')"
+check "the reduction refusal is -32603 and writes nothing" '"code":-32603' "$(sc "$long" '"content":"short"')"
+check "confirmReplacement allows the shorter write" '"newContent":"short",' "$(sc "$long" '"content":"short","confirmReplacement":true')"
+check "short text ending in ... is refused as truncated" 'Content appears to be truncated' "$(sc "$long" '"content":"cut off..."')"
+check "blank text is refused" 'Content cannot be empty.' "$(sc "$long" '"content":" \n\t","confirmReplacement":true')"
+check "a quoted payload is unwrapped" '"newContent":"quoted words",' "$(sc "$long" '"content":"\"quoted words\""')"
+check "numbered note.read text is refused" 'Content looks like the line-numbered display' "$(sc "$long" '"content":"   1 | a\n   2 | b"')"
+check "missing content is invalid-params" 'Missing required parameter: content' "$(sc "$long" '')"
+check "baseContentBytes must match the base size" '"code":"content-base-mismatch","baseContentBytes":3,"resolvedBaseBytes":12}' \
+  "$(sc "$long" '"content":"quoted wordz","baseContentBytes":3')"
+check "a matching baseContentBytes writes" '"newContent":"quoted wordz",' "$(sc "$long" '"content":"quoted wordz","baseContentBytes":12')"
+check "a negative baseContentBytes is invalid-params" 'baseContentBytes must be a non-negative integer' "$(sc "$long" '"content":"x","baseContentBytes":-1')"
+check "a missing note is -32603 Note not found" '"code":-32603,"message":"Note not found: nope"' "$(sc nope '"content":"x"')"
+
 check "unknown method is -32601" '"code":-32601' "$(call nope.nope)"
 check "wrong jsonrpc version is -32600" '"code":-32600' "$(raw '{"jsonrpc":"1.0","id":1,"method":"system.status"}')"
 check "top-level array is -32600" '"code":-32600' "$(raw '[{"jsonrpc":"2.0","id":1,"method":"system.status"}]')"

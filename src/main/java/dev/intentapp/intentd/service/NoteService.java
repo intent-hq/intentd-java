@@ -4,13 +4,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.merge.NoteMerge;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.SetContentRules.Outcome;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.NoteVersionRow;
@@ -19,12 +20,12 @@ import dev.intentapp.intentd.store.Store.NoteVersionRow;
  * {@code note.list / get / create / update / delete} (protocol §5.2). Wire
  * shapes follow intentd's {@code intent_core::model::Note}. Version history
  * ({@code note.listVersions / getVersion / restoreVersion}) keeps one full
- * snapshot per content write, newest 50. Not ported: {@code note.setContent} and
- * its three-way merge, {@code @@@task} conversion, truncated and paged reads.
+ * snapshot per content write, newest 50. {@code note.setContent} merges a stale
+ * write onto the current text (see {@link dev.intentapp.intentd.merge}). Not
+ * ported: {@code @@@task} conversion, comments, truncated and paged reads.
  */
 public final class NoteService {
     private static final int PREVIEW_CHARS = 500;
-    private static final Pattern NUMBER_COLUMN = Pattern.compile("^ *(\\d+) \\|(?: .*)?$");
 
     private final Store store;
     private final WorkspaceService workspaces;
@@ -46,6 +47,7 @@ public final class NoteService {
         router.register("note.listVersions", (p, c) -> listVersions(p));
         router.register("note.getVersion", (p, c) -> getVersion(p));
         router.register("note.restoreVersion", (p, c) -> restoreVersion(p));
+        router.register("note.setContent", (p, c) -> setContent(p));
     }
 
     private Map<String, Object> list(Params p) {
@@ -253,6 +255,129 @@ public final class NoteService {
         return result;
     }
 
+    /**
+     * {@code note.setContent} (client save: no edge trim). An {@code
+     * expectedVersion} below the stored rev three-way-merges the writer's
+     * change onto the current text from the snapshot at that rev, or lands
+     * as-is when none survives; above the stored rev it is {@code -32005}.
+     * intentd retries up to 5 times when a concurrent write moves the rev
+     * between its read and its gated persist; here the read, merge and write
+     * share one store transaction, so nothing can land in between. Not ported:
+     * the {@code baseContentBytes} requirement for notes larger than the read
+     * budget (truncated reads are not ported), {@code @@@task} conversion and
+     * comment re-anchoring.
+     */
+    private Map<String, Object> setContent(Params p) {
+        String workspaceId = p.requireString("workspaceId");
+        String noteId = p.requireString("noteId");
+        if (!(p.raw().get("content") instanceof String content)) {
+            throw RpcException.invalidParams("Missing required parameter: content");
+        }
+        Object confirmRaw = p.raw().get("confirmReplacement");
+        boolean confirm = confirmRaw instanceof Boolean b ? b : "true".equals(confirmRaw);
+        Long expected = lenientInt(p.raw().get("expectedVersion"));
+        Long baseContentBytes = baseContentBytes(p.raw().get("baseContentBytes"));
+        rejectLineNumbered(content, "content");
+        String incoming = SetContentRules.normalize(content);
+        NoteRow[] rows = store.tx(
+                db -> {
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    if (expected != null && expected > cur.rev()) {
+                        throw RpcException.conflict(toWire(cur));
+                    }
+                    String text = incoming;
+                    String base = null;
+                    var outcome = Outcome.EXACT;
+                    if (expected != null && expected < cur.rev()) {
+                        var snapshot = store.findNoteVersionContentByRev(db, workspaceId, cur.id(), expected);
+                        if (snapshot.isPresent()) {
+                            base = snapshot.get();
+                            var merged = NoteMerge.threeWayMerge(base, cur.content(), incoming);
+                            text = merged.conflictingSpans() > 0 ? NoteMerge.repairCheckboxMarkers(merged.text(), merged.conflictRanges()).text() : merged.text();
+                            outcome = Outcome.MERGED;
+                        } else {
+                            outcome = Outcome.LWW_NO_BASE;
+                        }
+                    }
+                    if (baseContentBytes != null) {
+                        SetContentRules.checkContentBase(baseContentBytes, outcome, base, cur.content());
+                    }
+                    SetContentRules.checkReduction(base != null ? base : cur.content(), content,
+                            confirm);
+                    SetContentRules.validate(text);
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            cur.title(),
+                            text,
+                            cur.contentType(),
+                            cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            cur.parentId(),
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    store.appendNoteVersion(db, next, next.updatedAt());
+                    return new NoteRow[] {cur, next};
+                });
+        NoteRow before = rows[0];
+        NoteRow after = rows[1];
+        publishChange("note:updated", after, "update");
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", after.id());
+        result.put("title", after.title());
+        result.put("previousTitle", before.title());
+        result.put("updatedAt", after.updatedAt());
+        result.put("oldContent", before.content());
+        result.put("newContent", after.content());
+        result.put("convertedCount", 0);
+        result.put("createdTaskNoteIds", List.of());
+        result.put("createdTasks", List.of());
+        result.put("warnings", List.of());
+        result.put("rev", after.rev());
+        return result;
+    }
+
+    /**
+     * intentd's {@code opt_int}: an integer, a float truncated toward zero, or
+     * absent.
+     */
+    private static Long lenientInt(Object value) {
+        if (value instanceof Long l) {
+            return l;
+        }
+        if (value instanceof Double d) {
+            return (long) (double) d;
+        }
+        return null;
+    }
+
+    /**
+     * intentd's {@code parse_base_content_bytes}: absent or null, else a
+     * non-negative integer below 2^53 as a float.
+     */
+    private static Long baseContentBytes(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Long l && l >= 0) {
+            return l;
+        }
+        if (value instanceof Double d
+                && d == Math.rint(d)
+                && d >= 0
+                && d < 9_007_199_254_740_992.0) {
+            return (long) (double) d;
+        }
+        throw RpcException.invalidParams("baseContentBytes must be a non-negative integer");
+    }
+
     private static Map<String, Object> versionHead(NoteVersionRow v) {
         var author = new LinkedHashMap<String, Object>();
         author.put("id", v.authorId());
@@ -292,38 +417,71 @@ public final class NoteService {
         events.publish(type, note.workspaceId(), data);
     }
 
+    /** intentd's {@code TASK_METADATA_TRAILER}. */
+    private static final String TASK_METADATA_TRAILER = "\n\n--- Task Metadata ---\n";
+
+    /**
+     * intentd's {@code reject_numbered_read_presentation} (the param name is
+     * not in the message).
+     */
     private static void rejectLineNumbered(String content, String param) {
-        if (looksLineNumbered(content)) {
-            throw RpcException.invalidParams(param + " looks like the line-numbered note.read display; " + "send rawContent instead");
+        if (isNumberedReadPresentation(content)) {
+            throw RpcException.invalidParams("Content looks like the line-numbered display returned by note.read (lines prefixed with `   N | `). Writing it back would corrupt the note's Markdown, so it was rejected and the note is unchanged. Use the `rawContent` field from note.read (or remove the `   N | ` prefixes) and retry; wrap intentionally numbered text in a code fence.");
         }
     }
 
     /**
-     * The leading two lines use the {@code note.read} display shape with
-     * consecutive numbers.
+     * intentd's {@code is_numbered_read_presentation}: the first two lines
+     * carry consecutive {@code note.read} numbers, or the content is only the
+     * task-metadata trailer.
      */
-    private static boolean looksLineNumbered(String content) {
-        String[] lines = content.split("\n", 3);
-        if (lines.length < 2) {
+    private static boolean isNumberedReadPresentation(String content) {
+        int trailer = content.indexOf(TASK_METADATA_TRAILER);
+        String body = trailer < 0 ? content : content.substring(0, trailer);
+        if (trailer >= 0 && body.isEmpty()) {
+            return true;
+        }
+        int nl = body.indexOf('\n');
+        if (nl < 0) {
             return false;
         }
-        long first = displayNumber(lines[0]);
-        return first >= 0 && displayNumber(lines[1]) == first + 1;
+        int nl2 = body.indexOf('\n', nl + 1);
+        Long first = numberedReadLine(body.substring(0, nl));
+        // u64::checked_add: the largest number has no successor.
+        if (first == null || first == -1L) {
+            return false;
+        }
+        Long second = numberedReadLine(nl2 < 0 ? body.substring(nl + 1) : body.substring(nl + 1, nl2));
+        return second != null && second == first + 1;
     }
 
     /**
-     * The number of a {@code note.read} display line, or -1. Its column is
-     * exactly 4 wide until it outgrows it.
+     * intentd's {@code numbered_read_line}: the number of a {@code note.read}
+     * display line (an unsigned 64-bit value), or null. The number column is 4
+     * wide until the digits outgrow it.
      */
-    private static long displayNumber(String line) {
-        var m = NUMBER_COLUMN.matcher(line);
-        if (!m.matches()) {
-            return -1;
+    private static Long numberedReadLine(String line) {
+        int pad = 0;
+        while (pad < line.length() && line.charAt(pad) == ' ') {
+            pad++;
         }
-        int column = line.indexOf(" |");
-        String digits = m.group(1);
-        boolean fits = column == 4 || (digits.length() > 4 && column == digits.length());
-        return fits ? Long.parseLong(digits) : -1;
+        int end = pad;
+        while (end < line.length() && line.charAt(end) >= '0' && line.charAt(end) <= '9') {
+            end++;
+        }
+        int digits = end - pad;
+        if (digits == 0 || pad + digits != Math.max(4, digits)) {
+            return null;
+        }
+        String after = line.substring(end);
+        if (!after.startsWith(" | ") && !after.equals(" |")) {
+            return null;
+        }
+        try {
+            return Long.parseUnsignedLong(line.substring(pad, end));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     static Map<String, Object> toWire(NoteRow n) {
