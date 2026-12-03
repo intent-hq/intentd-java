@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1601,10 +1602,163 @@ public final class WorkspaceService {
             Path resolved = resolveWithinRoot(Path.of(wt), root);
             return resolved != null && parentIsWorkspaceDir(resolved.toString(), w.id()) && resolveWithinRoot(resolved.getParent(), root) != null;
         });
-        boolean registered = owned
-                && (!Files.exists(Path.of(wt)) || (w.str("repository_path") != null && isRegisteredWorktree(Path.of(w.str("repository_path")), Path.of(wt))));
+        boolean registered;
+        if (owned && isStandalone(w)) {
+            // A standalone checkout is its own repository.
+            registered = Objects.equals(w.str("repository_path"), wt) && (!Files.exists(Path.of(wt)) || Files.isDirectory(Path.of(wt).resolve(".git"), LinkOption.NOFOLLOW_LINKS));
+        } else {
+            registered = owned
+                         && (!Files.exists(Path.of(wt)) || (w.str("repository_path") != null && isRegisteredWorktree(Path.of(w.str("repository_path")), Path.of(wt))));
+        }
         if (!registered) {
             throw retireUnsupported(w, false);
+        }
+    }
+
+    /**
+     * {@code is_standalone_checkout}: a {@code cow} / {@code direct} folder is
+     * its own repository.
+     */
+    static boolean isStandalone(WorkspaceRow w) {
+        return "cow".equals(w.str("checkout_mode")) || "direct".equals(w.str("checkout_mode"));
+    }
+
+    private static String segment(String s) {
+        return s != null
+                        && !s.isEmpty()
+                        && !s.equals(".")
+                        && !s.equals("..")
+                        && !s.contains("/")
+                        && !s.contains("\\")
+                ? s
+                : null;
+    }
+
+    /**
+     * {@code provision_standalone_revive}: a standalone workspace comes back
+     * as a clone of the repository cache it was hydrated from (cloned again
+     * from the URL an eviction recorded), on a new branch {@code
+     * <previous>-N} from the cache's default branch. [branch, sha].
+     */
+    private String[] provisionStandaloneRevive(WorkspaceRow w, Path wt, String previous) {
+        String owner = segment(w.str("repository_owner"));
+        String name = segment(w.str("repository_name"));
+        Path cache = null;
+        if (owner != null
+                && name != null
+                && wt.getParent() != null
+                && wt.getParent().getParent() != null) {
+            Path cacheRoot = RepoCache.cacheRoot(wt.getParent().getParent());
+            Path slot = RepoCache.cachePath(cacheRoot, owner, name);
+            if (Files.exists(slot.resolve(".git"))) {
+                cache = slot;
+            } else {
+                String url = RepoCacheUpkeep.evictedOriginUrl(cacheRoot, owner, name);
+                if (url != null) {
+                    try {
+                        cache = RepoCache.ensure(cacheRoot, url, owner, name, null);
+                    } catch (RpcException e) {
+                        System.err.println("revive: the evicted repository cache could not be cloned again: " + w.id() + ": " + e.detail());
+                    }
+                }
+            }
+        }
+        if (cache == null) {
+            throw RpcException.invalidParams("invalid input: workspace " + w.id() + " cannot be revived: its folder was its own repository and no repository cache holds that repository; create a new workspace instead");
+        }
+        Path slot = cache;
+        String[] out = new String[2];
+        Path[] trash = new Path[1];
+        RepoCache.withLock(
+                slot,
+                () -> {
+                    if (Files.exists(wt, LinkOption.NOFOLLOW_LINKS)) {
+                        if (!Files.isDirectory(wt.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
+                            throw retireUnsupported(w, false);
+                        }
+                        Path moved = wt.resolveSibling("." + wt.getFileName() + ".trash-" + System.nanoTime());
+                        try {
+                            Files.move(wt, moved);
+                        } catch (IOException e) {
+                            throw RpcException.internal("cannot move the old checkout away: " + FileService.ioText(e));
+                        }
+                        trash[0] = moved;
+                    }
+                    String base = repoDefaultBranch(slot);
+                    String origin = RepoCacheUpkeep.originUrl(slot);
+                    if (origin == null) {
+                        throw RpcException.invalidParams("invalid input: workspace " + w.id() + " cannot be revived: the repository cache has no origin");
+                    }
+                    String branch;
+                    if (previous.isEmpty()) {
+                        branch = GitCli.uniqueBranch(slot, "revived");
+                    } else {
+                        Set<String> taken = GitCli.branchNames(slot);
+                        int n = 2;
+                        while (taken.contains(previous + "-" + n)) {
+                            n++;
+                        }
+                        branch = previous + "-" + n;
+                    }
+                    out[0] = branch;
+                    out[1] = RepoCache.provisionDirect(slot, wt, origin, branch, base, null);
+                    return null;
+                });
+        if (trash[0] != null) {
+            deleteTree(trash[0]);
+        }
+        return out;
+    }
+
+    /**
+     * {@code merged_pr_heads}: head SHAs of the workspace's merged PRs (stored
+     * records).
+     */
+    static List<String> mergedPrHeads(WorkspaceRow w) {
+        var heads = new TreeSet<String>();
+        if (json(w, "pull_requests") instanceof List<?> prs) {
+            for (Object o : prs) {
+                if (o instanceof Map<?, ?> pr
+                        && "merged".equals(pr.get("status"))
+                        && pr.get("headSha") instanceof String h
+                        && !h.isBlank()) {
+                    heads.add(h);
+                }
+            }
+        }
+        return new ArrayList<>(heads);
+    }
+
+    /**
+     * {@code refuse_standalone_work}: a standalone checkout whose folder still
+     * holds work no remote has cannot be retired by hand.
+     */
+    static void refuseStandaloneWork(WorkspaceRow w) {
+        if (!isStandalone(w)) {
+            return;
+        }
+        String reason;
+        String checkout = nonEmpty(w.str("worktree_path")) != null ? w.str("worktree_path") : w.str("repository_path");
+        if (checkout == null) {
+            reason = "local changes could not be evaluated";
+        } else {
+            Path co = Path.of(checkout);
+            Path parent = co.getParent();
+            Path scanRoot = parent != null && parent.getFileName() != null && parent.getFileName()
+                            .toString()
+                            .equals(w.id())
+                    ? parent
+                    : co;
+            try {
+                var work = StandaloneWork.scan(scanRoot, mergedPrHeads(w));
+                reason = work == null ? null : work.kind().text;
+            } catch (RpcException e) {
+                System.err.println("purge: workspace folder could not be evaluated; kept: " + w.id() + ": " + e.detail());
+                reason = "local changes could not be evaluated";
+            }
+        }
+        if (reason != null) {
+            throw RpcException.invalidParams("invalid input: workspace " + w.id() + " cannot be retired: its folder is its own repository and still holds work no remote has (" + reason + "); push or discard it first");
         }
     }
 
@@ -1619,6 +1773,66 @@ public final class WorkspaceService {
     private final List<Consumer<String>> archiveHooks = new CopyOnWriteArrayList<>();
 
     private final ArchiveScripts archiveScripts = new ArchiveScripts(this::setStatusMessage);
+
+    /** {@code live_repos}: case-folded repositories of live local workspaces. */
+    Set<RepoRef> liveRepos() {
+        var repos = new HashSet<RepoRef>();
+        for (WorkspaceRow w : store.tx(db -> store.listWorkspaces(db, true))) {
+            if (w.archived()
+                    || "Retired".equals(w.str("status"))
+                    || "Deleted".equals(w.str("status"))
+                    || w.flag("is_remote")) {
+                continue;
+            }
+            String owner = w.str("repository_owner");
+            String name = w.str("repository_name");
+            if (owner != null
+                    && !owner.isEmpty()
+                    && name != null
+                    && !name.isEmpty()) {
+                repos.add(new RepoRef(RepoCache.asciiLower(owner), RepoCache.asciiLower(name)));
+            }
+            String path = nonEmpty(w.str("worktree_path")) != null ? w.str("worktree_path") : w.str("repository_path");
+            if (path != null && Files.isDirectory(Path.of(path))) {
+                String url = RepoCacheUpkeep.originUrl(Path.of(path));
+                GitRemoteUrl parsed = url == null ? null : GitRemoteUrl.parse(url);
+                RepoRef slug = parsed == null ? null : parsed.repoSlug();
+                if (slug != null) {
+                    repos.add(new RepoRef(RepoCache.asciiLower(slug.owner()), RepoCache.asciiLower(slug.name())));
+                }
+            }
+        }
+        return repos;
+    }
+
+    /** {@code spawn_repo_cache_upkeep_loop}: after five minutes, then hourly. */
+    public void startRepoCacheUpkeep() {
+        Thread.ofVirtual()
+                .name("repo-cache-upkeep")
+                .start(() -> {
+                    try {
+                        Thread.sleep(RepoCacheUpkeep.START_DELAY);
+                        Path root = RepoCache.cacheRoot(workspacesParent());
+                        RepoCacheUpkeep.removeLeftovers(root);
+                        while (true) {
+                            long hours = settings != null && settings.effective("workspace.repoCacheRefreshHours") instanceof Number n
+                                    ? n.longValue()
+                                    : 24;
+                            try {
+                                var report = RepoCacheUpkeep.run(root, liveRepos(), hours, System.currentTimeMillis() / 1000);
+                                if (!report.warmed().isEmpty() || !report.warmFailed().isEmpty() || !report.evicted().isEmpty()) {
+                                    System.err.println("repo cache upkeep pass complete: " + report);
+                                }
+                            } catch (RuntimeException e) {
+                                System.err.println("repo cache upkeep: workspace list failed; pass skipped: " + e);
+                            }
+                            Thread.sleep(RepoCacheUpkeep.TICK);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+    }
 
     /** The daemon's own {@code workspace.update { statusMessage }}. */
     void setStatusMessage(String id, String message) {
@@ -1681,6 +1895,7 @@ public final class WorkspaceService {
         if (pendingDeletes.containsKey(id)) {
             throw RpcException.invalidParams("invalid params: workspace " + id + " has a pending delete; cancel it before retiring");
         }
+        refuseStandaloneWork(current);
         if (!current.archived()) {
             archive(id);
         }
@@ -1713,9 +1928,12 @@ public final class WorkspaceService {
         Path root = workspacesParent();
         var repo = Path.of(next.str("repository_path"));
         var wt = Path.of(next.str("worktree_path"));
-        synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
-                k -> new Object())) {
-            GitCli.removeWorktree(repo, wt, next.str("branch"), false);
+        // A standalone checkout is its own repository: its folder just goes.
+        if (!isStandalone(next)) {
+            synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                    k -> new Object())) {
+                GitCli.removeWorktree(repo, wt, next.str("branch"), false);
+            }
         }
         for (Path dir : dirCandidates(id, next.str("worktree_path"), bootRoot, root)) {
             if (resolveWithinRoot(dir, bootRoot) != null || resolveWithinRoot(dir, root) != null) {
@@ -1769,18 +1987,24 @@ public final class WorkspaceService {
         String previous = w.str("branch") == null ? "" : w.str("branch");
         String branch;
         String sha;
-        synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
-                k -> new Object())) {
-            if (Files.exists(wt)) {
-                if (!isRegisteredWorktree(repo, wt)) {
-                    throw retireUnsupported(w, false);
+        if (isStandalone(w)) {
+            String[] revived = provisionStandaloneRevive(w, wt, previous);
+            branch = revived[0];
+            sha = revived[1];
+        } else {
+            synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                    k -> new Object())) {
+                if (Files.exists(wt)) {
+                    if (!isRegisteredWorktree(repo, wt)) {
+                        throw retireUnsupported(w, false);
+                    }
+                    GitCli.run(repo, "worktree", "remove", "--force", "--force",
+                            wt.toString());
                 }
-                GitCli.run(repo, "worktree", "remove", "--force", "--force",
-                        wt.toString());
+                String base = repoDefaultBranch(repo);
+                branch = GitCli.uniqueBranch(repo, previous.isEmpty() ? "revived" : previous);
+                sha = GitCli.provisionWorktree(repo, wt, branch, base, "origin");
             }
-            String base = repoDefaultBranch(repo);
-            branch = GitCli.uniqueBranch(repo, previous.isEmpty() ? "revived" : previous);
-            sha = GitCli.provisionWorktree(repo, wt, branch, base, "origin");
         }
         boolean clearedPurge = PURGED_STATUS.equals(w.str("status_message"));
         var cols = new LinkedHashMap<String, Object>();

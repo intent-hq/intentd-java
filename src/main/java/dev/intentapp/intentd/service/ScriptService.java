@@ -36,6 +36,7 @@ import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ScriptOutputStore.SweepReport;
 import dev.intentapp.intentd.service.ScriptOutputStore.Writer;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.ScriptDef;
@@ -198,7 +199,7 @@ public final class ScriptService {
     }
 
     private final List<List<String>> bootRestore = new ArrayList<>();
-    private boolean stoppedAll;
+    private volatile boolean stoppedAll;
 
     /**
      * {@code hydrate}: settle runs a previous daemon left unfinished as
@@ -1396,6 +1397,83 @@ public final class ScriptService {
         }
     }
 
+    // ---- script output cleanup (script_output_cleanup.rs) ------------------------------------
+
+    static final Duration SWEEP_INTERVAL = Duration.ofHours(1);
+
+    /** {@code run_is_live}: the run is the script's current one and still active. */
+    boolean runIsLive(String ws, String id, String run) {
+        Managed m = scripts.get(key(ws, id));
+        return m != null
+                && (run.equals(m.state.runId) || run.equals(m.runId))
+                && live(m);
+    }
+
+    private Duration outputRetention() {
+        long hours = settings != null && settings.effective("scripts.outputRetentionHours") instanceof Number n
+                ? n.longValue()
+                : 168;
+        return Duration.ofHours(hours);
+    }
+
+    /** {@code sweep_expired_script_output}. */
+    SweepReport sweepExpiredOutput() {
+        return output.sweep(
+                outputRetention(),
+                k -> runIsLive(k.workspace(), k.script(), k.run()));
+    }
+
+    /** {@code sweep_orphaned_script_output}: folders of deleted workspaces. */
+    int sweepOrphanedOutput() {
+        int removed = 0;
+        for (String ws : output.workspaceIds()) {
+            if (ws.equals(WorkspaceService.CHIEF_ID) || store.tx(db -> store.findWorkspace(db, ws)).isPresent()) {
+                continue;
+            }
+            if (deleteWorkspaceOutput(ws)) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    /** Every log of a deleted workspace. */
+    public boolean deleteWorkspaceOutput(String ws) {
+        try {
+            output.deleteWorkspace(ws);
+            return true;
+        } catch (IOException | RuntimeException e) {
+            LOG.warning("script output delete failed: " + ws + ": " + e);
+            return false;
+        }
+    }
+
+    /**
+     * {@code spawn_script_output_sweep_loop}: orphans once, then the hourly
+     * expiry sweep.
+     */
+    public void startOutputSweep() {
+        Thread.ofVirtual()
+                .name("script-output-sweep")
+                .start(() -> {
+                    int orphans = sweepOrphanedOutput();
+                    if (orphans > 0) {
+                        LOG.info("script output: deleted folders of deleted workspaces: " + orphans);
+                    }
+                    while (!stoppedAll) {
+                        var r = sweepExpiredOutput();
+                        if (r.deleted() > 0 || r.failed() > 0 || r.staleTempsDeleted() > 0) {
+                            LOG.info("script output: expiry sweep complete: " + r);
+                        }
+                        try {
+                            Thread.sleep(SWEEP_INTERVAL);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                });
+    }
+
     /** {@code require_launch_open_locked}. */
     private void requireLaunchOpen(String ws) {
         if (closing.contains(ws)) {
@@ -1792,8 +1870,8 @@ public final class ScriptService {
     }
 
     private long outputCap() {
-        if (settings != null && settings.effective("scripts.outputMaxBytesPerRun") instanceof Long n) {
-            return n;
+        if (settings != null && settings.effective("scripts.outputMaxBytesPerRun") instanceof Number n) {
+            return n.longValue();
         }
         return ScriptOutputStore.DEFAULT_MAX_BYTES_PER_RUN;
     }

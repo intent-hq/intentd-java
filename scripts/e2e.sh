@@ -581,6 +581,13 @@ ascratch="$data/archive-scratch"; mkdir -p "$ascratch"
 ap="$(python3 -I "$root/scripts/archiveprobe.py" "$sock" "$ascratch" 2>&1 || true)"
 check 'the repo archiveScript runs once per Active to Archived flip and on delete of an active workspace; a failure shows on the card' '"archive": ["arch-a arepo arepo arepo"], "archiveAgain": 1, "afterUnarchive": 2, "noLeftovers": [], "delete": "arch-del arepo arepo arepo", "failure": "Archive script failed (exit code 4)."' "$ap"
 
+# ---- standalone retire / revive (§5.1) ----
+sscr="$data/standalone-scratch"; mkdir -p "$sscr"
+sp2="$(python3 -I "$root/scripts/standaloneprobe.py" "$sock" "$sscr" 2>&1 || true)"
+check 'a direct checkout is not retired while its folder holds uncommitted changes, unpushed commits or a stash' '"mode": ["direct", true, null], "uncommitted": [-32602, "invalid input: workspace <ws> cannot be retired: its folder is its own repository and still holds work no remote has (uncommitted changes); push or discard it first", {"code": "invalid-params"}], "unpushed": [-32602, "invalid input: workspace <ws> cannot be retired: its folder is its own repository and still holds work no remote has (unpushed commits); push or discard it first", {"code": "invalid-params"}], "stash": [-32602, "invalid input: workspace <ws> cannot be retired: its folder is its own repository and still holds work no remote has (a stash); push or discard it first", {"code": "invalid-params"}]' "$sp2"
+check 'retire removes a clean standalone folder; revive clones the repo cache on <branch>-2 from the default branch' '"retired": ["Retired", false, false], "revived": ["Active", "s1-2", "direct", true, true, "s1-2", false]' "$sp2"
+check 'an evicted cache is cloned again from the recorded origin; without one the revive is refused' '"recloned": ["Active", "s1-2-2", true], "noCache": [[-32602, "invalid input: workspace <ws> cannot be revived: its folder was its own repository and no repository cache holds that repository; create a new workspace instead", {"code": "invalid-params"}], "Retired"]' "$sp2"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \

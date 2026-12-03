@@ -150,7 +150,10 @@ public final class Main {
                 pty.killAll();
             }));
             workspaces.onRetire(scripts::closeWorkspace);
-            workspaces.onDelete(scripts::closeWorkspace);
+            workspaces.onDelete(ws -> {
+                scripts.closeWorkspace(ws);
+                scripts.deleteWorkspaceOutput(ws);
+            });
             workspaces.onArchive(scripts::stopForArchive);
             workspaces.onUnarchive(ws -> Thread.ofVirtual().start(() -> scripts.startAutoStart(ws)));
             var setup = new SetupService(store, events, terminals, scripts);
@@ -174,6 +177,8 @@ public final class Main {
             git.use(settings, events);
             scripts.useSettings(settings);
             scripts.restoreAtBoot();
+            scripts.startOutputSweep();
+            workspaces.startRepoCacheUpkeep();
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");

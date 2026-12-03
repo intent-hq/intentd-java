@@ -1,9 +1,11 @@
 package dev.intentapp.intentd.service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -12,9 +14,14 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.rpc.RpcException;
@@ -255,8 +262,17 @@ final class ScriptOutputStore {
         }
     }
 
+    private static final AtomicLong SEQ = new AtomicLong();
+    static final String TEMP_SUFFIX = ".compact";
+    static final Duration STALE_COMPACT_AGE = Duration.ofSeconds(300);
+
     private static FileChannel replace(Path path, byte[] kept) throws IOException {
-        Path tmp = path.resolveSibling(path.getFileName() + ".compact");
+        Path tmp = path.resolveSibling(path.getFileName()
+                + "."
+                + ProcessHandle.current().pid()
+                + "-"
+                + SEQ.getAndIncrement()
+                + TEMP_SUFFIX);
         Files.write(tmp, kept);
         Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         return FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
@@ -547,11 +563,199 @@ final class ScriptOutputStore {
         return TerminalText.paginateTextLines(text, limit, token);
     }
 
+    // ---- sweep ----------------------------------------------------------------------------------
+
+    /**
+     * {@code decode_segment}: null unless {@code segment} is a canonical
+     * encoding.
+     */
+    static String decodeSegment(String segment) {
+        var out = new ByteArrayOutputStream();
+        int i = 0;
+        while (i < segment.length()) {
+            char c = segment.charAt(i);
+            if (c == '%') {
+                if (i + 3 > segment.length()) {
+                    return null;
+                }
+                String hex = segment.substring(i + 1, i + 3);
+                int v;
+                try {
+                    v = Integer.parseInt(hex, 16);
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+                if (plain(v) || !hex.equals(String.format("%02X", v))) {
+                    return null;
+                }
+                out.write(v);
+                i += 3;
+            } else if (c < 0x80 && plain(c)) {
+                out.write(c);
+                i++;
+            } else {
+                return null;
+            }
+        }
+        byte[] bytes = out.toByteArray();
+        var decoder = StandardCharsets.UTF_8.newDecoder();
+        try {
+            String id = decoder.decode(ByteBuffer.wrap(bytes)).toString();
+            return id.isEmpty() ? null : id;
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    private static boolean plain(int c) {
+        return (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || c == '_'
+                || c == '-';
+    }
+
+    record Child(Path path, String id) {}
+
+    /**
+     * {@code decoded_children}: folders, or {@code .log} files, with decodable
+     * names.
+     */
+    private List<Child> children(Path dir, boolean dirs, int[] failed) {
+        var out = new ArrayList<Child>();
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return out;
+        }
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
+            for (Path p : entries) {
+                String name = p.getFileName().toString();
+                String segment;
+                if (dirs) {
+                    if (!Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                        continue;
+                    }
+                    segment = name;
+                } else {
+                    if (!Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) || !name.endsWith(LOG_EXT)) {
+                        continue;
+                    }
+                    segment = name.substring(0, name.length() - LOG_EXT.length());
+                }
+                String id = decodeSegment(segment);
+                if (id != null) {
+                    out.add(new Child(p, id));
+                }
+            }
+        } catch (IOException e) {
+            LOG.warning("script output sweep: read_dir failed: " + dir + ": " + e);
+            failed[0]++;
+        }
+        return out;
+    }
+
+    /** {@code workspace_ids}. */
+    List<String> workspaceIds() {
+        return children(root, true, new int[1])
+                .stream()
+                .map(Child::id)
+                .toList();
+    }
+
+    record SweepReport(int deleted, int skippedLive, int failed,
+                       int staleTempsDeleted) {}
+
+    /** The three ids of one run's log. */
+    record RunKey(String workspace, String script, String run) {}
+
+    /**
+     * {@code sweep}: delete logs older than {@code maxAge} (zero keeps them)
+     * unless their run is live, crash-left compaction temps older than five
+     * minutes, and the folders that end up empty.
+     */
+    SweepReport sweep(Duration maxAge, Predicate<RunKey> isLive) {
+        int deleted = 0;
+        int skipped = 0;
+        int[] failed = {0};
+        int temps = 0;
+        long now = System.currentTimeMillis();
+        Long logCutoff = maxAge.isZero() ? null : now - maxAge.toMillis();
+        long tempCutoff = now - STALE_COMPACT_AGE.toMillis();
+        for (Child ws : children(root, true, failed)) {
+            for (Child script : children(ws.path(), true, failed)) {
+                try (DirectoryStream<Path> entries = Files.newDirectoryStream(script.path())) {
+                    for (Path p : entries) {
+                        if (p.getFileName()
+                             .toString()
+                             .endsWith(TEMP_SUFFIX)
+                                && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) && Files.getLastModifiedTime(p, LinkOption.NOFOLLOW_LINKS).toMillis() < tempCutoff) {
+                            try {
+                                Files.deleteIfExists(p);
+                                temps++;
+                            } catch (IOException e) {
+                                failed[0]++;
+                            }
+                        }
+                    }
+                } catch (IOException e) {
+                    // unreadable folder: nothing to sweep
+                }
+                if (logCutoff == null) {
+                    continue;
+                }
+                for (Child log : children(script.path(), false, failed)) {
+                    long modified;
+                    try {
+                        modified = Files.getLastModifiedTime(log.path(), LinkOption.NOFOLLOW_LINKS).toMillis();
+                    } catch (NoSuchFileException e) {
+                        continue;
+                    } catch (IOException e) {
+                        LOG.warning("script output sweep: stat failed: " + log.path() + ": " + e);
+                        failed[0]++;
+                        continue;
+                    }
+                    if (modified >= logCutoff) {
+                        continue;
+                    }
+                    if (isLive.test(new RunKey(ws.id(), script.id(), log.id()))) {
+                        skipped++;
+                        continue;
+                    }
+                    try {
+                        Files.deleteIfExists(log.path());
+                        synchronized (runs) {
+                            RunState st = runs.get(log.path());
+                            if (st != null && st.writers == 0) {
+                                runs.remove(log.path());
+                            }
+                        }
+                        deleted++;
+                    } catch (IOException e) {
+                        LOG.warning("script output sweep: delete failed: " + log.path() + ": " + e);
+                        failed[0]++;
+                    }
+                }
+                pruneDir(script.path());
+            }
+            if (logCutoff != null) {
+                pruneDir(ws.path());
+            }
+        }
+        return new SweepReport(deleted, skipped, failed[0], temps);
+    }
+
+    private static void pruneDir(Path dir) {
+        try {
+            Files.deleteIfExists(dir);
+        } catch (IOException e) {
+            // not empty
+        }
+    }
+
     // ---- deletes ------------------------------------------------------------------------------
 
     private void forget(Path prefix) {
         synchronized (runs) {
-            runs.keySet().removeIf(p -> p.startsWith(prefix));
+            runs.entrySet().removeIf(e -> e.getKey().startsWith(prefix) && e.getValue().writers == 0);
         }
     }
 

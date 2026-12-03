@@ -115,7 +115,7 @@ final class RepoCache {
 
     /** {@code with_cache_lock_blocking}: one holder per slot. */
     static <T> T withLock(Path cachePath, Supplier<T> work) {
-        ReentrantLock lock = LOCKS.computeIfAbsent(cachePath, k -> new ReentrantLock());
+        ReentrantLock lock = lockFor(cachePath);
         lock.lock();
         try {
             return work.get();
@@ -124,11 +124,15 @@ final class RepoCache {
         }
     }
 
-    private static void markFresh(Path p) {
+    static ReentrantLock lockFor(Path cachePath) {
+        return LOCKS.computeIfAbsent(cachePath, k -> new ReentrantLock());
+    }
+
+    static void markFresh(Path p) {
         FRESH.put(p, System.nanoTime());
     }
 
-    private static boolean isFresh(Path p, Duration ttl) {
+    static boolean isFresh(Path p, Duration ttl) {
         Long at = FRESH.get(p);
         return !ttl.isZero() && at != null && System.nanoTime() - at < ttl.toNanos();
     }
@@ -233,7 +237,7 @@ final class RepoCache {
         }
     }
 
-    private static void killGroup(Process p) {
+    static void killGroup(Process p) {
         try {
             new ProcessBuilder("kill", "-KILL", "--", "-" + p.pid())
                     .redirectErrorStream(true)
@@ -296,6 +300,7 @@ final class RepoCache {
             emit(progress, Event.step("re-clone"));
         }
         FRESH.remove(cachePath);
+        RepoCacheUpkeep.clearSlotWarmState(cachePath);
         removeTree(cachePath);
         clone(url, cachePath, progress);
         markFresh(cachePath);
@@ -415,10 +420,21 @@ final class RepoCache {
             }
         }
         emit(progress, Event.step("clean"));
-        runGit(cachePath, fetchTimeout(), null, "clean", "-ffdx");
+        // A warmed slot keeps its git-ignored files: the warm script's output.
+        boolean keepIgnored = RepoCacheUpkeep.slotIsWarmed(cachePath);
+        runGit(cachePath, fetchTimeout(), null, "clean",
+                keepIgnored ? "-ffd" : "-ffdx");
         if (submodules) {
-            runGit(cachePath, fetchTimeout(), null, "submodule", "foreach",
-                    "--recursive", "git", "clean", "-fdx");
+            runGit(
+                    cachePath,
+                    fetchTimeout(),
+                    null,
+                    "submodule",
+                    "foreach",
+                    "--recursive",
+                    "git",
+                    "clean",
+                    keepIgnored ? "-fd" : "-fdx");
         }
         pruneStaleModules(cachePath);
     }
@@ -427,7 +443,7 @@ final class RepoCache {
      * {@code clone}: {@code git clone --recurse-submodules} into the slot; a
      * failure removes it.
      */
-    private static void clone(String url, Path cachePath, Consumer<Event> progress) {
+    static void clone(String url, Path cachePath, Consumer<Event> progress) {
         try {
             Files.createDirectories(cachePath.getParent());
         } catch (IOException e) {
