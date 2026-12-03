@@ -76,7 +76,8 @@ public final class SearchService {
 
     // ---- text helpers (intent_search::adapters) ----------------------------------------------
 
-    private static boolean isAlphanumeric(int cp) {
+    /** Rust's {@code char::is_alphanumeric}. */
+    static boolean isAlphanumeric(int cp) {
         if (Character.isAlphabetic(cp)) {
             return true;
         }

@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.event.EventBus;
@@ -58,10 +59,11 @@ public final class SkillService {
             String resourceDirectory,
             String scope,
             String allowedTools,
-            String compatibility) {
+            String compatibility,
+            List<String> mcpServers) {
         Meta with(String newName, String newScope) {
             return new Meta(newName, description, location, resourceDirectory, newScope, allowedTools,
-                    compatibility);
+                    compatibility, mcpServers);
         }
 
         Map<String, Object> toWire() {
@@ -191,6 +193,14 @@ public final class SkillService {
         } catch (IOException | RuntimeException e) {
             return null;
         }
+    }
+
+    /**
+     * {@code discover_skills_for_prompt}: the workspace's skills (intentd's
+     * cache only saves time).
+     */
+    static List<Meta> discoverForPrompt(Path workspace) {
+        return discoverSync(workspace, null);
     }
 
     /**
@@ -520,7 +530,42 @@ public final class SkillService {
             resource = null;
         }
         return new Meta(fields[0], fields[1], path.toString(), resource, "user",
-                fields[2], fields[3]);
+                fields[2], fields[3], mcpServerRefs(content));
+    }
+
+    /**
+     * {@code mcp_server_refs}: the MCP servers whose tools {@code content}
+     * names as {@code mcp__<server>__}, sorted (byte order).
+     */
+    static List<String> mcpServerRefs(String content) {
+        var servers = new TreeSet<String>();
+        int at = -1;
+        while ((at = content.indexOf("mcp__", at + 1)) >= 0) {
+            if (at > 0) {
+                char prev = content.charAt(at - 1);
+                if (prev < 128 && (Character.isLetterOrDigit(prev) || prev == '_')) {
+                    continue;
+                }
+            }
+            String rest = content.substring(at + 5);
+            int end = rest.indexOf("__");
+            if (end < 0) {
+                continue;
+            }
+            String server = rest.substring(0, end);
+            boolean ok = !server.isEmpty();
+            for (int i = 0;
+                 ok && i < server.length();
+                 i++) {
+                char c = server.charAt(i);
+                ok = c < 128
+                     && (Character.isLetterOrDigit(c) || c == '_' || c == '-');
+            }
+            if (ok) {
+                servers.add(server);
+            }
+        }
+        return List.copyOf(servers);
     }
 
     /**
@@ -572,6 +617,15 @@ public final class SkillService {
     }
 
     /** {@code str::trim}: Unicode White_Space at both ends. */
+    /** Rust's {@code str::trim_end}. */
+    static String rustTrimEnd(String s) {
+        int b = s.length();
+        while (b > 0 && Plugins.rustWhitespace(s.codePointBefore(b))) {
+            b -= Character.charCount(s.codePointBefore(b));
+        }
+        return s.substring(0, b);
+    }
+
     static String rustTrim(String s) {
         int a = 0;
         int b = s.length();

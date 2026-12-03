@@ -387,6 +387,41 @@ final class Slugs {
         return w.length() >= 2 && w.length() <= 15 && w.chars().allMatch(c -> c >= 'a' && c <= 'z');
     }
 
+    /** {@code extract_base_slug}: {@code word-word-N} gives {@code word-word}. */
+    static String extractBase(String slug) {
+        int dash = slug.lastIndexOf('-');
+        if (dash < 0) {
+            return slug;
+        }
+        String base = slug.substring(0, dash);
+        String tail = slug.substring(dash + 1);
+        if (!tail.isEmpty() && tail.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            String[] parts = base.split("-", -1);
+            if (parts.length == 2 && isValidWord(parts[0]) && isValidWord(parts[1])) {
+                return base;
+            }
+        }
+        return slug;
+    }
+
+    /**
+     * {@code is_workspace_slug}: an {@code adjective-animal} (optionally {@code
+     * -N}) from the dictionaries.
+     */
+    static boolean isWorkspaceSlug(String s) {
+        String base = extractBase(s);
+        int dash = base.indexOf('-');
+        if (dash < 0) {
+            return false;
+        }
+        String adj = base.substring(0, dash);
+        String animal = base.substring(dash + 1);
+        if (animal.contains("-") || !isValidWord(adj) || !isValidWord(animal)) {
+            return false;
+        }
+        return ADJECTIVES.contains(adj) && ANIMALS.contains(animal);
+    }
+
     /**
      * {@code generate_workspace_slug}: indexes from a fresh UUIDv4's first
      * bytes (little-endian u16s).

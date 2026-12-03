@@ -197,9 +197,11 @@ public final class Main {
             agents.useSettings(settings);
             agents.useGit(git);
             agents.usePty(pty);
+            agents.useSetup(setup);
             agents.register(router);
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);
+            agents.useMcp(mcp);
             mcp.useSettings(settings);
             mcp.register(router);
             var plugins = new PluginService();

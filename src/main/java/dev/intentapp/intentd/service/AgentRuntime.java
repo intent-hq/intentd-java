@@ -13,12 +13,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.Version;
@@ -34,6 +37,10 @@ import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
+import dev.intentapp.intentd.service.Harness.TurnEnvelope;
+import dev.intentapp.intentd.service.SkillCatalog.Environment;
+import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
+import dev.intentapp.intentd.service.SystemPrompt.Inputs;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -58,6 +65,302 @@ final class AgentRuntime {
 
     /** The send queues, set by {@link AgentService}. */
     AgentQueue queue;
+
+    /** Effective settings by dotted path, set by {@link AgentService}. */
+    volatile Function<String, Object> setting = path -> null;
+
+    /**
+     * The MCP service (Intent's configured servers for the skills block), when
+     * wired.
+     */
+    volatile McpService mcp;
+
+    /** Fresh session rows by agent id, set by {@link AgentService}. */
+    volatile Function<String, Session> loadSession = id -> null;
+
+    /**
+     * Workspace setup state ({@code workspace_setup_status}), set by {@link
+     * AgentService}.
+     */
+    volatile Function<String, Map<String, Object>> setupState = ws -> null;
+
+    /** {@code setup_failure_notified}: agents already told that setup failed. */
+    private final Set<String> setupFailureNotified = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code build_turn_prompt}'s text: the body with intentd's envelope —
+     * the first-turn system prompt, the state snapshot line (and blocker
+     * recovery guidance), the setup notice, the naming nudge, the lineage note
+     * and the specialist role reminder. Stdin context, attachments, note
+     * references and the conversation goal are not ported yet.
+     */
+    String buildTurnPrompt(Session s, String body) {
+        Session fresh = loadSession.apply(s.id);
+        Session cur = fresh != null ? fresh : s;
+        var h = Harness.latest();
+        String prepend = null;
+        if (prependPending.remove(s.id)) {
+            var stored = store.tx(db -> store.rows(db, "SELECT system_prompt FROM agent_session_prompt WHERE agent_id = ?", s.id));
+            String raw = stored.isEmpty() ? null : (String) stored.getFirst().get("system_prompt");
+            String prompt = raw == null ? null : SkillService.rustTrim(raw);
+            if (prompt != null && !prompt.isEmpty()) {
+                prepend = h.firstTurnPrependBlock(prompt);
+            }
+        }
+        String snapshot = snapshotLine(cur);
+        String guidance = blockerGuidance(cur);
+        String state = snapshot != null && guidance != null
+                ? snapshot + "\n" + guidance
+                : snapshot != null ? snapshot : guidance;
+        String setup = setupNotice(cur);
+        String naming = namingNudge(cur);
+        String lineage = lineageNote(cur);
+        return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, null, naming, lineage,
+                null, null, body));
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean feature(Session s, String key) {
+        Map<String, Object> f = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        Object v = f != null && f.containsKey(key)
+                ? f.get(key)
+                : setting.apply("agentFeatures." + key);
+        return !Boolean.FALSE.equals(v);
+    }
+
+    /**
+     * {@code agent_state_snapshot_line}: the snapshot as JSON when the
+     * stateSnapshot feature is on and the snapshot is not trivial. Hooks,
+     * watches, event subscriptions, questions, PR monitors and PRs are not
+     * ported yet and count as none.
+     */
+    String snapshotLine(Session s) {
+        if (!feature(s, "stateSnapshot")) {
+            return null;
+        }
+        var snap = agentSnapshot(s);
+        boolean trivial = snap.size() == 2;
+        return trivial ? null : Harness.latest().snapshotLine(Json.write(snap));
+    }
+
+    /** {@code build_agent_snapshot} with the parts the port has. */
+    Map<String, Object> agentSnapshot(Session s) {
+        var snap = new LinkedHashMap<String, Object>();
+        snap.put("desktopControl", Map.of("status", "inactive"));
+        String iso = Ids.now();
+        int dot = iso.indexOf('.');
+        snap.put("time", dot >= 0 ? iso.substring(0, dot) + "Z" : iso);
+        long queued = queue.size(s.id);
+        var counts = store.tx(db -> store.rows(db, "SELECT COALESCE(SUM(CASE WHEN status NOT IN ('Completed', 'error', 'deleted') AND is_active = 1 THEN 1 ELSE 0 END), 0) AS active, " + "COALESCE(SUM(CASE WHEN status NOT IN ('Completed', 'error', 'deleted') THEN 1 ELSE 0 END), 0) AS unsettled, " + "COALESCE(SUM(CASE WHEN status IN ('pending', 'active', 'Processing', 'Waiting') THEN 1 ELSE 0 END), 0) AS running " + "FROM agent_session WHERE parent_agent_id = ? AND retired_at IS NULL",
+                s.id))
+                          .getFirst();
+        if (queued > 0) {
+            snap.put("queuedMessages", queued);
+        }
+        for (String k : List.of("active", "unsettled", "running")) {
+            long n = counts.get(k) instanceof Long l ? l : 0;
+            if (n > 0) {
+                snap.put(k + "SubAgents", n);
+            }
+        }
+        // count_tasks_by_status: an unknown status counts as the default, not_started.
+        var known = List.of("not_started", "waiting", "discussion_needed", "blocked", "in_progress", "review_required",
+                "complete", "cancelled");
+        var tasks = new TreeMap<String, Object>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT json_extract(task_json, '$.status') AS status, COUNT(*) AS n FROM note WHERE workspace_id = ? AND task_json IS NOT NULL AND id != 'spec' GROUP BY status",
+                s.workspaceId))) {
+            String st = r.get("status") instanceof String v && known.contains(v)
+                    ? v
+                    : "not_started";
+            long n = r.get("n") instanceof Long l ? l : 0;
+            tasks.merge(st, n, (a, b) -> (Long) a + (Long) b);
+        }
+        tasks.entrySet().removeIf(e -> (Long) e.getValue() <= 0 || e.getKey().equals("complete") || e.getKey().equals("cancelled"));
+        if (!tasks.isEmpty()) {
+            snap.put("tasks", tasks);
+        }
+        if (s.attentionRequestKind != null) {
+            snap.put("pendingAttention", s.attentionRequestKind);
+        }
+        return snap;
+    }
+
+    /** {@code agent_blocker_recovery_guidance}. */
+    String blockerGuidance(Session s) {
+        return feature(s, "attentionRequests") && "blocker".equals(s.attentionRequestKind)
+                ? "After confirming recovery, call ws.agent.resolveBlocker(reason) with evidence to clear your own blocker. Ordinary automatic wakes do not clear it; keep genuine blockers pending."
+                : null;
+    }
+
+    /**
+     * {@code build_setup_notice}: running setup on every turn; a failure once
+     * per agent.
+     */
+    String setupNotice(Session s) {
+        var st = setupState.apply(s.workspaceId);
+        String state = st == null ? "unknown" : String.valueOf(st.get("state"));
+        var h = Harness.latest();
+        return switch (state) {
+            case "pending", "running" -> h.setupInProgressNotice(SetupService.SETUP_TERMINAL_NAME);
+            case "failed" ->
+                    setupFailureNotified.add(s.id) ? h.setupFailedNotice(st.get("exitCode") instanceof Long c ? c : null, SetupService.SETUP_TERMINAL_NAME) : null;
+            default -> null;
+        };
+    }
+
+    private boolean hasAssistantMessage(String agentId) {
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM agent_message WHERE agent_id = ? AND role = 'assistant' LIMIT 1", agentId)).isEmpty();
+    }
+
+    /**
+     * {@code is_generated_agent_name}: "Agent", "Agent N" (N >= 2) or "Agent <6
+     * hex>".
+     */
+    static boolean isGeneratedAgentName(String name, String specialistName) {
+        String n = SkillService.rustTrim(name);
+        Predicate<String> matchesBase = base -> {
+            if (n.equals(base)) {
+                return true;
+            }
+            if (!n.startsWith(base + " ")) {
+                return false;
+            }
+            String suffix = n.substring(base.length() + 1);
+            if (suffix.isEmpty() || suffix.startsWith("0") || !suffix.chars().allMatch(c -> c >= '0' && c <= '9')) {
+                return false;
+            }
+            try {
+                return Long.parseUnsignedLong(suffix) >= 2;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        };
+        if (matchesBase.test("Agent")) {
+            return true;
+        }
+        if (n.startsWith("Agent ")) {
+            String suffix = n.substring(6);
+            if (suffix.length() == 6 && suffix.chars().allMatch(c ->
+                    (c >= '0' && c <= '9')
+                            || (c >= 'a' && c <= 'f')
+                            || (c >= 'A' && c <= 'F'))) {
+                return true;
+            }
+        }
+        return specialistName != null && matchesBase.test(specialistName);
+    }
+
+    /**
+     * {@code build_first_turn_naming_instruction}: before the first reply, a
+     * generated agent name or a slug workspace title.
+     */
+    String namingNudge(Session s) {
+        if (hasAssistantMessage(s.id)) {
+            return null;
+        }
+        boolean chief = SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId);
+        var workspace = store.tx(db -> store.findWorkspace(db, s.workspaceId)).orElse(null);
+        boolean needsAgentName = !s.nameExplicitlySet
+                && ((chief && List.of("", "New chat", "New chat with Assistant", "New chat with Intent", "Chief of Staff").contains(SkillService.rustTrim(s.name))) || isGeneratedAgentName(s.name, null));
+        boolean needsTitle = !chief
+                && workspace != null
+                && (SkillService.rustTrim(workspace.title()).isEmpty() || Slugs.isWorkspaceSlug(SkillService.rustTrim(workspace.title())));
+        if (!needsAgentName && !needsTitle) {
+            return null;
+        }
+        var h = Harness.latest();
+        String provider = s.provider;
+        int at = provider == null ? -1 : provider.indexOf('@');
+        String base = provider == null
+                ? null
+                : at >= 0 ? provider.substring(0, at) : provider;
+        String agentRef = needsAgentName
+                ? (base == null ? Harness.GENERIC_AGENT_NAMING_TOOL_REFERENCE : h.agentNamingToolReference(base))
+                : null;
+        String titleRef = needsTitle
+                ? (base == null ? Harness.GENERIC_AGENT_NAMING_TOOL_REFERENCE : h.namingToolReference(base))
+                : null;
+        return h.namingNudge(agentRef, titleRef);
+    }
+
+    /**
+     * {@code build_lineage_note}: before the first reply in a child workspace
+     * of a live, unshared parent.
+     */
+    String lineageNote(Session s) {
+        if (SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId)) {
+            return null;
+        }
+        var workspace = store.tx(db -> store.findWorkspace(db, s.workspaceId)).orElse(null);
+        String parentId = workspace == null ? null : workspace.str("parent_workspace_id");
+        if (parentId == null || SystemPrompt.CHIEF_WORKSPACE_ID.equals(parentId) || hasAssistantMessage(s.id)) {
+            return null;
+        }
+        var parent = store.tx(db -> store.findWorkspace(db, parentId)).orElse(null);
+        if (parent == null || "deleted".equals(parent.str("status"))) {
+            return null;
+        }
+        boolean shared = !store.tx(db -> store.rows(db, "SELECT 1 FROM workspace_member WHERE workspace_id = ? AND role IN ('collaborator', 'manager') LIMIT 1", s.workspaceId)).isEmpty();
+        return shared ? null : Harness.latest().lineageNote(parent.id(), parent.title());
+    }
+
+    /**
+     * {@code prepend_pending}: agents whose next prompt carries the system
+     * prompt.
+     */
+    final Set<String> prependPending = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code assemble_system_prompt_sections} at spawn: the session's system
+     * prompt from its harness version, agent features and workspace; stored
+     * on the session ({@code set_agent_session_system_prompt}).
+     */
+    @SuppressWarnings("unchecked")
+    String assembleSystemPrompt(Session s, Path cwd) {
+        var workspace = store.tx(db -> store.findWorkspace(db, s.workspaceId)).orElse(null);
+        Map<String, Object> features = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        Predicate<String> feature = k -> {
+            Object v = features != null && features.containsKey(k)
+                    ? features.get(k)
+                    : setting.apply("agentFeatures." + k);
+            return !Boolean.FALSE.equals(v);
+        };
+        Object autoCommit = workspace == null ? null : workspace.cols().get("auto_commit_enabled");
+        boolean autoCommitEnabled = autoCommit instanceof Long l ? l != 0 : !Boolean.FALSE.equals(setting.apply("git.autoCommit"));
+        Map<String, McpServerState> servers = null;
+        McpService m = mcp;
+        if (m != null) {
+            var disabled = m.disabledServers();
+            servers = SkillCatalog.intentMcpServers(m.enableUserServers(), disabled, m.readAllConfigs(disabled));
+        }
+        // Bug #37 fix: the skills environment names the provider, not the agent type.
+        var skills = Environment.of(s.provider == null ? "" : s.provider, servers);
+        var in = new Inputs(
+                cwd,
+                "interactive",
+                null,
+                s.parentAgentId != null || s.isBackground,
+                autoCommitEnabled,
+                Boolean.TRUE.equals(setting.apply("rtk.enabled")),
+                feature,
+                workspace,
+                s.harnessVersion,
+                s.workspaceId,
+                s.skipAutoCommit,
+                skills);
+        String prompt = SystemPrompt.assemble(store, in);
+        if (prompt == null) {
+            return null;
+        }
+        prompt = SystemPrompt.withProviderNote(prompt, s.provider == null ? "" : s.provider);
+        String stored = prompt;
+        // set_agent_session_system_prompt: the prompt lives in agent_session_prompt (0205); a write
+        // without a breakdown clears the stored one.
+        store.tx(db -> store.exec(db, "INSERT INTO agent_session_prompt (agent_id, system_prompt, prompt_breakdown) VALUES (?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET system_prompt = excluded.system_prompt, prompt_breakdown = excluded.prompt_breakdown",
+                s.id, stored));
+        s.systemPrompt = prompt;
+        return prompt;
+    }
 
     /** {@code try_begin_turn}: claim the agent's turn slot; false when busy. */
     boolean tryBegin(String agentId) {
@@ -127,6 +430,7 @@ final class AgentRuntime {
             throw new Failure("mock provider requires MOCK_AGENT_SCRIPT_PATH");
         }
         Path cwd = cwd(s.workspaceId);
+        assembleSystemPrompt(s, cwd);
         var pb = new ProcessBuilder("node", script).directory(cwd.toFile());
         Process p;
         try {
@@ -149,6 +453,8 @@ final class AgentRuntime {
             l.conn.request("authenticate", auth);
             var created = AcpSession.newSession(l.conn, cwd.toString(), new ArrayList<>(), null);
             l.acpSessionId = (String) created.get("sessionId");
+            // arm_first_turn_prepend: the mock provider takes the system prompt on its first turn.
+            prependPending.add(s.id);
         } catch (AcpConnection.Failure f) {
             McpService.reapProcess(p);
             throw new Failure(f.getMessage());
@@ -895,7 +1201,7 @@ final class AgentRuntime {
             var prompt = new ArrayList<Object>();
             var block = new LinkedHashMap<String, Object>();
             block.put("type", "text");
-            block.put("text", text);
+            block.put("text", buildTurnPrompt(s, text));
             prompt.add(block);
             var status = new LinkedHashMap<String, Object>();
             status.put("agentId", s.id);

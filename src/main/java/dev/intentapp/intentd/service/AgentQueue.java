@@ -130,6 +130,13 @@ final class AgentQueue {
         }
     }
 
+    /** The live queue's length (the snapshot's {@code queuedMessages}). */
+    int size(String agentId) {
+        synchronized (lock) {
+            return live.getOrDefault(agentId, List.of()).size();
+        }
+    }
+
     /** {@code has_ready_to_send}. */
     boolean hasReadyToSend(String agentId) {
         synchronized (lock) {

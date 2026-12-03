@@ -58,6 +58,8 @@ public final class AgentService {
         this.runtime = new AgentRuntime(store, events);
         this.queue = new AgentQueue(store, events);
         this.runtime.queue = queue;
+        this.runtime.setting = this::setting;
+        this.runtime.loadSession = this::load;
         queue.rehydrate();
         this.runtime.defaultPolicy = () -> setting("agents.permissionPolicy") instanceof String v && List.of("interactive", "allow", "auto", "deny").contains(v.strip()
                         .toLowerCase(Locale.ROOT))
@@ -81,6 +83,16 @@ public final class AgentService {
     /** The shared PTY host that serves agents' {@code terminal/*} requests. */
     public void usePty(PtyHost pty) {
         runtime.pty = pty;
+    }
+
+    /** Workspace setup states, for the turn's setup notice. */
+    public void useSetup(SetupService setup) {
+        runtime.setupState = ws -> setup.states.get(ws);
+    }
+
+    /** Intent's MCP servers, for the system prompt's skills block. */
+    public void useMcp(McpService mcp) {
+        runtime.mcp = mcp;
     }
 
     public void register(Router router) {

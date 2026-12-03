@@ -128,6 +128,23 @@ def main():
         "unknown": call("agent.stop", agentId="agent-nope"),
         "missing": call("agent.stop"),
     })
+    # The outbound prompts (MOCK_AGENT_PROMPT_LOG): the first turn carries the system prompt in
+    # a <system> block (the mock is a FirstTurnPrepend provider); later turns do not.
+    log = os.path.join(sys.argv[2], "prompts.jsonl")
+    prompts = [json.loads(line) for line in open(log)] if os.path.exists(log) else []
+
+    def after_system(text):
+        return text.split("</system>\n\n", 1)[1] if text.startswith("<system>\n") and "</system>\n\n" in text else None
+
+    first = next((p["text"] for p in prompts if after_system(p["text"]) == "hello there"), None)
+    out["prompts"] = {
+        "firstHasSystem": first is not None,
+        "systemLayers": [h for h in ["## Commit Policy", "## Asking the User Questions", "## Suggested Next Steps", "## Long-running Processes", "Auto-commit is enabled"]
+                         if first and h in first.split("</system>")[0]],
+        "blockTypes": next((p["blockTypes"] for p in prompts if after_system(p["text"]) == "hello there"), None),
+        "secondTurnPlain": any(p["text"] == "hello again" for p in prompts),
+        "parkedFirstHasSystem": any(after_system(p["text"]) == "please park-test now" for p in prompts),
+    }
     print(json.dumps(out))
 
 

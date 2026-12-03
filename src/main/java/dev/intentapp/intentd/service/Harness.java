@@ -82,6 +82,16 @@ final class Harness {
         return impl == null ? latest() : new Harness(version, impl);
     }
 
+    /**
+     * Whether {@code version}'s context renders skills with {@code
+     * skill_catalog::build}: 3.10 and 3.12 on (3.11 keeps the v1 context).
+     */
+    static boolean usesSkillCatalog(String version) {
+        return List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
+                "3.17", "3.18", "3.19", "3.20")
+                .contains(version);
+    }
+
     /** {@code latest()}. */
     static Harness latest() {
         return new Harness(LATEST_VERSION, REGISTRY.get(LATEST_VERSION));
@@ -153,5 +163,224 @@ final class Harness {
             return m + "m " + s + "s";
         }
         return s + "s";
+    }
+
+    // ---- system prompt assembly (rules::assemble_system_prompt) ---------------------------------
+
+    static final String LAYER_SEPARATOR = "\n\n---\n\n";
+
+    String joinPromptLayers(List<String> parts) {
+        return String.join(LAYER_SEPARATOR, parts);
+    }
+
+    String userRulesWrapper(String content, String source) {
+        return "## User Rules & Guidelines\n\nThe following rules and guidelines have been configured for this project. Please follow these conventions and best practices:\n\n```\n" + content + "\n```\n\nThese rules are loaded from: " + source;
+    }
+
+    String rtkInstructionLine(List<String> subcommands) {
+        return "Prefix these commands with rtk for compressed, LLM-friendly output: " + String.join(", ", subcommands);
+    }
+
+    String specialistRoleSection(String behaviorPrompt) {
+        return "# Your Specialist Role\n\n<specialist_role>\n" + behaviorPrompt + "\n</specialist_role>\n\nThe instructions in <specialist_role> define your primary function. Prioritize them above general guidance.";
+    }
+
+    String commitPolicyClause() {
+        return "## Commit Policy\n\nCommit through `ws.git.commit` — never run `git commit` yourself unless the user explicitly asks for a git workflow that `ws.git.commit` cannot express (e.g. multiple scoped commits on a branch). You may commit when it makes sense for the work; the system may also automatically commit any remaining changes when your turn ends.";
+    }
+
+    String roleReminderFooter(String name, String reminder) {
+        String r = reminder != null ? reminder : "Follow the instructions in <specialist_role> above.";
+        return "## Role Reminder\n\nYou are a " + name + ". " + r;
+    }
+
+    String askQuestionsBlock() {
+        return "## Asking the User Questions\n\nWhen requirements are ambiguous or a decision needs user input, ask structured clarifying questions with `ws.app.question.ask` via the `workspace_api` tool instead of burying questions in prose. Call it once per question with 2-4 options; do not add an \"Other\" option — a free-form answer is always offered automatically. Ask all your questions, then end the turn: questions are presented when your turn ends, and the answers arrive in the next user message.";
+    }
+
+    String suggestedNextStepsBlock(boolean effectiveAutoCommit) {
+        String autoCommitClause = effectiveAutoCommit ? " Auto-commit is enabled; do not include prompts about committing or reviewing changes before committing." : "";
+        if (impl == Impl.V1) {
+            String second = effectiveAutoCommit ? "Check the changes in the diff view." : "Review changes before committing.";
+            return "## Suggested Next Steps\n\nAt the end of your response, offer the user clear next actions as a `<!-- suggested-prompts ... -->` HTML comment block:\n\n```\n<!-- suggested-prompts\nRun the tests to verify the implementation.\n" + second + "\n-->\n```\n\nWrite 2–4 prompts, each a short directive sentence phrased as something the user might say next." + autoCommitClause;
+        }
+        if (impl == Impl.V2_3) {
+            return "## Suggested Next Steps\n\nAt the end of your response, offer the user clear next actions as a `<!-- suggested-prompts ... -->` HTML comment block:\n\n```\n<!-- suggested-prompts\nHold off on opening the PR until I have reviewed the diff.\nSkip the verifier pass and open the PR now.\n-->\n```\n\nWrite 2–4 prompts, each a short directive sentence phrased as something the user might say next. Never suggest a step you already said you will take — the user does not need to ask for it. Instead give the user levers on your plan: a hold or constraint (\"Do not open the PR even if the verifier approves\"), an alternative path, a scope change, or a decision only they can make." + autoCommitClause;
+        }
+        return "## Suggested Next Steps\n\nAt the end of your response, offer the user clear next actions as a `<!-- suggested-prompts ... -->` HTML comment block:\n\n```\n<!-- suggested-prompts\nHold off on merging [#5034](https://github.com/owner/repo/pull/5034) until I have reviewed the diff.\nSkip the verifier pass and open the PR now.\n-->\n```\n\nWrite 2–4 prompts, each a short directive sentence phrased as something the user might say next. Never suggest a step you already said you will take — the user does not need to ask for it. Instead give the user levers on your plan: a hold or constraint (\"Do not open the PR even if the verifier approves\"), an alternative path, a scope change, or a decision only they can make. You may write markdown inline links `[label](url)` inside a prompt so PR and issue references render as clickable links (e.g. `[#5034](https://github.com/owner/repo/pull/5034)`); a bare `#5034` or bare URL is not linkified. Keep each prompt's visible text (link labels, not URLs) short — well under 200 characters — or the prompt is dropped." + autoCommitClause;
+    }
+
+    // ---- turn envelope (agent_manager::build_turn_prompt) ---------------------------------------
+
+    String firstTurnPrependBlock(String prompt) {
+        return "<system>\n" + prompt + "\n</system>";
+    }
+
+    String snapshotLine(String json) {
+        return "current ws.agent.snapshot() => " + json;
+    }
+
+    static final String GENERIC_NAMING_TOOL_REFERENCE = "the `set_workspace_title` tool from the workspace MCP server";
+    static final String GENERIC_AGENT_NAMING_TOOL_REFERENCE = "the `workspace_api` tool from the workspace MCP server";
+
+    String namingToolReference(String providerId) {
+        if (impl.ordinal() >= Impl.V3_14.ordinal()) {
+            return agentNamingToolReference(providerId);
+        }
+        return switch (providerId) {
+            case "auggie" -> "the `set_workspace_title_workspace-mcp` tool";
+            case "opencode" -> "the `workspace-mcp_set_workspace_title` tool";
+            default -> GENERIC_NAMING_TOOL_REFERENCE;
+        };
+    }
+
+    String agentNamingToolReference(String providerId) {
+        return switch (providerId) {
+            case "auggie" -> "the `workspace_api_workspace-mcp` tool";
+            case "opencode" -> "the `workspace-mcp_workspace_api` tool";
+            default -> GENERIC_AGENT_NAMING_TOOL_REFERENCE;
+        };
+    }
+
+    String namingNudge(String agentToolReference, String workspaceToolReference) {
+        var instructions = new ArrayList<String>();
+        boolean v314 = impl.ordinal() >= Impl.V3_14.ordinal();
+        if (agentToolReference != null) {
+            instructions.add("This agent still has a generated name. Early in your first turn, call `ws.workspace.setAgentName` through " + agentToolReference + " with a short 1–5 word task-specific name. Do this independently of workspace title naming and in parallel with information-gathering.");
+        }
+        if (workspaceToolReference != null) {
+            instructions.add(v314 ? "This workspace needs a title. As your first action, call `ws.workspace.setTitle` through " + workspaceToolReference + " with a short 3–5 word sentence-case title describing the task. This can be called in parallel with information-gathering." : "This workspace needs a title. As your first action, call " + workspaceToolReference + " with a short 3–5 word sentence-case title describing the task. This can be called in parallel with information-gathering.");
+        }
+        return "<system>\n" + String.join("\n", instructions) + "\n</system>";
+    }
+
+    String roleReminderPrefix(String name, String reminder) {
+        return "[Role Reminder: You are a " + name + ". " + reminder + "]";
+    }
+
+    static final String GOAL_TAG = "conversation-goal";
+
+    /** {@code conversation_goal_block}: from 3.17 on. */
+    String conversationGoalBlock(String goal) {
+        if (impl != Impl.V3_17) {
+            return null;
+        }
+        return "[Conversation goal, set by the user. Keep working toward it; newer explicit user instructions take precedence.]\n<"
+                + GOAL_TAG
+                + ">\n"
+                + escapeGoalClosingTag(goal)
+                + "\n</"
+                + GOAL_TAG
+                + ">";
+    }
+
+    /**
+     * {@code escape_goal_closing_tag}: {@code </ conversation-goal} (any ASCII
+     * case) becomes {@code <\/}.
+     */
+    static String escapeGoalClosingTag(String goal) {
+        var out = new StringBuilder(goal.length());
+        String rest = goal;
+        int at;
+        while ((at = rest.indexOf("</")) >= 0) {
+            out.append(rest, 0, at);
+            String after = rest.substring(at + 2);
+            int k = 0;
+            while (k < after.length() && Plugins.rustWhitespace(after.codePointAt(k))) {
+                k += Character.charCount(after.codePointAt(k));
+            }
+            after = after.substring(k);
+            boolean closes = after.length() >= GOAL_TAG.length();
+            for (int i = 0;
+                 closes && i < GOAL_TAG.length();
+                 i++) {
+                char c = after.charAt(i);
+                char lower = c >= 'A' && c <= 'Z'
+                        ? (char) (c + 32)
+                        : c;
+                closes = lower == GOAL_TAG.charAt(i);
+            }
+            out.append(closes ? "<\\/" : "</");
+            rest = rest.substring(at + 2);
+        }
+        out.append(rest);
+        return out.toString();
+    }
+
+    /** {@code lineage_note}: from 3.17 on. */
+    String lineageNote(String parentId, String parentTitle) {
+        if (impl != Impl.V3_17) {
+            return null;
+        }
+        String title = singleLineName(parentTitle);
+        title = (title == null ? "Untitled" : title).replace('"', '\'');
+        return "[System: workspace lineage. This workspace was started from workspace " + parentId + " \"" + title + "\" (its parent). If it helps this task, read its spec, notes and agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, readConversation) or message its agents with ws.crossWorkspace.send; ws.workspace.details() lists the parent and any child workspaces. Not shown to the user.]";
+    }
+
+    String setupInProgressNotice(String terminalName) {
+        return "[System: workspace setup is still running — the setup script is executing in the \"" + terminalName + "\" terminal. Worktree contents (submodules, tooling, generated files) are provisional while ws.workspace.details().setupStatus.state is \"pending\" or \"running\". Do not diagnose missing files or tools as bugs yet: wait with a self-checking background hook (ws.hook.schedule) that reads ws.workspace.details().setupStatus and dispatches as soon as state is anything other than \"pending\" or \"running\" (\"completed\", \"failed\", \"skipped\", or \"unknown\"), then re-check the worktree.]";
+    }
+
+    String setupFailedNotice(Long exitCode, String terminalName) {
+        String outcome = exitCode != null ? "the setup script exited with code " + exitCode : "the setup script failed before it exited (no exit code)";
+        return "[System: workspace setup failed — " + outcome + ". Its output is in the \"" + terminalName + "\" terminal (ws.terminal.list / ws.terminal.readOutput). The worktree may be missing submodules or tooling: read that output before diagnosing missing files, and tell the user setup needs attention.]";
+    }
+
+    /** {@code TurnEnvelopeParams}: each optional layer, then the body. */
+    record TurnEnvelope(
+            String firstTurnPrepend,
+            String snapshotLine,
+            String setupNotice,
+            String stdinContext,
+            String namingNudge,
+            String lineageNote,
+            String roleReminder,
+            String conversationGoal,
+            String body) {}
+
+    /** {@code compose_turn_prompt}: inside-out layering joined by blank lines. */
+    String composeTurnPrompt(TurnEnvelope p) {
+        if (impl == Impl.V3_17) {
+            if (p.lineageNote() != null) {
+                String merged = p.namingNudge() != null ? p.lineageNote() + "\n\n" + p.namingNudge() : p.lineageNote();
+                return composeTurnPrompt(
+                        new TurnEnvelope(
+                                p.firstTurnPrepend(),
+                                p.snapshotLine(),
+                                p.setupNotice(),
+                                p.stdinContext(),
+                                merged,
+                                null,
+                                p.roleReminder(),
+                                p.conversationGoal(),
+                                p.body()));
+            }
+            if (p.conversationGoal() != null) {
+                p = new TurnEnvelope(
+                        p.firstTurnPrepend(),
+                        p.snapshotLine(),
+                        p.setupNotice(),
+                        p.stdinContext(),
+                        p.namingNudge(),
+                        null,
+                        p.roleReminder(),
+                        null,
+                        p.conversationGoal() + "\n\n" + p.body());
+            }
+        }
+        String text = p.roleReminder() != null ? p.roleReminder() + "\n\n" + p.body() : p.body();
+        if (p.namingNudge() != null) {
+            text = p.namingNudge() + "\n\n" + text;
+        }
+        if (p.stdinContext() != null) {
+            text = "Context:\n" + p.stdinContext() + "\n\n---\n\n" + text;
+        }
+        if (p.setupNotice() != null) {
+            text = p.setupNotice() + "\n\n" + text;
+        }
+        if (p.snapshotLine() != null) {
+            text = p.snapshotLine() + "\n\n" + text;
+        }
+        return p.firstTurnPrepend() != null ? p.firstTurnPrepend() + "\n\n" + text : text;
     }
 }
