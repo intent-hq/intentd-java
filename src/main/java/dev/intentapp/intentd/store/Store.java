@@ -278,6 +278,42 @@ public final class Store implements AutoCloseable {
           value TEXT NOT NULL
         );
         """,
+        // The rest of intentd's workspace columns; status takes intentd's casing (Active, Archived, ...).
+        """
+        ALTER TABLE workspace ADD COLUMN base_ref TEXT;
+        ALTER TABLE workspace ADD COLUMN base_commit_sha TEXT;
+        ALTER TABLE workspace ADD COLUMN status_image_asset_id TEXT;
+        ALTER TABLE workspace ADD COLUMN attention TEXT NOT NULL DEFAULT 'none';
+        ALTER TABLE workspace ADD COLUMN path TEXT;
+        ALTER TABLE workspace ADD COLUMN repository_path TEXT;
+        ALTER TABLE workspace ADD COLUMN repository_owner TEXT;
+        ALTER TABLE workspace ADD COLUMN repository_name TEXT;
+        ALTER TABLE workspace ADD COLUMN worktree_path TEXT;
+        ALTER TABLE workspace ADD COLUMN scope TEXT;
+        ALTER TABLE workspace ADD COLUMN skip_worktree INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workspace ADD COLUMN is_remote INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workspace ADD COLUMN default_model TEXT;
+        ALTER TABLE workspace ADD COLUMN pr_number INTEGER;
+        ALTER TABLE workspace ADD COLUMN pr_url TEXT;
+        ALTER TABLE workspace ADD COLUMN pr_status TEXT;
+        ALTER TABLE workspace ADD COLUMN active_pull_request TEXT;
+        ALTER TABLE workspace ADD COLUMN pull_requests TEXT;
+        ALTER TABLE workspace ADD COLUMN context_links TEXT;
+        ALTER TABLE workspace ADD COLUMN archived_at TEXT;
+        ALTER TABLE workspace ADD COLUMN last_activity TEXT;
+        ALTER TABLE workspace ADD COLUMN token_usage TEXT;
+        ALTER TABLE workspace ADD COLUMN setup_script TEXT;
+        ALTER TABLE workspace ADD COLUMN checkout_mode TEXT;
+        ALTER TABLE workspace ADD COLUMN browser_client_id TEXT;
+        ALTER TABLE workspace ADD COLUMN last_content_activity TEXT;
+        ALTER TABLE workspace ADD COLUMN retired_at TEXT;
+        ALTER TABLE workspace ADD COLUMN label TEXT;
+        ALTER TABLE workspace ADD COLUMN auto_archive_disabled INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workspace ADD COLUMN plain_folder INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workspace ADD COLUMN work_done INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE workspace ADD COLUMN parent_workspace_id TEXT;
+        UPDATE workspace SET status = upper(substr(status, 1, 1)) || substr(status, 2);
+        """,
     };
 
     /**
@@ -406,34 +442,137 @@ public final class Store implements AutoCloseable {
 
     // ---- workspaces ----
 
-    public record WorkspaceRow(
-            String id,
-            String title,
-            String branch,
-            String status,
-            String statusMessage,
-            boolean archived,
-            List<String> tags,
-            String createdAt,
-            String updatedAt) {}
+    /**
+     * intentd's {@code WORKSPACE_COLUMNS}, in its order. Booleans and {@code
+     * pr_number} are integers; the JSON columns hold JSON text.
+     */
+    public static final List<String> WORKSPACE_COLUMNS = List.of(
+            "id",
+            "title",
+            "branch",
+            "base_ref",
+            "base_commit_sha",
+            "status",
+            "status_message",
+            "status_image_asset_id",
+            "attention",
+            "path",
+            "repository_path",
+            "repository_owner",
+            "repository_name",
+            "worktree_path",
+            "scope",
+            "skip_worktree",
+            "is_remote",
+            "default_model",
+            "pr_number",
+            "pr_url",
+            "pr_status",
+            "active_pull_request",
+            "pull_requests",
+            "context_links",
+            "archived",
+            "archived_at",
+            "tags",
+            "created_at",
+            "updated_at",
+            "last_activity",
+            "token_usage",
+            "setup_script",
+            "checkout_mode",
+            "browser_client_id",
+            "last_content_activity",
+            "retired_at",
+            "label",
+            "auto_archive_disabled",
+            "plain_folder",
+            "work_done",
+            "parent_workspace_id");
+
+    /** One workspace row: column name to value (String, Long or null). */
+    public record WorkspaceRow(Map<String, Object> cols) {
+        public String str(String col) {
+            return cols.get(col) instanceof String s ? s : null;
+        }
+
+        public boolean flag(String col) {
+            return cols.get(col) instanceof Number n && n.longValue() != 0;
+        }
+
+        public String id() {
+            return str("id");
+        }
+
+        public String title() {
+            return str("title");
+        }
+
+        public String createdAt() {
+            return str("created_at");
+        }
+
+        public String updatedAt() {
+            return str("updated_at");
+        }
+
+        public boolean archived() {
+            return flag("archived");
+        }
+
+        public List<String> tags() {
+            return stringList(str("tags"));
+        }
+
+        /** A copy with some columns replaced. */
+        public WorkspaceRow with(Map<String, Object> changes) {
+            var next = new LinkedHashMap<>(cols);
+            next.putAll(changes);
+            return new WorkspaceRow(next);
+        }
+    }
 
     public void insertWorkspace(Connection c, WorkspaceRow w) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("INSERT INTO workspace(id,title,branch,status,status_message,archived,tags,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")) {
-            ps.setString(1, w.id());
-            ps.setString(2, w.title());
-            ps.setString(3, w.branch());
-            ps.setString(4, w.status());
-            ps.setString(5, w.statusMessage());
-            ps.setInt(6, w.archived() ? 1 : 0);
-            ps.setString(7, Json.write(w.tags()));
-            ps.setString(8, w.createdAt());
-            ps.setString(9, w.updatedAt());
+        String sql = "INSERT INTO workspace("
+                + String.join(",", WORKSPACE_COLUMNS)
+                + ") VALUES ("
+                + String.join(",", Collections.nCopies(WORKSPACE_COLUMNS.size(), "?"))
+                + ")";
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < WORKSPACE_COLUMNS.size(); i++) {
+                ps.setObject(i + 1,
+                        w.cols().get(WORKSPACE_COLUMNS.get(i)));
+            }
             ps.executeUpdate();
         }
     }
 
+    /** A full-row write of every column but {@code id}. */
+    public void updateWorkspace(Connection c, WorkspaceRow w) throws SQLException {
+        var cols = WORKSPACE_COLUMNS.subList(1, WORKSPACE_COLUMNS.size());
+        String sql = "UPDATE workspace SET " + String.join(", ",
+                cols.stream()
+                    .map(col -> col + " = ?")
+                    .toList())
+                + " WHERE id = ?";
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < cols.size(); i++) {
+                ps.setObject(i + 1,
+                        w.cols().get(cols.get(i)));
+            }
+            ps.setString(cols.size() + 1, w.id());
+            ps.executeUpdate();
+        }
+    }
+
+    public boolean deleteWorkspace(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM workspace WHERE id = ?")) {
+            ps.setString(1, id);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
     public Optional<WorkspaceRow> findWorkspace(Connection c, String id) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("SELECT * FROM workspace WHERE id = ?")) {
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + String.join(",", WORKSPACE_COLUMNS) + " FROM workspace WHERE id = ?")) {
             ps.setString(1, id);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(workspace(rs)) : Optional.empty();
@@ -442,28 +581,65 @@ public final class Store implements AutoCloseable {
     }
 
     public List<WorkspaceRow> listWorkspaces(Connection c, boolean includeArchived) throws SQLException {
-        String sql = "SELECT * FROM workspace" + (includeArchived ? "" : " WHERE archived = 0") + " ORDER BY created_at, id";
-        try (PreparedStatement ps = c.prepareStatement(sql);
-             ResultSet rs = ps.executeQuery()) {
-            var out = new ArrayList<WorkspaceRow>();
-            while (rs.next()) {
-                out.add(workspace(rs));
+        return listWorkspacesPage(c, includeArchived, false, null, null, Long.MAX_VALUE);
+    }
+
+    /**
+     * intentd's {@code list_workspaces_page}: by {@code (created_at, id)},
+     * after a keyset cursor, never the Chief row.
+     */
+    public List<WorkspaceRow> listWorkspacesPage(Connection c, boolean includeArchived, boolean includeRetired,
+            String afterCreated, String afterId, long limit)
+            throws SQLException {
+        String predicate = includeArchived
+                ? includeRetired ? "1 = 1 OR status = ?" : "status <> ?"
+                : includeRetired ? "archived = 0 OR status = ?" : "archived = 0 AND status <> ?";
+        String keyset = afterCreated != null ? " AND (created_at > ? OR (created_at = ? AND id > ?))" : "";
+        String sql = "SELECT "
+                + String.join(",", WORKSPACE_COLUMNS)
+                + " FROM workspace WHERE id <> ? AND ("
+                + predicate
+                + ")"
+                + keyset
+                + " ORDER BY created_at, id LIMIT ?";
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            int i = 1;
+            ps.setString(i++, "__chief__");
+            ps.setString(i++, "Retired");
+            if (afterCreated != null) {
+                ps.setString(i++, afterCreated);
+                ps.setString(i++, afterCreated);
+                ps.setString(i++, afterId);
             }
-            return out;
+            ps.setLong(i, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<WorkspaceRow>();
+                while (rs.next()) {
+                    out.add(workspace(rs));
+                }
+                return out;
+            }
+        }
+    }
+
+    /** {@code max_note_updated_at}. */
+    public Optional<String> maxNoteUpdatedAt(Connection c, String workspaceId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT MAX(updated_at) FROM note WHERE workspace_id = ?")) {
+            ps.setString(1, workspaceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.ofNullable(rs.getString(1)) : Optional.empty();
+            }
         }
     }
 
     private static WorkspaceRow workspace(ResultSet rs) throws SQLException {
-        return new WorkspaceRow(
-                rs.getString("id"),
-                rs.getString("title"),
-                rs.getString("branch"),
-                rs.getString("status"),
-                rs.getString("status_message"),
-                rs.getInt("archived") != 0,
-                stringList(rs.getString("tags")),
-                rs.getString("created_at"),
-                rs.getString("updated_at"));
+        var cols = new LinkedHashMap<String, Object>();
+        for (String col : WORKSPACE_COLUMNS) {
+            Object v = rs.getObject(col);
+            cols.put(col,
+                    v instanceof Integer n ? (Object) n.longValue() : v);
+        }
+        return new WorkspaceRow(cols);
     }
 
     // ---- notes ----

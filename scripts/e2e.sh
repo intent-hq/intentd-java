@@ -387,6 +387,14 @@ check "settings.reset restores the default and clears a secret" '"reset": {"path
 check "settings errors follow intentd" '"errors": {"unknown": "unknown setting: nope.nope", "type": "notifications.volume: expected a number", "range": "notifications.volume: must be <= 1", "enum": "logging.level: must be one of [error, warn, info, debug, trace]", "readOnly": "server.auth.token is read-only", "noValue": "change for notifications.volume requires a '"'"'value'"'"'"' "$st"
 check "compound model ids, the bare placeholder and fractional days are refused" '"placeholder": "linear.token: the redaction placeholder cannot be stored as a secret (no secret is currently stored for this setting)", "days": "workspace.purgeArchivedAfterDays: expected a whole number of days", "noChanges": "Missing required parameter: changes"}' "$st"
 
+# ---- Workspace model (§5.1) ----
+wp="$(python3 -I "$root/scripts/workspaceprobe.py" "$sock" 2>&1 || true)"
+check "workspace.get serves intentd's Workspace shape" '"keys": ["id", "title", "branch", "status", "activity", "attention", "createdAt", "updatedAt", "lastActivity", "tags", "skipWorktree", "isRemote", "archived", "taskStats", "agentSummary", "displayStatus"], "status": "Active", "activity": "idle", "attention": "none", "agentSummary": {"count": 0, "agents": [], "agentIds": []}' "$wp"
+check "taskStats and displayStatus follow the spec's tasks" '"stats": [{"total": 0, "completed": 0, "inProgress": 0}, {"total": 1, "completed": 0, "inProgress": 1}, {"total": 1, "completed": 1, "inProgress": 0}], "display": ["idle", "idle", "complete"], "lastActivity": true' "$wp"
+check "the Chief workspace is synthesized and never listed" '"chief": {"id": "__chief__", "title": "Assistant", "createdAt": "2026-01-01T00:00:00.000Z", "lastActivity": "2026-01-01T00:00:00.000Z", "status": "Active"}, "chiefListed": false' "$wp"
+check "workspace.list pages by keyset nextToken" '"page": {"n": 1, "token": true}, "walk": true' "$wp"
+check "workspace errors follow intentd" '"errors": {"missing": "Workspace not found", "badToken": "invalid or mismatched nextToken", "badLimit": "limit must be an integer", "badRetired": "includeRetired must be a boolean", "noId": "Missing required parameter: workspaceId"}' "$wp"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \
