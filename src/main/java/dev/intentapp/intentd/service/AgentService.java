@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ProcessBuilder.Redirect;
 import java.lang.System.Logger.Level;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +38,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
+import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
@@ -1610,6 +1612,16 @@ public final class AgentService {
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
+        router.register("agent.diagnostics",
+                (p, c) -> {
+                    var raw = p.raw();
+                    return new AgentDiagnostics(store, this, runtime).run(
+                            requireWorkspace(raw),
+                            raw.get("agentId") instanceof String a ? a : null,
+                            raw.get("taskNoteId") instanceof String t ? t : null,
+                            optInt(raw.get("staleRespondingAfterMs")),
+                            optInt(raw.get("limit")));
+                });
         router.register("agent.getConversation",
                 (p, c) -> {
                     String id = requireAgentId(p.raw());
@@ -2100,6 +2112,20 @@ public final class AgentService {
                 stripSenderAttribution(p.get("messageMetadata")), create, caller);
     }
 
+    /** {@code opt_int}: an integer, a float truncated, anything else absent. */
+    static Long optInt(Object v) {
+        if (v instanceof Long l) {
+            return l;
+        }
+        if (v instanceof Double d) {
+            return (long) (double) d;
+        }
+        if (v instanceof BigInteger b) {
+            return b.doubleValue() >= 0 ? (long) b.doubleValue() : null;
+        }
+        return null;
+    }
+
     static String requireWorkspace(Map<String, Object> p) {
         if (p.get("workspaceId") instanceof String s && !s.isEmpty()) {
             return s;
@@ -2364,14 +2390,86 @@ public final class AgentService {
         var m = AgentModel.lite(s, messageCount, lastAgent, lastUser, digest, role,
                 lastId, lastToolUse);
         String policy = runtime.policyFor(s);
+        // project_lite_with_flags_inner: the live activity overlay.
+        boolean terminal = List.of("completed", "error", "deleted").contains(s.status);
+        boolean responding = !terminal && runtime.isBusy(s.id);
+        var live = responding ? runtime.liveTurn(s.id) : null;
+        boolean waitingOnTool = live != null && hasUnresolvedToolUse(live);
+        var waitingFor = new ArrayList<Object>();
+        if (!terminal && runtime.watches != null) {
+            for (var w : runtime.watches.waitingForParent(s.id)) {
+                if (!waitingFor.contains(w.childAgentId())) {
+                    waitingFor.add(w.childAgentId());
+                }
+            }
+        }
+        String streamAt = live != null ? live.lastActivityAt : null;
+        var context = runtime.contextUsageFor(s.id);
+        Preview preview = null;
+        if (live != null) {
+            synchronized (live) {
+                preview = AgentPreview.liveResponseAndDigest(live.textBlocks(), !live.text.isEmpty() && !live.pendingThought);
+            }
+        }
         var out = new LinkedHashMap<String, Object>();
-        m.forEach((k, v) -> {
+        for (var e : m.entrySet()) {
+            String k = e.getKey();
+            Object v = e.getValue();
+            switch (k) {
+                case "isResponding" -> v = responding;
+                case "isWaitingOnTool" -> v = waitingOnTool;
+                case "isWaitingForOtherAgents" -> v = !waitingFor.isEmpty();
+                case "waitingForAgentIds" -> v = waitingFor;
+                case "turnInFlight" -> v = streamAt != null;
+                case "lastActivity" -> {
+                    if (streamAt != null && (v == null || streamAt.compareTo((String) v) >= 0)) {
+                        v = streamAt;
+                    }
+                }
+                default -> {}
+            }
             out.put(k, v);
+            if (k.equals("turnInFlight") && streamAt != null) {
+                out.put("lastStreamActivityAt", streamAt);
+            }
+            if (k.equals("steerable") && context != null) {
+                out.put("contextUsage", context);
+            }
             if (k.equals("permissionPolicy")) {
                 out.put("effectivePermissionPolicy", policy);
             }
-        });
+        }
+        if (preview != null) {
+            if (preview.response() != null) {
+                out.put("lastMessageRole", "assistant");
+                out.put("lastAgentResponse", preview.response());
+            }
+            if (preview.digest() != null) {
+                out.put("digest", preview.digest());
+            }
+        }
         return out;
+    }
+
+    /**
+     * {@code has_unresolved_tool_use}: a live tool_use block without its
+     * tool_result.
+     */
+    static boolean hasUnresolvedToolUse(Transcript live) {
+        List<Map<String, Object>> blocks;
+        synchronized (live) {
+            blocks = live.snapshotBlocks();
+        }
+        for (var b : blocks) {
+            if (!"tool_use".equals(b.get("type")) || !(b.get("toolCallId") instanceof String id)) {
+                continue;
+            }
+            boolean resolved = blocks.stream().anyMatch(c -> "tool_result".equals(c.get("type")) && id.equals(c.get("tool_use_id")));
+            if (!resolved) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static Map<String, Object> row(Session s, boolean taskGraph) {

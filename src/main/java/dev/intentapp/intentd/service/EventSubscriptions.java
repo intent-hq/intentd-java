@@ -343,6 +343,32 @@ public final class EventSubscriptions {
     }
 
     /**
+     * {@code list_event_subscriptions_for_workspace} as wire rows, oldest
+     * first.
+     */
+    List<Map<String, Object>> wireForWorkspace(String workspaceId) {
+        var out = new ArrayList<Map<String, Object>>();
+        registry.values()
+                .stream()
+                .filter(s -> workspaceId.equals(s.workspaceId))
+                .sorted(Comparator.comparing((Sub s) -> s.createdAt))
+                .forEach(s -> out.add(wire(s)));
+        return out;
+    }
+
+    private static Map<String, Object> wire(Sub s) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", s.id);
+        m.put("workspaceId", s.workspaceId);
+        m.put("subscriberAgentId", s.subscriber);
+        m.put("eventTypes", new ArrayList<Object>(s.eventTypes));
+        m.put("excludeSelf", s.excludeSelf);
+        m.put("batchWindow", s.batchWindowMs);
+        m.put("createdAt", s.createdAt);
+        return m;
+    }
+
+    /**
      * {@code event_subscription_wire} for each of the agent's subscriptions,
      * oldest first.
      */

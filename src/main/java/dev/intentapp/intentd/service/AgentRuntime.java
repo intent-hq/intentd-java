@@ -534,6 +534,7 @@ final class AgentRuntime {
             l.conn.request("authenticate", auth);
             var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), null);
             l.acpSessionId = (String) created.get("sessionId");
+            contextUsages.remove(s.id);
             // arm_first_turn_prepend: the mock provider takes the system prompt on its first turn.
             prependPending.add(s.id);
         } catch (AcpConnection.Failure f) {
@@ -640,6 +641,7 @@ final class AgentRuntime {
             var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
             var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), meta);
             l.acpSessionId = (String) created.get("sessionId");
+            contextUsages.remove(s.id);
             if ("allow".equals(policy) && !"codex".equals(launch.providerId)) {
                 String mode = ProviderLaunch.preferredBypassMode(cfg, created.get("modes"));
                 if (mode != null) {
@@ -1636,6 +1638,8 @@ final class AgentRuntime {
             }
             case ToolCall tc -> recordTool(s, t, tc);
             case Usage u -> {
+                // Context-window occupancy (intent#3797): latest wins, in memory only.
+                recordContextUsage(s.id, u.used(), u.size());
                 // §5.23: cumulative per ACP session, so the latest cost report wins.
                 if (u.costAmount() != null && u.costCurrency() != null) {
                     t.usageCost = new Cost(u.costAmount(), u.costCurrency());
@@ -2459,8 +2463,27 @@ final class AgentRuntime {
         live.clear();
     }
 
+    /**
+     * {@code context_usages}: the latest ACP {@code usage_update} {@code
+     * used} / {@code size} per agent, never persisted.
+     */
+    private final Map<String, Map<String, Object>> contextUsages = new ConcurrentHashMap<>();
+
+    void recordContextUsage(String agentId, long used, long size) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("used", used);
+        m.put("size", size);
+        m.put("updatedAt", Ids.now());
+        contextUsages.put(agentId, m);
+    }
+
+    Map<String, Object> contextUsageFor(String agentId) {
+        return contextUsages.get(agentId);
+    }
+
     /** Stops one agent's process (delete / retire). */
     void stop(String agentId) {
+        contextUsages.remove(agentId);
         Live l = live.remove(agentId);
         if (l != null) {
             l.conn.close();

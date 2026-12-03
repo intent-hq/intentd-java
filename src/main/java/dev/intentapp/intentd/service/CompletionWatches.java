@@ -116,6 +116,20 @@ public final class CompletionWatches {
         }
     }
 
+    /** {@code all_watches}: watches whose parent or child workspace is this one. */
+    List<Watch> all(String workspaceId) {
+        return watches.stream()
+                      .filter(w -> workspaceId.equals(w.parentWorkspaceId()) || workspaceId.equals(w.childWorkspaceId()))
+                      .toList();
+    }
+
+    /** {@code all_groups}: the workspace's delegation groups. */
+    List<Group> allGroups(String workspaceId) {
+        return groups.stream()
+                     .filter(g -> workspaceId.equals(g.workspaceId))
+                     .toList();
+    }
+
     List<Watch> forParent(String parentAgentId) {
         return watches.stream()
                       .filter(w -> w.parentAgentId.equals(parentAgentId))

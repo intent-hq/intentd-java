@@ -2,6 +2,42 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-diag",
+   "response": "diagnosed",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "diagnose",
+      "code": "const kid = await ws.agent.create('Kid', 'slow-target kid');\nconst d = await ws.agent.diagnostics();\nconst g = d.diagnostics;\nconst out = {};\nout.top = [d.ok, d.text.split('\\n')[0].startsWith('Agent diagnostics for workspace '), d.text.split('\\n').slice(1, 7)];\nout.keys = Object.keys(g).join(',');\nout.sub = g.subscriptions.map(s => [s.actorIds[0] === kid.agentId, s.eventTypes.join('|'), s.priority, s.orphaned, s.delegationGroupId]);\nout.kid = g.agents.filter(a => a.id === kid.agentId).map(a => [a.name, ['idle', 'waiting', 'responding'].includes(a.status), a.presentInBackend, a.staleResponding, a.deleted, a.queuedEventCount]);\nconst f = await ws.agent.diagnostics({ agentId: kid.agentId });\nout.filtered = [f.diagnostics.filters.agentId === kid.agentId, f.diagnostics.agents.length, f.diagnostics.subscriptions.length];\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "lite-live",
+   "response": "Still working",
+   "rawUpdates": [
+    {
+     "sessionUpdate": "usage_update",
+     "used": 4200,
+     "size": 200000
+    },
+    {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "l1",
+     "title": "bash: sleep",
+     "kind": "execute",
+     "status": "in_progress",
+     "rawInput": {
+      "command": "sleep 5"
+     }
+    }
+   ],
+   "silentTailBeforeResultMs": 6000
+  },
+  {
    "ifPromptContains": "usage-one",
    "response": "Counted.",
    "rawUpdates": [

@@ -3040,6 +3040,20 @@ final class AgentBindings implements Bindings {
                 return v;
             }
             case "machineModels" -> throw new HostError("host: unknown method `agent.machineModels`");
+            case "diagnostics" -> {
+                Long stale = a.get("staleRespondingAfterMs") instanceof Long l ? l : null;
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(
+                            session.id,
+                            () -> new AgentDiagnostics(runtime.store, runtime.service, runtime).run(session.workspaceId, a.get("agentId") instanceof String s ? s : null,
+                                    a.get("taskNoteId") instanceof String t ? t : null, stale, null));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
             case "snapshot" -> {
                 var me = runtime.service.load(session.id);
                 if (me == null || !me.workspaceId.equals(session.workspaceId)) {
