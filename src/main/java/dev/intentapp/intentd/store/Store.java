@@ -271,6 +271,13 @@ public final class Store implements AutoCloseable {
                COALESCE((SELECT group_concat(value, ' ') FROM json_each(n.tags) WHERE type = 'text'), '')
         FROM note n JOIN note_search_ctx c ON c.note_id = n.id AND c.workspace_id = n.workspace_id;
         """,
+        // intent-store 0008: settings that live in SQLite (state blobs, rules), JSON-encoded.
+        """
+        CREATE TABLE settings (
+          key   TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        """,
     };
 
     /**
@@ -983,6 +990,32 @@ public final class Store implements AutoCloseable {
                 }
                 return out;
             }
+        }
+    }
+
+    // ---- settings (SQLite-backed keys) ----
+
+    public Optional<String> getSetting(Connection c, String key) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT value FROM settings WHERE key = ?")) {
+            ps.setString(1, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    public void setSetting(Connection c, String key, String json) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")) {
+            ps.setString(1, key);
+            ps.setString(2, json);
+            ps.executeUpdate();
+        }
+    }
+
+    public void deleteSetting(Connection c, String key) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM settings WHERE key = ?")) {
+            ps.setString(1, key);
+            ps.executeUpdate();
         }
     }
 

@@ -374,6 +374,19 @@ check "search.notes errors follow intentd" '"errors": {"badToken": "search.notes
 check "search.events answers inline up to 25 matches" '"events": {"requestId": "r1", "n": 3, "keys": ["eventId", "preview"]}' "$sp"
 check "more matches stream as search:result batches and a search:done, not stored (intentd stores them)" '"streamed": {"inline": [], "results": 33, "done": [{"requestId": "r2", "total": 33, "truncated": false}]}, "notStored": [], "cancel": {"ok": true}' "$sp"
 
+# ---- Settings (§5.12) ----
+st="$(python3 -I "$root/scripts/settingsprobe.py" "$sock" "$data" 2>&1 || true)"
+check "settings.list serves intentd's 133 definitions with value and origin" '"count": 133, "rev0": 0, "volume": {"type": "number", "min": 0.0, "max": 1.0, "defaultValue": 0.5, "value": 0.5, "origin": "default", "proposable": true}' "$st"
+check "a secret is served redacted; host-memory bounds are computed" '"token": {"sensitive": true, "value": "********", "proposable": false}, "memory": {"max": true, "default": true}' "$st"
+check "settings.get serves path, value, definition, origin and revision" '"get": ["definition", "origin", "path", "revision", "value"], "getDef": "notifications.volume"' "$st"
+check "settings.update writes TOML, SQLite and secret keys, skips retired paths, bumps the revision once" \
+  '"applied": [{"path": "notifications.volume", "value": 0.25, "origin": "file"}, {"path": "agents.maxConcurrent", "value": 3.0, "origin": "file"}, {"path": "userRules", "value": {"global": "be brief"}}, {"path": "linear.token", "value": "********"}], "rev": 1, "again": [], "againRev": 1' "$st"
+check "TOML keys land in config.toml tables; secrets in .secrets.json; one settings:changed" \
+  '"toml": ["[notifications]", "volume = 0.25", "[agents]", "maxConcurrent = 3"], "secretFile": ["linear.token", "server.auth.token"], "events": [["notifications.volume", "agents.maxConcurrent", "userRules", "linear.token"]]' "$st"
+check "settings.reset restores the default and clears a secret" '"reset": {"path": "notifications.volume", "value": 0.5, "origin": "default", "revision": 2}, "resetSecret": {"path": "linear.token", "value": null, "revision": 3}' "$st"
+check "settings errors follow intentd" '"errors": {"unknown": "unknown setting: nope.nope", "type": "notifications.volume: expected a number", "range": "notifications.volume: must be <= 1", "enum": "logging.level: must be one of [error, warn, info, debug, trace]", "readOnly": "server.auth.token is read-only", "noValue": "change for notifications.volume requires a '"'"'value'"'"'"' "$st"
+check "compound model ids, the bare placeholder and fractional days are refused" '"placeholder": "linear.token: the redaction placeholder cannot be stored as a secret (no secret is currently stored for this setting)", "days": "workspace.purgeArchivedAfterDays: expected a whole number of days", "noChanges": "Missing required parameter: changes"}' "$st"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \
@@ -498,9 +511,9 @@ port="$(printf '%s' "$info" | field port)"
 token="$(printf '%s' "$info" | field token)"
 fp="$(printf '%s' "$info" | field certFingerprint)"
 check "first start selects a port from 5181 up (got $port)" 'ok' "$( ((port >= 5181)) && echo ok)"
-check "selected port is persisted" "\"server.wsApi.port\":$port" "$(cat "$data/config.json")"
+check "selected port is persisted in config.toml" "port = $port" "$(cat "$data/config.toml")"
 check "token is 64 hex chars" 'ok' "$([[ "$token" =~ ^[0-9a-f]{64}$ ]] && echo ok)"
-check "secret and key files are 0600" '600 600' "$(stat -c %a "$data/secrets.json" "$data/ws-key.pem" | tr '\n' ' ')"
+check "secret and key files are 0600" '600 600' "$(stat -c %a "$data/.secrets.json" "$data/ws-key.pem" | tr '\n' ' ')"
 check "pairing.getInfo on a loopback bind names the fix" 'bound to loopback only' "$(call pairing.getInfo)"
 check "GET /health over TLS" '{"status":"ok","clients":' "$(curl -sk "https://127.0.0.1:$port/health")"
 check "plain HTTP to the TLS port fails" 'no-http' "$(curl -s --max-time 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1 || echo no-http)"

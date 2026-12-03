@@ -3,10 +3,12 @@ package dev.intentapp.intentd;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
 import dev.intentapp.intentd.config.Config;
+import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.config.TokenStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.event.EventLogService;
@@ -20,6 +22,8 @@ import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.SearchService;
 import dev.intentapp.intentd.service.ServerService;
+import dev.intentapp.intentd.service.SettingsService;
+import dev.intentapp.intentd.service.SettingsService.Pin;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
@@ -96,8 +100,9 @@ public final class Main {
         var stopped = new CountDownLatch(1);
         var router = new Router();
         try (var store = new Store(dataDir.resolve("intentd.db"))) {
-            var config = new Config(dataDir.resolve("config.json"));
-            var tokens = new TokenStore(dataDir.resolve("secrets.json"));
+            var config = new Config(dataDir);
+            var secrets = new SecretStore(dataDir);
+            var tokens = new TokenStore(secrets);
             var cert = SelfSignedCert.loadOrCreate(dataDir, HostAddresses.availableIpv4());
             var wsOptions = new Options(insecure, Duration.ofMillis(envLong("INTENTD_HEARTBEAT_INTERVAL_MS", 30_000)),
                     Duration.ofMillis(envLong("INTENTD_HEARTBEAT_TIMEOUT_MS", 60_000)));
@@ -121,7 +126,16 @@ public final class Main {
             new SearchService(store, events, workspaces).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
-            new ServerService(config, tokens, cert, wss).register(router);
+            var server = new ServerService(config, tokens, cert, wss);
+            server.register(router);
+            var pins = new LinkedHashMap<String, Pin>();
+            Integer pinnedPort = portOverride();
+            if (pinnedPort != null && pinnedPort != 0) {
+                pins.put(Config.WS_PORT, new Pin((long) pinnedPort, "INTENTD_TCP_PORT"));
+            }
+            var settings = new SettingsService(config, secrets, store, events, pins);
+            settings.onServerChanges(server::check, server::apply);
+            settings.register(router);
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");

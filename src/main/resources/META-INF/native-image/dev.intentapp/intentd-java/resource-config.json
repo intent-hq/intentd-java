@@ -1,0 +1,9 @@
+{
+  "resources": {
+    "includes": [
+      {
+        "pattern": "dev/intentapp/intentd/config/settings-.*\\.json"
+      }
+    ]
+  }
+}

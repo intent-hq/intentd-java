@@ -5,16 +5,16 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import dev.intentapp.intentd.json.Json;
 
 /**
- * Per-user daemon config, persisted as flat dotted keys in {@code
- * <data-dir>/config.json}. intentd uses {@code config.toml}; this slice keeps
- * the same key paths with a JSON file.
+ * The daemon's {@code <data-dir>/config.toml}, as intentd keeps it: settings by
+ * dotted wire path in a nested TOML schema, edited in place so comments and
+ * layout survive ({@link Toml}), and replaced atomically. An older port's flat
+ * {@code config.json} is moved into it once.
  */
 public final class Config {
     public static final String WS_ENABLED = "server.wsApi.enabled";
@@ -23,26 +23,34 @@ public final class Config {
     public static final int DEFAULT_PORT = 5181;
 
     private final Path file;
-    private final Map<String, Object> values = new LinkedHashMap<>();
-    private long revision;
+    private Toml doc;
 
-    public Config(Path file) throws IOException {
-        this.file = file;
-        if (Files.exists(file)) {
-            if (!(Json.parse(Files.readString(file)) instanceof Map<?, ?> map)) {
-                throw new IOException("config is not a JSON object: " + file);
+    public Config(Path dataDir) throws IOException {
+        file = dataDir.resolve("config.toml");
+        doc = new Toml(Files.exists(file) ? Files.readString(file) : "");
+        Path legacy = dataDir.resolve("config.json");
+        if (Files.exists(legacy)) {
+            if (Json.parse(Files.readString(legacy)) instanceof Map<?, ?> map) {
+                var next = new Toml(doc.text());
+                map.forEach((k, v) -> {
+                    if (next.get((String) k) == null) {
+                        next.set((String) k, v);
+                    }
+                });
+                save(next);
+                doc = next;
             }
-            map.forEach((k, v) -> values.put((String) k, v));
+            Files.move(legacy, dataDir.resolve("config.json.migrated"), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
     public synchronized boolean wsEnabled() {
-        return Boolean.TRUE.equals(values.get(WS_ENABLED));
+        return Boolean.TRUE.equals(doc.get(WS_ENABLED));
     }
 
     /** The saved WSS port, or {@code null} while unassigned. */
     public synchronized Integer wsPort() {
-        return values.get(WS_PORT) instanceof Long l ? l.intValue() : null;
+        return doc.get(WS_PORT) instanceof Number n ? n.intValue() : null;
     }
 
     /**
@@ -50,7 +58,7 @@ public final class Config {
      * loopback.
      */
     public synchronized List<String> bindAddresses() {
-        Object v = values.get(BIND_ADDRESS);
+        Object v = doc.get(BIND_ADDRESS);
         if (v instanceof String s) {
             return List.of(s);
         }
@@ -62,41 +70,30 @@ public final class Config {
         return List.of("127.0.0.1");
     }
 
+    /** The value at a dotted path as written in the file, or null when absent. */
     public synchronized Object get(String key) {
-        return values.get(key);
+        return doc.get(key);
     }
 
     public synchronized boolean has(String key) {
-        return values.containsKey(key);
-    }
-
-    public synchronized long revision() {
-        return revision;
+        return doc.get(key) != null;
     }
 
     /**
-     * Applies {@code changes} and saves atomically; on a write failure nothing
-     * changes in memory.
+     * Applies {@code changes} (null removes) and saves atomically; on a write
+     * failure nothing changes in memory.
      */
     public synchronized void putAll(Map<String, Object> changes) throws IOException {
-        var next = new LinkedHashMap<>(values);
-        changes.forEach((k, v) -> {
-            if (v == null) {
-                next.remove(k);
-            } else {
-                next.put(k, v);
-            }
-        });
+        var next = new Toml(doc.text());
+        changes.forEach(next::set);
         save(next);
-        values.clear();
-        values.putAll(next);
-        revision++;
+        doc = next;
     }
 
-    private void save(Map<String, Object> snapshot) throws IOException {
+    private void save(Toml next) throws IOException {
         Files.createDirectories(file.toAbsolutePath().getParent());
-        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, Json.write(snapshot) + "\n");
+        Path tmp = file.resolveSibling(".config.toml.tmp." + Long.toHexString(System.nanoTime()));
+        Files.writeString(tmp, next.text());
         try {
             Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (AtomicMoveNotSupportedException e) {

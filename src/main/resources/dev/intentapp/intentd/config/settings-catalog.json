@@ -1,0 +1,1306 @@
+[
+ {
+  "path": "providers.active",
+  "label": "Active provider (deprecated)",
+  "description": "Deprecated: superseded by model.defaultProvider (carried over and removed from config.toml once at startup; never consulted; read-only on the wire)",
+  "category": "providers",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "providers.enabled",
+  "label": "Enabled providers",
+  "description": "Providers offered to users",
+  "category": "providers",
+  "type": "object",
+  "proposable": true
+ },
+ {
+  "path": "providers.fastMode",
+  "label": "Fast mode",
+  "description": "Per-provider Fast mode preference, applied before the next turn when supported by the selected model and account",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": true
+ },
+ {
+  "path": "providers.paths",
+  "label": "Provider paths",
+  "description": "Per-provider CLI path overrides",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "model.default",
+  "label": "Default model",
+  "description": "Fallback model for new agents (a bare model id; pair with model.defaultProvider)",
+  "category": "providers",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "model.defaultProvider",
+  "label": "Default provider",
+  "description": "Provider new agents run on when none is requested explicitly (blank means unset)",
+  "category": "providers",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "model.providerDefaults",
+  "label": "Provider default models",
+  "description": "Default model per provider",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": true
+ },
+ {
+  "path": "model.defaultReasoningEffort",
+  "label": "Default reasoning effort",
+  "description": "Fallback reasoning effort for new agents (provider-defined value, stored as-is; blank means unset)",
+  "category": "providers",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "quickActions.defaultModel",
+  "label": "Shared quick action model (deprecated)",
+  "description": "Deprecated: superseded by quickActions.typeOverrides (copied into each action and removed from config.toml once at startup; never consulted; read-only on the wire)",
+  "category": "providers",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "quickActions.typeOverrides",
+  "label": "Quick action model overrides",
+  "description": "Model per quick action (commit, pr, review, walkthrough); blank or absent uses the provider default",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": true
+ },
+ {
+  "path": "quickActions.defaultReasoningEffort",
+  "label": "Shared quick action effort (deprecated)",
+  "description": "Deprecated: superseded by quickActions.typeReasoningEffortOverrides (copied into each action and removed from config.toml once at startup; never consulted; read-only on the wire)",
+  "category": "providers",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "quickActions.typeReasoningEffortOverrides",
+  "label": "Quick action effort overrides",
+  "description": "Per-action reasoning effort; blank or absent uses the provider default",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": true
+ },
+ {
+  "path": "quickActions.providerSettings",
+  "label": "Per-provider quick action settings",
+  "description": "Per-provider quick-action settings",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "specialists.default",
+  "label": "Default specialist",
+  "description": "Specialist applied when none is chosen",
+  "category": "providers",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "specialists.dir",
+  "label": "Specialists directory",
+  "description": "Base specialist directory replacing the built-in set (INTENTD_SPECIALISTS_DIR startup pin or config.toml; read-only on the wire)",
+  "category": "providers",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "workspace.branchPrefix",
+  "label": "Branch prefix",
+  "description": "Prefix for agent-created branches",
+  "category": "workspace",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "workspace.worktreesLocation",
+  "label": "Worktrees location",
+  "description": "Directory for created worktrees",
+  "category": "workspace",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "workspace.sshKeyPath",
+  "label": "SSH key path",
+  "description": "Path to the SSH key used for git",
+  "category": "workspace",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "workspace.defaultShell",
+  "label": "Default shell",
+  "description": "Shell used for terminals/scripts",
+  "category": "workspace",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "git.autoCommit",
+  "label": "Auto-commit",
+  "description": "Allow agents to commit without explicit user request",
+  "category": "git",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "workspace.autoArchiveIdleAfterDays",
+  "label": "Auto-archive idle workspaces (days)",
+  "description": "Archive workspaces with no activity for this many days; archiving stops their agents, hooks and monitors and keeps their folders, and workspaces with uncommitted changes or unpushed commits are skipped (0 = off, the default)",
+  "category": "workspace",
+  "type": "number",
+  "min": 0.0,
+  "defaultValue": 0.0,
+  "proposable": true
+ },
+ {
+  "path": "workspace.purgeArchivedAfterDays",
+  "label": "Purge archived workspace folders (days)",
+  "description": "Delete the folders of workspaces archived longer than this many days to free disk space; conversations, notes, tasks and the git branch are kept, and folders with uncommitted changes are skipped (absent = off)",
+  "category": "workspace",
+  "type": "number",
+  "min": 1.0,
+  "proposable": true
+ },
+ {
+  "path": "mcp.enableUserServers",
+  "label": "Enable user MCP servers",
+  "description": "Start user-scoped MCP servers",
+  "category": "mcp",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "mcp.disabledServers",
+  "label": "Disabled MCP servers",
+  "description": "Server ids that stay stopped",
+  "category": "mcp",
+  "type": "object",
+  "defaultValue": [],
+  "proposable": true
+ },
+ {
+  "path": "mcp.servers",
+  "label": "MCP servers",
+  "description": "External MCP server configs (secrets in the secrets file)",
+  "category": "mcp",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "notifications.enabled",
+  "label": "Notifications enabled",
+  "description": "Whether app notifications are enabled",
+  "category": "notifications",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "notifications.soundEnabled",
+  "label": "Notification sounds",
+  "description": "Whether notification sounds are enabled",
+  "category": "notifications",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "notifications.soundOnlyWhenUnfocused",
+  "label": "Sound only when unfocused",
+  "description": "Only play notification sounds when the app is unfocused",
+  "category": "notifications",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "notifications.volume",
+  "label": "Notification volume",
+  "description": "Notification sound volume from 0 to 1",
+  "category": "notifications",
+  "type": "number",
+  "min": 0.0,
+  "max": 1.0,
+  "defaultValue": 0.5,
+  "proposable": true
+ },
+ {
+  "path": "rtk.enabled",
+  "label": "RTK enabled",
+  "description": "Enable RTK compressed CLI output mode in agent prompts",
+  "category": "tools",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": true
+ },
+ {
+  "path": "push.relayEnabled",
+  "label": "Push relay",
+  "description": "Publish workspace activity to the push relay for iOS Live Activities and alerts",
+  "category": "notifications",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "server.socketPath",
+  "label": "Socket path",
+  "description": "Unix socket path for the UDS listener",
+  "category": "server",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "server.bindAddress",
+  "label": "Bind address",
+  "description": "Address(es) the TCP listener binds: a single IP or a list of IPs (one listener per address, same port); 0.0.0.0 exposes it on every interface, including untrusted networks",
+  "category": "server",
+  "type": "string",
+  "defaultValue": "127.0.0.1",
+  "proposable": false
+ },
+ {
+  "path": "server.port",
+  "label": "Legacy port (unused)",
+  "description": "Preserved for compatibility; unused by listeners. Use server.wsApi.port for backend connections",
+  "category": "server",
+  "type": "number",
+  "min": 1024.0,
+  "max": 65535.0,
+  "defaultValue": 5181.0,
+  "proposable": false
+ },
+ {
+  "path": "server.wsApi.port",
+  "label": "Backend connection port",
+  "description": "TCP port for backend connections over WSS (server.wsApi.port)",
+  "category": "server",
+  "type": "number",
+  "min": 1024.0,
+  "max": 65535.0,
+  "defaultValue": 5181.0,
+  "proposable": false
+ },
+ {
+  "path": "server.wsApi.enabled",
+  "label": "WS API enabled",
+  "description": "Enable the TCP/WSS listener at runtime",
+  "category": "server",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "server.tunnel.enabled",
+  "label": "Tunnel enabled",
+  "description": "Run the bundled tailcat sidecar forwarding tunnel traffic to the local WSS port (requires the WSS listener to be enabled)",
+  "category": "server",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "server.tunnel.derpUrl",
+  "label": "Tunnel DERP URL",
+  "description": "Optional self-hosted DERP relay URL for the tailcat tunnel; empty uses tailcat's default relay",
+  "category": "server",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "server.tunnel.only",
+  "label": "Tunnel only",
+  "description": "Accept tunnel-forwarded traffic only: the WSS listener binds loopback, refusing direct LAN connections",
+  "category": "server",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "server.tls.enabled",
+  "label": "TLS enabled",
+  "description": "Enable TLS for the TCP listener",
+  "category": "server",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "server.auth.enabled",
+  "label": "Auth enabled",
+  "description": "Require a bearer token on TCP",
+  "category": "server",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": false
+ },
+ {
+  "path": "server.auth.token",
+  "label": "WS auth token",
+  "description": "Bearer token for the TCP/WSS listener (regenerate-only)",
+  "category": "server",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "server.originAllowList",
+  "label": "Origin allow-list",
+  "description": "Permitted WS origins",
+  "category": "server",
+  "type": "object",
+  "proposable": false
+ },
+ {
+  "path": "server.maxOutstandingRpcs",
+  "label": "Max outstanding RPCs",
+  "description": "Daemon-wide cap on outstanding slow-path RPCs across every connection; over-limit requests are rejected with -32011 \"Server overloaded\" (0 = unlimited; changes apply on daemon restart)",
+  "category": "server",
+  "type": "number",
+  "min": 0.0,
+  "max": 100000.0,
+  "defaultValue": 256.0,
+  "proposable": false
+ },
+ {
+  "path": "sharing.machineName",
+  "label": "Shared machine name",
+  "description": "Name shown to collaborators; empty uses the OS machine name",
+  "category": "sharing",
+  "type": "string",
+  "defaultValue": "",
+  "proposable": false
+ },
+ {
+  "path": "sharing.maxGuestsPerWorkspace",
+  "label": "Max guests per workspace",
+  "description": "Guests one workspace admits besides its owner: open invites count at mint time, collaborators at join time; over-limit invites are refused with guest-limit and over-limit joins with workspace-full (0 closes every workspace to guests)",
+  "category": "sharing",
+  "type": "number",
+  "min": 0.0,
+  "max": 100.0,
+  "defaultValue": 10.0,
+  "proposable": false
+ },
+ {
+  "path": "sharing.maxGuestConnections",
+  "label": "Max guest connections",
+  "description": "Listener-wide cap on concurrent WSS connections held by guests; the owner's credential is never counted and over-limit upgrades are refused with 503 (0 = unlimited; applies live to new connections, never disconnects admitted guests)",
+  "category": "sharing",
+  "type": "number",
+  "min": 0.0,
+  "max": 100000.0,
+  "defaultValue": 40.0,
+  "proposable": false
+ },
+ {
+  "path": "sharing.maxConnectionsPerGuest",
+  "label": "Max connections per guest",
+  "description": "Concurrent WSS connections one guest may hold; over-limit upgrades are refused with 503 (0 = unlimited; applies live to new connections, never disconnects admitted guests)",
+  "category": "sharing",
+  "type": "number",
+  "min": 0.0,
+  "max": 1000.0,
+  "defaultValue": 4.0,
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.activeProvider",
+  "label": "Source-control provider",
+  "description": "Active forge implementation",
+  "category": "sourceControl",
+  "type": "enum",
+  "enumValues": [
+   "github"
+  ],
+  "defaultValue": "github",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.github.tokenSource",
+  "label": "GitHub token source",
+  "description": "Where the GitHub token comes from: auto tries the secrets store, then environment variables, then the gh CLI",
+  "category": "sourceControl",
+  "type": "enum",
+  "enumValues": [
+   "auto",
+   "env",
+   "gh-cli",
+   "explicit"
+  ],
+  "defaultValue": "auto",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.github.token",
+  "label": "GitHub token",
+  "description": "PAT used by the GitHub client",
+  "category": "sourceControl",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.github.apiBaseUrl",
+  "label": "GitHub API base URL",
+  "description": "GitHub (Enterprise) API base",
+  "category": "sourceControl",
+  "type": "string",
+  "defaultValue": "https://api.github.com",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.github.oauthClientId",
+  "label": "GitHub OAuth client ID",
+  "description": "OAuth App client id for the device flow (public, not a secret)",
+  "category": "sourceControl",
+  "type": "string",
+  "defaultValue": "Ov23li8bvmPsd4B4pW38",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.github.exposeGitCredentialToChildren",
+  "label": "Expose Git credential to terminals and agents",
+  "description": "Inject the daemon-managed GitHub credential into child process environments as a scoped github.com-only credential helper — never as a raw GITHUB_TOKEN/GH_TOKEN",
+  "category": "sourceControl",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.gitlab.instanceBaseUrl",
+  "label": "GitLab instance root",
+  "description": "Logical HTTPS instance root including port and installation path",
+  "category": "integrations",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.gitlab.host",
+  "label": "GitLab host",
+  "description": "The bound GitLab instance as a bare host[:port] (no scheme); written by a successful sourceControl.connect for gitlab",
+  "category": "sourceControl",
+  "type": "string",
+  "defaultValue": "gitlab.com",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.gitlab.token",
+  "label": "GitLab token",
+  "description": "Access token used by the GitLab client (device grant or personal access token)",
+  "category": "sourceControl",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.gitlab.oauthClientId",
+  "label": "GitLab OAuth client ID",
+  "description": "Public OAuth application id for the device authorization grant against the host; empty means the built-in gitlab.com id (gitlab.com only)",
+  "category": "sourceControl",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "sourceControl.gitlab.apiBaseUrl",
+  "label": "GitLab API base URL",
+  "description": "Optional origin override for API calls to the bound host (test seam); never changes the reported host",
+  "category": "sourceControl",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "identity.provider",
+  "label": "Identity provider",
+  "description": "The linked forge the primary user's identity is keyed by; unset means the only connected forge (github when both are). Changing it re-keys the primary identity",
+  "category": "sourceControl",
+  "type": "enum",
+  "enumValues": [
+   "github",
+   "gitlab"
+  ],
+  "proposable": false
+ },
+ {
+  "path": "linear.token",
+  "label": "Linear API key",
+  "description": "API key used by the Linear integration",
+  "category": "linear",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "accounts.sentry.token",
+  "label": "Sentry API token",
+  "description": "API token used by the Sentry integration",
+  "category": "accounts",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "accounts.sentry.organization",
+  "label": "Sentry organization",
+  "description": "Sentry organization slug (non-secret companion of accounts.sentry.token)",
+  "category": "accounts",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "voice.provider",
+  "label": "Voice provider",
+  "description": "Active speech-to-text provider for voice.transcribe",
+  "category": "voice",
+  "type": "enum",
+  "enumValues": [
+   "elevenlabs",
+   "openai"
+  ],
+  "defaultValue": "elevenlabs",
+  "proposable": true
+ },
+ {
+  "path": "voice.language",
+  "label": "Voice language",
+  "description": "Default transcription language hint (ISO-639-1 code) when a voice.transcribe call has no per-call language; unset means auto-detect",
+  "category": "voice",
+  "type": "string",
+  "proposable": true
+ },
+ {
+  "path": "voice.elevenlabs.apiKey",
+  "label": "ElevenLabs API key",
+  "description": "API key used by the ElevenLabs Scribe transcription provider",
+  "category": "voice",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "voice.openai.apiKey",
+  "label": "OpenAI API key",
+  "description": "API key used by the OpenAI transcription provider",
+  "category": "voice",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "voice.openai.model",
+  "label": "OpenAI voice model",
+  "description": "Transcription model used by the OpenAI provider",
+  "category": "voice",
+  "type": "enum",
+  "enumValues": [
+   "gpt-4o-transcribe",
+   "gpt-4o-mini-transcribe",
+   "whisper-1"
+  ],
+  "defaultValue": "gpt-4o-transcribe",
+  "proposable": true
+ },
+ {
+  "path": "voice.workspaceVocabulary.maxTerms",
+  "label": "Workspace vocabulary max terms",
+  "description": "Cap on the auto-derived workspace vocabulary injected into voice.transcribe calls with a workspaceId and served by voice.getWorkspaceVocabulary (0 disables)",
+  "category": "voice",
+  "type": "number",
+  "min": 0.0,
+  "max": 100.0,
+  "defaultValue": 50.0,
+  "proposable": true
+ },
+ {
+  "path": "voice.vocabulary",
+  "label": "Voice vocabulary",
+  "description": "Vocabulary terms (string array) biased into every voice.transcribe call",
+  "category": "voice",
+  "type": "object",
+  "defaultValue": [
+   "Intent"
+  ],
+  "proposable": true
+ },
+ {
+  "path": "autocomplete.enabled",
+  "label": "Suggest as you type",
+  "description": "Ask the autocomplete service for a short continuation of the composer draft (input.autocomplete); sends the draft and recent conversation text to the service",
+  "category": "autocomplete",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "autocomplete.service",
+  "label": "Autocomplete service",
+  "description": "OpenAI-compatible gateway asked for suggestions: Kilo Gateway (free models work without a key) or OpenRouter (needs a key)",
+  "category": "autocomplete",
+  "type": "enum",
+  "enumValues": [
+   "kilo",
+   "openrouter"
+  ],
+  "defaultValue": "kilo",
+  "proposable": false
+ },
+ {
+  "path": "autocomplete.model",
+  "label": "Autocomplete model",
+  "description": "Base model id used for suggestions; the daemon adds the :free suffix on Kilo without a key",
+  "category": "autocomplete",
+  "type": "enum",
+  "enumValues": [
+   "nvidia/nemotron-3.5-lightning",
+   "particle-ai/particle-1"
+  ],
+  "defaultValue": "nvidia/nemotron-3.5-lightning",
+  "proposable": false
+ },
+ {
+  "path": "autocomplete.kilo.apiKey",
+  "label": "Kilo API key",
+  "description": "Optional Kilo Gateway API key; with a key, suggestions use the paid model without the hourly free limit",
+  "category": "autocomplete",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "autocomplete.openrouter.apiKey",
+  "label": "OpenRouter API key",
+  "description": "OpenRouter API key; required when the autocomplete service is OpenRouter",
+  "category": "autocomplete",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "permissions.rules",
+  "label": "Command permission rules",
+  "description": "Persisted command allow/deny/ask rules",
+  "category": "permissions",
+  "type": "object",
+  "defaultValue": [],
+  "proposable": false
+ },
+ {
+  "path": "userRules",
+  "label": "User rules",
+  "description": "Global user prompt-rule content injected into agent system prompts",
+  "category": "rules",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "workspaceRules",
+  "label": "Workspace rules",
+  "description": "Workspace-scoped prompt-rule content injected into agent system prompts",
+  "category": "rules",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "repos.known",
+  "label": "Known repositories",
+  "description": "Recently used repositories tracked across workspaces",
+  "category": "repos",
+  "type": "object",
+  "defaultValue": [],
+  "proposable": false
+ },
+ {
+  "path": "workspace.changeHistory",
+  "label": "Workspace change history",
+  "description": "Per-workspace persisted diff summaries",
+  "category": "workspace",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "workspaceInitializer.state",
+  "label": "Workspace initializer state",
+  "description": "Persisted home-screen workspace-initializer form state (last selected repo, recent repos, branch-by-repo, form drafts)",
+  "category": "workspace",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "hardwareConsole.state",
+  "label": "Hardware console state",
+  "description": "Persisted hardware-console configuration (key assignments, action mappings, prompt-picker limit)",
+  "category": "hardware",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "providerSwitch.state",
+  "label": "Provider switch choices",
+  "description": "Last provider and model chosen per failed provider and model when switching failed agents in bulk",
+  "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "context.enabled",
+  "label": "Context engine",
+  "description": "Enable the auggie context engine",
+  "category": "context",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "context.auggiePath",
+  "label": "auggie path",
+  "description": "Path to the auggie binary",
+  "category": "context",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "context.allowIndexing",
+  "label": "Allow indexing",
+  "description": "Permit codebase indexing",
+  "category": "context",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "storage.dataDir",
+  "label": "Data directory",
+  "description": "Daemon data directory",
+  "category": "storage",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "workspaces.root",
+  "label": "Workspaces root",
+  "description": "Root directory for workspaces",
+  "category": "storage",
+  "type": "string",
+  "proposable": false
+ },
+ {
+  "path": "logging.level",
+  "label": "Log level",
+  "description": "Daemon log verbosity",
+  "category": "logging",
+  "type": "enum",
+  "enumValues": [
+   "error",
+   "warn",
+   "info",
+   "debug",
+   "trace"
+  ],
+  "defaultValue": "info",
+  "proposable": true
+ },
+ {
+  "path": "agents.maxConcurrent",
+  "label": "Max concurrent agents",
+  "description": "Concurrent agent session cap (0 = auto based on system RAM; changes apply on daemon restart)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "max": 200.0,
+  "defaultValue": 0.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.memoryBudgetMb",
+  "label": "Agent memory budget (MB)",
+  "description": "Aggregate resident memory of the daemon's whole child-process tree. The budget reclaims only when two conditions hold at once: the tree is over budget AND the host's available memory is below 8 GiB plus one provisional agent (~660 MB); then new agent spawns queue behind idle-process eviction and a background sweep drains idle agents largest-first. An over-budget tree on a host with more available memory than that is left alone, whatever the budget value. When available memory cannot be sampled the budget is strict: over budget alone reclaims (absent = auto, the RAM-derived budget advertised as this setting's default; 0 = off; nothing running is ever killed; changes apply on daemon restart)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "max": 538295.0,
+  "defaultValue": 265051.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.workloadMemoryMaxMb",
+  "label": "Workload memory ceiling (MB)",
+  "description": "Linux only: the memory limit of the shared cgroup that agents, scripts, terminals, host.exec commands, MCP servers and model servers run in, so a runaway workload is killed inside it while the daemon keeps running. Needs a writable cgroup v2 (root, or a systemd unit with Delegate=memory pids); otherwise workloads only get a higher OOM score than the daemon (absent = auto, total memory less a daemon reserve; 0 = no limit; changes apply on daemon restart)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "max": 538295.0,
+  "defaultValue": 536247.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.acpNodeMaxOldSpaceMb",
+  "label": "ACP Node heap limit (MB)",
+  "description": "V8 --max-old-space-size cap in MB injected via NODE_OPTIONS into Node/Electron ACP provider processes (applies to newly started agent processes; the INTENTD_ACP_NODE_MAX_OLD_SPACE_MB env var overrides this setting)",
+  "category": "agents",
+  "type": "number",
+  "min": 1024.0,
+  "max": 65536.0,
+  "defaultValue": 8192.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.maxConcurrentAdapters",
+  "label": "Max concurrent one-shot adapters",
+  "description": "Daemon-wide cap on concurrently live ephemeral ACP adapters (one-shot completions and model probes). Each costs ~610 MB and holds no agent slot; over-limit calls queue and fail with error.data.code \"adapter-busy\" if their own timeout expires first (changes apply on daemon restart)",
+  "category": "agents",
+  "type": "number",
+  "min": 1.0,
+  "max": 64.0,
+  "defaultValue": 6.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.maxTopLevelAgents",
+  "label": "Max top-level agents",
+  "description": "Cap on live top-level (parentless) agents per workspace, enforced on the top-level-create path (ws.agent.create with topLevel: true) as the runaway-spawn guard; user-created agents are never blocked by it (minimum 1; no unlimited value)",
+  "category": "agents",
+  "type": "number",
+  "min": 1.0,
+  "defaultValue": 20.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.idleReapMinutes",
+  "label": "Idle reap minutes",
+  "description": "Minutes before an idle agent is reaped (0 disables idle reaping)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "defaultValue": 10.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.reportToParentDebounceSeconds",
+  "label": "Report-to-parent debounce seconds",
+  "description": "Grace window in seconds before an ungrouped child's reportToParent wake is delivered to the parent, so a child that finishes its turn within the window produces one combined wake instead of two (0 disables the debounce — immediate wake; applies live, no restart required)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "defaultValue": 30.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.historyReplayToolContentChars",
+  "label": "History replay tool content chars",
+  "description": "Per-block character cap applied to each tool_use input and tool_result output in the recovery replay that rebuilds a lost ACP session; longer bodies are middle-truncated (500-100000; applies live at replay time, no restart required)",
+  "category": "agents",
+  "type": "number",
+  "min": 500.0,
+  "max": 100000.0,
+  "defaultValue": 4000.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.toolPayloadRetentionDays",
+  "label": "Tool payload retention days",
+  "description": "Stored tool payloads older than this many days are shrunk to the replay preview used by the recovery replay; the full body is deleted and cannot be recovered (0 disables the sweep and keeps full bodies forever; max 3650; applies live at each sweep tick, no restart required)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "max": 3650.0,
+  "defaultValue": 0.0,
+  "proposable": true
+ },
+ {
+  "path": "agents.resumeInterruptedOnStart",
+  "label": "Resume interrupted agents on start",
+  "description": "Whether the daemon resumes interrupted agents at startup when --resume-all is absent: auto resumes only on headless hosts (no display detected), on always resumes, off never resumes; update-triggered restarts always resume regardless of this setting (changes apply on daemon restart)",
+  "category": "agents",
+  "type": "enum",
+  "enumValues": [
+   "auto",
+   "on",
+   "off"
+  ],
+  "defaultValue": "auto",
+  "proposable": true
+ },
+ {
+  "path": "agents.permissionPolicy",
+  "label": "Tool approvals",
+  "description": "How agents' tool permission requests are answered by default: interactive asks you in the chat, allow approves every request, auto approves reads and denies the rest, deny refuses every request. A chat's own setting overrides it, and the INTENTD_PERMISSION_POLICY environment variable overrides this setting. Applies at each agent's next turn; agents on remote machines use remoteAgents.permission. Except under allow, Codex runs in its workspace-write sandbox and asks only to write outside the workspace or use the network",
+  "category": "agents",
+  "type": "enum",
+  "enumValues": [
+   "interactive",
+   "allow",
+   "auto",
+   "deny"
+  ],
+  "defaultValue": "allow",
+  "proposable": false
+ },
+ {
+  "path": "events.streamRetentionHours",
+  "label": "Event stream retention hours",
+  "description": "Hours ephemeral events are retained before the retention sweep (0 disables)",
+  "category": "events",
+  "type": "number",
+  "min": 0.0,
+  "defaultValue": 72.0,
+  "proposable": true
+ },
+ {
+  "path": "scripts.outputRetentionHours",
+  "label": "Script output retention hours",
+  "description": "Saved script run logs on disk older than this many hours are deleted, except the current run of a running script (0 disables the sweep; max 87600; applies live at each hourly sweep, no restart required)",
+  "category": "scripts",
+  "type": "number",
+  "min": 0.0,
+  "max": 87600.0,
+  "defaultValue": 168.0,
+  "proposable": true
+ },
+ {
+  "path": "scripts.outputMaxBytesPerRun",
+  "label": "Script output max bytes per run",
+  "description": "Largest on-disk log kept for one script run; past it the oldest output is dropped (64 KiB-1 GiB; applies to runs started after the change)",
+  "category": "scripts",
+  "type": "number",
+  "min": 65536.0,
+  "max": 1073741824.0,
+  "defaultValue": 52428800.0,
+  "proposable": true
+ },
+ {
+  "path": "workspaceApi.maxOutputChars",
+  "label": "Max workspace API output chars",
+  "description": "Max characters of one workspace_api tool result before the output is redirected to a file (0 = unlimited; min 1000 when non-zero)",
+  "category": "workspaceApi",
+  "type": "number",
+  "min": 0.0,
+  "max": 10000000.0,
+  "defaultValue": 100000.0,
+  "proposable": true
+ },
+ {
+  "path": "workspaceApi.toonOutput",
+  "label": "TOON output",
+  "description": "TOON-encode workspace_api tool results (token-efficient) instead of plain JSON",
+  "category": "workspaceApi",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "agentFeatures.backgroundHooks",
+  "label": "Background hooks",
+  "description": "Expose background hooks (ws.hook.*) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~620 tokens/session"
+ },
+ {
+  "path": "agentFeatures.hostExec",
+  "label": "Host exec",
+  "description": "Expose one-shot host command execution (ws.host.exec) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~50 tokens/session"
+ },
+ {
+  "path": "agentFeatures.scripts",
+  "label": "Saved scripts",
+  "description": "Expose saved scripts (ws.script.*) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~240 tokens/session"
+ },
+ {
+  "path": "agentFeatures.terminalAccess",
+  "label": "Terminal access",
+  "description": "Expose terminal read access (ws.terminal.*) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~50 tokens/session"
+ },
+ {
+  "path": "agentFeatures.browserAutomation",
+  "label": "Browser automation",
+  "description": "Expose browser automation (ws.browser.*) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~50 tokens/session"
+ },
+ {
+  "path": "agentFeatures.desktopControl",
+  "label": "Desktop control",
+  "description": "Expose consent-based desktop control (ws.desktop.*) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~50 tokens/session"
+ },
+ {
+  "path": "agentFeatures.richChatBlocks",
+  "label": "Rich chat blocks",
+  "description": "Include rich chat block guidance (mermaid, ws-block, nav-link) in agent prompts; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~310 tokens/session"
+ },
+ {
+  "path": "agentFeatures.structuredQuestions",
+  "label": "Structured questions",
+  "description": "Expose structured questions (ws.app.question.ask) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~180 tokens/session"
+ },
+ {
+  "path": "agentFeatures.secretRequests",
+  "label": "Secret requests",
+  "description": "Let top-level agents ask you for secrets (ws.secret.*) that Intent holds in memory and passes only to that agent's ws.host.exec calls; needs Host exec; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~260 tokens/session"
+ },
+ {
+  "path": "agentFeatures.attentionRequests",
+  "label": "Attention requests",
+  "description": "Expose attention requests (ws.agent.reportBlocker / ws.agent.requestDiscussion) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~340 tokens/session"
+ },
+ {
+  "path": "agentFeatures.stateSnapshot",
+  "label": "State snapshot",
+  "description": "Inject the per-turn agent state snapshot line into turn prompts; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~50 tokens/turn"
+ },
+ {
+  "path": "agentFeatures.prMonitor",
+  "label": "PR monitor",
+  "description": "Expose centralized PR monitoring (ws.pr.monitor / ws.pr.unmonitor) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~290 tokens/session"
+ },
+ {
+  "path": "agentFeatures.taskGraph",
+  "label": "Task graph teaching",
+  "description": "Teach agents the task-graph workflow (batch delegate, dependsOn/conflictsWith, @@@task fence attributes, unblocked-wake hints); docs/prompt only, APIs always work; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~170 tokens/session + variable per completion wake"
+ },
+ {
+  "path": "agentFeatures.peerAgents",
+  "label": "Top-level agent spawning & retirement",
+  "description": "Expose spawning independent top-level agents (ws.agent.create with topLevel: true) and agent-initiated retirement (ws.agent.retire) to agents; applies to new sessions only",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~80 tokens/session"
+ },
+ {
+  "path": "agentFeatures.mcpTools",
+  "label": "External MCP tools",
+  "description": "Expose external MCP server tools (ws.mcp.*) to agents; enforced server-side on every forwarded call",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true,
+  "tokenImpact": "~170 tokens/session"
+ },
+ {
+  "path": "prMonitor.maxPerAgent",
+  "label": "PR monitors per agent",
+  "description": "Maximum active PR monitors per agent across repositories (1–100). Raise for review orchestrators; the shared scheduler slows polling as inventory grows. Applies immediately to registration and adoption; lowering it preserves existing monitors and same-owner re-registration.",
+  "category": "prMonitor",
+  "type": "number",
+  "min": 1.0,
+  "max": 100.0,
+  "defaultValue": 5.0,
+  "proposable": true
+ },
+ {
+  "path": "prMonitor.debounceSeconds",
+  "label": "PR monitor debounce seconds",
+  "description": "Quiet window (in seconds) a changed PR must observe before its consolidated wake is delivered (minimum 10)",
+  "category": "prMonitor",
+  "type": "number",
+  "min": 10.0,
+  "max": 86400.0,
+  "defaultValue": 60.0,
+  "proposable": true
+ },
+ {
+  "path": "prMonitor.pollSeconds",
+  "label": "PR monitor poll seconds",
+  "description": "Tick cadence (in seconds) of the centralized loop and the active PR poll interval floor (minimum 10). Idle workspaces back off to 2/5/10/15 minutes after 15 minutes/1 hour/6 hours/24 hours without content work; slower configured intervals still apply",
+  "category": "prMonitor",
+  "type": "number",
+  "min": 10.0,
+  "max": 3600.0,
+  "defaultValue": 60.0,
+  "proposable": true
+ },
+ {
+  "path": "prMonitor.hourlyRequestBudget",
+  "label": "PR monitor hourly request budget",
+  "description": "Forge REST calls per hour the centralized loop plans to spend across all monitored PRs — a cadence cost model, not a hard ceiling: each PR poll is costed at 3 calls (a single-page estimate; paginated review lists and REST fallbacks cost more), so the per-PR interval stretches above pollSeconds once PRs × 3 × 3600 / budget exceeds it; requests are not counted or blocked against it. 1500 is ~30% of GitHub's 5,000/h core quota (minimum 60, maximum 5000)",
+  "category": "prMonitor",
+  "type": "number",
+  "min": 60.0,
+  "max": 5000.0,
+  "defaultValue": 1500.0,
+  "proposable": true
+ },
+ {
+  "path": "prMonitor.quotaSharePercent",
+  "label": "PR monitor quota share percent",
+  "description": "Share of the forge's REMAINING PR-read quota (from shared authoritative probes) the centralized loop may plan to spend before the window resets — the per-PR interval stretches above the hourly-budget cadence once PRs × 3 × secondsToReset would exceed that share of the remaining quota, so the monitor slows down before the shared rate-limit pause has to stop it; never below pollSeconds. A host without the signal uses the hourly budget alone (minimum 1, maximum 100)",
+  "category": "prMonitor",
+  "type": "number",
+  "min": 1.0,
+  "max": 100.0,
+  "defaultValue": 50.0,
+  "proposable": true
+ },
+ {
+  "path": "prCache.maxAgeSeconds",
+  "label": "PR cache max age seconds",
+  "description": "How old (in seconds) a cached PR read may be and still be served to an on-demand reader (github.pulls.get, ws.pr.snapshot) without a forge call; PR-monitor polls refresh the shared cache (minimum 10, maximum 600)",
+  "category": "prCache",
+  "type": "number",
+  "min": 10.0,
+  "max": 600.0,
+  "defaultValue": 60.0,
+  "proposable": true
+ },
+ {
+  "path": "updates.checkOnIdle",
+  "label": "Check for updates when idle",
+  "description": "Ask the sitter (via SIGUSR2) to check for updates once the daemon has been continuously idle",
+  "category": "updates",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "updates.idleCheckIntervalMinutes",
+  "label": "Idle check interval minutes",
+  "description": "Minimum spacing (in minutes) between two idle-triggered update checks, also applied from process start (minimum 5)",
+  "category": "updates",
+  "type": "number",
+  "min": 5.0,
+  "max": 10080.0,
+  "defaultValue": 60.0,
+  "proposable": true
+ },
+ {
+  "path": "updates.idleGraceSeconds",
+  "label": "Idle grace seconds",
+  "description": "How long (in seconds) the daemon must be continuously idle before it requests an update check (minimum 10)",
+  "category": "updates",
+  "type": "number",
+  "min": 10.0,
+  "max": 86400.0,
+  "defaultValue": 120.0,
+  "proposable": true
+ },
+ {
+  "path": "remoteAgents.permission",
+  "label": "Remote agent permissions",
+  "description": "How provider permission prompts of remote agents are answered on this machine, since no client is attached (allowAll, autoByRisk or denyAll)",
+  "category": "remoteAgents",
+  "type": "enum",
+  "enumValues": [
+   "allowAll",
+   "autoByRisk",
+   "denyAll"
+  ],
+  "defaultValue": "allowAll",
+  "proposable": false
+ },
+ {
+  "path": "remoteAgents.allowHomes",
+  "label": "Allow workspace homes",
+  "description": "Whether backends this machine is exposed to may keep a workspace's home here: its checkout, terminals and app scripts, run under this account",
+  "category": "remoteAgents",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": false
+ },
+ {
+  "path": "daemon.mode",
+  "label": "Daemon mode",
+  "description": "regular runs the full daemon; node turns its own orchestration off (no workspaces, local agents, hooks, scripts or monitors) and serves only the node-mode method list; orchestrator keeps workspaces and the app here but runs every agent on other machines and never starts a provider process here. Changeable only over the local socket; takes effect at the next daemon start. intentd serve --node or --orchestrator selects a mode for one run without changing this",
+  "category": "daemon",
+  "type": "enum",
+  "enumValues": [
+   "regular",
+   "node",
+   "orchestrator"
+  ],
+  "defaultValue": "regular",
+  "proposable": false
+ }
+]

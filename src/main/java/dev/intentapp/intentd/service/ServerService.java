@@ -4,14 +4,12 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.TokenStore;
-import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -21,12 +19,10 @@ import dev.intentapp.intentd.transport.WssController;
 
 /**
  * Pairing and listener administration: {@code pairing.getInfo}, {@code
- * server.pairingInfo}, {@code server.rotateToken} (local-only, §5) and {@code
- * settings.list/get/update} for the listener keys (§5.12).
+ * server.pairingInfo}, {@code server.rotateToken} (local-only, §5), and the
+ * listener side of {@code settings.update} ({@link #check}, {@link #apply}).
  */
 public final class ServerService {
-    private static final List<String> KEYS = List.of(Config.WS_ENABLED, Config.WS_PORT, Config.BIND_ADDRESS);
-
     private final Config config;
     private final TokenStore tokens;
     private final SelfSignedCert cert;
@@ -63,26 +59,6 @@ public final class ServerService {
                     }
                     return rawPairingInfo();
                 });
-        router.register("settings.list",
-                (p, c) -> {
-                    var settings = new ArrayList<Object>();
-                    for (String key : KEYS) {
-                        settings.add(view(key));
-                    }
-                    return Map.of("settings", settings, "revision", config.revision());
-                });
-        router.register(
-                "settings.get",
-                (p, c) -> {
-                    String path = p.requireString("path");
-                    if (!KEYS.contains(path)) {
-                        throw RpcException.invalidParams("Unknown setting: " + path);
-                    }
-                    var result = view(path);
-                    result.put("revision", config.revision());
-                    return result;
-                });
-        router.register("settings.update", this::update);
     }
 
     private static void requireLocal(Connection c, String message) {
@@ -144,74 +120,19 @@ public final class ServerService {
         return m;
     }
 
-    private Map<String, Object> update(Params p, Connection c) {
-        if (!(p.raw().get("changes") instanceof List<?> changes)) {
-            throw RpcException.invalidParams("Missing required parameter: changes");
-        }
-        var validated = new LinkedHashMap<String, Object>();
-        for (Object change : changes) {
-            if (!(change instanceof Map<?, ?> m) || !(m.get("path") instanceof String path)) {
-                throw RpcException.invalidParams("each change needs a path");
-            }
-            validated.put(path, validate(path, m.get("value")));
-        }
-        Object enabled = validated.get(Config.WS_ENABLED);
-        if (Boolean.FALSE.equals(enabled) && !c.isLocal() && wss.isRunning()) {
-            throw RpcException.invalidParams("disabling server.wsApi.enabled from a WSS connection would drop this connection; use UDS");
-        }
-
-        var listenerKeys = new LinkedHashMap<String, Object>(validated);
-        listenerKeys.remove(Config.WS_ENABLED);
-        try {
-            if (!listenerKeys.isEmpty()) {
-                config.putAll(listenerKeys);
-            }
-            if (Boolean.TRUE.equals(enabled)) {
-                if (!wss.isRunning()) {
-                    wss.start();
-                } else if (!listenerKeys.isEmpty()) {
-                    wss.restartIfRunning();
-                }
-            } else if (Boolean.FALSE.equals(enabled)) {
-                wss.stop();
-            } else if (!listenerKeys.isEmpty()) {
-                wss.restartIfRunning();
-            }
-            if (enabled != null) {
-                config.putAll(Map.of(Config.WS_ENABLED, enabled));
-            }
-        } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot apply settings: " + e.getMessage(), null);
-        }
-
-        var applied = new ArrayList<Object>();
-        for (String path : validated.keySet()) {
-            var v = view(path);
-            v.remove("definition");
-            applied.add(v);
-        }
-        return Map.of("applied", applied, "revision", config.revision());
-    }
-
-    private static Object validate(String path, Object value) {
-        switch (path) {
-            case Config.WS_ENABLED -> {
-                if (value instanceof Boolean) {
-                    return value;
-                }
-                throw RpcException.invalidParams(path + " must be a boolean");
-            }
-            case Config.WS_PORT -> {
-                if (value instanceof Long l && l >= 1 && l <= 65535) {
-                    return l;
-                }
-                throw RpcException.invalidParams(path + " must be an integer from 1 to 65535");
-            }
-            case Config.BIND_ADDRESS -> {
+    /**
+     * Before a settings update is saved: the listener keys' extra checks (bind
+     * addresses must be IPs; WSS cannot be disabled from a WSS connection).
+     */
+    public void check(List<Map<String, Object>> changes, Connection c) {
+        for (var change : changes) {
+            String path = (String) change.get("path");
+            Object value = change.get("value");
+            if (Config.BIND_ADDRESS.equals(path)) {
                 List<?> list = value instanceof String s
                         ? List.of(s)
-                        : value instanceof List<?> l ? l : null;
-                if (list == null || list.isEmpty()) {
+                        : value instanceof List<?> l ? l : List.of();
+                if (list.isEmpty()) {
                     throw RpcException.invalidParams(path + " must be an IP or a non-empty IP array");
                 }
                 for (Object ip : list) {
@@ -219,35 +140,45 @@ public final class ServerService {
                         throw RpcException.invalidParams(path + " has an invalid IP: " + ip);
                     }
                 }
-                return value;
             }
-            default -> throw RpcException.invalidParams("Unknown setting: " + path);
+            if (Config.WS_ENABLED.equals(path)
+                    && Boolean.FALSE.equals(value)
+                    && !c.isLocal()
+                    && wss.isRunning()) {
+                throw RpcException.invalidParams("disabling server.wsApi.enabled from a WSS connection would drop this connection; use UDS");
+            }
         }
     }
 
-    private LinkedHashMap<String, Object> view(String path) {
-        var m = new LinkedHashMap<String, Object>();
-        m.put("path", path);
-        Object value;
-        String origin;
-        if (path.equals(Config.WS_PORT) && wss.portOverride() != null && wss.portOverride() != 0) {
-            value = (long) wss.portOverride();
-            origin = "flag";
-        } else if (config.has(path)) {
-            value = config.get(path);
-            origin = "file";
-        } else {
-            value = switch (path) {
-                        case Config.WS_ENABLED -> false;
-                        case Config.WS_PORT -> (long) Config.DEFAULT_PORT;
-                        default -> "127.0.0.1";
-                    };
-            origin = "default";
+    /** After a settings change: start, stop or restart the WSS listener. */
+    public void apply(List<Map<String, Object>> applied, Connection c) {
+        boolean listener = false;
+        boolean enabledChanged = false;
+        for (var entry : applied) {
+            String path = (String) entry.get("path");
+            if (Config.WS_ENABLED.equals(path)) {
+                enabledChanged = true;
+            } else if (Config.WS_PORT.equals(path) || Config.BIND_ADDRESS.equals(path)) {
+                listener = true;
+            }
         }
-        m.put("value", value);
-        m.put("origin", origin);
-        m.put("definition", Map.of("path", path));
-        return m;
+        try {
+            if (enabledChanged) {
+                if (config.wsEnabled()) {
+                    if (!wss.isRunning()) {
+                        wss.start();
+                    } else if (listener) {
+                        wss.restartIfRunning();
+                    }
+                } else {
+                    wss.stop();
+                }
+            } else if (listener) {
+                wss.restartIfRunning();
+            }
+        } catch (IOException e) {
+            throw new RpcException(RpcException.INTERNAL, "cannot apply settings: " + e.getMessage(), null);
+        }
     }
 
     private static String enc(String s) {
