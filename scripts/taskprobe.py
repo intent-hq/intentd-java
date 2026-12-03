@@ -81,6 +81,15 @@ def main():
         "expected": call("task.update", noteId=d_note, line=1, text="y", expected="nope").get("error", {}).get("message"),
         "noNote": call("task.update", noteId="nope", line=1, status="done").get("error", {}).get("message"),
     }
+    # fixes of intentd bugs: a task under the spec can be ready; a same-status markAsTask keeps the metadata
+    open_pre = call("task.createPrerequisite", dependentNoteId="spec", title="Open pre", status="not_started")["result"]["prerequisiteNoteId"]
+    sub.events(0.5)
+    call("task.updateNoteStatus", noteId=open_pre, status="in_progress")
+    ready_spec_child = [p["event"]["data"]["readyTaskIds"] for p in sub.events(0.8) if p["event"]["type"] == "task:ready-tasks-changed"]
+    call("task.markAsTask", noteId=a, status="complete")
+    kept = call("note.get", noteId=a)["result"]["note"]["metadata"]["task"]
+    kept = {k: k in kept for k in ("acceptanceCriteria", "estimatedEffort", "startedAt", "completedAt")}
+    stamp = call("note.get", noteId=a)["result"]["note"]["updatedAt"]
     errors = {
         "badStatus": call("task.updateNoteStatus", noteId=a, status="done").get("error", {}).get("message"),
         "notTask": call("task.updateNoteStatus", noteId=c_note, status="complete").get("error", {}).get("message"),
@@ -98,7 +107,7 @@ def main():
         "listedA": next(t for t in listed["tasks"] if t["id"] == a), "relEvents": rel_events,
         "pre": {"title": pre["title"], "dependent": pre["dependentNoteId"]}, "preEvents": pre_events,
         "stats": stats, "linked": [linked[a], linked[b]],
-        "done": {"status": done["status"], "rev": done["note"]["rev"] == before_rev, "completedAt": "completedAt" in done["note"]["metadata"]["task"]},
+        "done": {"status": done["status"], "rev": done["note"]["rev"] == before_rev + 1 == call("note.get", noteId=b)["result"]["note"]["rev"], "completedAt": "completedAt" in done["note"]["metadata"]["task"]},
         "statusEvents": status_events, "ids": {"a": a, "b": b, "c": c_note},
         "cContent": c_content, "cAuthor": c_author, "unmetAfter": unmet_after,
         "specNotTask": my, "mine": {k: mine[k] for k in ("noteId", "status", "subtasks", "assignedAgents")},
@@ -108,8 +117,10 @@ def main():
         "redirect": redirect, "redirectEvents": redirect_events, "aStatus": a_status, "eAfter": e_after,
         "lineRedirect": line_redirect, "lineRedirectEvents": line_redirect_events, "eDone": e_done,
         "rows": rows, "checkboxErrors": checkbox_errors,
+        "readySpecChild": ready_spec_child, "kept": kept,
+        "stampShape": bool(__import__("re").fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z", stamp)),
     })
-    for name, nid in (("A", a), ("B", b), ("C", c_note), ("D", d_note), ("E", e_note), ("PRE", pre["prerequisiteNoteId"])):
+    for name, nid in (("A", a), ("B", b), ("C", c_note), ("D", d_note), ("E", e_note), ("PRE", pre["prerequisiteNoteId"]), ("OPEN", open_pre)):
         out = out.replace(nid, name)
     print(out)
 

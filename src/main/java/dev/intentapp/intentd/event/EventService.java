@@ -38,6 +38,11 @@ public final class EventService {
                 eventTypes.add(s);
             }
         }
+        // Not intentd: it checks for emptiness before dropping non-strings, so `[1]` subscribed
+        // to every event type.
+        if (eventTypes.isEmpty()) {
+            throw RpcException.invalidParams("eventTypes must be a non-empty array of event type strings");
+        }
         Subscription subscription = bus.subscribe(connection, eventTypes, optString(p, "workspaceId"), optString(p, "replaceGroup"));
         Router.afterReply(subscription::start);
         return Map.of("subscriptionId", subscription.id());

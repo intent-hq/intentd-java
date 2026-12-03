@@ -296,7 +296,7 @@ check "task.list rows carry dependsOn and unmetDependsOn" '"specLinked": false, 
 check "a dependsOn change emits task:ready-tasks-changed with reason relations-changed" '"relEvents": [["note:updated", null], ["task:ready-tasks-changed", "relations-changed"]]' "$tp"
 check "task.createPrerequisite strips markdown from the title and emits note:created and task:created" '"pre": {"title": "Bold pre", "dependent": "spec"}, "preEvents": ["note:created", "task:created"]' "$tp"
 check "task stats count the spec's linked children" '"stats": {"total": 1, "completed": 1, "inProgress": 0}, "linked": [false, true]' "$tp"
-check "task.updateNoteStatus returns the note with its pre-write rev and completedAt" '"done": {"status": "complete", "rev": true, "completedAt": true}' "$tp"
+check "task.updateNoteStatus returns the note with its new rev (intentd returns the old one) and completedAt" '"done": {"status": "complete", "rev": true, "completedAt": true}' "$tp"
 check "a status change emits status-changed, ready-tasks, the dependent's note:updated, then materializes linked checkboxes" \
   '"statusEvents": [["task:status-changed", "complete"], ["task:ready-tasks-changed", ["A"]], ["note:updated", "A"], ["note:updated", "spec"], ["note:updated", "C"]]' "$tp"
 check "linked checkboxes follow the task status, written by the system author" '"cContent": "- [x] [B](intent://local/task/B)\n- [ ] other", "cAuthor": "system", "unmetAfter": null' "$tp"
@@ -315,6 +315,27 @@ check "note.listTasks mirrors the linked task's dependsOn" '"rows": [{"lineNumbe
 check "checkbox write errors follow intentd" \
   '"checkboxErrors": {"noText": "Task text is required to identify the task", "badWord": "Status must be '"'"'done'"'"', '"'"'todo'"'"', or '"'"'in-progress'"'"'", "missingText": "Task not found: \"zzz\". Make sure the task text matches exactly.", "noLine": "Missing required parameter: line", "neither": "Either text or status (or both) must be provided", "zero": "Line number must be a positive integer", "past": "Line 9 does not exist. Note has 4 lines.", "notTask": "Line 4 is not a task. Expected format: \"- [ ] task text\". Found: \"plain text\""' "$tp"
 check "a stale expected text and a missing note are refused" '"expected": "Conflict detected: Task content has changed.\nExpected: \"nope\"\nActual: \"alpha\"\nAnother agent may have modified this task. Please re-read the note and try again.", "noNote": "Note not found: nope"}' "$tp"
+check "a task under the spec can be ready (intentd never reached it)" '"readySpecChild": [["OPEN"]]' "$tp"
+check "a same-status markAsTask keeps the task metadata (intentd reset it)" '"kept": {"acceptanceCriteria": true, "estimatedEffort": true, "startedAt": true, "completedAt": true}' "$tp"
+check "timestamps have a fixed 9-digit fraction, so text order is time order" '"stampShape": true' "$tp"
+
+# ---- @@@task conversion (§5.4) ----
+bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
+check "note.create converts @@@task blocks into child task notes, with header warnings" \
+  '"created": {"convertedCount": 2, "createdTasks": [{"key": "a", "title": "First **task**", "noteId": "C1"}, {"title": "Second", "noteId": "C2"}], "warnings": ["task block \"Second\": unknown attribute `bogus` on task block header"]}' "$bp"
+check "each fence becomes a linked checkbox; a block without a title is removed" \
+  '"content": "Intro\n- [ ] [First **task**](intent://local/task/C1)\n- [ ] [Second](intent://local/task/C2)\n<!-- invalid-task-block-removed -->", "rev": 1' "$bp"
+check "conversion events: the parent's note:created first (intentd sent it last), children, seeded relations, then note:updated" \
+  '"events": [["note:created", "P"], ["note:created", "C1"], ["task:created", "C1"], ["note:created", "C2"], ["task:created", "C2"], ["note:updated", "C2"], ["task:ready-tasks-changed", null], ["note:updated", "P"]]' "$bp"
+check "an idempotent note.create replays the converted result" '"replay": true' "$bp"
+check "a child is a not_started task under the parent with title stripped, body, effort and peerOrder" \
+  '"child": {"title": "First task", "parentId": "P", "content": "# First **task**\n\nDo it.", "task": {"status": "not_started", "estimatedEffort": "small", "peerOrder": 100}}, "second": {"dependsOn": ["C1"], "peerOrder": 200}' "$bp"
+check "a block titled like an existing child reuses it and warns that effort= is ignored" \
+  '"reuse": {"convertedCount": 0, "createdTaskNoteIds": [], "warnings": ["task block \"Second\": effort= ignored — a task note with this title already exists and its estimate is preserved"]}, "reuseTail": "- [ ] [Second](intent://local/task/C2)"' "$bp"
+check "task.convertBlocks without blocks converts nothing" '"nothing": {"ok": true, "convertedCount": 0, "createdNoteIds": [], "createdTasks": [], "warnings": []}' "$bp"
+check "note.setContent converts and reports an unresolved relation as a warning" \
+  '"setContent": {"convertedCount": 1, "warnings": ["task block \"Third\": dependsOn reference \"nope\" does not match a sibling block key, a sibling block title, or an existing task note id; edge skipped"], "rev": 5}' "$bp"
+check "note.update converts and returns the converted note" '"update": {"content": "- [ ] [Sub](intent://local/task/SUB)", "rev": 2}' "$bp"
 
 # ---- Truncated note reads and bounded reads (§5.2) ----
 notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }
@@ -388,6 +409,7 @@ check "note.subscribe validates its params before the ack" '"errors": ["workspac
 check "another connection cannot unsubscribe it" '"success": false' "$(events foreign)"
 check "empty eventTypes is invalid-params" '"code": "invalid-params"' "$(events call events.subscribe '{"eventTypes":[]}')"
 check "missing eventTypes is invalid-params" 'eventTypes must be a non-empty array' "$(events call events.subscribe '{}')"
+check "eventTypes with no strings is invalid-params (intentd subscribed to everything)" 'eventTypes must be a non-empty array' "$(events call events.subscribe '{"eventTypes":[1]}')"
 check "events.unsubscribe without an id is invalid-params" 'subscriptionId is required' "$(events call events.unsubscribe '{}')"
 race="$(events reply-first 3)"
 check "events flow while subscribing under load" 'ok' "$([[ "$race" =~ events=[1-9] ]] && echo ok)"

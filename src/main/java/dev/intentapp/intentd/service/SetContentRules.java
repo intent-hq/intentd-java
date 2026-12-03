@@ -32,7 +32,7 @@ final class SetContentRules {
     }
 
     /** Rust's {@code char::is_whitespace}: the Unicode White_Space property. */
-    private static boolean isUnicodeWhiteSpace(int c) {
+    static boolean isUnicodeWhiteSpace(int c) {
         return (c >= 0x09 && c <= 0x0D)
                 || c == 0x20
                 || c == 0x85

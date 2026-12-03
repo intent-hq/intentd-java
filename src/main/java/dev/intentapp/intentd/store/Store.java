@@ -157,6 +157,16 @@ public final class Store implements AutoCloseable {
           FOREIGN KEY (note_id, workspace_id) REFERENCES note(id, workspace_id) ON DELETE CASCADE
         );
         CREATE INDEX idx_note_line_attribution_workspace ON note_line_attribution(workspace_id);
+        """,
+        // Not in intentd: rewrite stored timestamps with a fixed 9-digit fraction (see Ids.iso).
+        """
+        UPDATE workspace SET created_at = CASE WHEN length(created_at) = 20 THEN substr(created_at, 1, 19) || '.000000000Z' ELSE substr(created_at, 1, 20) || substr(substr(created_at, 21, length(created_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE created_at LIKE '____-__-__T__:__:__%Z';
+        UPDATE workspace SET updated_at = CASE WHEN length(updated_at) = 20 THEN substr(updated_at, 1, 19) || '.000000000Z' ELSE substr(updated_at, 1, 20) || substr(substr(updated_at, 21, length(updated_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE updated_at LIKE '____-__-__T__:__:__%Z';
+        UPDATE note SET created_at = CASE WHEN length(created_at) = 20 THEN substr(created_at, 1, 19) || '.000000000Z' ELSE substr(created_at, 1, 20) || substr(substr(created_at, 21, length(created_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE created_at LIKE '____-__-__T__:__:__%Z';
+        UPDATE note SET updated_at = CASE WHEN length(updated_at) = 20 THEN substr(updated_at, 1, 19) || '.000000000Z' ELSE substr(updated_at, 1, 20) || substr(substr(updated_at, 21, length(updated_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE updated_at LIKE '____-__-__T__:__:__%Z';
+        UPDATE note_version SET date = CASE WHEN length(date) = 20 THEN substr(date, 1, 19) || '.000000000Z' ELSE substr(date, 1, 20) || substr(substr(date, 21, length(date) - 21) || '000000000', 1, 9) || 'Z' END WHERE date LIKE '____-__-__T__:__:__%Z';
+        UPDATE note_line_attribution SET computed_at = CASE WHEN length(computed_at) = 20 THEN substr(computed_at, 1, 19) || '.000000000Z' ELSE substr(computed_at, 1, 20) || substr(substr(computed_at, 21, length(computed_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE computed_at LIKE '____-__-__T__:__:__%Z';
+        UPDATE idempotency_key SET created_at = CASE WHEN length(created_at) = 20 THEN substr(created_at, 1, 19) || '.000000000Z' ELSE substr(created_at, 1, 20) || substr(substr(created_at, 21, length(created_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE created_at LIKE '____-__-__T__:__:__%Z';
         """,};
 
     /**
@@ -605,6 +615,21 @@ public final class Store implements AutoCloseable {
             ps.setString(3, method);
             ps.setString(4, resultJson);
             ps.setString(5, createdAt);
+            ps.executeUpdate();
+        }
+    }
+
+    /**
+     * Replace the stored result of an idempotency key (the final result of a
+     * write).
+     */
+    public void updateIdempotent(Connection c, String workspaceId, String key,
+            String resultJson)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE idempotency_key SET result_json = ? WHERE workspace_id = ? AND idempotency_key = ?")) {
+            ps.setString(1, resultJson);
+            ps.setString(2, workspaceId);
+            ps.setString(3, key);
             ps.executeUpdate();
         }
     }

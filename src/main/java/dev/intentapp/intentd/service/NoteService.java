@@ -32,6 +32,7 @@ import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.NoteTasks.Row;
 import dev.intentapp.intentd.service.SetContentRules.Outcome;
+import dev.intentapp.intentd.service.TaskWriteService.Converted;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.NoteVersionRow;
@@ -42,8 +43,9 @@ import dev.intentapp.intentd.store.Store.VersionAuthor;
  * shapes follow intentd's {@code intent_core::model::Note}. Version history
  * ({@code note.listVersions / getVersion / restoreVersion}) keeps one full
  * snapshot per content write, newest 50. {@code note.setContent} merges a stale
- * write onto the current text (see {@link dev.intentapp.intentd.merge}). Not
- * ported: {@code @@@task} conversion, comments, truncated and paged reads.
+ * write onto the current text (see {@link dev.intentapp.intentd.merge}). Every
+ * content write converts {@code @@@task} blocks afterwards ({@link
+ * TaskWriteService#autoConvert}).
  */
 public final class NoteService {
     private static final int PREVIEW_CHARS = 500;
@@ -51,11 +53,28 @@ public final class NoteService {
     private final Store store;
     private final WorkspaceService workspaces;
     private final EventBus events;
+    private TaskWriteService tasks;
 
     public NoteService(Store store, WorkspaceService workspaces, EventBus events) {
         this.store = store;
         this.workspaces = workspaces;
         this.events = events;
+    }
+
+    /**
+     * Called by {@link TaskWriteService}: content writes convert task blocks
+     * through it.
+     */
+    void useTaskWrites(TaskWriteService tasks) {
+        this.tasks = tasks;
+    }
+
+    /**
+     * {@code auto_convert_task_blocks_after_write}; nothing before tasks are
+     * wired.
+     */
+    private Converted autoConvert(NoteRow written) {
+        return tasks == null ? Converted.NONE : tasks.autoConvert(written.workspaceId(), written.id(), written.content());
     }
 
     public void register(Router router) {
@@ -330,12 +349,9 @@ public final class NoteService {
                 0,
                 now,
                 now);
-        var result = new LinkedHashMap<String, Object>();
-        result.put("note", toWire(row));
-        result.put("convertedCount", 0);
-        result.put("createdTaskNoteIds", List.of());
-        result.put("createdTasks", List.of());
-        result.put("warnings", List.of());
+        var preliminary = new LinkedHashMap<String, Object>();
+        preliminary.put("note", toWire(row));
+        Converted.NONE.putTail(preliminary);
         // intentd's with_idempotency: a replay of (workspaceId, idempotencyKey) returns the stored
         // result and runs nothing. intentd does not check that parentId exists.
         String replay = store.tx(db -> {
@@ -348,7 +364,7 @@ public final class NoteService {
             store.insertNote(db, row);
             store.appendNoteVersion(db, row, now, VersionAuthor.USER);
             if (idempotencyKey != null) {
-                store.insertIdempotent(db, workspaceId, idempotencyKey, "note.create", Json.write(result),
+                store.insertIdempotent(db, workspaceId, idempotencyKey, "note.create", Json.write(preliminary),
                         now);
             }
             return null;
@@ -358,8 +374,20 @@ public final class NoteService {
             var stored = (Map<String, Object>) Json.parse(replay);
             return stored;
         }
+        // Not intentd: it announces note:created after the conversion, so subscribers saw the
+        // conversion's note:updated for a note they had not been told exists.
         publishChange("note:created", row, "create");
         scheduleAttribution(row);
+        var converted = autoConvert(row);
+        var result = new LinkedHashMap<String, Object>();
+        result.put("note", toWire(converted.note() != null ? converted.note() : row));
+        converted.putTail(result);
+        if (idempotencyKey != null && converted.note() != null) {
+            store.tx(db -> {
+                store.updateIdempotent(db, workspaceId, idempotencyKey, Json.write(result));
+                return null;
+            });
+        }
         return result;
     }
 
@@ -414,11 +442,16 @@ public final class NoteService {
                     }
                     return next;
                 });
-        publishChange("note:updated", updated, "update");
+        NoteRow served = updated;
         if (content != null) {
             scheduleAttribution(updated);
+            var converted = autoConvert(updated);
+            if (converted.note() != null) {
+                served = converted.note();
+            }
         }
-        return Map.of("note", toWire(updated));
+        publishChange("note:updated", served, "update");
+        return Map.of("note", toWire(served));
     }
 
     private Map<String, Object> delete(Params p) {
@@ -580,9 +613,11 @@ public final class NoteService {
                     return new NoteRow[] {cur, next};
                 });
         NoteRow before = rows[0];
-        NoteRow after = rows[1];
+        NoteRow written = rows[1];
+        scheduleAttribution(written);
+        var converted = autoConvert(written);
+        NoteRow after = converted.note() != null ? converted.note() : written;
         publishChange("note:updated", after, "update");
-        scheduleAttribution(after);
         var result = new LinkedHashMap<String, Object>();
         result.put("ok", true);
         result.put("noteId", after.id());
@@ -591,10 +626,7 @@ public final class NoteService {
         result.put("updatedAt", after.updatedAt());
         result.put("oldContent", before.content());
         result.put("newContent", after.content());
-        result.put("convertedCount", 0);
-        result.put("createdTaskNoteIds", List.of());
-        result.put("createdTasks", List.of());
-        result.put("warnings", List.of());
+        converted.putTail(result);
         result.put("rev", after.rev());
         return result;
     }
@@ -915,7 +947,8 @@ public final class NoteService {
     private record Applied<T>(String text, T info) {}
 
     /** The stored row before and after a surgical write, and the transform's info. */
-    private record Written<T>(NoteRow before, NoteRow after, T info) {}
+    private record Written<T>(NoteRow before, NoteRow after, T info,
+            Converted converted) {}
 
     /**
      * The write of {@code note.add / edit / editLines} (intentd's {@code
@@ -949,11 +982,13 @@ public final class NoteService {
                             Ids.now());
                     store.updateNote(db, next);
                     store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
-                    return new Written<>(cur, next, applied.info());
+                    return new Written<>(cur, next, applied.info(), Converted.NONE);
                 });
-        publishChange("note:updated", written.after(), "update");
         scheduleAttribution(written.after());
-        return written;
+        var converted = autoConvert(written.after());
+        NoteRow after = converted.note() != null ? converted.note() : written.after();
+        publishChange("note:updated", after, "update");
+        return new Written<>(written.before(), after, written.info(), converted);
     }
 
     /**
@@ -963,10 +998,7 @@ public final class NoteService {
     private static void putContentTail(Map<String, Object> result, Written<?> w) {
         result.put("oldContent", w.before().content());
         result.put("newContent", w.after().content());
-        result.put("convertedCount", 0);
-        result.put("createdTaskNoteIds", List.of());
-        result.put("createdTasks", List.of());
-        result.put("warnings", List.of());
+        w.converted().putTail(result);
     }
 
     private static int codePoints(String s) {

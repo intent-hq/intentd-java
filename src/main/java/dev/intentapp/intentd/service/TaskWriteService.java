@@ -10,6 +10,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -22,6 +23,8 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.CheckboxLines.LineUpdate;
+import dev.intentapp.intentd.service.TaskBlocks.Block;
+import dev.intentapp.intentd.service.TaskBlocks.Extracted;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -46,6 +49,7 @@ public final class TaskWriteService {
         this.store = store;
         this.events = events;
         this.notes = notes;
+        notes.useTaskWrites(this);
     }
 
     public void register(Router router) {
@@ -55,6 +59,7 @@ public final class TaskWriteService {
         router.register("task.createPrerequisite", (p, c) -> createPrerequisite(p));
         router.register("task.updateStatus", (p, c) -> updateStatus(p));
         router.register("task.update", (p, c) -> update(p));
+        router.register("task.convertBlocks", (p, c) -> convertBlocks(p));
     }
 
     // ---- params ------------------------------------------------------------------------------
@@ -280,14 +285,24 @@ public final class TaskWriteService {
      * intentd's {@code compute_ready_task_ids}: non-terminal tasks reachable
      * from the root level, peers ordered by {@code peerOrder} then {@code
      * createdAt}, children before their parent, kept when every task child is
-     * complete and no dependency is unmet.
+     * complete and no dependency is unmet. Unlike intentd, a task whose parent
+     * is not a task note (a child of the spec, or of any plain note) starts
+     * the walk too; intentd starts only at {@code parent_id = None}, so such
+     * tasks were never ready.
      */
     static List<String> readyTaskIds(List<NoteRow> all) {
+        Set<String> taskIds = new HashSet<>();
+        for (NoteRow n : all) {
+            if (TaskMeta.parse(n.taskJson()) != null) {
+                taskIds.add(n.id());
+            }
+        }
         Map<String, List<NoteRow>> children = new HashMap<>();
         for (NoteRow n : all) {
             TaskMeta t = TaskMeta.parse(n.taskJson());
             if (t != null && !t.status().equals("complete") && !t.status().equals("cancelled")) {
-                children.computeIfAbsent(n.parentId() == null ? "\u0000root" : n.parentId(),
+                boolean topLevel = n.parentId() == null || !taskIds.contains(n.parentId());
+                children.computeIfAbsent(topLevel ? "\u0000root" : n.parentId(),
                         k -> new ArrayList<>())
                         .add(n);
             }
@@ -520,6 +535,7 @@ public final class TaskWriteService {
         String noteId = requireStr(p, "noteId");
         String status = requireStr(p, "status");
         List<String> criteria = acceptanceCriteria(p);
+        boolean hasCriteria = p.raw().get("acceptanceCriteria") != null;
         String effort = optStr(p, "effort");
         List<String> dependsOn = dedup(optStrArray(p, "dependsOn"));
         List<String> conflictsWith = dedup(optStrArray(p, "conflictsWith"));
@@ -540,6 +556,22 @@ public final class TaskWriteService {
                     TaskMeta next;
                     if (existing != null && !existing.status().equals(status)) {
                         next = withRelations(transition(existing, status, now), dependsOn, conflictsWith);
+                    } else if (existing != null) {
+                        // Not intentd: it rebuilds the metadata from the params here, losing the
+                        // agents, actual effort, blocked reason, peer order and startedAt.
+                        next = new TaskMeta(
+                                existing.status(),
+                                existing.assignedAgentIds(),
+                                hasCriteria ? criteria : existing.acceptanceCriteria(),
+                                effort != null ? effort : existing.estimatedEffort(),
+                                existing.actualEffort(),
+                                existing.blockedReason(),
+                                existing.startedAt(),
+                                existing.completedAt(),
+                                existing.peerOrder(),
+                                dependsOn != null ? dependsOn : existing.dependsOn(),
+                                conflictsWith != null ? conflictsWith : existing.conflictsWith(),
+                                List.of());
                     } else {
                         var fresh = new TaskMeta(
                                 status,
@@ -607,8 +639,15 @@ public final class TaskWriteService {
     private Map<String, Object> setRelations(Params p) {
         String workspaceId = requireWorkspace(p);
         String noteId = requireStr(p, "noteId");
-        List<String> dependsOn = dedup(optStrArray(p, "dependsOn"));
-        List<String> conflictsWith = dedup(optStrArray(p, "conflictsWith"));
+        return setRelations(workspaceId, noteId, dedup(optStrArray(p, "dependsOn")), dedup(optStrArray(p, "conflictsWith")));
+    }
+
+    /**
+     * intentd's {@code task_set_relations}: a null list is left as it is; an
+     * empty one clears.
+     */
+    Map<String, Object> setRelations(String workspaceId, String noteId, List<String> dependsOn,
+            List<String> conflictsWith) {
         record Rel(NoteRow note, TaskMeta task, boolean changed,
                    boolean depsChanged) {}
         Rel s = store.tx(
@@ -676,8 +715,9 @@ public final class TaskWriteService {
      * intentd's {@code set_task_note_status_guarded} without an agent caller:
      * the status write, then (when it changed) {@code task:status-changed},
      * {@code task:ready-tasks-changed}, dependent re-announcements, and
-     * linked-checkbox materialization. The returned note keeps its pre-write
-     * {@code rev}, as intentd's does.
+     * linked-checkbox materialization. The returned note carries the new
+     * {@code rev} (intentd returns the pre-write one, a bug: the client's next
+     * {@code expectedVersion} would be refused).
      */
     Map<String, Object> setNoteStatus(String workspaceId, String noteId, String status,
             Long expected) {
@@ -707,27 +747,10 @@ public final class TaskWriteService {
                             note.parentId(),
                             note.visibility(),
                             next.storedJson(),
-                            note.rev(),
+                            note.rev() + 1,
                             note.createdAt(),
                             now);
-                    store.updateNoteMetadata(
-                            db,
-                            new NoteRow(
-                                    wire.id(),
-                                    wire.workspaceId(),
-                                    wire.title(),
-                                    wire.content(),
-                                    wire.contentType(),
-                                    wire.tags(),
-                                    wire.isPinned(),
-                                    wire.isArchived(),
-                                    wire.isDefault(),
-                                    wire.parentId(),
-                                    wire.visibility(),
-                                    wire.taskJson(),
-                                    note.rev() + 1,
-                                    wire.createdAt(),
-                                    wire.updatedAt()));
+                    store.updateNoteMetadata(db, wire);
                     return new Updated(note, wire, task.status());
                 });
         List<NoteRow> all = all(workspaceId);
@@ -750,6 +773,310 @@ public final class TaskWriteService {
         result.put("status", status);
         result.put("note", NoteService.toWire(u.wire()));
         return result;
+    }
+
+    // ---- @@@task conversion ------------------------------------------------------------------
+
+    /**
+     * A conversion's outcome; {@code note} is the parent as stored after it
+     * (null when nothing was converted).
+     */
+    record Converted(int count, List<String> createdNoteIds, List<Map<String, Object>> createdTasks,
+                     List<String> warnings, NoteRow note) {
+        static final Converted NONE = new Converted(0, List.of(), List.of(),
+                List.of(), null);
+
+        /** The {@code convertedCount} ... {@code warnings} tail of a write result. */
+        void putTail(Map<String, Object> result) {
+            result.put("convertedCount", count);
+            result.put("createdTaskNoteIds", createdNoteIds);
+            result.put("createdTasks", createdTasks);
+            result.put("warnings", warnings);
+        }
+    }
+
+    private Map<String, Object> convertBlocks(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        Converted c = convertBlocks(workspaceId, noteId);
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("convertedCount", c.count());
+        result.put("createdNoteIds", c.createdNoteIds());
+        result.put("createdTasks", c.createdTasks());
+        result.put("warnings", c.warnings());
+        return result;
+    }
+
+    /**
+     * intentd's {@code auto_convert_task_blocks_after_write}: after a content
+     * write that left a {@code @@@task} block, convert it; never fails the
+     * write.
+     */
+    Converted autoConvert(String workspaceId, String noteId, String content) {
+        if (!TaskBlocks.hasBlocks(content)) {
+            return Converted.NONE;
+        }
+        try {
+            return convertBlocks(workspaceId, noteId);
+        } catch (RuntimeException e) {
+            System.err.println("auto-conversion of task blocks in note " + noteId + " failed: " + e.getMessage());
+            return Converted.NONE;
+        }
+    }
+
+    /**
+     * intentd's {@code convert_task_blocks_op}: each valid block becomes a child
+     * task note (an existing child with the same title is reused) and its
+     * fence a linked checkbox; parent and children are stored in one
+     * transaction. Then the children's events, header warnings, relation
+     * seeding through {@link #setRelations(String, String, List, List)}, and
+     * the parent's {@code note:updated}.
+     */
+    Converted convertBlocks(String workspaceId, String noteId) {
+        record Plan(
+                NoteRow note,
+                List<Block> blocks,
+                List<String> warnings,
+                List<NoteRow> created,
+                List<Map<String, Object>> entries,
+                List<String> blockIds,
+                boolean wrote) {}
+        Plan plan = store.tx(
+                db -> {
+                    NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    var warnings = new ArrayList<String>();
+                    if (note.content().isEmpty()) {
+                        return new Plan(note, List.of(), warnings, List.of(),
+                                List.of(), List.of(), false);
+                    }
+                    var ex = TaskBlocks.hasBlocks(note.content()) ? TaskBlocks.extract(note.content()) : new Extracted(List.of(), note.content());
+                    var byTitle = new HashMap<String, String>();
+                    for (NoteRow n : store.listNotes(db, workspaceId)) {
+                        if (note.id().equals(n.parentId())) {
+                            byTitle.put(SetContentRules.trimUnicode(n.title()).toLowerCase(Locale.ROOT),
+                                    n.id());
+                        }
+                    }
+                    String working = ex.contentWithoutBlocks();
+                    var created = new ArrayList<NoteRow>();
+                    var entries = new ArrayList<Map<String, Object>>();
+                    var blockIds = new ArrayList<String>();
+                    long peerOrder = 100;
+                    for (int i = 0; i < ex.blocks().size(); i++) {
+                        Block b = ex.blocks().get(i);
+                        String body = b.content().isEmpty() ? "# " + b.title() + "\n\nCreated as a prerequisite task." : "# " + b.title() + "\n\n" + b.content();
+                        String normalized = SetContentRules.trimUnicode(b.title()).toLowerCase(Locale.ROOT);
+                        String id = byTitle.get(normalized);
+                        if (id != null) {
+                            if (b.effort() != null) {
+                                warnings.add("task block " + b.label() + ": effort= ignored — a task note with this title already exists and its estimate is preserved");
+                            }
+                        } else {
+                            NoteRow child = buildChildTask(workspaceId, note.id(), b.title(), body,
+                                    "not_started", peerOrder, b.effort());
+                            id = child.id();
+                            byTitle.put(normalized, id);
+                            created.add(child);
+                            var entry = new LinkedHashMap<String, Object>();
+                            if (b.key() != null) {
+                                entry.put("key", b.key());
+                            }
+                            entry.put("title", b.title());
+                            entry.put("noteId", id);
+                            entries.add(entry);
+                        }
+                        working = working.replace("<!-- task-block-placeholder-" + i + " -->", "- [ ] [" + b.title() + "](intent://local/task/" + id + ")");
+                        blockIds.add(id);
+                        peerOrder += 100;
+                    }
+                    if (working.equals(note.content()) && created.isEmpty()) {
+                        for (Block b : ex.blocks()) {
+                            for (String issue : b.issues()) {
+                                warnings.add("task block " + b.label() + ": " + issue);
+                            }
+                        }
+                        return new Plan(note, ex.blocks(), warnings, List.of(),
+                                List.of(), List.of(), false);
+                    }
+                    NoteRow next = withContent(note, working);
+                    store.updateNote(db, next);
+                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    for (NoteRow child : created) {
+                        store.insertNote(db, child);
+                        store.appendNoteVersion(db, child, child.updatedAt(), VersionAuthor.USER);
+                    }
+                    return new Plan(next, ex.blocks(), warnings, created, entries,
+                            blockIds, true);
+                });
+        if (!plan.wrote()) {
+            return new Converted(0, List.of(), List.of(),
+                    List.copyOf(plan.warnings()), null);
+        }
+        var warnings = new ArrayList<>(plan.warnings());
+        for (NoteRow child : plan.created()) {
+            publishChildCreated(child, "not_started");
+        }
+        for (Block b : plan.blocks()) {
+            for (String issue : b.issues()) {
+                warnings.add("task block " + b.label() + ": " + issue);
+            }
+        }
+        seedBlockRelations(workspaceId, plan.blocks(), plan.blockIds(), warnings);
+        notes.scheduleAttribution(plan.note());
+        notes.publishChange("note:updated", plan.note(), "update");
+        NoteRow stored = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElse(plan.note());
+        return new Converted(
+                plan.created().size(),
+                plan.created()
+                    .stream()
+                    .map(NoteRow::id)
+                    .toList(),
+                List.copyOf(plan.entries()),
+                List.copyOf(warnings),
+                stored);
+    }
+
+    /**
+     * The relation half of {@code convert_task_blocks_op}: each block's {@code
+     * dependsOn} / {@code conflictsWith} values resolve to a sibling key, a
+     * sibling title, or a task note id; each edge is checked alone and a bad
+     * one is skipped with a warning.
+     */
+    private void seedBlockRelations(String workspaceId, List<Block> blocks, List<String> blockIds,
+            List<String> warnings) {
+        var idByKey = new HashMap<String, String>();
+        var idByTitle = new HashMap<String, String>();
+        var ambiguousKeys = new HashSet<String>();
+        var ambiguousTitles = new HashSet<String>();
+        for (int i = 0; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            if (b.key() != null && idByKey.putIfAbsent(b.key(), blockIds.get(i)) != null) {
+                ambiguousKeys.add(b.key());
+            }
+            String title = SetContentRules.trimUnicode(b.title());
+            if (idByTitle.putIfAbsent(title, blockIds.get(i)) != null) {
+                ambiguousTitles.add(title);
+            }
+        }
+        for (int i = 0; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            if (b.dependsOn().isEmpty() && b.conflictsWith().isEmpty()) {
+                continue;
+            }
+            String self = blockIds.get(i);
+            String label = b.label();
+            List<NoteRow> all = all(workspaceId);
+            var deps = new ArrayList<String>();
+            for (String value : b.dependsOn()) {
+                String dep = resolveBlockRelation(value, idByKey, ambiguousKeys, idByTitle, ambiguousTitles, all,
+                        "dependsOn", label, warnings);
+                if (dep == null) {
+                    continue;
+                }
+                try {
+                    validateRelationIds(self, List.of(dep), all, "dependsOn");
+                    List<String> cycle = findDependencyCycle(self, List.of(dep), all);
+                    if (cycle != null) {
+                        throw SetContentRules.internal("dependsOn would create a cycle: " + String.join(" -> ", cycle));
+                    }
+                    ensureNoTreeRelative(self, List.of(dep), all);
+                    deps.add(dep);
+                } catch (RpcException e) {
+                    warnings.add("task block "
+                            + label
+                            + ": dependsOn reference \""
+                            + value
+                            + "\" rejected: "
+                            + e.getMessage()
+                            + "; edge skipped");
+                }
+            }
+            var conflicts = new ArrayList<String>();
+            for (String value : b.conflictsWith()) {
+                String conflict = resolveBlockRelation(value, idByKey, ambiguousKeys, idByTitle, ambiguousTitles, all,
+                        "conflictsWith", label, warnings);
+                if (conflict == null) {
+                    continue;
+                }
+                try {
+                    validateRelationIds(self, List.of(conflict), all, "conflictsWith");
+                    conflicts.add(conflict);
+                } catch (RpcException e) {
+                    warnings.add("task block "
+                            + label
+                            + ": conflictsWith reference \""
+                            + value
+                            + "\" rejected: "
+                            + e.getMessage()
+                            + "; edge skipped");
+                }
+            }
+            if (deps.isEmpty() && conflicts.isEmpty()) {
+                continue;
+            }
+            try {
+                setRelations(workspaceId, self, deps.isEmpty() ? null : deps,
+                        conflicts.isEmpty() ? null : conflicts);
+            } catch (RpcException e) {
+                warnings.add("task block " + label + ": failed to seed relations: " + e.getMessage());
+            }
+        }
+    }
+
+    /** intentd's {@code resolve_block_relation_value}. */
+    private static String resolveBlockRelation(
+            String value,
+            Map<String, String> idByKey,
+            Set<String> ambiguousKeys,
+            Map<String, String> idByTitle,
+            Set<String> ambiguousTitles,
+            List<NoteRow> all,
+            String field,
+            String label,
+            List<String> warnings) {
+        if (ambiguousKeys.contains(value)) {
+            warnings.add("task block "
+                    + label
+                    + ": "
+                    + field
+                    + " reference \""
+                    + value
+                    + "\" is ambiguous — multiple sibling blocks declare key="
+                    + value
+                    + "; edge skipped");
+            return null;
+        }
+        if (idByKey.containsKey(value)) {
+            return idByKey.get(value);
+        }
+        String title = SetContentRules.trimUnicode(value);
+        if (ambiguousTitles.contains(title)) {
+            warnings.add("task block "
+                    + label
+                    + ": "
+                    + field
+                    + " reference \""
+                    + value
+                    + "\" is ambiguous — multiple sibling blocks share that title; edge skipped");
+            return null;
+        }
+        if (idByTitle.containsKey(title)) {
+            return idByTitle.get(title);
+        }
+        for (NoteRow n : all) {
+            if (n.id().equals(value) && n.taskJson() != null) {
+                return n.id();
+            }
+        }
+        warnings.add("task block "
+                + label
+                + ": "
+                + field
+                + " reference \""
+                + value
+                + "\" does not match a sibling block key, a sibling block title, or an existing task note id; edge skipped");
+        return null;
     }
 
     // ---- checkbox writes ---------------------------------------------------------------------
@@ -975,6 +1302,38 @@ public final class TaskWriteService {
             String status,
             Long peerOrder,
             String effort) {
+        NoteRow note = buildChildTask(workspaceId, parentId, titleRaw, content, status, peerOrder,
+                effort);
+        store.tx(db -> {
+            store.insertNote(db, note);
+            store.appendNoteVersion(db, note, note.createdAt(), VersionAuthor.USER);
+            return null;
+        });
+        publishChildCreated(note, status);
+        return note;
+    }
+
+    /**
+     * {@code emit_child_task_created}: {@code note:created}, then {@code
+     * task:created}.
+     */
+    private void publishChildCreated(NoteRow note, String status) {
+        notes.publishChange("note:created", note, "create");
+        publishTaskCreated(note, status, note.createdAt());
+    }
+
+    /**
+     * intentd's {@code build_child_task_note}: a task note under {@code
+     * parentId} at rev 0, not yet stored.
+     */
+    static NoteRow buildChildTask(
+            String workspaceId,
+            String parentId,
+            String titleRaw,
+            String content,
+            String status,
+            Long peerOrder,
+            String effort) {
         String now = Ids.now();
         TaskMeta fresh = transition(
                 new TaskMeta(
@@ -992,7 +1351,7 @@ public final class TaskWriteService {
                         List.of()),
                 status,
                 now);
-        var note = new NoteRow(
+        return new NoteRow(
                 UUID.randomUUID().toString(),
                 workspaceId,
                 MarkdownText.stripFormatting(titleRaw),
@@ -1008,13 +1367,5 @@ public final class TaskWriteService {
                 0,
                 now,
                 now);
-        store.tx(db -> {
-            store.insertNote(db, note);
-            store.appendNoteVersion(db, note, now, VersionAuthor.USER);
-            return null;
-        });
-        notes.publishChange("note:created", note, "create");
-        publishTaskCreated(note, status, note.createdAt());
-        return note;
     }
 }
