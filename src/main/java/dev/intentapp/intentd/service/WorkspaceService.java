@@ -29,6 +29,7 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.GitCli.Result;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -74,6 +75,10 @@ public final class WorkspaceService {
         router.register("workspace.dismissAttention",
                 (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
         router.register("workspace.delete", (p, c) -> delete(p));
+        router.register("workspace.retire",
+                (p, c) -> Map.of("workspace", retire(requireWorkspaceId(p))));
+        router.register("workspace.restore",
+                (p, c) -> Map.of("workspace", unarchive(requireWorkspaceId(p))));
         router.register("workspace.cancelDelete", (p, c) -> cancelDelete(requireWorkspaceId(p)));
     }
 
@@ -832,6 +837,279 @@ public final class WorkspaceService {
         }
     }
 
+    // ---- retire / revive ----------------------------------------------------------------------
+
+    static final String PURGED_STATUS = "Workspace folder purged to free disk space.";
+
+    /** {@code Error::RetireUnsupported}. */
+    static RpcException retireUnsupported(WorkspaceRow w, boolean plainFolder) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "retire-unsupported");
+        if (!plainFolder && w.str("checkout_mode") != null) {
+            data.put("checkoutMode", w.str("checkout_mode"));
+        }
+        if (plainFolder) {
+            data.put("plainFolder", true);
+        }
+        String message = plainFolder ? "workspace.retire is not available in plain-folder workspaces" : "workspace " + w.id() + " cannot be retired: only git worktree workspaces can retire";
+        return new RpcException(RpcException.INVALID_PARAMS, message, data);
+    }
+
+    /** {@code retire_supported}. */
+    static void retireSupported(WorkspaceRow w) {
+        if (w.flag("plain_folder")) {
+            throw retireUnsupported(w, true);
+        }
+        if (w.flag("is_remote")
+                || w.flag("skip_worktree")
+                || nonEmpty(w.str("worktree_path")) == null
+                || nonEmpty(w.str("repository_path")) == null) {
+            throw retireUnsupported(w, false);
+        }
+    }
+
+    /**
+     * {@code resolve_within_root}: canonical, strictly below {@code root}, or
+     * null.
+     */
+    static Path resolveWithinRoot(Path path, Path root) {
+        if (!path.isAbsolute()) {
+            return null;
+        }
+        for (Path part : path) {
+            if (part.toString().equals("..") || part.toString().equals(".")) {
+                return null;
+            }
+        }
+        try {
+            Path r = root.toRealPath();
+            Path existing = path;
+            var missing = new ArrayList<String>();
+            while (!Files.exists(existing, LinkOption.NOFOLLOW_LINKS)) {
+                if (existing.getFileName() == null || existing.getParent() == null) {
+                    return null;
+                }
+                missing.add(existing.getFileName().toString());
+                existing = existing.getParent();
+            }
+            Path resolved = existing.toRealPath();
+            for (int i = missing.size() - 1; i >= 0; i--) {
+                resolved = resolved.resolve(missing.get(i));
+            }
+            return !resolved.equals(r) && resolved.startsWith(r)
+                    ? resolved
+                    : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static boolean parentIsWorkspaceDir(String wt, String id) {
+        Path parent = Path.of(wt).getParent();
+        return parent != null && parent.getFileName() != null && parent.getFileName()
+                .toString()
+                .equals(id);
+    }
+
+    static boolean isRegisteredWorktree(Path repo, Path wt) {
+        Result r = GitCli.run(repo, "worktree", "list", "--porcelain");
+        Path want;
+        try {
+            want = wt.toRealPath();
+        } catch (IOException e) {
+            want = wt.toAbsolutePath().normalize();
+        }
+        // Line form: "-z" needs git 2.36.
+        for (String rec : r.out().split("\n")) {
+            if (rec.startsWith("worktree ")) {
+                Path p = Path.of(rec.substring("worktree ".length()));
+                try {
+                    p = p.toRealPath();
+                } catch (IOException ignored) {
+                    // A pruned entry compares by its recorded path.
+                }
+                if (p.equals(want)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code require_owned_worktree}: the checkout is ours (under a workspaces
+     * root, in {@code <id>/}) and registered.
+     */
+    void requireOwnedWorktree(WorkspaceRow w) {
+        String wt = w.str("worktree_path");
+        var roots = new ArrayList<Path>();
+        roots.add(bootRoot);
+        String location = setting("workspace.worktreesLocation") instanceof String s && !s.isBlank()
+                ? expandTilde(s.strip())
+                : null;
+        if (location != null) {
+            roots.add(Path.of(location));
+        }
+        boolean owned = wt != null && parentIsWorkspaceDir(wt, w.id()) && roots.stream().anyMatch(root -> {
+            Path resolved = resolveWithinRoot(Path.of(wt), root);
+            return resolved != null && parentIsWorkspaceDir(resolved.toString(), w.id()) && resolveWithinRoot(resolved.getParent(), root) != null;
+        });
+        boolean registered = owned
+                && (!Files.exists(Path.of(wt)) || (w.str("repository_path") != null && isRegisteredWorktree(Path.of(w.str("repository_path")), Path.of(wt))));
+        if (!registered) {
+            throw retireUnsupported(w, false);
+        }
+    }
+
+    /**
+     * {@code workspace.retire}: archive, flip to Retired, then remove the
+     * checkout (the branch stays).
+     */
+    Map<String, Object> retire(String id) {
+        if (CHIEF_ID.equals(id)) {
+            throw RpcException.invalidParams("invalid params: cannot retire the chief workspace");
+        }
+        WorkspaceRow current = requireForWorkspaceMethod(id);
+        if ("Retired".equals(current.str("status"))) {
+            return plain(current);
+        }
+        retireSupported(current);
+        requireOwnedWorktree(current);
+        if (pendingDeletes.containsKey(id)) {
+            throw RpcException.invalidParams("invalid params: workspace " + id + " has a pending delete; cancel it before retiring");
+        }
+        if (!current.archived()) {
+            archive(id);
+        }
+        WorkspaceRow fresh = requireForWorkspaceMethod(id);
+        if (!fresh.archived()) {
+            throw RpcException.invalidParams("invalid input: workspace " + id + " was unarchived while it was being retired");
+        }
+        String retiredAt = Ids.now();
+        var cols = new LinkedHashMap<String, Object>();
+        cols.put("status", "Retired");
+        cols.put("retired_at", retiredAt);
+        cols.put("updated_at", retiredAt);
+        cols.put("status_message", PURGED_STATUS);
+        WorkspaceRow next = fresh.with(cols);
+        store.tx(db -> {
+            store.updateWorkspace(db, next);
+            return null;
+        });
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("status", "Retired");
+        changes.put("retiredAt", retiredAt);
+        changes.put("archived", true);
+        changes.put("archivedAt", next.str("archived_at"));
+        changes.put("statusMessage", PURGED_STATUS);
+        publishUpdated(id, changes);
+        // Remove the checkout: detach the worktree (keeping the branch), then the workspace folders.
+        Path root = workspacesParent();
+        var repo = Path.of(next.str("repository_path"));
+        var wt = Path.of(next.str("worktree_path"));
+        synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                k -> new Object())) {
+            GitCli.removeWorktree(repo, wt, next.str("branch"), false);
+        }
+        for (Path dir : dirCandidates(id, next.str("worktree_path"), bootRoot, root)) {
+            if (resolveWithinRoot(dir, bootRoot) != null || resolveWithinRoot(dir, root) != null) {
+                deleteTree(dir);
+            }
+        }
+        return plain(next);
+    }
+
+    /**
+     * {@code repo_default_branch}: origin/HEAD's target, else the branch HEAD
+     * names.
+     */
+    static String repoDefaultBranch(Path repo) {
+        Result origin = GitCli.run(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD");
+        if (origin.ok() && origin.out()
+                .strip()
+                .startsWith("refs/remotes/origin/")
+                && origin.out()
+                         .strip()
+                         .length()
+                > 20) {
+            return origin.out()
+                         .strip()
+                         .substring("refs/remotes/origin/".length());
+        }
+        Result head = GitCli.run(repo, "symbolic-ref", "-q", "HEAD");
+        if (head.ok() && head.out()
+                             .strip()
+                             .startsWith("refs/heads/")
+                && head.out()
+                       .strip()
+                       .length()
+                > 11) {
+            return head.out()
+                       .strip()
+                       .substring("refs/heads/".length());
+        }
+        throw RpcException.internal("cannot determine default branch (no origin/HEAD and HEAD is not on a branch)");
+    }
+
+    /**
+     * {@code revive_retired_checkout} + the unarchive flip: a fresh checkout
+     * from the default branch.
+     */
+    private Map<String, Object> revive(WorkspaceRow w) {
+        retireSupported(w);
+        requireOwnedWorktree(w);
+        var repo = Path.of(w.str("repository_path"));
+        var wt = Path.of(w.str("worktree_path"));
+        String previous = w.str("branch") == null ? "" : w.str("branch");
+        String branch;
+        String sha;
+        synchronized (repoLocks.computeIfAbsent(repo.toAbsolutePath().normalize(),
+                k -> new Object())) {
+            if (Files.exists(wt)) {
+                if (!isRegisteredWorktree(repo, wt)) {
+                    throw retireUnsupported(w, false);
+                }
+                GitCli.run(repo, "worktree", "remove", "--force", "--force",
+                        wt.toString());
+            }
+            String base = repoDefaultBranch(repo);
+            branch = GitCli.uniqueBranch(repo, previous.isEmpty() ? "revived" : previous);
+            sha = GitCli.provisionWorktree(repo, wt, branch, base, "origin");
+        }
+        boolean clearedPurge = PURGED_STATUS.equals(w.str("status_message"));
+        var cols = new LinkedHashMap<String, Object>();
+        cols.put("status", "Active");
+        cols.put("archived", 0L);
+        cols.put("archived_at", null);
+        cols.put("retired_at", null);
+        cols.put("branch", branch);
+        cols.put("base_commit_sha", sha);
+        cols.put("updated_at", Ids.now());
+        if (clearedPurge) {
+            cols.put("status_message", null);
+        }
+        WorkspaceRow next = w.with(cols);
+        store.tx(db -> {
+            store.updateWorkspace(db, next);
+            store.setBranchAutoGenerated(db, w.id(), true);
+            return null;
+        });
+        WorkspaceRow stored = persistLastActivity(next);
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("archived", false);
+        changes.put("status", stored.str("status"));
+        changes.put("archivedAt", null);
+        changes.put("retiredAt", null);
+        changes.put("branch", branch);
+        changes.put("baseCommitSha", sha);
+        changes.put("revived", Map.of("reason", "manual"));
+        if (clearedPurge && stored.str("status_message") == null) {
+            changes.put("statusMessage", null);
+        }
+        publishUpdated(w.id(), changes);
+        return plain(stored);
+    }
+
     /** {@code write_workspace_metadata_file}: best effort, as in intentd. */
     private static void writeMetadataFile(Path root, String id, Map<String, Object> workspace) {
         var value = new LinkedHashMap<>(workspace);
@@ -931,8 +1209,7 @@ public final class WorkspaceService {
         }
         WorkspaceRow w = requireForWorkspaceMethod(id);
         if ("Retired".equals(w.str("status"))) {
-            // Reviving a retired checkout needs the git port.
-            throw retired(id);
+            return revive(w);
         }
         WorkspaceRow next = w;
         if (w.archived()) {

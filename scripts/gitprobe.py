@@ -337,6 +337,35 @@ def main():
         roots["scopedCommits"] = [i["message"] for i in c.call("git.commits", {"workspaceId": w1["id"], "gitRootId": "wgr-seeded", "limit": 1})["result"]["items"]]
         roots["foreign"] = err(c.call("git.status", {"workspaceId": w4["id"], "gitRootId": "wgr-seeded"}))
     roots["missingWs"] = err(c.call("gitRoot.list", {"workspaceId": "ghost"}))
+    # workspace.retire / revive (unarchive or restore of a retired workspace).
+    rw = create(repositoryPath=pp, branch="retireme", skipBaseRefresh=True)["result"]["workspace"]
+    rwt = rw["worktreePath"]
+    life = lambda m, wid=None, **p: err(c.call(m, {"workspaceId": wid or rw["id"], **p}))
+    retired_raw = life("workspace.retire")
+    if isinstance(retired_raw, list):
+        print(json.dumps({"retireError": retired_raw}))
+        sys.exit(0)
+    retired = retired_raw["workspace"]
+    branch_list = git(pp, "branch", "--format=%(refname:short)").split()
+    retire = {
+        "retired": {k: retired.get(k) for k in ("status", "archived", "statusMessage")}, "retiredAt": bool(retired.get("retiredAt")),
+        "checkoutGone": not os.path.exists(rwt), "dirGone": not os.path.exists(os.path.join(root, rw["id"])), "branchKept": "retireme" in branch_list,
+        "again": life("workspace.retire")["workspace"]["status"],
+    }
+    revived = life("workspace.unarchive")["workspace"]
+    retire["revived"] = {k: revived.get(k) for k in ("status", "archived", "branch", "statusMessage")}
+    retire["checkoutBack"] = git(rwt, "rev-parse", "--abbrev-ref", "HEAD") if os.path.exists(rwt) else None
+    retire["chief"] = life("workspace.retire", "__chief__")
+    retire["noRepo"] = life("workspace.retire", w4["id"])
+    pd = create(repositoryPath=pp, branch="pending", skipBaseRefresh=True)["result"]["workspace"]
+    c.call("workspace.delete", {"workspaceId": pd["id"], "undoDelayMs": 30000})
+    retire["pendingDelete"] = life("workspace.retire", pd["id"])
+    c.call("workspace.cancelDelete", {"workspaceId": pd["id"]})
+    c.call("workspace.archive", {"workspaceId": pd["id"]})
+    retire["restore"] = life("workspace.restore", pd["id"])["workspace"]["status"]
+    retire["missing"] = life("workspace.retire", "ghost")
+    retire["pendingDelete"] = [retire["pendingDelete"][0], retire["pendingDelete"][1].replace(pd["id"], "<id>"), retire["pendingDelete"][2]]
+    retire["noRepo"] = [retire["noRepo"][0], retire["noRepo"][1].replace(w4["id"], "<id>"), retire["noRepo"][2]]
     missing = os.path.join(scratch, "nope")
     branches = {
         "local": c.call("git.getBranches", {"repoPath": repo})["result"],
@@ -352,7 +381,7 @@ def main():
                    err(c.call("git.branchStatus", {"workspaceId": "ghost", "gitRootId": "wgr-1", "branchName": "x"}))],
     }
     branches["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2]] for e in branches["errors"]]
-    print(json.dumps({"gitRoots": roots, "clone": clone, "network": network, "branchWrites": bwrites, "agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
+    print(json.dumps({"retire": retire, "gitRoots": roots, "clone": clone, "network": network, "branchWrites": bwrites, "agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
                       "checkedOut": checked_out, "noLeftover": leftover, "refresh": refresh, "skipped": skipped,
                       "plain": plain, "cleaned": cleaned, "errors": errors}))
 
