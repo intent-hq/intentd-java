@@ -364,6 +364,16 @@ check "an unknown actorType matches nothing; the system actor matches all" '"unk
 check "line-attribution:updated is not stored" '"noTransient": true' "$el"
 check "event.workspaceSummary and event.agentActivity aggregate the log" '"summary": {"recentFiles": [], "activeAgents": [], "topChangedFiles": []}, "rate": true, "agents": [], "agentFiles": []' "$el"
 
+# ---- Search (§5.15) ----
+sp="$(python3 -I "$root/scripts/searchprobe.py" "$sock" 2>&1 || true)"
+check "search.notes serves ranked FTS hits in intentd's NoteMatch shape" '"keys": ["indexed", "matches", "nextToken", "requestId"], "indexed": true, "next": null, "rows": [["Deploy plan", "Deploy plan How we deploy the daemon to hosts.", ["isArchived", "noteId", "preview", "score", "title", "updatedAt", "workspaceArchived", "workspaceId"]]]' "$sp"
+check "the last query token also matches as a prefix; the preferred workspace ranks first" '"prefix": ["Deploy plan", "Notes"], "preferred": "Elsewhere"' "$sp"
+check "search.notes pages with a keyset nextToken that ends with null" '"walk": ["Deploy plan", "Elsewhere"], "last": null' "$sp"
+check "the index follows edits; limit 0 and a query without tokens find nothing" '"afterEdit": ["Deploy plan"], "zero": [], "punct": []' "$sp"
+check "search.notes errors follow intentd" '"errors": {"badToken": "search.notes: invalid or mismatched nextToken", "otherSearch": "search.notes: invalid or mismatched nextToken", "negative": "limit must be a nonnegative signed 64-bit integer", "emptyWs": "workspaceId must not be empty", "badArchived": "includeArchived must be a boolean", "noQuery": "Missing required parameter: query"}' "$sp"
+check "search.events answers inline up to 25 matches" '"events": {"requestId": "r1", "n": 3, "keys": ["eventId", "preview"]}' "$sp"
+check "more matches stream as search:result batches and a search:done, not stored (intentd stores them)" '"streamed": {"inline": [], "results": 33, "done": [{"requestId": "r2", "total": 33, "truncated": false}]}, "notStored": [], "cancel": {"ok": true}' "$sp"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \

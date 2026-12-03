@@ -69,6 +69,16 @@ public final class EventBus {
      * ported mutation.
      */
     public void publish(String type, String workspaceId, Map<String, Object> data) {
+        publish(type, workspaceId, data, false);
+    }
+
+    /** Deliver without storing (intentd's {@code publish_event_transient}). */
+    public void publishTransient(String type, String workspaceId, Map<String, Object> data) {
+        publish(type, workspaceId, data, true);
+    }
+
+    private void publish(String type, String workspaceId, Map<String, Object> data,
+                         boolean transientOnly) {
         var event = new LinkedHashMap<String, Object>();
         event.put("type", type);
         event.put("workspaceId", workspaceId);
@@ -76,7 +86,7 @@ public final class EventBus {
         event.put("timestamp", Ids.now());
         event.put("actor", SYSTEM_ACTOR);
         event.put("data", data);
-        if (store != null && !TRANSIENT.contains(type)) {
+        if (store != null && !TRANSIENT.contains(type) && !transientOnly) {
             store.tx(db -> {
                 store.insertEvent(db, (String) event.get("id"), workspaceId,
                         (String) event.get("timestamp"), type, SYSTEM_ACTOR, data);

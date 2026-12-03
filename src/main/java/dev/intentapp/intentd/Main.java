@@ -18,6 +18,7 @@ import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PrimitiveService;
+import dev.intentapp.intentd.service.SearchService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
@@ -117,6 +118,7 @@ public final class Main {
             new TaskWriteService(store, events, notes).register(router);
             new CommentService(store, events, notes).register(router);
             new PrimitiveService(notes).register(router);
+            new SearchService(store, events, workspaces).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);

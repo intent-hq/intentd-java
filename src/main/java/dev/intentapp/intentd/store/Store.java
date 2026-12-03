@@ -215,6 +215,62 @@ public final class Store implements AutoCloseable {
         CREATE INDEX idx_event_session ON event(session_id);
         CREATE INDEX idx_event_type_time ON event(event_type, timestamp);
         """,
+        // intent-store 0141: the note full-text index (FTS5, porter + unicode61), trigger-maintained.
+        """
+        CREATE TABLE note_search_ctx (
+          search_id    INTEGER PRIMARY KEY,
+          note_id      TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          is_archived  INTEGER NOT NULL,
+          updated_at   TEXT NOT NULL,
+          UNIQUE (note_id, workspace_id),
+          FOREIGN KEY (note_id, workspace_id) REFERENCES note(id, workspace_id)
+            ON DELETE CASCADE ON UPDATE CASCADE
+        );
+        CREATE VIRTUAL TABLE note_fts USING fts5(
+          title, content, tags,
+          content='',
+          contentless_delete=1,
+          tokenize='porter unicode61'
+        );
+        CREATE TRIGGER note_fts_after_insert AFTER INSERT ON note
+        BEGIN
+          INSERT INTO note_search_ctx(note_id, workspace_id, is_archived, updated_at)
+          VALUES (new.id, new.workspace_id, new.is_archived, new.updated_at);
+          INSERT INTO note_fts(rowid, title, content, tags)
+          SELECT search_id, new.title, new.content,
+                 COALESCE((SELECT group_concat(value, ' ') FROM json_each(new.tags) WHERE type = 'text'), '')
+          FROM note_search_ctx WHERE note_id = new.id AND workspace_id = new.workspace_id;
+        END;
+        CREATE TRIGGER note_fts_after_delete AFTER DELETE ON note_search_ctx
+        BEGIN
+          DELETE FROM note_fts WHERE rowid = old.search_id;
+        END;
+        CREATE TRIGGER note_search_ctx_after_update
+        AFTER UPDATE OF is_archived, updated_at ON note
+        BEGIN
+          UPDATE note_search_ctx SET is_archived = new.is_archived, updated_at = new.updated_at
+          WHERE note_id = new.id AND workspace_id = new.workspace_id;
+        END;
+        CREATE TRIGGER note_fts_after_update
+        AFTER UPDATE OF title, content, tags ON note
+        WHEN old.title IS NOT new.title OR old.content IS NOT new.content OR old.tags IS NOT new.tags
+        BEGIN
+          DELETE FROM note_fts WHERE rowid = (
+            SELECT search_id FROM note_search_ctx WHERE note_id = new.id AND workspace_id = new.workspace_id
+          );
+          INSERT INTO note_fts(rowid, title, content, tags)
+          SELECT search_id, new.title, new.content,
+                 COALESCE((SELECT group_concat(value, ' ') FROM json_each(new.tags) WHERE type = 'text'), '')
+          FROM note_search_ctx WHERE note_id = new.id AND workspace_id = new.workspace_id;
+        END;
+        INSERT INTO note_search_ctx(note_id, workspace_id, is_archived, updated_at)
+        SELECT id, workspace_id, is_archived, updated_at FROM note;
+        INSERT INTO note_fts(rowid, title, content, tags)
+        SELECT c.search_id, n.title, n.content,
+               COALESCE((SELECT group_concat(value, ' ') FROM json_each(n.tags) WHERE type = 'text'), '')
+        FROM note n JOIN note_search_ctx c ON c.note_id = n.id AND c.workspace_id = n.workspace_id;
+        """,
     };
 
     /**
@@ -924,6 +980,122 @@ public final class Store implements AutoCloseable {
                                     rs.getString("parent_event_id"),
                                     metadata == null ? null : Json.parse(metadata),
                                     Json.parse(rs.getString("data_json"))));
+                }
+                return out;
+            }
+        }
+    }
+
+    // ---- note search (note_search_repo) ----
+
+    /**
+     * A hit's place in the ranked order (adjusted rank ascending, {@code
+     * updatedAt} descending, then workspace and note id ascending).
+     */
+    public record NoteFtsCursor(double rank, String updatedAt, String workspaceId,
+            String noteId) {}
+
+    /** A winning note and the text for its preview; lower rank is better. */
+    public record NoteFtsMatch(
+            String noteId,
+            String workspaceId,
+            String title,
+            String content,
+            List<String> tags,
+            String updatedAt,
+            boolean archived,
+            boolean workspaceArchived,
+            double rank) {}
+
+    /**
+     * {@code NoteFtsOptions} without the multiplayer filter and per-workspace
+     * cap.
+     */
+    public record NoteFtsOptions(String workspaceId, String preferWorkspaceId, boolean includeArchived,
+            Long limit, NoteFtsCursor after) {}
+
+    private static final String AFTER_CURSOR = "(adjusted_rank > ? OR (adjusted_rank = ? AND (updated_at < ? OR (updated_at = ? AND (workspace_id > ? OR (workspace_id = ? AND note_id > ?))))))";
+
+    /**
+     * {@code note_fts_ranked_sql}. Binds: preferred workspace, MATCH, optional
+     * scope.
+     */
+    private static String rankedSql(NoteFtsOptions o) {
+        String filters = (o.workspaceId() != null ? " AND c.workspace_id = ?" : "")
+                + (o.includeArchived() ? "" : " AND c.is_archived = 0");
+        return "SELECT c.note_id, c.workspace_id, c.updated_at, w.archived AS workspace_archived, bm25(note_fts, 5.0, 1.0, 2.0) - CASE WHEN c.workspace_id = ? THEN 1.0 ELSE 0.0 END + CASE WHEN w.archived <> 0 THEN 1.0 ELSE 0.0 END AS adjusted_rank FROM note_fts JOIN note_search_ctx c ON c.search_id = note_fts.rowid JOIN workspace w ON w.id = c.workspace_id WHERE note_fts MATCH ?" + filters;
+    }
+
+    private static int bindRanked(PreparedStatement ps, String expr, NoteFtsOptions o) throws SQLException {
+        int i = 1;
+        ps.setString(i++, o.preferWorkspaceId());
+        ps.setString(i++, expr);
+        if (o.workspaceId() != null) {
+            ps.setString(i++, o.workspaceId());
+        }
+        return i;
+    }
+
+    /** {@code search_notes_fts}: the ranked winners with their bodies. */
+    public List<NoteFtsMatch> searchNotesFts(Connection c, String expr, NoteFtsOptions o) throws SQLException {
+        if (expr.isBlank() || (o.limit() != null && o.limit() == 0)) {
+            return List.of();
+        }
+        String ranked = rankedSql(o);
+        String candidates = o.after() != null ? "SELECT * FROM (" + ranked + ") WHERE " + AFTER_CURSOR + " ORDER BY adjusted_rank ASC, updated_at DESC, workspace_id ASC, note_id ASC LIMIT ?" : ranked + " ORDER BY adjusted_rank ASC, c.updated_at DESC, c.workspace_id ASC, c.note_id ASC LIMIT ?";
+        String sql = "SELECT n.id AS note_id, n.workspace_id, n.title, n.content, n.tags, n.updated_at, n.is_archived, top.workspace_archived, top.adjusted_rank FROM (" + candidates + ") top JOIN note n ON n.id = top.note_id AND n.workspace_id = top.workspace_id ORDER BY top.adjusted_rank ASC, top.updated_at DESC, top.workspace_id ASC, top.note_id ASC";
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            int i = bindRanked(ps, expr, o);
+            if (o.after() != null) {
+                var a = o.after();
+                ps.setDouble(i++, a.rank());
+                ps.setDouble(i++, a.rank());
+                ps.setString(i++, a.updatedAt());
+                ps.setString(i++, a.updatedAt());
+                ps.setString(i++, a.workspaceId());
+                ps.setString(i++, a.workspaceId());
+                ps.setString(i++, a.noteId());
+            }
+            ps.setLong(i, o.limit() == null ? -1 : o.limit());
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<NoteFtsMatch>();
+                while (rs.next()) {
+                    out.add(
+                            new NoteFtsMatch(
+                                    rs.getString("note_id"),
+                                    rs.getString("workspace_id"),
+                                    rs.getString("title"),
+                                    rs.getString("content"),
+                                    stringList(rs.getString("tags")),
+                                    rs.getString("updated_at"),
+                                    rs.getLong("is_archived") != 0,
+                                    rs.getLong("workspace_archived") != 0,
+                                    rs.getDouble("adjusted_rank")));
+                }
+                return out;
+            }
+        }
+    }
+
+    /** {@code note_fts_positions}: the current ranked keys of the given notes. */
+    public List<NoteFtsCursor> noteFtsPositions(Connection c, String expr, NoteFtsOptions o,
+            List<String[]> notes)
+            throws SQLException {
+        if (expr.isBlank() || notes.isEmpty()) {
+            return List.of();
+        }
+        String sql = "SELECT note_id, workspace_id, updated_at, adjusted_rank FROM (" + rankedSql(o) + ") WHERE (workspace_id, note_id) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))";
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            int i = bindRanked(ps, expr, o);
+            ps.setString(i,
+                    Json.write(notes.stream()
+                                    .map(List::of)
+                                    .toList()));
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<NoteFtsCursor>();
+                while (rs.next()) {
+                    out.add(new NoteFtsCursor(rs.getDouble("adjusted_rank"), rs.getString("updated_at"), rs.getString("workspace_id"),
+                            rs.getString("note_id")));
                 }
                 return out;
             }
