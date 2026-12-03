@@ -10,9 +10,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
@@ -28,12 +31,21 @@ public final class TaskService {
     static final int TASK_LIST_MAX_LIMIT = 1_000;
 
     private final Store store;
+    private final EventBus events;
 
-    public TaskService(Store store) {
+    public TaskService(Store store, EventBus events) {
         this.store = store;
+        this.events = events;
     }
 
     public void register(Router router) {
+        router.register("task.subscribe", this::subscribe);
+        router.register("task.unsubscribe", (p, c) -> {
+            if (!(p.raw().get("subscriptionId") instanceof String id) || id.isEmpty()) {
+                throw RpcException.invalidParams("subscriptionId is required");
+            }
+            return Map.of("success", events.unsubscribe(c, id));
+        });
         router.register("task.list", (p, c) -> list(p));
         router.register("task.get", (p, c) -> get(p));
         router.register("task.getMyTask", (p, c) -> getMyTask(p));
@@ -316,5 +328,133 @@ public final class TaskService {
             result.put("unmetDependsOn", unmet);
         }
         return result;
+    }
+
+    // ---- task.subscribe (§6.9) ---------------------------------------------------------------
+
+    /**
+     * A task note as the task channel serves it: the note wire shape plus
+     * {@code specLinked}.
+     */
+    private static Map<String, Object> stamp(Map<String, Object> row, Set<String> linked, String id) {
+        var m = new LinkedHashMap<>(row);
+        m.put("specLinked", linked.contains(id));
+        return m;
+    }
+
+    private static Set<String> linkedOf(List<NoteRow> notes) {
+        return notes.stream()
+                    .filter(n -> n.id().equals("spec"))
+                    .findFirst()
+                    .map(n -> specTaskIds(n.content()))
+                    .orElse(Set.of());
+    }
+
+    /**
+     * {@code task.subscribe}: ack, the seq-0 snapshot (the first 200 task notes
+     * in {@code (createdAt, id)} order, note-shaped with {@code specLinked},
+     * plus {@code nextToken} for {@code task.list}), then intentd's {@code
+     * task_delta}: a re-read task as {@code added} / {@code updated}, a demoted
+     * or deleted one as {@code removedIds}, and on a spec change the tasks
+     * whose {@code specLinked} flipped.
+     */
+    private Map<String, Object> subscribe(Params p, Connection connection) {
+        String workspaceId = requireWorkspace(p);
+        String replaceGroup = p.raw().get("replaceGroup") instanceof String g ? g : null;
+        String[] id = new String[1];
+        var seq = new AtomicLong(1);
+        var linked = new HashSet<String>();
+        var subscription = events.subscribeChannel(
+                connection,
+                List.of("note:created", "note:updated", "note:deleted", "task:status-changed"),
+                workspaceId,
+                replaceGroup,
+                () -> {
+                    List<NoteRow> notes = store.tx(db -> store.listNotes(db, workspaceId));
+                    Map<String, String> statuses = NoteService.statusById(notes);
+                    linked.clear();
+                    linked.addAll(linkedOf(notes));
+                    var tasks = new ArrayList<NoteRow>();
+                    for (NoteRow n : notes) {
+                        if (n.taskJson() != null) {
+                            tasks.add(NoteService.projectUnmet(n, statuses));
+                        }
+                    }
+                    tasks.sort(Comparator.comparing(NoteRow::createdAt).thenComparing(NoteRow::id));
+                    var page = NoteReadBounds.takePage(
+                            tasks,
+                            TASK_LIST_DEFAULT_LIMIT,
+                            NoteReadBounds.BUDGET,
+                            n -> stamp(NoteService.toWire(n), linked, n.id()),
+                            (n, room) ->
+                                    stamp(NoteReadBounds.rowWithin(n, Math.max(0, room - 20)), linked, n.id()));
+                    NoteRow last = page.last() < 0 ? null : tasks.get(page.last());
+                    return NoteService.subscriptionPush(
+                            id[0],
+                            "snapshot",
+                            0,
+                            "snapshot",
+                            page.rows(),
+                            true,
+                            last == null ? null : NoteReadBounds.pageToken("task.list:" + workspaceId, last.createdAt(), last.id()));
+                },
+                event -> {
+                    Map<String, Object> delta = delta(workspaceId, event, linked);
+                    return delta == null ? null : NoteService.subscriptionPush(id[0], "delta", seq.getAndIncrement(), "delta", delta,
+                            false, null);
+                });
+        id[0] = subscription.id();
+        Router.afterReply(subscription::start);
+        return Map.of("subscriptionId", subscription.id());
+    }
+
+    /** intentd's {@code task_delta} with its tracked spec link set. */
+    private Map<String, Object> delta(String workspaceId, Map<String, Object> event, Set<String> linked) {
+        @SuppressWarnings("unchecked")
+        var data = (Map<String, Object>) event.get("data");
+        if (!(data.get("noteId") instanceof String noteId)) {
+            return null;
+        }
+        String type = (String) event.get("type");
+        List<NoteRow> notes = store.tx(db -> store.listNotes(db, workspaceId));
+        Map<String, String> statuses = NoteService.statusById(notes);
+        if (noteId.equals("spec") && (type.equals("note:updated") || type.equals("note:deleted"))) {
+            Set<String> now = linkedOf(notes);
+            var flipped = new HashSet<String>(linked);
+            flipped.addAll(now);
+            var both = new HashSet<String>(linked);
+            both.retainAll(now);
+            flipped.removeAll(both);
+            var updated = new ArrayList<Object>();
+            for (NoteRow n : notes) {
+                if (n.taskJson() != null && flipped.contains(n.id())) {
+                    updated.add(stamp(NoteService.toWire(NoteService.projectUnmet(n, statuses)),
+                            now, n.id()));
+                }
+            }
+            linked.clear();
+            linked.addAll(now);
+            return updated.isEmpty() ? null : Map.of("updated", updated);
+        }
+        if (type.equals("note:deleted")) {
+            return Map.of("removedIds", List.of(noteId));
+        }
+        NoteRow note = notes.stream()
+                            .filter(n -> n.id().equals(noteId))
+                            .findFirst()
+                            .orElse(null);
+        if (note == null) {
+            return null;
+        }
+        if (note.taskJson() == null) {
+            return type.equals("note:created") ? null : Map.of("removedIds", List.of(noteId));
+        }
+        if (linkedOf(notes).contains(noteId)) {
+            linked.add(noteId);
+        } else {
+            linked.remove(noteId);
+        }
+        return Map.of(type.equals("note:created") ? "added" : "updated",
+                List.of(stamp(NoteService.toWire(NoteService.projectUnmet(note, statuses)), linked, noteId)));
     }
 }

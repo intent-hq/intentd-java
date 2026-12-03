@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.json;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +37,56 @@ public final class Json {
         return out.toString();
     }
 
+    /**
+     * serde_json's {@code to_string_pretty}: two-space indent, {@code ": "}
+     * after keys, {@code {}} and {@code []} for empty containers.
+     */
+    public static String writePretty(Object value) {
+        var out = new StringBuilder();
+        writePretty(value, out, 0);
+        return out.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void writePretty(Object value, StringBuilder out, int depth) {
+        String pad = "  ".repeat(depth + 1);
+        switch (value) {
+            case Map<?, ?> map when !map.isEmpty() -> {
+                out.append("{\n");
+                boolean first = true;
+                for (var entry : ((Map<String, Object>) map).entrySet()) {
+                    if (!first) {
+                        out.append(",\n");
+                    }
+                    first = false;
+                    out.append(pad);
+                    writeString(entry.getKey(), out);
+                    out.append(": ");
+                    writePretty(entry.getValue(), out, depth + 1);
+                }
+                out.append('\n')
+                   .append("  ".repeat(depth))
+                   .append('}');
+            }
+            case List<?> list when !list.isEmpty() -> {
+                out.append("[\n");
+                boolean first = true;
+                for (Object item : list) {
+                    if (!first) {
+                        out.append(",\n");
+                    }
+                    first = false;
+                    out.append(pad);
+                    writePretty(item, out, depth + 1);
+                }
+                out.append('\n')
+                   .append("  ".repeat(depth))
+                   .append(']');
+            }
+            default -> write(value, out);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static void write(Object value, StringBuilder out) {
         switch (value) {
@@ -44,6 +95,8 @@ public final class Json {
             case Boolean b -> out.append(b);
             case Double d when d.isNaN() || d.isInfinite() -> out.append("null");
             case Float f when f.isNaN() || f.isInfinite() -> out.append("null");
+            case Double d -> out.append(formatDouble(d));
+            case Float f -> out.append(formatDouble(f.doubleValue()));
             case Number n -> out.append(n);
             case Map<?, ?> map -> {
                 out.append('{');
@@ -73,6 +126,46 @@ public final class Json {
             }
             default -> writeString(value.toString(), out);
         }
+    }
+
+    /**
+     * A finite double as serde_json writes it (ryu): the shortest digits that
+     * round-trip, plain between 1e-5 and 1e16, else {@code 1.5e-7} style.
+     */
+    static String formatDouble(double d) {
+        if (d == 0) {
+            return (1 / d < 0) ? "-0.0" : "0.0";
+        }
+        var dec = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();
+        String digits = dec.unscaledValue().toString();
+        int length = digits.length();
+        int k = -dec.scale();
+        int kk = length + k;
+        var out = new StringBuilder(d < 0 ? "-" : "");
+        if (k >= 0 && kk <= 16) {
+            out.append(digits)
+               .append("0".repeat(k))
+               .append(".0");
+        } else if (kk > 0 && kk <= 16) {
+            out.append(digits, 0, kk)
+               .append('.')
+               .append(digits, kk, length);
+        } else if (kk > -5 && kk <= 0) {
+            out.append("0.")
+               .append("0".repeat(-kk))
+               .append(digits);
+        } else if (length == 1) {
+            out.append(digits)
+               .append('e')
+               .append(kk - 1);
+        } else {
+            out.append(digits, 0, 1)
+               .append('.')
+               .append(digits, 1, length)
+               .append('e')
+               .append(kk - 1);
+        }
+        return out.toString();
     }
 
     private static void writeString(String s, StringBuilder out) {

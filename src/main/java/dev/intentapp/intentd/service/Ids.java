@@ -30,7 +30,7 @@ public final class Ids {
         return iso(Instant.now());
     }
 
-    static String iso(Instant t) {
+    public static String iso(Instant t) {
         return SECONDS.format(t) + String.format(Locale.ROOT, ".%09dZ", t.getNano());
     }
 

@@ -899,7 +899,7 @@ public final class TaskWriteService {
                         return new Plan(note, ex.blocks(), warnings, List.of(),
                                 List.of(), List.of(), false);
                     }
-                    NoteRow next = withContent(note, working);
+                    NoteRow next = withContent(note, CommentService.reanchor(store, db, workspaceId, note.id(), working));
                     store.updateNote(db, next);
                     store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
                     for (NoteRow child : created) {
@@ -1161,7 +1161,10 @@ public final class TaskWriteService {
                     if (linked != null) {
                         return new Outcome(note, linkedId, linked.status());
                     }
-                    NoteRow next = withContent(note, CheckboxLines.applyStatus(note.content(), normalized, checkbox));
+                    NoteRow next = withContent(
+                            note,
+                            CommentService.reanchor(store, db, workspaceId, note.id(),
+                                    CheckboxLines.applyStatus(note.content(), normalized, checkbox)));
                     store.updateNote(db, next);
                     store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
                     return new Outcome(next, null, null);
@@ -1236,7 +1239,10 @@ public final class TaskWriteService {
                         return new Derived(note, update, task == null ? null : linkedId,
                                 next, false);
                     }
-                    NoteRow written = withContent(note, update.content());
+                    NoteRow written = withContent(
+                            note,
+                            CommentService.reanchor(store, db, workspaceId, note.id(),
+                                    update.content()));
                     store.updateNote(db, written);
                     store.appendNoteVersion(db, written, written.updatedAt(), VersionAuthor.USER);
                     return new Derived(written, update, task == null ? null : linkedId,

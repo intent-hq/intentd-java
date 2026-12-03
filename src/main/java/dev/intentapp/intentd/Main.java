@@ -9,12 +9,15 @@ import java.util.concurrent.CountDownLatch;
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.TokenStore;
 import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.event.EventLogService;
 import dev.intentapp.intentd.event.EventService;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AssetService;
+import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.NoteService;
+import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
@@ -101,15 +104,19 @@ public final class Main {
 
             var uds = new UdsServer(socket, router);
             var events = new EventBus();
+            events.persistTo(store);
             new EventService(events).register(router);
+            new EventLogService(store).register(router);
             var workspaces = new WorkspaceService(store, events);
             workspaces.register(router);
             var notes = new NoteService(store, workspaces, events);
             notes.register(router);
             // intentd's assets root: <data-dir>/assets.
             new AssetService(dataDir.resolve("assets")).register(router);
-            new TaskService(store).register(router);
+            new TaskService(store, events).register(router);
             new TaskWriteService(store, events, notes).register(router);
+            new CommentService(store, events, notes).register(router);
+            new PrimitiveService(notes).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);

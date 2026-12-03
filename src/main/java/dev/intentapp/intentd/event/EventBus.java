@@ -4,9 +4,11 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -17,6 +19,7 @@ import java.util.function.Supplier;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.service.Ids;
+import dev.intentapp.intentd.store.Store;
 
 /**
  * In-process event bus behind {@code events.subscribe} (protocol §6). Events
@@ -32,7 +35,31 @@ public final class EventBus {
 
     private static final Logger LOG = System.getLogger("intentd.events");
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final Map<String, Object> SYSTEM_ACTOR = Map.of("type", "system", "id", "system", "name", "System");
+    private static final Map<String, Object> SYSTEM_ACTOR = systemActor();
+
+    private static Map<String, Object> systemActor() {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("type", "system");
+        m.put("id", "system");
+        m.put("name", "System");
+        return Collections.unmodifiableMap(m);
+    }
+
+    /**
+     * Event types intentd broadcasts without storing ({@code
+     * publish_event_transient}).
+     */
+    private static final Set<String> TRANSIENT = Set.of("line-attribution:updated");
+
+    private volatile Store store;
+
+    /**
+     * Store every non-transient event in the {@code event} table before it
+     * is delivered, as intentd's bus does.
+     */
+    public void persistTo(Store store) {
+        this.store = store;
+    }
 
     private final AtomicLong subscriptionCounter = new AtomicLong();
     private final Map<Connection, Subscriber> subscribers = new ConcurrentHashMap<>();
@@ -49,6 +76,13 @@ public final class EventBus {
         event.put("timestamp", Ids.now());
         event.put("actor", SYSTEM_ACTOR);
         event.put("data", data);
+        if (store != null && !TRANSIENT.contains(type)) {
+            store.tx(db -> {
+                store.insertEvent(db, (String) event.get("id"), workspaceId,
+                        (String) event.get("timestamp"), type, SYSTEM_ACTOR, data);
+                return null;
+            });
+        }
         for (Subscriber subscriber : subscribers.values()) {
             subscriber.offer(event);
         }

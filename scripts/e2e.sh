@@ -319,6 +319,51 @@ check "a task under the spec can be ready (intentd never reached it)" '"readySpe
 check "a same-status markAsTask keeps the task metadata (intentd reset it)" '"kept": {"acceptanceCriteria": true, "estimatedEffort": true, "startedAt": true, "completedAt": true}' "$tp"
 check "timestamps have a fixed 9-digit fraction, so text order is time order" '"stampShape": true' "$tp"
 
+# ---- Comments (§5.3, §6.9) ----
+cp_="$(python3 -I "$root/scripts/commentprobe.py" "$sock" 2>&1 || true)"
+check "comment.add anchors through the plaintext fallback and reports line and text" \
+  '"added": {"success": true, "message": "Comment successfully anchored to \"daemon\"", "anchored": true, "location": {"line": 3, "anchoredText": "daemon"}}, "replay": true, "noteRev": true' "$cp_"
+check "the anchor is a marker pair around the text in the note" '"content": "# Plan\n\nShip the **<!--anchor:C:start-->daemon<!--anchor:C:end-->** soon.\nThen test it."' "$cp_"
+check "comment.add sends note:updated then comment:added" '"addEvents": [["note:updated", false], ["comment:added", true]]' "$cp_"
+check "comment.respond replies to the newest comment of the thread" '"reply": {"parentId": true, "author": "Ada", "authorType": "agent", "thread": 2}' "$cp_"
+check "a suggestion reply needs both texts" '"suggestion": "For type='"'"'suggestion'"'"', both suggestionOriginal and suggestionProposed are required"' "$cp_"
+check "comment.list serves CommentThreadSummary rows with totals" \
+  '"listed": {"totals": [1, 2], "keys": ["threadId", "noteId", "targetedText", "anchorId", "status", "createdAt", "lastActivity", "latestCommentAuthor", "latestCommentAuthorType", "latestCommentAt", "commentCount", "comments"], "targetedText": "daemon", "anchorId": "C:start|C:end", "next": null}' "$cp_"
+check "comment.getThread finds the thread by a reply id and keeps the anchor context" '"rootContext": {"before": "# Plan\n\nShip the **", "after": "** soon.\nThen test it."}, "replies": 1' "$cp_"
+check "comment.resolveThread resolves every comment of the thread" '"resolved": {"success": true, "resolved": true, "status": "resolved", "commentCount": 2}, "afterResolve": 1' "$cp_"
+check "note.edit matches across anchor markers and keeps the anchor" '"edit": true, "edited": "# Plan\n\nShip the **<!--anchor:C:start-->daemon<!--anchor:C:end-->** today.\nThen test it."' "$cp_"
+check "a write that removes the anchored text orphans the comment and drops its markers" '"orphan": true, "markersGone": true' "$cp_"
+check "another workspace cannot read or resolve this spec's threads (intentd could)" '"specAdd": "searchContext is required and must be non-empty", "cross": "Thread not found: ' "$cp_"
+check "comment.subscribe: snapshot, then a delta per add, reply, resolve (intentd sent none) and delete" \
+  '"snapshot": [["snapshot", 0, [], null]]' "$cp_"
+check "comment channel deltas" '"channel": [[1, ["updated"], "open", 1], [2, ["updated"], "open", 2], [3, ["updated"], "resolved", 2], [4, ["updated"], "resolved", 1]]' "$cp_"
+check "comment errors follow intentd" \
+  '"errors": {"dupContext": "The search context appears multiple times in the document.", "notFound": "Could not find the search context in the document.", "badId": "Invalid '"'"'commentId'"'"': nope. Must be a canonical hyphenated UUID.", "badType": "Invalid '"'"'authorType'"'"': robot. Must be '"'"'user'"'"' or '"'"'agent'"'"'.", "badSince": "Invalid '"'"'since'"'"' timestamp: yesterday. Must be ISO 8601 format.", "noThread": "Either threadId or commentId must be provided", "missingComment": "Comment not found: nope", "deleteMissing": "Failed to delete comment", "subNoNote": "noteId is required"}' "$cp_"
+
+# ---- task.subscribe (§6.9) ----
+tc="$(python3 -I "$root/scripts/taskchanprobe.py" "$sock" 2>&1 || true)"
+check "task.subscribe snapshot: note-shaped task rows ending in specLinked" '"snapshot": {"seq": 0, "rows": 1, "next": null, "last": "specLinked", "specLinked": false, "task": "not_started"}' "$tc"
+check "a plain note is not a task delta; marking it a task is an update" '"plain": [], "marked": [["updated", "B", "in_progress", false]]' "$tc"
+check "a spec edit re-sends exactly the tasks whose specLinked flipped" '"linked": [["updated", "A", "not_started", true]], "same": []' "$tc"
+check "a status change and a delete reach the task channel" '"status": [["updated", "A", "complete", true]], "deleted": [["removedIds", "B"]], "unlinked": [["updated", "A", "complete", false]]' "$tc"
+check "task.subscribe without workspaceId is invalid-params" '"noWorkspace": "workspaceId is required"' "$tc"
+
+# ---- Note primitives (§5.2) ----
+pp="$(python3 -I "$root/scripts/primitiveprobe.py" "$sock" 2>&1 || true)"
+check "primitive.* appends a pretty-printed ws-block and returns the trimmed content" '"keys": ["ok", "primitiveId", "noteId", "content"], "ok": true, "idMatches": true, "kind": "reference", "start": true, "end": true' "$pp"
+check "addReference: symbol target and snapshot" '"ref": {"version": 1, "type": "reference", "createdBy": "agent", "target": {"kind": "symbol", "semanticId": "src/a.ts#symbol:Foo"}, "description": "the foo", "snapshot": {"code": "fn foo() {}", "filePath": "src/a.ts", "language": "typescript"}}' "$pp"
+check "addCli defaults an empty cwd to ./; addPatch wraps one patch" '"cli": {"version": 1, "type": "cli", "createdBy": "agent", "command": "ls -la", "description": "list", "cwd": "./", "display": {"showCommandPrefix": "$"}}, "patch": {"version": 1, "type": "patch", "createdBy": "agent", "description": "fix", "patches": [{"filePath": "src/a.ts", "diff": "@@ -1 +1 @@"}]}' "$pp"
+check "primitive errors" '"missing": "Missing required parameter: description", "noNote": "Note not found: nope"' "$pp"
+
+# ---- Durable event log (§5.10) ----
+el="$(python3 -I "$root/scripts/eventlogprobe.py" "$sock" 2>&1 || true)"
+check "event.query serves stored events newest first, in intentd's Event shape" '"keys": ["id", "workspaceId", "timestamp", "type", "actor", "data"], "actor": {"type": "system", "id": "system", "name": "System"}, "types": ["note:updated", "note:created", "note:created", "note:created", "note:created", "workspace:created"], "newestFirst": true' "$el"
+check "event.query filters by prefix, exact type and limit" '"notesOnly": ["note:updated", "note:created", "note:created", "note:created", "note:created"], "exact": ["note:updated"], "limited": 2' "$el"
+check "event.query pages with an offset token" '"page1": {"n": 2, "token": "eyJvIjoyfQ"}, "walk": true' "$el"
+check "an unknown actorType matches nothing; the system actor matches all" '"unknownActor": [], "unknownActorPaged": {"items": [], "nextToken": null}, "systemActor": true' "$el"
+check "line-attribution:updated is not stored" '"noTransient": true' "$el"
+check "event.workspaceSummary and event.agentActivity aggregate the log" '"summary": {"recentFiles": [], "activeAgents": [], "topChangedFiles": []}, "rate": true, "agents": [], "agentFiles": []' "$el"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \

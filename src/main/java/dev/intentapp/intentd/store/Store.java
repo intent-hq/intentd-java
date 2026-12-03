@@ -9,12 +9,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.json.Json.ParseException;
 
 /**
  * SQLite store. Table and column names follow intentd's {@code intent-store/migrations/0001_init.sql}
@@ -167,7 +171,51 @@ public final class Store implements AutoCloseable {
         UPDATE note_version SET date = CASE WHEN length(date) = 20 THEN substr(date, 1, 19) || '.000000000Z' ELSE substr(date, 1, 20) || substr(substr(date, 21, length(date) - 21) || '000000000', 1, 9) || 'Z' END WHERE date LIKE '____-__-__T__:__:__%Z';
         UPDATE note_line_attribution SET computed_at = CASE WHEN length(computed_at) = 20 THEN substr(computed_at, 1, 19) || '.000000000Z' ELSE substr(computed_at, 1, 20) || substr(substr(computed_at, 21, length(computed_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE computed_at LIKE '____-__-__T__:__:__%Z';
         UPDATE idempotency_key SET created_at = CASE WHEN length(created_at) = 20 THEN substr(created_at, 1, 19) || '.000000000Z' ELSE substr(created_at, 1, 20) || substr(substr(created_at, 21, length(created_at) - 21) || '000000000', 1, 9) || 'Z' END WHERE created_at LIKE '____-__-__T__:__:__%Z';
-        """,};
+        """,
+        // intent-store 0002 + 0030: comments, scoped by workspace, cascading with their note.
+        // Threads derive from thread_id; the non-column fields live in extra_json.
+        """
+        CREATE TABLE comment (
+          id            TEXT PRIMARY KEY,
+          thread_id     TEXT NOT NULL,
+          note_id       TEXT,
+          workspace_id  TEXT NOT NULL,
+          kind          TEXT NOT NULL,
+          content       TEXT NOT NULL,
+          author        TEXT NOT NULL,
+          author_type   TEXT NOT NULL,
+          status        TEXT NOT NULL DEFAULT 'open',
+          parent_id     TEXT,
+          anchor_json   TEXT NOT NULL,
+          anchor_text   TEXT,
+          extra_json    TEXT,
+          created_at    TEXT NOT NULL,
+          updated_at    TEXT NOT NULL,
+          FOREIGN KEY (note_id, workspace_id) REFERENCES note(id, workspace_id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_comment_note ON comment(note_id, workspace_id);
+        CREATE INDEX idx_comment_thread ON comment(thread_id);
+        """,
+        // intent-store 0003 + 0010 + 0051: the durable event log.
+        """
+        CREATE TABLE event (
+          id              TEXT PRIMARY KEY,
+          workspace_id    TEXT NOT NULL,
+          timestamp       TEXT NOT NULL,
+          event_type      TEXT NOT NULL,
+          actor           TEXT NOT NULL,
+          session_id      TEXT,
+          correlation_id  TEXT,
+          parent_event_id TEXT,
+          data_json       TEXT NOT NULL DEFAULT '{}',
+          metadata_json   TEXT
+        );
+        CREATE INDEX idx_event_ws_time ON event(workspace_id, timestamp);
+        CREATE INDEX idx_event_type ON event(event_type);
+        CREATE INDEX idx_event_session ON event(session_id);
+        CREATE INDEX idx_event_type_time ON event(event_type, timestamp);
+        """,
+    };
 
     /**
      * Splits a migration into statements: a statement ends with a line ending
@@ -730,6 +778,310 @@ public final class Store implements AutoCloseable {
             }
         }
         return out;
+    }
+
+    // ---- events ----
+
+    /** One stored event, as intentd's {@code Event}. */
+    public record EventRow(
+            String id,
+            String workspaceId,
+            String timestamp,
+            String type,
+            Object actor,
+            String sessionId,
+            String correlationId,
+            String parentEventId,
+            Object metadata,
+            Object data) {
+        /** serde's field order for {@code Event}. */
+        public Map<String, Object> toWire() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("id", id);
+            m.put("workspaceId", workspaceId);
+            m.put("timestamp", timestamp);
+            m.put("type", type);
+            m.put("actor", actor);
+            if (sessionId != null) {
+                m.put("sessionId", sessionId);
+            }
+            if (correlationId != null) {
+                m.put("correlationId", correlationId);
+            }
+            if (parentEventId != null) {
+                m.put("parentEventId", parentEventId);
+            }
+            if (metadata != null) {
+                m.put("metadata", metadata);
+            }
+            m.put("data", data);
+            return m;
+        }
+    }
+
+    public void insertEvent(
+            Connection c,
+            String id,
+            String workspaceId,
+            String timestamp,
+            String type,
+            Object actor,
+            Object data)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO event (id, workspace_id, timestamp, event_type, actor, data_json) VALUES (?,?,?,?,?,?)")) {
+            ps.setString(1, id);
+            ps.setString(2, workspaceId);
+            ps.setString(3, timestamp);
+            ps.setString(4, type);
+            ps.setString(5, Json.write(actor));
+            ps.setString(6, Json.write(data));
+            ps.executeUpdate();
+        }
+    }
+
+    /**
+     * intentd's {@code EventQuery}: every field optional; {@code since} is
+     * inclusive; rows come newest first ({@code timestamp DESC, id DESC}).
+     */
+    public record EventQuery(
+            String workspaceId,
+            List<String> types,
+            String typePrefix,
+            String actorType,
+            String actorId,
+            String since,
+            String pathPrefix,
+            Long limit,
+            Long offset) {}
+
+    public List<EventRow> queryEvents(Connection c, EventQuery q) throws SQLException {
+        var sql = new StringBuilder("SELECT id, workspace_id, timestamp, event_type, actor, session_id, correlation_id, parent_event_id, metadata_json, data_json FROM event WHERE event_type NOT LIKE 'desktop:%' AND event_type NOT GLOB 'discussion:*'");
+        var args = new ArrayList<Object>();
+        if (q.workspaceId() != null) {
+            sql.append(" AND workspace_id = ?");
+            args.add(q.workspaceId());
+        }
+        if (q.types() != null && !q.types().isEmpty()) {
+            sql.append(" AND event_type IN (")
+               .append(String.join(", ", Collections.nCopies(q.types().size(), "?")))
+               .append(')');
+            args.addAll(q.types());
+        }
+        if (q.typePrefix() != null) {
+            sql.append(" AND substr(event_type, 1, ?) = ?");
+            args.add((long) q.typePrefix().codePointCount(0, q.typePrefix()
+                    .length()));
+            args.add(q.typePrefix());
+        }
+        if (q.actorType() != null) {
+            sql.append(" AND json_extract(actor, '$.type') = ?");
+            args.add(q.actorType());
+        }
+        if (q.actorId() != null) {
+            sql.append(" AND json_extract(actor, '$.id') = ?");
+            args.add(q.actorId());
+        }
+        if (q.since() != null) {
+            sql.append(" AND timestamp >= ?");
+            args.add(q.since());
+        }
+        if (q.pathPrefix() != null) {
+            String pat = q.pathPrefix()
+                          .replace("\\", "\\\\")
+                          .replace("%", "\\%")
+                          .replace("_", "\\_")
+                    + "%";
+            sql.append(" AND (json_extract(data_json, '$.path') LIKE ? ESCAPE '\\' OR json_extract(data_json, '$.relativePath') LIKE ? ESCAPE '\\')");
+            args.add(pat);
+            args.add(pat);
+        }
+        sql.append(" ORDER BY timestamp DESC, id DESC");
+        if (q.limit() != null) {
+            sql.append(" LIMIT ?");
+            args.add(q.limit());
+            if (q.offset() != null) {
+                sql.append(" OFFSET ?");
+                args.add(q.offset());
+            }
+        }
+        try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
+            for (int i = 0; i < args.size(); i++) {
+                ps.setObject(i + 1, args.get(i));
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<EventRow>();
+                while (rs.next()) {
+                    String metadata = rs.getString("metadata_json");
+                    out.add(
+                            new EventRow(
+                                    rs.getString("id"),
+                                    rs.getString("workspace_id"),
+                                    rs.getString("timestamp"),
+                                    rs.getString("event_type"),
+                                    Json.parse(rs.getString("actor")),
+                                    rs.getString("session_id"),
+                                    rs.getString("correlation_id"),
+                                    rs.getString("parent_event_id"),
+                                    metadata == null ? null : Json.parse(metadata),
+                                    Json.parse(rs.getString("data_json"))));
+                }
+                return out;
+            }
+        }
+    }
+
+    // ---- comments ----
+
+    /**
+     * One comment row. {@code anchorJson} is the {@code CommentAnchor} JSON (or
+     * {@code null} for replies); {@code extra} holds the camelCase fields of
+     * intentd's {@code extra_json} ({@code anchorBefore}, {@code anchorAfter},
+     * {@code suggestionOriginal}, {@code suggestionProposed}, {@code
+     * isOrphaned}).
+     */
+    public record CommentRow(
+            String id,
+            String threadId,
+            String noteId,
+            String workspaceId,
+            String kind,
+            String content,
+            String author,
+            String authorType,
+            String status,
+            String parentId,
+            String anchorJson,
+            String anchorText,
+            Map<String, Object> extra,
+            String createdAt,
+            String updatedAt) {
+        public String extraString(String key) {
+            return extra.get(key) instanceof String v ? v : null;
+        }
+
+        public boolean orphaned() {
+            return Boolean.TRUE.equals(extra.get("isOrphaned"));
+        }
+    }
+
+    private static final String COMMENT_COLUMNS = "id, thread_id, note_id, workspace_id, kind, content, author, author_type, status, parent_id, anchor_json, anchor_text, extra_json, created_at, updated_at";
+
+    /** Insert a comment; false when the id is taken. */
+    public boolean insertComment(Connection c, CommentRow r) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT OR IGNORE INTO comment (" + COMMENT_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+            ps.setString(1, r.id());
+            ps.setString(2, r.threadId());
+            ps.setString(3, r.noteId());
+            ps.setString(4, r.workspaceId());
+            ps.setString(5, r.kind());
+            ps.setString(6, r.content());
+            ps.setString(7, r.author());
+            ps.setString(8, r.authorType());
+            ps.setString(9, r.status());
+            ps.setString(10, r.parentId());
+            ps.setString(11, r.anchorJson());
+            ps.setString(12, r.anchorText());
+            ps.setString(13, r.extra().isEmpty() ? null : Json.write(r.extra()));
+            ps.setString(14, r.createdAt());
+            ps.setString(15, r.updatedAt());
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    /** intentd's {@code list_comments_in_workspace}: by creation time, then id. */
+    public List<CommentRow> listComments(Connection c, String workspaceId, String noteId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + COMMENT_COLUMNS + " FROM comment WHERE workspace_id = ? AND note_id = ? ORDER BY created_at, id")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, noteId);
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<CommentRow>();
+                while (rs.next()) {
+                    out.add(comment(rs));
+                }
+                return out;
+            }
+        }
+    }
+
+    /**
+     * intentd's {@code delete_comment_in_note}: the deleted row's thread id, or
+     * empty.
+     */
+    public Optional<String> deleteComment(Connection c, String workspaceId, String noteId,
+            String id)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM comment WHERE workspace_id = ? AND note_id = ? AND id = ? RETURNING thread_id")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, noteId);
+            ps.setString(3, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * intentd's {@code set_thread_status}: every comment of the thread; rows
+     * changed.
+     */
+    public int setThreadStatus(Connection c, String workspaceId, String threadId,
+            String status, String now)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE comment SET status = ?, updated_at = ? WHERE workspace_id = ? AND thread_id = ?")) {
+            ps.setString(1, status);
+            ps.setString(2, now);
+            ps.setString(3, workspaceId);
+            ps.setString(4, threadId);
+            return ps.executeUpdate();
+        }
+    }
+
+    /**
+     * intentd's {@code mark_comment_orphaned}: only the flag and the timestamp
+     * change.
+     */
+    public void markCommentOrphaned(Connection c, String workspaceId, String noteId,
+            String id, String now)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE comment SET extra_json = json_set(COALESCE(extra_json, '{}'), '$.isOrphaned', json('true')), updated_at = ? WHERE workspace_id = ? AND note_id = ? AND id = ?")) {
+            ps.setString(1, now);
+            ps.setString(2, workspaceId);
+            ps.setString(3, noteId);
+            ps.setString(4, id);
+            ps.executeUpdate();
+        }
+    }
+
+    private static CommentRow comment(ResultSet rs) throws SQLException {
+        Map<String, Object> extra = Map.of();
+        String json = rs.getString("extra_json");
+        if (json != null) {
+            try {
+                if (Json.parse(json) instanceof Map<?, ?> m) {
+                    var copy = new LinkedHashMap<String, Object>();
+                    m.forEach((k, v) -> copy.put((String) k, v));
+                    extra = copy;
+                }
+            } catch (ParseException e) {
+                // intentd ignores an unreadable extra_json.
+            }
+        }
+        return new CommentRow(
+                rs.getString("id"),
+                rs.getString("thread_id"),
+                rs.getString("note_id"),
+                rs.getString("workspace_id"),
+                rs.getString("kind"),
+                rs.getString("content"),
+                rs.getString("author"),
+                rs.getString("author_type"),
+                rs.getString("status"),
+                rs.getString("parent_id"),
+                rs.getString("anchor_json"),
+                rs.getString("anchor_text"),
+                extra,
+                rs.getString("created_at"),
+                rs.getString("updated_at"));
     }
 
     @Override

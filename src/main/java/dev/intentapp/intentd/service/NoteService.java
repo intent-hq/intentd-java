@@ -172,7 +172,7 @@ public final class NoteService {
 
     // ---- note.subscribe / note.unsubscribe (§6.9) ---------------------------------------------
 
-    private static String subscriptionPush(
+    static String subscriptionPush(
             String subscriptionId,
             String kind,
             long seq,
@@ -422,7 +422,7 @@ public final class NoteService {
                             content == null && title != null
                                     ? title
                                     : cur.title(),
-                            content != null ? content : cur.content(),
+                            content != null ? CommentService.reanchor(store, db, workspaceId, cur.id(), content) : cur.content(),
                             cur.contentType(),
                             content == null && tags != null
                                     ? tags
@@ -514,7 +514,8 @@ public final class NoteService {
                             cur.id(),
                             cur.workspaceId(),
                             version.title(),
-                            version.content(),
+                            CommentService.reanchor(store, db, workspaceId, cur.id(),
+                                    version.content()),
                             cur.contentType(),
                             cur.tags(),
                             cur.isPinned(),
@@ -592,6 +593,7 @@ public final class NoteService {
                     SetContentRules.checkReduction(base != null ? base : cur.content(), content,
                             confirm);
                     SetContentRules.validate(text);
+                    text = CommentService.reanchor(store, db, workspaceId, cur.id(), text);
                     var next = new NoteRow(
                             cur.id(),
                             cur.workspaceId(),
@@ -944,11 +946,11 @@ public final class NoteService {
     }
 
     /** A surgical transform's new text plus what the result reports about it. */
-    private record Applied<T>(String text, T info) {}
+    record Applied<T>(String text, T info) {}
 
     /** The stored row before and after a surgical write, and the transform's info. */
-    private record Written<T>(NoteRow before, NoteRow after, T info,
-            Converted converted) {}
+    record Written<T>(NoteRow before, NoteRow after, T info,
+                      Converted converted) {}
 
     /**
      * The write of {@code note.add / edit / editLines} (intentd's {@code
@@ -958,7 +960,7 @@ public final class NoteService {
      * share one transaction, so the merge loop intentd runs against concurrent
      * writes is not needed.
      */
-    private <T> Written<T> surgicalWrite(String workspaceId, String noteId,
+    <T> Written<T> surgicalWrite(String workspaceId, String noteId,
             Function<String, Applied<T>> transform) {
         Written<T> written = store.tx(
                 db -> {
@@ -968,7 +970,8 @@ public final class NoteService {
                             cur.id(),
                             cur.workspaceId(),
                             cur.title(),
-                            SetContentRules.trimNoteEdges(applied.text()),
+                            CommentService.reanchor(store, db, workspaceId, cur.id(),
+                                    SetContentRules.trimNoteEdges(applied.text())),
                             cur.contentType(),
                             cur.tags(),
                             cur.isPinned(),
@@ -1076,9 +1079,9 @@ public final class NoteService {
 
     /**
      * {@code note.edit} (intentd's {@code apply_edit}): replaces the first
-     * exact match of {@code old}. Not ported: intentd's fallback that matches
-     * across comment-anchor markers (comments are not ported), so such an edit
-     * is "Text not found" here.
+     * exact match of {@code old}; failing that, the first match in the text
+     * with comment-anchor markers removed, with the markers inside it carried
+     * into the replacement ({@link Anchors#markerStrippedEdit}).
      */
     private Map<String, Object> edit(Params p) {
         String workspaceId = requireWorkspace(p);
@@ -1096,6 +1099,12 @@ public final class NoteService {
                     }
                     int idx = old.indexOf(oldText);
                     if (idx < 0) {
+                        Object[] stripped = Anchors.markerStrippedEdit(old, oldText, newText);
+                        if (stripped != null) {
+                            int from = (int) stripped[0];
+                            int to = (int) stripped[1];
+                            return new Applied<>(old.substring(0, from) + stripped[2] + old.substring(to), new long[] {old.codePointCount(0, from), 0});
+                        }
                         String searched = oldText.substring(0, oldText.offsetByCodePoints(0, Math.min(200, codePoints(oldText))));
                         throw SetContentRules.internal("Text not found in note. Make sure old matches exactly (including whitespace and line breaks).\n\nNote content length: "
                                 + codePoints(old)
@@ -1250,7 +1259,10 @@ public final class NoteService {
         String key = note.workspaceId() + "\u0000" + note.id();
         ScheduledFuture<?> next = attributionTimers.schedule(() -> {
             try {
-                computeAttribution(note.workspaceId(), note.id());
+                // A note deleted since the write has nothing to attribute.
+                if (store.tx(db -> store.findNote(db, note.workspaceId(), note.id())).isPresent()) {
+                    computeAttribution(note.workspaceId(), note.id());
+                }
             } catch (RuntimeException e) {
                 System.getLogger("intentd.notes").log(Level.WARNING, "line-attribution recompute failed for " + note.id() + ": " + e.getMessage());
             }
