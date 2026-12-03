@@ -17,6 +17,7 @@ import java.util.function.Function;
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.CrossWorkspace.Search;
 
 /**
  * The {@code ws.app.*} bindings (intentd {@code bindings/app}). Every
@@ -132,7 +133,7 @@ final class AppBindings {
             case "workspaces" -> switch (rest) {
                         case "list" -> workspacesList(args);
                         case "get" -> workspacesGet(args);
-                        case "search" -> throw new HostError("unsupported: ws.app.workspaces.search is not available in this daemon yet; use ws.app.workspaces.list({ filter: { query } })");
+                        case "search" -> workspacesSearch(raw);
                         case "transfer" -> throw new HostError("unsupported: ws.app.workspaces.transfer is not available in this daemon yet");
                         case "create" -> workspacesCreate(raw);
                         case "archive" -> bulkCard(List.of(requiredId(args)), false, true);
@@ -1257,6 +1258,54 @@ final class AppBindings {
                     });
         }
         return results;
+    }
+
+    /**
+     * {@code search}: free text and/or a PR across every workspace, optionally
+     * one repository.
+     */
+    private Object workspacesSearch(Object raw) {
+        Map<?, ?> args = raw instanceof String q
+                ? Map.of("query", q)
+                : raw instanceof Map<?, ?> m ? m : Map.of();
+        String[] repository = null;
+        Object r = args.get("repository");
+        if (r != null) {
+            if (!(r instanceof String rs)) {
+                throw new HostError("repository must be an \"owner/name\" string");
+            }
+            String t = rs.strip();
+            int slash = t.indexOf('/');
+            String owner = slash < 0 ? "" : t.substring(0, slash);
+            String name = slash < 0 ? "" : t.substring(slash + 1);
+            if (name.toLowerCase(Locale.ROOT).endsWith(".git")) {
+                name = name.substring(0, name.length() - 4);
+            }
+            if (!validRepoPart(owner) || !validRepoPart(name)) {
+                throw new HostError("repository `" + t + "` must be \"owner/name\"");
+            }
+            repository = new String[] {owner.strip().toLowerCase(Locale.ROOT), name.strip().toLowerCase(Locale.ROOT)};
+        }
+        Search search;
+        try {
+            search = CrossWorkspace.parseSearch(args);
+        } catch (RpcException e) {
+            throw new HostError(e.getMessage());
+        }
+        try {
+            var result = new CrossWorkspace(runtime.store).searchAll(search, repository);
+            AgentBindings.insertWorkspaceLinks(result);
+            return result;
+        } catch (RpcException e) {
+            throw new HostError(domainText(e));
+        }
+    }
+
+    private static boolean validRepoPart(String part) {
+        return !part.isEmpty()
+                && !part.contains("/")
+                && !part.contains(" ")
+                && !part.contains("#");
     }
 
     @SuppressWarnings("unchecked")

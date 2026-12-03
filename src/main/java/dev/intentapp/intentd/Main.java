@@ -247,6 +247,9 @@ public final class Main {
             hooks.register(router);
             workspaces.onArchive(hooks::cancelWorkspaceHooks);
             workspaces.onDelete(hooks::abortWorkspaceTasks);
+            workspaces.onArchive(agents::clearWorkspaceSecrets);
+            workspaces.onDelete(agents::clearWorkspaceSecrets);
+            workspaces.onRetire(agents::clearWorkspaceSecrets);
             Runtime.getRuntime().addShutdownHook(new Thread(hooks::close));
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);

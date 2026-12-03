@@ -1,0 +1,504 @@
+package dev.intentapp.intentd.service;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.function.Function;
+
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AgentModel.Session;
+
+/**
+ * Agent secret requests (PROTOCOL §5.56). A top-level agent asks for a
+ * secret with {@code ws.secret.request}; the user answers through a masked
+ * card that calls {@code secret.provide}, so the value never enters the
+ * transcript. The value reaches only that agent's {@code ws.host.exec}
+ * calls through {@code secretEnv}, with exact matches redacted from their
+ * output. Memory only: values are lost on restart; only the outcome is
+ * persisted ({@code secretRequestResolutions}).
+ */
+final class SecretRequests {
+    static final String MIME = "application/vnd.intent.secret-request+json";
+    static final int MAX_PENDING_PER_AGENT = 8;
+    static final int MAX_VALUE_BYTES = 16 * 1024;
+    static final int MAX_REASON_CHARS = 500;
+    static final int MAX_NAME_LEN = 64;
+    static final int MAX_SECRET_ENV_ENTRIES = 32;
+    static final int MAX_ANSWERED_PER_AGENT = 32;
+    static final int MAX_RESOLUTIONS = 100;
+    static final String CODE_REQUEST_UNKNOWN = "secret-request-unknown";
+    static final String CODE_INVALID_PARAMS = "invalid-params";
+    static final String CODE_UNAVAILABLE = "secret-unavailable";
+
+    private record Pending(String requestId, String name) {}
+
+    private record Answered(String requestId, String name, String outcome) {}
+
+    private static final class Entry {
+        final TreeMap<String, String> values = new TreeMap<>();
+        final List<Pending> pending = new ArrayList<>();
+        final Set<String> surfaced = new HashSet<>();
+        final ArrayDeque<Answered> answered = new ArrayDeque<>();
+
+        boolean isEmpty() {
+            return values.isEmpty() && pending.isEmpty() && answered.isEmpty();
+        }
+    }
+
+    private record Key(String workspaceId, String agentId) {}
+
+    private final Map<Key, Entry> agents = new HashMap<>();
+    private final Map<String, Key> requests = new HashMap<>();
+    private final AgentService service;
+
+    SecretRequests(AgentService service) {
+        this.service = service;
+    }
+
+    // ---- errors --------------------------------------------------------------------------------
+
+    static RpcException error(String code, String message) {
+        return new RpcException(RpcException.INVALID_PARAMS, message, new LinkedHashMap<>(Map.of("code", code)));
+    }
+
+    static RpcException invalid(String message) {
+        return error(CODE_INVALID_PARAMS, message);
+    }
+
+    static RpcException unknownRequest(String requestId) {
+        return error(CODE_REQUEST_UNKNOWN, "secret request " + requestId + " is not pending: it was already answered, or it was lost when Intent restarted. Ask the agent to request the secret again.");
+    }
+
+    static RpcException unavailable(String name) {
+        return error(CODE_UNAVAILABLE, CODE_UNAVAILABLE + ": secret " + name + " is not available to this agent. Secrets are held in memory and are lost when Intent restarts. Call ws.secret.request({ name: \"" + name + "\", reason }) and end your turn.");
+    }
+
+    /** {@code validate_secret_name}. */
+    static void validateName(String name) {
+        boolean valid = name.length() <= MAX_NAME_LEN
+                && !name.isEmpty()
+                && name.charAt(0) >= 'A'
+                && name.charAt(0) <= 'Z';
+        for (int i = 1;
+             valid && i < name.length();
+             i++) {
+            char c = name.charAt(i);
+            valid = c >= 'A' && c <= 'Z'
+                    || c >= '0' && c <= '9'
+                    || c == '_';
+        }
+        if (!valid) {
+            throw invalid("invalid secret name " + Json.write(name) + ": use 1-" + MAX_NAME_LEN + " characters of A-Z, 0-9 and _, starting with a letter (for example OPENROUTER_API_KEY)");
+        }
+    }
+
+    // ---- wire ----------------------------------------------------------------------------------
+
+    void register(Router router) {
+        router.register(
+                "secret.provide",
+                (p, c) -> {
+                    String ws = AgentService.requireWorkspace(p.raw());
+                    String requestId = requireStr(p.raw(), "requestId");
+                    if (!(p.raw().get("value") instanceof String value)) {
+                        throw RpcException.invalidParams("Missing required parameter: value");
+                    }
+                    return answer(ws, requestId, "provided", value);
+                });
+        router.register(
+                "secret.dismiss",
+                (p, c) -> answer(AgentService.requireWorkspace(p.raw()), requireStr(p.raw(), "requestId"), "declined", null));
+        router.register("secret.list",
+                (p, c) -> list(AgentService.requireWorkspace(p.raw()), AgentService.requireAgentId(p.raw())));
+        router.register(
+                "secret.forget",
+                (p, c) -> forget(AgentService.requireWorkspace(p.raw()), AgentService.requireAgentId(p.raw()), requireStr(p.raw(), "name")));
+    }
+
+    private static String requireStr(Map<String, Object> p, String key) {
+        if (p.get(key) instanceof String s) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + key);
+    }
+
+    private Session session(String ws, String agentId) {
+        var s = service.load(agentId);
+        if (s == null || !s.workspaceId.equals(ws)) {
+            throw RpcException.notFound("not found: agent session " + agentId);
+        }
+        return s;
+    }
+
+    // ---- ops -----------------------------------------------------------------------------------
+
+    /** {@code secret_request_op}: the ticket ({@code requestId}, {@code created}). */
+    Map<String, Object> request(String ws, String agentId, String name,
+            String reason) {
+        validateName(name);
+        String r = reason.strip();
+        if (r.isEmpty()) {
+            throw invalid("reason is required: say why the agent needs the secret");
+        }
+        if (r.codePointCount(0, r.length()) > MAX_REASON_CHARS) {
+            throw invalid("reason must be at most " + MAX_REASON_CHARS + " characters");
+        }
+        var s = session(ws, agentId);
+        if (s.parentAgentId != null || s.isBackground) {
+            throw invalid("only top-level agents can request secrets; report the need to your parent instead");
+        }
+        String requestId;
+        boolean created;
+        synchronized (this) {
+            var key = new Key(ws, agentId);
+            var entry = agents.computeIfAbsent(key, k -> new Entry());
+            var existing = entry.pending.stream()
+                                .filter(pe -> pe.name().equals(name))
+                                .findFirst();
+            if (existing.isPresent()) {
+                requestId = existing.get().requestId();
+                created = false;
+            } else {
+                if (entry.pending.size() >= MAX_PENDING_PER_AGENT) {
+                    throw invalid("this agent already has " + MAX_PENDING_PER_AGENT + " unanswered secret requests; end your turn and wait for the user to answer them");
+                }
+                requestId = "sec-" + UUID.randomUUID()
+                        .toString()
+                        .replace("-", "")
+                        .substring(0, 16);
+                entry.pending.add(new Pending(requestId, name));
+                requests.put(requestId, key);
+                created = true;
+            }
+        }
+        var now = service.load(agentId);
+        if (now == null || now.retiredAt != null) {
+            clearAgent(agentId);
+            throw RpcException.notFound("not found: agent session " + agentId);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("requestId", requestId);
+        out.put("agentId", agentId);
+        out.put("name", name);
+        out.put("reason", r);
+        out.put("created", created);
+        return out;
+    }
+
+    synchronized boolean hasPending(String ws, String agentId) {
+        var e = agents.get(new Key(ws, agentId));
+        return e != null && !e.pending.isEmpty();
+    }
+
+    /** {@code mark_surfaced}: the persisted cards now await the user. */
+    synchronized void markSurfaced(String ws, String agentId, List<String> requestIds) {
+        var e = agents.get(new Key(ws, agentId));
+        if (e != null) {
+            for (var pe : e.pending) {
+                if (requestIds.contains(pe.requestId())) {
+                    e.surfaced.add(pe.requestId());
+                }
+            }
+        }
+    }
+
+    Map<String, Object> list(String ws, String agentId) {
+        session(ws, agentId);
+        var secrets = new ArrayList<Object>();
+        var pending = new ArrayList<Object>();
+        var answered = new ArrayList<Object>();
+        synchronized (this) {
+            var e = agents.get(new Key(ws, agentId));
+            if (e != null) {
+                e.values.keySet().forEach(n -> secrets.add(new LinkedHashMap<String, Object>(Map.of("name", n))));
+                for (var pe : e.pending) {
+                    var m = new LinkedHashMap<String, Object>();
+                    m.put("requestId", pe.requestId());
+                    m.put("name", pe.name());
+                    pending.add(m);
+                }
+                for (var a : e.answered) {
+                    var m = new LinkedHashMap<String, Object>();
+                    m.put("requestId", a.requestId());
+                    m.put("name", a.name());
+                    m.put("outcome", a.outcome());
+                    answered.add(m);
+                }
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secrets", secrets);
+        out.put("pendingRequests", pending);
+        out.put("answeredRequests", answered);
+        return out;
+    }
+
+    Map<String, Object> forget(String ws, String agentId, String name) {
+        validateName(name);
+        session(ws, agentId);
+        boolean forgotten;
+        synchronized (this) {
+            var key = new Key(ws, agentId);
+            var e = agents.get(key);
+            forgotten = e != null && e.values.remove(name) != null;
+            if (e != null && e.isEmpty()) {
+                agents.remove(key);
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("forgotten", forgotten);
+        return out;
+    }
+
+    /** {@code secret_answer_op}: provide or decline a pending request. */
+    Map<String, Object> answer(String ws, String requestId, String outcome,
+            String value) {
+        if (value != null) {
+            if (value.isEmpty()) {
+                throw invalid("value must be a non-empty string");
+            }
+            if (value.getBytes(StandardCharsets.UTF_8).length > MAX_VALUE_BYTES) {
+                throw invalid("value must be at most " + MAX_VALUE_BYTES + " bytes");
+            }
+        }
+        String owner;
+        synchronized (this) {
+            var key = requests.get(requestId);
+            if (key == null || !key.workspaceId().equals(ws)) {
+                throw unknownRequest(requestId);
+            }
+            owner = key.agentId();
+        }
+        var s = service.load(owner);
+        if (s == null || !s.workspaceId.equals(ws) || s.retiredAt != null) {
+            clearAgent(owner);
+            throw unknownRequest(requestId);
+        }
+        String name;
+        synchronized (this) {
+            var key = requests.remove(requestId);
+            var e = key == null ? null : agents.get(key);
+            var pe = e == null ? null : e.pending.stream()
+                    .filter(x -> x.requestId().equals(requestId))
+                    .findFirst()
+                    .orElse(null);
+            if (pe == null) {
+                throw unknownRequest(requestId);
+            }
+            e.pending.remove(pe);
+            e.surfaced.remove(requestId);
+            if (outcome.equals("provided") && value != null) {
+                e.values.put(pe.name(), value);
+            }
+            if (e.answered.size() >= MAX_ANSWERED_PER_AGENT) {
+                e.answered.pollFirst();
+            }
+            e.answered.addLast(new Answered(requestId, pe.name(), outcome));
+            name = pe.name();
+        }
+        service.pending.recordSecretResolution(ws, owner, requestId, outcome);
+        String content = outcome.equals("provided") ? "The user provided secret " + name + ". Use it with ws.host.exec and secretEnv: [\"" + name + "\"]; its value is never shown to you." : "The user declined to provide secret " + name + ".";
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("type", outcome.equals("provided") ? "secret_provided" : "secret_declined");
+        metadata.put("source", "system");
+        metadata.put("requestId", requestId);
+        metadata.put("name", name);
+        try {
+            service.deliverWake(ws, owner, content, metadata, null);
+        } catch (RuntimeException e) {
+            System.err.println("secret request notice delivery failed: " + e.getMessage());
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("requestId", requestId);
+        out.put("name", name);
+        return out;
+    }
+
+    /**
+     * {@code decline_secret_requests_on_message}: dismissing a message declines
+     * its cards.
+     */
+    void declineOnMessage(String ws, String agentId, Object content) {
+        for (String requestId : requestIds(content)) {
+            boolean owned;
+            synchronized (this) {
+                var key = requests.get(requestId);
+                owned = key != null && key.workspaceId().equals(ws) && key.agentId().equals(agentId);
+            }
+            if (owned) {
+                try {
+                    answer(ws, requestId, "declined", null);
+                } catch (RuntimeException e) {
+                    System.err.println("secret request decline failed: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code secret_request_ids}: the request ids of a message's secret-request
+     * cards.
+     */
+    static List<String> requestIds(Object content) {
+        var out = new ArrayList<String>();
+        if (content instanceof List<?> blocks) {
+            for (Object b : blocks) {
+                if (b instanceof Map<?, ?> m
+                        && "resource".equals(m.get("type"))
+                        && m.get("resource") instanceof Map<?, ?> r
+                        && MIME.equals(r.get("mimeType"))
+                        && r.get("text") instanceof String text) {
+                    try {
+                        if (Json.parse(text) instanceof Map<?, ?> payload && payload.get("requestId") instanceof String id) {
+                            out.add(id);
+                        }
+                    } catch (RuntimeException e) {
+                        // not a card
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    synchronized void clearAgent(String agentId) {
+        agents.keySet().removeIf(k -> k.agentId().equals(agentId));
+        requests.values().removeIf(k -> k.agentId().equals(agentId));
+    }
+
+    synchronized void clearWorkspace(String ws) {
+        agents.keySet().removeIf(k -> k.workspaceId().equals(ws));
+        requests.values().removeIf(k -> k.workspaceId().equals(ws));
+    }
+
+    // ---- host.exec secretEnv -------------------------------------------------------------------
+
+    /** {@code parse_secret_env}: (variable, secret name) pairs. */
+    static List<String[]> parseSecretEnv(Object spec) {
+        var pairs = new ArrayList<String[]>();
+        String shape = "secretEnv must be an array of secret names or an object mapping variable names to secret names";
+        if (spec instanceof List<?> items) {
+            for (Object i : items) {
+                if (!(i instanceof String n)) {
+                    throw invalid(shape);
+                }
+                pairs.add(new String[] {n, n});
+            }
+        } else if (spec instanceof Map<?, ?> map) {
+            for (var e : map.entrySet()) {
+                if (!(e.getValue() instanceof String n)) {
+                    throw invalid("secretEnv." + e.getKey() + " must be a secret name string");
+                }
+                pairs.add(new String[] {String.valueOf(e.getKey()), n});
+            }
+        } else {
+            throw invalid(shape);
+        }
+        if (pairs.size() > MAX_SECRET_ENV_ENTRIES) {
+            throw invalid("secretEnv may name at most " + MAX_SECRET_ENV_ENTRIES + " secrets");
+        }
+        for (String[] p : pairs) {
+            if (p[0].isEmpty() || p[0].contains("=") || p[0].contains("\0")) {
+                throw invalid("secretEnv variable name " + Json.write(p[0]) + " is not a valid environment variable name");
+            }
+            validateName(p[1]);
+        }
+        return pairs;
+    }
+
+    /**
+     * {@code redact}: leftmost-longest exact matches become {@code
+     * [secret:NAME]}.
+     */
+    static String redact(String text, Map<String, String> secrets) {
+        var entries = secrets.entrySet()
+                             .stream()
+                             .filter(e -> !e.getValue().isEmpty())
+                             .toList();
+        if (entries.isEmpty()) {
+            return text;
+        }
+        var out = new StringBuilder(text.length());
+        int i = 0;
+        while (i < text.length()) {
+            String bestName = null;
+            int bestLen = 0;
+            for (var e : entries) {
+                String v = e.getValue();
+                if (v.length() > bestLen && text.startsWith(v, i)) {
+                    bestLen = v.length();
+                    bestName = e.getKey();
+                }
+            }
+            if (bestName != null) {
+                out.append("[secret:")
+                   .append(bestName)
+                   .append(']');
+                i += bestLen;
+            } else {
+                out.append(text.charAt(i));
+                i++;
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * {@code exec_with_secrets}: resolve {@code secretEnv} into the env, run,
+     * redact stdout and stderr.
+     */
+    @SuppressWarnings("unchecked")
+    Object exec(String ws, String agentId, Map<Object, Object> args,
+                Function<Map<Object, Object>, Object> run) {
+        Object spec = args.remove("secretEnv");
+        if (spec == null) {
+            return run.apply(args);
+        }
+        var pairs = parseSecretEnv(spec);
+        var resolved = new LinkedHashMap<String, String>();
+        synchronized (this) {
+            var e = agents.get(new Key(ws, agentId));
+            for (String[] p : pairs) {
+                String v = e == null ? null : e.values.get(p[1]);
+                if (v == null) {
+                    throw unavailable(p[1]);
+                }
+                resolved.put(p[1], v);
+            }
+        }
+        Object envRaw = args.get("env");
+        var env = new LinkedHashMap<String, Object>();
+        if (envRaw instanceof Map<?, ?> m) {
+            m.forEach((k, v) -> env.put(String.valueOf(k), v));
+        } else if (envRaw != null) {
+            throw RpcException.invalidParams("Invalid parameter: env must be an object of string values");
+        }
+        for (String[] p : pairs) {
+            env.put(p[0], resolved.get(p[1]));
+        }
+        args.put("env", env);
+        Object result = run.apply(args);
+        if (result instanceof Map<?, ?> rm) {
+            var copy = new LinkedHashMap<>((Map<String, Object>) rm);
+            for (String stream : List.of("stdout", "stderr")) {
+                if (copy.get(stream) instanceof String t) {
+                    copy.put(stream, redact(t, resolved));
+                }
+            }
+            return copy;
+        }
+        return result;
+    }
+}

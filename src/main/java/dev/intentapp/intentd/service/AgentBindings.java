@@ -13,11 +13,14 @@ import java.util.function.Supplier;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRpc.CallSpec;
+import dev.intentapp.intentd.service.TurnAttachments.Attachment;
+import dev.intentapp.intentd.service.TurnAttachments.Policy;
 
 /**
  * The daemon side of an agent's {@code workspace_api} frames (intent-acp
@@ -32,6 +35,25 @@ final class AgentBindings implements Bindings {
     AgentBindings(AgentRuntime runtime, Session session) {
         this.runtime = runtime;
         this.session = session;
+    }
+
+    /** The effective agent features (null: secrets off, as for a hook). */
+    private volatile Features features;
+
+    AgentBindings features(Features f) {
+        this.features = f;
+        return this;
+    }
+
+    /** {@code secret_requests_effective}. */
+    boolean secretsEffective() {
+        var f = features;
+        return f != null
+                && f.secretRequests()
+                && f.hostExec()
+                && session.parentAgentId == null
+                && !session.isBackground
+                && !WorkspaceService.CHIEF_ID.equals(session.workspaceId);
     }
 
     @Override
@@ -57,6 +79,7 @@ final class AgentBindings implements Bindings {
             case "primitive" -> primitive(rest, a);
             case "app" -> app(rest, args);
             case "rpc" -> rpc(rest, args);
+            case "secret" -> secret(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -65,6 +88,60 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- secret (bindings/secret.rs) -------------------------------------------------------------
+
+    static final String SECRET_REQUEST_QUEUED = "Secret request queued: the user sees a masked input card when this turn ends. End your turn now. You will get a message when the user provides or declines it; never ask for the value in chat.";
+    static final String SECRET_REQUEST_REPEATED = "A request for this secret was already waiting for the user; its card is shown again when this turn ends. End your turn and wait for the user's answer.";
+
+    private Object secret(String method, Map<?, ?> a) {
+        if (!secretsEffective()) {
+            throw new HostError("host: " + SECRET_REQUESTS_UNAVAILABLE);
+        }
+        var secrets = runtime.service.secrets;
+        try {
+            return switch (method) {
+                case "request" -> {
+                    if (!(a.get("name") instanceof String name)) {
+                        throw new HostError("`name` is required and must be a string");
+                    }
+                    if (!(a.get("reason") instanceof String reason)) {
+                        throw new HostError("`reason` is required and must be a string");
+                    }
+                    var ticket = secrets.request(session.workspaceId, session.id, name, reason);
+                    String requestId = (String) ticket.get("requestId");
+                    var payload = new LinkedHashMap<String, Object>();
+                    payload.put("requestId", requestId);
+                    payload.put("agentId", session.id);
+                    payload.put("name", ticket.get("name"));
+                    payload.put("reason", ticket.get("reason"));
+                    runtime.pending.attachments.register(
+                            session.id,
+                            new Attachment(TurnAttachments.newId(), Policy.AT_TURN_END, SecretRequests.MIME, "intent-secret-request://" + requestId,
+                                    name, Json.write(payload)));
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("ok", true);
+                    out.put("requestId", requestId);
+                    out.put("message", Boolean.TRUE.equals(ticket.get("created")) ? SECRET_REQUEST_QUEUED : SECRET_REQUEST_REPEATED);
+                    yield out;
+                }
+                case "list" -> {
+                    var listing = secrets.list(session.workspaceId, session.id);
+                    listing.remove("answeredRequests");
+                    yield listing;
+                }
+                case "forget" -> {
+                    if (!(a.get("name") instanceof String name)) {
+                        throw new HostError("name is required");
+                    }
+                    yield secrets.forget(session.workspaceId, session.id, name);
+                }
+                default -> throw new HostError("host: unknown method `secret." + method + "`");
+            };
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
     }
 
     // ---- rpc (bindings/rpc.rs) --------------------------------------------------------------------
@@ -194,7 +271,15 @@ final class AgentBindings implements Bindings {
                 yield out;
             }
             case "send" -> cwSend(a);
-            case "search" -> throw new HostError("unsupported: ws.crossWorkspace.search is not available in this daemon yet; use listSiblings and listNotes");
+            case "search" -> {
+                try {
+                    var result = new CrossWorkspace(runtime.store).searchSiblings(session.workspaceId, CrossWorkspace.parseSearch(a));
+                    insertWorkspaceLinks(result);
+                    yield result;
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+            }
             default -> throw new HostError("host: unknown method `crossWorkspace." + method + "`");
         };
     }
@@ -1021,12 +1106,15 @@ final class AgentBindings implements Bindings {
         if (!method.equals("exec")) {
             throw new HostError("host: unknown method `host." + method + "`");
         }
-        if (a.get("secretEnv") != null) {
-            throw new HostError("host: secretEnv is unavailable — " + SECRET_REQUESTS_UNAVAILABLE);
-        }
         var args = new LinkedHashMap<Object, Object>(a);
-        args.remove("secretEnv");
         try {
+            if (a.get("secretEnv") != null) {
+                if (!secretsEffective()) {
+                    throw new HostError("host: secretEnv is unavailable — " + SECRET_REQUESTS_UNAVAILABLE);
+                }
+                return runtime.service.secrets.exec(session.workspaceId, session.id, args, x -> runtime.hostExec.runForWorkspace(session.workspaceId, x));
+            }
+            args.remove("secretEnv");
             return runtime.hostExec.runForWorkspace(session.workspaceId, args);
         } catch (RpcException e) {
             throw new HostError(errorText(e));
@@ -2770,6 +2858,21 @@ final class AgentBindings implements Bindings {
         row.put("link", links[0]);
         row.put("markdownLink", links[1]);
         return row;
+    }
+
+    /** {@code insert_workspace_links} on every search match. */
+    @SuppressWarnings("unchecked")
+    static void insertWorkspaceLinks(Map<String, Object> result) {
+        if (result.get("matches") instanceof List<?> rows) {
+            for (Object o : rows) {
+                var row = (Map<String, Object>) o;
+                if (row.get("id") instanceof String id && row.get("title") instanceof String title) {
+                    String[] links = workspaceLinks(id, title);
+                    row.put("link", links[0]);
+                    row.put("markdownLink", links[1]);
+                }
+            }
+        }
     }
 
     static String[] workspaceLinks(String id, String title) {

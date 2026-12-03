@@ -379,6 +379,32 @@ final class PendingInput {
      * After the turn's assistant row persisted: the marker and the pending
      * proposals.
      */
+    /**
+     * {@code record_secret_resolution}: the request's outcome, newest last, at
+     * most 100.
+     */
+    void recordSecretResolution(String ws, String agentId, String requestId,
+            String outcome) {
+        try {
+            editAnnounced(
+                    ws,
+                    agentId,
+                    md -> {
+                        var res = objectMap(md.get("secretRequestResolutions"));
+                        res.remove(requestId);
+                        res.put(requestId, outcome);
+                        while (res.size() > SecretRequests.MAX_RESOLUTIONS) {
+                            res.remove(res.keySet()
+                                          .iterator()
+                                          .next());
+                        }
+                        return Map.entry(Map.of("secretRequestResolutions", res), Map.of("secretRequestResolutions", res));
+                    });
+        } catch (RuntimeException e) {
+            System.err.println("secret resolution: write failed: " + e.getMessage());
+        }
+    }
+
     void afterTurnPersisted(String ws, String agentId, String messageId,
                             List<?> blocks) {
         if (questionBlockCount(blocks) > 0) {
@@ -387,6 +413,11 @@ final class PendingInput {
         var ids = proposalIds(blocks);
         if (!ids.isEmpty()) {
             recordPendingProposals(ws, agentId, messageId, ids);
+        }
+        // Persisted secret-request cards now await the user (§5.56).
+        var secretIds = SecretRequests.requestIds(blocks);
+        if (!secretIds.isEmpty() && agents.secrets != null) {
+            agents.secrets.markSurfaced(ws, agentId, secretIds);
         }
     }
 
@@ -437,6 +468,9 @@ final class PendingInput {
                 releaseClaim(agentId, messageId);
             }
             throw e;
+        }
+        if (agents.secrets != null) {
+            agents.secrets.declineOnMessage(ws, agentId, contentOf(agentId, messageId));
         }
         if (claimed) {
             int count = questionBlockCount(contentOf(agentId, messageId));

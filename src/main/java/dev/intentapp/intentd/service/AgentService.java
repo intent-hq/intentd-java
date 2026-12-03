@@ -1441,6 +1441,9 @@ public final class AgentService {
     private final ConversationGoals goals;
     final PendingInput pending;
 
+    /** Agent secret requests (§5.56): memory-only values for ws.host.exec. */
+    final SecretRequests secrets = new SecretRequests(this);
+
     /** The Assistant's ws.rpc surface. */
     volatile AgentRpc rpc;
 
@@ -1523,6 +1526,7 @@ public final class AgentService {
         router.register("agent.resolveProposal", (p, c) -> pending.resolveProposal(p.raw()));
         rpc = new AgentRpc(router, this);
         rpc.register(router);
+        secrets.register(router);
         pending.rpc = rpc;
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
@@ -3183,6 +3187,7 @@ public final class AgentService {
         if (runtime.hooks != null) {
             runtime.hooks.cancelAgentHooks(s.id);
         }
+        secrets.clearAgent(s.id);
         events.publishSession("agent:retired", s.workspaceId, s.id, data);
         return now;
     }
@@ -3322,6 +3327,7 @@ public final class AgentService {
         }
         runtime.stop(id);
         queue.drop(id);
+        secrets.clearAgent(id);
         if (runtime.hooks != null) {
             runtime.hooks.abortAgentTasks(id);
         }
@@ -3938,6 +3944,11 @@ public final class AgentService {
      * its metadata and no principal stamp. A busy agent gets it queued
      * (non-user origin) and drained at turn end; an idle one runs a turn.
      */
+    /** Drops every secret held for a workspace's agents (archive, delete, retire). */
+    public void clearWorkspaceSecrets(String workspaceId) {
+        secrets.clearWorkspace(workspaceId);
+    }
+
     /**
      * {@code move_queued_message_front}: a queued notice jumps ahead of earlier
      * entries.

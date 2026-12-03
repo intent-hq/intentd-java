@@ -2,6 +2,48 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-wssearch",
+   "response": "searched",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "search",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nout.cw = await tryit(() => ws.crossWorkspace.search('zqlogin'));\nif (ws.app === undefined || ws.rpc === undefined) return out;\nconst hits = await ws.app.workspaces.search('zqlogin');\nout.hits = hits.matches.map((m) => [m.title, m.matchedOn.join('+'), (m.notes || []).map((n) => n.title).join(','), m.link.startsWith('intent://'), 'repository' in m]);\nout.truncated = hits.truncated;\nout.limited = (await ws.app.workspaces.search({ query: 'zqlogin', limit: 1 })).truncated;\nout.pr = (await ws.app.workspaces.search({ pr: 12 })).matches.length;\nout.bad = [await tryit(() => ws.app.workspaces.search({})), await tryit(() => ws.app.workspaces.search({ pr: 'x1' })), await tryit(() => ws.app.workspaces.search({ query: 'a', limit: 0 })), await tryit(() => ws.app.workspaces.search({ query: 'a', repository: 'nope' })), await tryit(() => ws.app.workspaces.search({ query: 3 }))];\nout.repo = (await ws.app.workspaces.search({ query: 'zqlogin', repository: 'octo/hello' })).matches.length;\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-secretask",
+   "response": "asked for secrets",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "ask",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nout.bad = [await tryit(() => ws.secret.request({ reason: 'x' })), await tryit(() => ws.secret.request({ name: 'PROBE_TOKEN' })), await tryit(() => ws.secret.request({ name: 'lower', reason: 'x' })), await tryit(() => ws.secret.request({ name: 'PROBE_TOKEN', reason: '  ' }))];\nconst first = await ws.secret.request({ name: 'PROBE_TOKEN', reason: ' to test the probe ' });\nconst again = await ws.secret.request({ name: 'PROBE_TOKEN', reason: 'again' });\nout.request = [first.ok, first.requestId.startsWith('sec-'), first.requestId === again.requestId, first.message.slice(0, 22), again.message.slice(0, 30)];\nawait ws.secret.request({ name: 'OTHER_KEY', reason: 'to decline' });\nconst listed = await ws.secret.list();\nout.list = [listed.secrets.length, listed.pendingRequests.map((p) => p.name).join(','), 'answeredRequests' in listed];\nout.exec = [await tryit(() => ws.host.exec({ command: 'true', secretEnv: ['PROBE_TOKEN'] })), await tryit(() => ws.host.exec({ command: 'true', secretEnv: 'x' })), await tryit(() => ws.host.exec({ command: 'true', secretEnv: { 'A=B': 'PROBE_TOKEN' } }))];\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-secretuse",
+   "response": "used secrets",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "use",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nconst r = await ws.host.exec({ command: 'sh', args: ['-c', 'echo token=$PROBE_TOKEN; echo err=$MY >&2'], secretEnv: ['PROBE_TOKEN'], env: { MY: 'plain' } });\nout.exec = [r.exitCode, r.stdout, r.stderr];\nconst m = await ws.host.exec({ command: 'sh', args: ['-c', 'echo mapped=$MY'], secretEnv: { MY: 'PROBE_TOKEN' } });\nout.mapped = m.stdout;\nout.list = (await ws.secret.list()).secrets.map((s) => s.name).join(',');\nout.forget = [(await ws.secret.forget('PROBE_TOKEN')).forgotten, (await ws.secret.forget('PROBE_TOKEN')).forgotten];\nout.after = await tryit(() => ws.host.exec({ command: 'true', secretEnv: ['PROBE_TOKEN'] }));\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-rpc",
    "response": "rpc done",
    "emitToolBlocks": true,
