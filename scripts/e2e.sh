@@ -98,8 +98,12 @@ check "spec note cannot be deleted" 'cannot be deleted' "$(call note.delete '{"w
 nv() { printf '{"workspaceId":"java-port","noteId":"%s"%s}' "$1" "${2:+,$2}"; }
 vid="$(call note.create '{"workspaceId":"java-port","title":"History","content":"one"}' | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["note"]["id"])')"
 check "note.create records version 1 as a bare array" '[{"type":"snapshot","v":1,"date":"' "$(call note.listVersions "$(nv "$vid")")"
-check "versions carry the system author and contentLength" '"author":{"id":"system","name":"intentd","type":"system"},"title":"History","contentLength":3}' \
+check "client writes carry the user author and contentLength" '"author":{"id":"user","name":"User","type":"user"},"title":"History","contentLength":3}' \
   "$(call note.listVersions "$(nv "$vid")")"
+check "the spec seed carries the system author" '"author":{"id":"system","name":"intentd","type":"system"},"title":"Spec"' \
+  "$(call note.listVersions "$(nv spec)")"
+check "note.create trims edge whitespace" '"content":"  indented\nend",' \
+  "$(call note.create '{"workspaceId":"java-port","title":"Trim","content":"\n\n  indented\nend \n\n"}')"
 call note.update "$(nv "$vid" '"content":"two words"')" >/dev/null
 call note.update "$(nv "$vid" '"title":"Renamed"')" >/dev/null
 versions="$(call note.listVersions "$(nv "$vid")")"
@@ -162,6 +166,37 @@ check "baseContentBytes must match the base size" '"code":"content-base-mismatch
 check "a matching baseContentBytes writes" '"newContent":"quoted wordz",' "$(sc "$long" '"content":"quoted wordz","baseContentBytes":12')"
 check "a negative baseContentBytes is invalid-params" 'baseContentBytes must be a non-negative integer' "$(sc "$long" '"content":"x","baseContentBytes":-1')"
 check "a missing note is -32603 Note not found" '"code":-32603,"message":"Note not found: nope"' "$(sc nope '"content":"x"')"
+
+# ---- Truncated note reads and bounded reads (§5.2) ----
+notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }
+check "client.hello advertises noteTruncatedRead and boundedReads" '"capabilities":{"noteTruncatedRead":1,"boundedReads":1}' "$(call client.hello '{}')"
+fx="$(notes fixtures "$root/scripts/fixtures/truncated-read.json")"
+# note.get serves at least one character (intentd's note_get_row), so the one vector whose first
+# character is longer than the limit comes back whole, as intentd serves it.
+check "note.get maxContentBytes matches the protocol cut vectors (13 cases)" \
+  '"cases": 13, "failed": [{"id": "first-char-longer-than-limit", "got": {"content": "😀"}}]' "$fx"
+check "invalid maxContentBytes values are invalid-params" '"maxErrors": ["maxContentBytes must be a positive integer"]' "$fx"
+check "invalid baseContentBytes values are invalid-params on setContent and update" '"baseErrors": ["baseContentBytes must be a non-negative integer"]' "$fx"
+bd="$(notes bounded)"
+check "a note over the read budget is served cut, and the offset walk rebuilds it byte for byte" '"reads": 2, "rebuilt": true' "$bd"
+check "a cut row ends with contentTruncated, contentBytes, contentOffset, nextContentOffset" \
+  '"firstKeys": ["contentTruncated", "contentBytes", "contentOffset", "nextContentOffset"], "firstOffsets": [0, ' "$bd"
+check "maxContentBytes still caps a contentOffset read" '"capped": {"contentOffset": 10, "nextContentOffset": 80, "contentBytes": 800000, "len": 70}' "$bd"
+check "a contentOffset inside a character is invalid-params" '"midChar": "contentOffset (1) is not a character boundary inside the note content (800000 bytes)"' "$bd"
+check "a contentOffset at the end is invalid-params" '"pastEnd": "contentOffset (800000) is not a character' "$bd"
+check "contentOffset 0 is invalid-params" '"zero": "contentOffset must be a positive integer"' "$bd"
+check "a small note read from an offset is marked" '"smallOffset": {"content": "ort\n", "contentTruncated": true, "contentBytes": 6, "contentOffset": 2, "nextContentOffset": null}' "$bd"
+check "setContent to a cut note needs baseContentBytes" '"guardSet": {"code": "content-base-required", "contentBytes": 800000}' "$bd"
+check "note.update content to a cut note needs baseContentBytes" '"guardUpdate": {"code": "content-base-required", "contentBytes": 800000}' "$bd"
+check "metadata updates and guarded writes to a cut note go through" '"metadataUnguarded": true, "guardedWrite": 3}' "$bd"
+ls_="$(notes listing)"
+check "note.list pages with limit and nextToken, each note once" '"walk": true, "count": 6, "pages": 3' "$ls_"
+check "a nextToken from another workspace or garbage is invalid" '"otherWorkspace": "invalid nextToken", "garbage": "invalid nextToken"' "$ls_"
+check "empty nextToken and limit 0 are invalid-params" '"emptyToken": "nextToken must be a non-empty string", "zeroLimit": "limit must be a positive integer"' "$ls_"
+check "a page stops at the byte budget" '"budgetRows": 2, "budgetNext": true' "$ls_"
+check "a first row over the budget is served cut" '"hugeRow": {"contentTruncated": true, "contentBytes": 600000, "len": 479651}, "hugeFits": true' "$ls_"
+check "slim rows have intentd's key order (updatedAt takes content's place)" '"slimKeys": ["id", "workspaceId", "title", "updatedAt", "contentType"]' "$ls_"
+check "note.list without workspaceId says so" '"noWorkspace": "workspaceId is required"' "$ls_"
 
 check "unknown method is -32601" '"code":-32601' "$(call nope.nope)"
 check "wrong jsonrpc version is -32600" '"code":-32600' "$(raw '{"jsonrpc":"1.0","id":1,"method":"system.status"}')"

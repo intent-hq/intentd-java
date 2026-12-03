@@ -11,6 +11,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
+import dev.intentapp.intentd.store.Store.VersionAuthor;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
@@ -80,7 +81,7 @@ public final class WorkspaceService {
                             now);
                     store.insertNote(db, spec);
                     // intentd seeds the spec with its first version (insert_note_with_version_if_absent).
-                    store.appendNoteVersion(db, spec, now);
+                    store.appendNoteVersion(db, spec, now, VersionAuthor.SYSTEM);
                     return w;
                 });
         Map<String, Object> workspace = toWire(row);

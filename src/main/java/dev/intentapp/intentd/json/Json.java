@@ -88,7 +88,9 @@ public final class Json {
                 case '\b' -> out.append("\\b");
                 case '\f' -> out.append("\\f");
                 default -> {
-                    if (c < 0x20 || c == ' ' || c == ' ') {
+                    // As serde_json: only control characters get a hex escape (U+2028 / U+2029 stay raw),
+                    // so reply bytes and the read-budget sizes match intentd.
+                    if (c < 0x20) {
                         out.append(String.format("\\u%04x", (int) c));
                     } else {
                         out.append(c);

@@ -1,6 +1,8 @@
 package dev.intentapp.intentd.service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +17,7 @@ import dev.intentapp.intentd.service.SetContentRules.Outcome;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.NoteVersionRow;
+import dev.intentapp.intentd.store.Store.VersionAuthor;
 
 /**
  * {@code note.list / get / create / update / delete} (protocol §5.2). Wire
@@ -39,8 +42,7 @@ public final class NoteService {
 
     public void register(Router router) {
         router.register("note.list", (p, c) -> list(p));
-        router.register("note.get",
-                (p, c) -> Map.of("note", toWire(require(p))));
+        router.register("note.get", (p, c) -> get(p));
         router.register("note.create", (p, c) -> create(p));
         router.register("note.update", (p, c) -> update(p));
         router.register("note.delete", (p, c) -> delete(p));
@@ -50,22 +52,91 @@ public final class NoteService {
         router.register("note.setContent", (p, c) -> setContent(p));
     }
 
+    /**
+     * Bounded {@code note.list} (intentd's {@code note_list_page}): notes in
+     * {@code (createdAt, id)} order after the {@code nextToken} cursor, at most
+     * {@code limit} rows (default 200, max 500) and {@link
+     * NoteReadBounds#BUDGET} bytes; a full first row over the budget is served
+     * cut.
+     */
     private Map<String, Object> list(Params p) {
-        String workspaceId = p.requireString("workspaceId");
-        workspaces.require(workspaceId);
-        String projection = p.optString("projection");
-        if (projection != null && !projection.equals("slim") && !projection.equals("full")) {
+        if (!(p.raw().get("workspaceId") instanceof String workspaceId) || workspaceId.isEmpty()) {
+            throw RpcException.invalidParams("workspaceId is required");
+        }
+        Object projection = p.raw().get("projection");
+        if (projection != null && !"slim".equals(projection) && !"full".equals(projection)) {
             throw RpcException.invalidParams("projection must be \"slim\" or \"full\"");
         }
         boolean slim = "slim".equals(projection);
-        var notes = new ArrayList<Object>();
-        for (NoteRow n : store.tx(db -> store.listNotes(db, workspaceId))) {
-            notes.add(slim ? toSlimWire(n) : toWire(n));
+        Long limit = NoteReadBounds.optPositive(p.raw().get("limit"), "limit");
+        Object tokenRaw = p.raw().get("nextToken");
+        if (tokenRaw != null && !(tokenRaw instanceof String s && !s.isEmpty())) {
+            throw RpcException.invalidParams("nextToken must be a non-empty string");
         }
+        int pageLimit = (int) Math.clamp(limit == null ? NoteReadBounds.NOTE_LIST_DEFAULT_LIMIT : limit, 1, NoteReadBounds.NOTE_LIST_MAX_LIMIT);
+        workspaces.require(workspaceId);
+        String scope = "note.list:" + workspaceId;
+        var notes = new ArrayList<>(store.tx(db -> store.listNotes(db, workspaceId)));
+        notes.sort(Comparator.comparing(NoteRow::createdAt).thenComparing(NoteRow::id));
+        if (tokenRaw instanceof String token) {
+            String[] cursor = NoteReadBounds.parsePageToken(token, scope);
+            notes.removeIf(n -> {
+                int c = n.createdAt().compareTo(cursor[0]);
+                return c < 0 || (c == 0 && n.id().compareTo(cursor[1]) <= 0);
+            });
+        }
+        var page = NoteReadBounds.takePage(
+                notes,
+                pageLimit,
+                NoteReadBounds.BUDGET,
+                n -> slim ? toSlimWire(n) : toWire(n),
+                (n, room) -> slim ? toSlimWire(n) : NoteReadBounds.rowWithin(n, room));
         var result = new LinkedHashMap<String, Object>();
-        result.put("notes", notes);
-        result.put("nextToken", null);
+        result.put("notes", page.rows());
+        NoteRow last = page.last() < 0 ? null : notes.get(page.last());
+        result.put("nextToken", last == null ? null : NoteReadBounds.pageToken(scope, last.createdAt(), last.id()));
         return result;
+    }
+
+    /**
+     * Bounded {@code note.get} (intentd's {@code note_get_row}): {@code
+     * maxContentBytes} cuts the content (truncated reads); a row over the read
+     * budget is cut to fit; {@code contentOffset} reads on from a cut row's
+     * {@code nextContentOffset}.
+     */
+    private Map<String, Object> get(Params p) {
+        String workspaceId = p.requireString("workspaceId");
+        String noteId = p.requireString("noteId");
+        Long maxContentBytes = NoteReadBounds.optPositive(p.raw().get("maxContentBytes"), "maxContentBytes");
+        Long offset = NoteReadBounds.optPositive(p.raw().get("contentOffset"), "contentOffset");
+        NoteRow note = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> RpcException.notFound("Note not found"));
+        return Map.of(
+                "note",
+                NoteReadBounds.noteGetRow(note, maxContentBytes, offset == null ? 0 : offset,
+                        NoteReadBounds.BUDGET));
+    }
+
+    /**
+     * intentd's {@code require_base_for_cut_note}: a whole-content write to a
+     * note whose default read is cut must carry {@code baseContentBytes}, so a
+     * client that saw only the cut prefix cannot replace the full text.
+     */
+    private void requireBaseForCutNote(String workspaceId, String noteId, Long baseContentBytes) {
+        if (baseContentBytes != null) {
+            return;
+        }
+        var note = store.tx(db -> store.findNote(db, workspaceId, noteId));
+        if (note.isEmpty() || !NoteReadBounds.defaultReadIsCut(note.get())) {
+            return;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "content-base-required");
+        data.put("contentBytes",
+                (long) note.get()
+                           .content()
+                           .getBytes(StandardCharsets.UTF_8)
+                           .length);
+        throw new RpcException(RpcException.INVALID_PARAMS, "baseContentBytes is required to replace the content of a note larger than the read budget", data);
     }
 
     private NoteRow require(Params p) {
@@ -83,6 +154,8 @@ public final class NoteService {
             content = "";
         }
         rejectLineNumbered(content, "content");
+        // intentd's new_note_content.
+        content = SetContentRules.trimNoteEdges(content);
         List<String> tags = p.optStringList("tags");
         String parentId = p.optString("parentId");
         String now = Ids.now();
@@ -107,7 +180,7 @@ public final class NoteService {
                 throw RpcException.notFound("Parent note not found: " + parentId);
             }
             store.insertNote(db, row);
-            store.appendNoteVersion(db, row, now);
+            store.appendNoteVersion(db, row, now, VersionAuthor.USER);
             return null;
         });
         publishChange("note:created", row, "create");
@@ -126,11 +199,13 @@ public final class NoteService {
         String content = p.optString("content");
         String title = p.optString("title");
         List<String> tags = p.optStringList("tags");
-        Long expected = p.optLong("expectedVersion");
+        Long expected = lenientInt(p.raw().get("expectedVersion"));
+        Long baseContentBytes = baseContentBytes(p.raw().get("baseContentBytes"));
         if (content == null && title == null && tags == null) {
             throw RpcException.invalidParams("note.update needs content, title, or tags");
         }
         if (content != null) {
+            requireBaseForCutNote(workspaceId, noteId, baseContentBytes);
             rejectLineNumbered(content, "content");
         }
         NoteRow updated = store.tx(
@@ -138,6 +213,10 @@ public final class NoteService {
                     NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
                     if (expected != null && expected != cur.rev()) {
                         throw RpcException.conflict(toWire(cur));
+                    }
+                    // The content arm's base is the stored text; checked after the version check.
+                    if (content != null && baseContentBytes != null) {
+                        SetContentRules.checkContentBase(baseContentBytes, Outcome.EXACT, null, cur.content());
                     }
                     var next = new NoteRow(
                             cur.id(),
@@ -161,7 +240,7 @@ public final class NoteService {
                             Ids.now());
                     store.updateNote(db, next);
                     if (content != null) {
-                        store.appendNoteVersion(db, next, next.updatedAt());
+                        store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
                     }
                     return next;
                 });
@@ -242,7 +321,7 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
-                    newV[0] = store.appendNoteVersion(db, next, next.updatedAt());
+                    newV[0] = store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
                     return next;
                 });
         publishChange("note:updated", restored, "update");
@@ -277,6 +356,7 @@ public final class NoteService {
         boolean confirm = confirmRaw instanceof Boolean b ? b : "true".equals(confirmRaw);
         Long expected = lenientInt(p.raw().get("expectedVersion"));
         Long baseContentBytes = baseContentBytes(p.raw().get("baseContentBytes"));
+        requireBaseForCutNote(workspaceId, noteId, baseContentBytes);
         rejectLineNumbered(content, "content");
         String incoming = SetContentRules.normalize(content);
         NoteRow[] rows = store.tx(
@@ -322,7 +402,7 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
-                    store.appendNoteVersion(db, next, next.updatedAt());
+                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
                     return new NoteRow[] {cur, next};
                 });
         NoteRow before = rows[0];
@@ -508,7 +588,9 @@ public final class NoteService {
 
     static Map<String, Object> toSlimWire(NoteRow n) {
         var m = toWire(n);
-        String content = (String) m.remove("content");
+        String content = n.content();
+        // intentd removes "content" with serde_json's swap remove: updatedAt takes its place.
+        NoteReadBounds.swapRemove(m, "content");
         int scalars = content.codePointCount(0, content.length());
         int end = scalars <= PREVIEW_CHARS ? content.length() : content.offsetByCodePoints(0, PREVIEW_CHARS);
         m.put("contentPreview", content.substring(0, end));

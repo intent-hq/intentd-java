@@ -93,6 +93,33 @@ final class SetContentRules {
     }
 
     /**
+     * {@code trim_note_edges}: drops trailing whitespace and leading blank
+     * lines, keeping the first text line's indentation. {@code note.create}
+     * applies it, like every agent and tool write.
+     */
+    static String trimNoteEdges(String content) {
+        int end = content.length();
+        while (end > 0) {
+            int cp = content.codePointBefore(end);
+            if (!isUnicodeWhiteSpace(cp)) {
+                break;
+            }
+            end -= Character.charCount(cp);
+        }
+        String body = content.substring(0, end);
+        int lead = 0;
+        while (lead < body.length()) {
+            int cp = body.codePointAt(lead);
+            if (!isUnicodeWhiteSpace(cp)) {
+                break;
+            }
+            lead += Character.charCount(cp);
+        }
+        int firstLine = body.lastIndexOf('\n', lead - 1) + 1;
+        return body.substring(firstLine);
+    }
+
+    /**
      * {@code validate_set_content}: rejects truncated-looking or blank text
      * with {@code -32603}.
      */

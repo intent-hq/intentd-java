@@ -275,12 +275,29 @@ public final class Store implements AutoCloseable {
         }
     }
 
+    /** A note-version author ({@code NoteVersionAuthor}). */
+    public record VersionAuthor(String id, String name, String type) {
+        /**
+         * intentd's {@code system_version_author}: daemon-internal writes such
+         * as the spec seed.
+         */
+        public static final VersionAuthor SYSTEM = new VersionAuthor("system", "intentd", "system");
+
+        /**
+         * intentd's {@code user_version_author}: writes over the wire with no
+         * agent caller.
+         */
+        public static final VersionAuthor USER = new VersionAuthor("user", "User", "user");
+    }
+
     /**
      * Appends a snapshot of {@code n} (title, content, post-write rev) as the
-     * next version, stamped with the system author, and prunes to the newest
+     * next version, stamped with {@code author}, and prunes to the newest
      * {@link #MAX_NOTE_VERSIONS}. Returns its {@code v}.
      */
-    public long appendNoteVersion(Connection c, NoteRow n, String date) throws SQLException {
+    public long appendNoteVersion(Connection c, NoteRow n, String date,
+            VersionAuthor author)
+            throws SQLException {
         long v;
         try (PreparedStatement ps = c.prepareStatement("SELECT COALESCE(MAX(v), 0) + 1 FROM note_version WHERE note_id=? AND workspace_id=?")) {
             ps.setString(1, n.id());
@@ -290,14 +307,17 @@ public final class Store implements AutoCloseable {
                 v = rs.getLong(1);
             }
         }
-        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note_version (note_id, workspace_id, v, date, author_id, author_name, author_type, title, content, rev) VALUES (?,?,?,?,'system','intentd','system',?,?,?)")) {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note_version (note_id, workspace_id, v, date, author_id, author_name, author_type, title, content, rev) VALUES (?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, n.id());
             ps.setString(2, n.workspaceId());
             ps.setLong(3, v);
             ps.setString(4, date);
-            ps.setString(5, n.title());
-            ps.setString(6, n.content());
-            ps.setLong(7, n.rev());
+            ps.setString(5, author.id());
+            ps.setString(6, author.name());
+            ps.setString(7, author.type());
+            ps.setString(8, n.title());
+            ps.setString(9, n.content());
+            ps.setLong(10, n.rev());
             ps.executeUpdate();
         }
         try (PreparedStatement ps = c.prepareStatement("DELETE FROM note_version WHERE note_id=? AND workspace_id=? AND v <= ?")) {

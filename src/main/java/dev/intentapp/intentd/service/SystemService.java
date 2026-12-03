@@ -76,7 +76,11 @@ public final class SystemService {
         server.put("version", Version.DAEMON);
         server.put("implementation", "intentd-java");
         server.put("protocolVersion", Version.PROTOCOL);
-        server.put("capabilities", Map.of());
+        // Exact integer flags. boundedReads covers the ported reads: note.get and note.list.
+        var capabilities = new LinkedHashMap<String, Object>();
+        capabilities.put("noteTruncatedRead", 1L);
+        capabilities.put("boundedReads", 1L);
+        server.put("capabilities", capabilities);
         return server;
     }
 
