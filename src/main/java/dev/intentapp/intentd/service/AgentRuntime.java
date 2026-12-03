@@ -8,12 +8,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,6 +32,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
+import dev.intentapp.intentd.service.AcpMapping.Mapped;
 import dev.intentapp.intentd.service.AcpMapping.Notice;
 import dev.intentapp.intentd.service.AcpMapping.ToolCall;
 import dev.intentapp.intentd.service.AcpMapping.Usage;
@@ -38,6 +41,7 @@ import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
+import dev.intentapp.intentd.service.MessagePayloads.Row;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
@@ -369,6 +373,12 @@ final class AgentRuntime {
 
     boolean isBusy(String agentId) {
         return busy.contains(agentId);
+    }
+
+    /** The in-flight turn's transcript, or null. */
+    Transcript liveTurn(String agentId) {
+        Live l = live.get(agentId);
+        return l == null ? null : l.transcript;
     }
 
     /**
@@ -862,6 +872,15 @@ final class AgentRuntime {
         boolean pendingThought;
         final Map<String, Integer> toolUse = new LinkedHashMap<>();
         final Map<String, Integer> toolResult = new LinkedHashMap<>();
+        final Map<String, Integer> proposalIndex = new LinkedHashMap<>();
+        final Set<String> openToolCalls = new TreeSet<>();
+        final Set<String> identifiedToolCalls = new HashSet<>();
+        final Set<String> terminalToolCalls = new HashSet<>();
+        final Set<String> succeededToolCalls = new HashSet<>();
+        final Map<String, long[]> editLines = new LinkedHashMap<>();
+
+        /** §5.36 tally: total, failed, lines added, lines deleted. */
+        final long[] toolTally = new long[4];
 
         /**
          * When this turn last sent {@code agent:stream:activity} ({@code
@@ -871,6 +890,9 @@ final class AgentRuntime {
 
         /** The turn's start ({@code turnStartedAt}). */
         String startedAt;
+
+        /** STAB-125: the last stream update ({@code lastStreamActivityAt}). */
+        volatile String lastActivityAt;
 
         /**
          * Set by {@code agent.stop}: the turn is over, its worker must not
@@ -917,6 +939,181 @@ final class AgentRuntime {
             pendingThought = false;
         }
 
+        /** {@code RecordedToolBlocks}: the block indices one tool update materialized. */
+        record RecordedTool(int useIndex, Integer resultIndex, List<Integer> proposalIndices) {}
+
+        /** {@code tool_status_for}. */
+        String toolStatusFor(String toolCallId) {
+            Integer i = toolUse.get(toolCallId);
+            if (i == null || !(blocks.get(i).get("metadata") instanceof Map<?, ?> md) || !(md.get("status") instanceof String st)) {
+                return null;
+            }
+            return List.of("completed", "error", "started").contains(st) ? st : null;
+        }
+
+        /**
+         * {@code record_tool}: a first sight pushes a {@code tool_use} block (an
+         * anonymous first sight is dropped, null); repeats merge the non-empty
+         * fields; a terminal status with output appends or patches the
+         * {@code tool_result}, and a completed proposal output lifts a
+         * resource block.
+         */
+        @SuppressWarnings("unchecked")
+        RecordedTool recordTool(ToolCall tc, List<Object> registered) {
+            Integer useIndex = toolUse.get(tc.toolCallId());
+            if (useIndex != null) {
+                var block = blocks.get(useIndex);
+                if (!tc.title().isEmpty() && !tc.toolName()
+                        .strip()
+                        .isEmpty()) {
+                    block.put("name", tc.toolName());
+                }
+                if (tc.input() != null) {
+                    String title = tc.title();
+                    if (title.isEmpty()) {
+                        title = block.get("input") instanceof Map<?, ?> in && in.get("_acpTitle") instanceof String at
+                                ? at
+                                : "";
+                    }
+                    block.put("input", ToolBlocks.attachAcpTitle(tc.input(), title));
+                    CatalogPage.swapRemove(block, "inputTruncated");
+                    CatalogPage.swapRemove(block, "inputBytes");
+                } else if (!tc.title().isEmpty()) {
+                    if (!Boolean.TRUE.equals(block.get("inputTruncated")) && block.get("input") instanceof Map<?, ?> in) {
+                        var copy = new LinkedHashMap<>((Map<String, Object>) in);
+                        copy.put("_acpTitle", tc.title());
+                        block.put("input", copy);
+                    }
+                }
+                if (block.get("metadata") instanceof Map<?, ?> md) {
+                    var copy = new LinkedHashMap<>((Map<String, Object>) md);
+                    copy.put("status", tc.status());
+                    block.put("metadata", copy);
+                }
+            } else if (tc.toolName()
+                         .strip()
+                         .isEmpty()) {
+                return null;
+            } else {
+                flushText();
+                useIndex = blocks.size();
+                blocks.add(
+                        ToolBlocks.toolUseBlock(
+                                blockId(useIndex),
+                                tc.toolName(),
+                                tc.title(),
+                                tc.input(),
+                                tc.toolCallId(),
+                                tc.toolKind(),
+                                tc.status()));
+                toolUse.put(tc.toolCallId(), useIndex);
+            }
+            if (tc.nameAuthoritative()) {
+                identifiedToolCalls.add(tc.toolCallId());
+            }
+            Integer resultIndex = null;
+            var proposalIndices = new ArrayList<Integer>();
+            boolean completed = tc.status().equals("completed") || tc.status().equals("error");
+            if (completed) {
+                openToolCalls.remove(tc.toolCallId());
+                if (terminalToolCalls.add(tc.toolCallId())) {
+                    toolTally[0]++;
+                    if (tc.status().equals("error")) {
+                        toolTally[1]++;
+                    }
+                    if (tc.status().equals("completed")) {
+                        succeededToolCalls.add(tc.toolCallId());
+                    }
+                }
+            } else {
+                openToolCalls.add(tc.toolCallId());
+            }
+            if (tc.editLines() != null) {
+                editLines.put(tc.toolCallId(), tc.editLines());
+            }
+            if ((completed || tc.editLines() != null) && succeededToolCalls.contains(tc.toolCallId())) {
+                long added = 0;
+                long deleted = 0;
+                for (String id : succeededToolCalls) {
+                    long[] l = editLines.get(id);
+                    if (l != null) {
+                        added += l[0];
+                        deleted += l[1];
+                    }
+                }
+                toolTally[2] = added;
+                toolTally[3] = deleted;
+            }
+            if (completed) {
+                if (tc.output() != null) {
+                    boolean isError = tc.status().equals("error");
+                    Integer ri = toolResult.get(tc.toolCallId());
+                    if (ri != null) {
+                        resultIndex = ri;
+                        var block = blocks.get(ri);
+                        block.put("output", tc.output());
+                        block.put("is_error", isError);
+                        CatalogPage.swapRemove(block, "outputTruncated");
+                        CatalogPage.swapRemove(block, "outputBytes");
+                    } else {
+                        flushText();
+                        int rindex = blocks.size();
+                        var block = new LinkedHashMap<String, Object>();
+                        block.put("type", "tool_result");
+                        block.put("id", blockId(rindex));
+                        block.put("tool_use_id", tc.toolCallId());
+                        block.put("output", tc.output());
+                        block.put("is_error", isError);
+                        blocks.add(block);
+                        toolResult.put(tc.toolCallId(), rindex);
+                        resultIndex = rindex;
+                    }
+                }
+                if (tc.status().equals("completed") || !registered.isEmpty()) {
+                    List<Object> items;
+                    if (registered.isEmpty()) {
+                        Object lifted = tc.output() == null ? null : ToolBlocks.liftProposalResource(tc.output());
+                        items = lifted == null ? List.of() : List.of(lifted);
+                    } else {
+                        items = registered;
+                    }
+                    for (int i = 0; i < items.size(); i++) {
+                        Integer pi = i == 0 ? proposalIndex.get(tc.toolCallId()) : null;
+                        if (pi != null) {
+                            blocks.set(pi,
+                                    ToolBlocks.proposalResourceBlock(blockId(pi), items.get(i)));
+                            proposalIndices.add(pi);
+                        } else {
+                            flushText();
+                            int pindex = blocks.size();
+                            blocks.add(ToolBlocks.proposalResourceBlock(blockId(pindex), items.get(i)));
+                            if (i == 0) {
+                                proposalIndex.put(tc.toolCallId(), pindex);
+                            }
+                            proposalIndices.add(pindex);
+                        }
+                    }
+                }
+            }
+            return new RecordedTool(useIndex, resultIndex, proposalIndices);
+        }
+
+        /**
+         * {@code snapshot_blocks}: the blocks plus the pending buffer, without
+         * consuming it.
+         */
+        List<Map<String, Object>> snapshotBlocks() {
+            var out = new ArrayList<Map<String, Object>>(blocks);
+            if (!text.isEmpty()) {
+                var block = new LinkedHashMap<String, Object>();
+                block.put("type", pendingThought ? "thinking" : "text");
+                block.put("id", blockId(out.size()));
+                block.put("text", text.toString());
+                out.add(block);
+            }
+            return out;
+        }
+
         List<String> textBlocks() {
             var out = new ArrayList<String>();
             for (var b : blocks) {
@@ -929,6 +1126,109 @@ final class AgentRuntime {
             }
             return out;
         }
+    }
+
+    /**
+     * {@code replay_to_messages}: the visible conversation a {@code session/load}
+     * replay rebuilds, through the same {@link Transcript} a live turn uses
+     * (block ids stripped). Each entry is {@code {role, blocks}}.
+     */
+    static List<Map<String, Object>> replayToMessages(List<Map<String, Object>> notes) {
+        var out = new ArrayList<Map<String, Object>>();
+        var userText = new StringBuilder();
+        Transcript[] assistant = {null};
+        Runnable flushUser = () -> {
+            if (!userText.toString()
+                         .strip()
+                         .isEmpty()) {
+                var block = new LinkedHashMap<String, Object>();
+                block.put("type", "text");
+                block.put("text", userText.toString());
+                out.add(replayed("user", new ArrayList<>(List.of(block))));
+            }
+            userText.setLength(0);
+        };
+        Runnable flushAssistant = () -> {
+            Transcript t = assistant[0];
+            if (t != null) {
+                assistant[0] = null;
+                t.flushText();
+                var blocks = new ArrayList<Map<String, Object>>();
+                for (var b : t.blocks) {
+                    var copy = new LinkedHashMap<>(b);
+                    CatalogPage.swapRemove(copy, "id");
+                    blocks.add(copy);
+                }
+                if (!blocks.isEmpty()) {
+                    out.add(replayed("assistant", blocks));
+                }
+            }
+        };
+        for (var note : notes) {
+            if (!"session/update".equals(note.get("method"))) {
+                continue;
+            }
+            Object params = note.get("params");
+            Object update = params instanceof Map<?, ?> pm ? pm.get("update") : null;
+            if (update instanceof Map<?, ?> u && "user_message_chunk".equals(u.get("sessionUpdate"))) {
+                flushAssistant.run();
+                if (u.get("content") instanceof Map<?, ?> c && c.get("text") instanceof String text) {
+                    userText.append(text);
+                }
+                continue;
+            }
+            Mapped mapped = AcpMapping.map("session/update", params);
+            if (mapped == null) {
+                continue;
+            }
+            switch (mapped) {
+                case Chunk c -> {
+                    flushUser.run();
+                    if (assistant[0] == null) {
+                        assistant[0] = new Transcript("");
+                    }
+                    if (c.text() != null) {
+                        assistant[0].pushChunk(c.text(), c.thought());
+                    } else {
+                        assistant[0].pushBlock(c.content());
+                    }
+                }
+                case ToolCall call -> {
+                    flushUser.run();
+                    if (call.output() == null
+                            && update instanceof Map<?, ?> u
+                            && u.get("content") instanceof List<?> l
+                            && !l.isEmpty()) {
+                        call = new ToolCall(
+                                call.toolCallId(),
+                                call.toolName(),
+                                call.nameAuthoritative(),
+                                call.title(),
+                                call.toolKind(),
+                                call.input(),
+                                l,
+                                call.status(),
+                                call.keepsStatus(),
+                                call.editLines());
+                    }
+                    if (assistant[0] == null) {
+                        assistant[0] = new Transcript("");
+                    }
+                    assistant[0].recordTool(call, List.of());
+                }
+                default -> {}
+            }
+        }
+        flushUser.run();
+        flushAssistant.run();
+        return out;
+    }
+
+    private static Map<String, Object> replayed(String role, Object blocks) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("role", role);
+        m.put("blocks", blocks);
+        return m;
     }
 
     /** {@code ACTIVITY_THROTTLE}: at most one activity frame per second per turn. */
@@ -949,6 +1249,9 @@ final class AgentRuntime {
 
     private void route(Session s, Transcript t, Map<String, Object> note) {
         var mapped = AcpMapping.map((String) note.get("method"), note.get("params"));
+        if (mapped instanceof Chunk || mapped instanceof ToolCall) {
+            t.lastActivityAt = Ids.now();
+        }
         switch (mapped) {
             case null -> {
                 // unmapped (plan, modes, …)
@@ -998,33 +1301,52 @@ final class AgentRuntime {
     }
 
     private void recordTool(Session s, Transcript t, ToolCall tc) {
-        Integer use = t.toolUse.get(tc.toolCallId());
-        if (use == null) {
-            var block = new LinkedHashMap<String, Object>();
-            block.put("type", "tool_use");
-            block.put("toolUseId", tc.toolCallId());
-            block.put("name", tc.toolName());
-            block.put("input", tc.input());
-            use = t.pushBlock(block);
-            t.toolUse.put(tc.toolCallId(), use);
+        if (tc.keepsStatus()) {
+            String recorded = t.toolStatusFor(tc.toolCallId());
+            if (recorded != null) {
+                tc = new ToolCall(
+                        tc.toolCallId(),
+                        tc.toolName(),
+                        tc.nameAuthoritative(),
+                        tc.title(),
+                        tc.toolKind(),
+                        tc.input(),
+                        tc.output(),
+                        recorded,
+                        tc.keepsStatus(),
+                        tc.editLines());
+            }
         }
-        Integer result = t.toolResult.get(tc.toolCallId());
-        if ((tc.status().equals("completed") || tc.status().equals("error")) && result == null) {
-            var block = new LinkedHashMap<String, Object>();
-            block.put("type", "tool_result");
-            block.put("toolUseId", tc.toolCallId());
-            block.put("content", tc.output());
-            block.put("isError", tc.status().equals("error"));
-            result = t.pushBlock(block);
-            t.toolResult.put(tc.toolCallId(), result);
+        boolean known = t.toolUse.containsKey(tc.toolCallId());
+        var recorded = t.recordTool(tc, List.of());
+        if (recorded == null) {
+            return;
+        }
+        int use = recorded.useIndex();
+        String toolName = tc.toolName();
+        String title = tc.title();
+        String toolKind = tc.toolKind();
+        Object input = tc.input();
+        if (known) {
+            var block = t.blocks.get(use);
+            if (block.get("name") instanceof String n) {
+                toolName = n;
+            }
+            if (block.get("input") instanceof Map<?, ?> in && in.get("_acpTitle") instanceof String at) {
+                title = at;
+            }
+            if (block.get("metadata") instanceof Map<?, ?> md && md.get("toolKind") instanceof String k) {
+                toolKind = k;
+            }
+            input = block.get("input");
         }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
-        data.put("toolName", tc.toolName());
-        data.put("title", tc.title());
-        data.put("toolKind", tc.toolKind());
+        data.put("toolName", toolName);
+        data.put("title", title);
+        data.put("toolKind", toolKind);
         data.put("toolCallId", tc.toolCallId());
-        data.put("input", tc.input());
+        data.put("input", input);
         data.put("status", tc.status());
         data.put("messageId", t.messageId);
         data.put("blockIndex", (long) use);
@@ -1032,9 +1354,16 @@ final class AgentRuntime {
         if (tc.output() != null) {
             data.put("output", tc.output());
         }
-        if (result != null) {
-            data.put("resultBlockIndex", (long) result);
-            data.put("resultBlockId", t.blockId(result));
+        if (recorded.resultIndex() != null) {
+            data.put("resultBlockIndex", (long) (int) recorded.resultIndex());
+            data.put("resultBlockId", t.blockId(recorded.resultIndex()));
+        }
+        if (!recorded.proposalIndices().isEmpty()) {
+            data.put("proposalBlockIds",
+                    recorded.proposalIndices()
+                            .stream()
+                            .map(t::blockId)
+                            .toList());
         }
         events.publishAgent("agent:tool:call", s.workspaceId, s.id, data);
     }
@@ -1047,7 +1376,17 @@ final class AgentRuntime {
      */
     Map<String, Object> appendMessage(String agentId, String id, String role,
             List<Map<String, Object>> content, Map<String, Object> metadata, String createdAt) {
-        String json = Json.write(content);
+        List<Row> payloads = List.of();
+        String json;
+        if (MessagePayloads.needsExtraction(content)) {
+            @SuppressWarnings("unchecked")
+            var stored = (List<Object>) Json.parse(Json.write(content));
+            payloads = MessagePayloads.extract(stored);
+            json = Json.write(stored);
+        } else {
+            json = Json.write(content);
+        }
+        var rows = payloads;
         store.tx(db -> {
             store.exec(
                     db,
@@ -1059,6 +1398,17 @@ final class AgentRuntime {
                     json,
                     metadata == null ? null : Json.write(metadata),
                     createdAt);
+            for (var r : rows) {
+                store.exec(
+                        db,
+                        "INSERT INTO agent_message_payload (message_id, agent_id, block_ordinal, kind, encoding, body) VALUES (?,?,?,?,?,?) " + "ON CONFLICT(message_id, block_ordinal, kind) DO UPDATE SET encoding = excluded.encoding, body = excluded.body",
+                        id,
+                        agentId,
+                        r.blockOrdinal(),
+                        r.kind(),
+                        r.encoding(),
+                        r.body());
+            }
             if (role.equals("user") || role.equals("assistant")) {
                 String column = role.equals("user") ? "last_user_preview" : "last_assistant_preview";
                 var toolUse = AgentPreview.lastToolUse(content);
@@ -1196,6 +1546,7 @@ final class AgentRuntime {
             var t = new Transcript(EventBus.uuidV7());
             String started = Ids.now();
             t.startedAt = started;
+            t.lastActivityAt = started;
             l.transcript = t;
             l.activity.touch();
             var prompt = new ArrayList<Object>();

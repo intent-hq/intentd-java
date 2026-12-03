@@ -270,6 +270,69 @@
      }
     }
    ]
+  },
+  {
+   "ifPromptContains": "tools-test",
+   "response": "All done.",
+   "rawUpdates": [
+    {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "Running tools. "
+     }
+    },
+    {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "call_a",
+     "title": "bash: ls",
+     "kind": "execute",
+     "status": "in_progress",
+     "rawInput": {
+      "command": "ls -la",
+      "blob": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    },
+    {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "Checking output. "
+     }
+    },
+    {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "call_a",
+     "status": "completed",
+     "rawOutput": {
+      "stdout": "line of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\nline of output\n"
+     }
+    },
+    {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "ghost",
+     "status": "completed",
+     "rawOutput": "stale"
+    },
+    {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "call_p",
+     "title": "workspace_api",
+     "kind": "other",
+     "status": "in_progress",
+     "rawInput": {
+      "code": "ws.app.proposal.show()"
+     }
+    },
+    {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "call_p",
+     "status": "completed",
+     "rawOutput": {
+      "output": "{\"ok\": true, \"proposal\": {\"kind\": \"settings-change\", \"preview\": {\"title\": \"Turn on dark mode\"}, \"payload\": {\"path\": \"ui.theme\", \"value\": \"dark\"}}}"
+     }
+    }
+   ]
   }
  ],
  "parkIfPromptContains": "park-test"

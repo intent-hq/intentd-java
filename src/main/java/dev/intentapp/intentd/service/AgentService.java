@@ -1,12 +1,24 @@
 package dev.intentapp.intentd.service;
 
+import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -16,6 +28,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
+import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -103,6 +116,27 @@ public final class AgentService {
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
+        router.register("agent.getConversation",
+                (p, c) -> {
+                    String id = requireAgentId(p.raw());
+                    return new Conversation(store, runtime).get(p.raw(), load(id), id);
+                });
+        router.register("agent.getMessageBlock",
+                (p, c) -> {
+                    String id = requireAgentId(p.raw());
+                    return new Conversation(store, runtime).getMessageBlock(p.raw(), load(id), id);
+                });
+        router.register("agent.getSession",
+                (p, c) ->
+                        Map.of("session", getSession(requireAgentId(p.raw()))));
+        router.register("agent.rename", (p, c) -> rename(p.raw()));
+        router.register("agent.summary", (p, c) -> summary(p.raw()));
+        router.register("agent.delete", (p, c) -> delete(p.raw()));
+        router.register("agent.cancelDelete", (p, c) -> cancelDelete(p.raw()));
+        router.register("agent.retire", (p, c) -> retire(p.raw()));
+        router.register("agent.restore", (p, c) -> restore(p.raw()));
+        router.register("agent.markSeen", (p, c) -> markSeen(p.raw()));
+        router.register("agent.update", (p, c) -> update(p.raw()));
         router.register("agent.queueMessage", (p, c) -> queueMessage(p.raw()));
         router.register("agent.removeQueuedMessage", (p, c) -> removeQueuedMessage(p.raw()));
         router.register("agent.editQueuedMessage", (p, c) -> editQueuedMessage(p.raw()));
@@ -464,6 +498,821 @@ public final class AgentService {
         return s;
     }
 
+    /**
+     * {@code agent.getSession} (bounded): the session row with its stored
+     * system prompt, {@code steerable}, {@code promptBreakdown} and the newest
+     * slim message page trimmed to the 480 KB session budget. The router
+     * ignores {@code workspaceId}, as intentd does.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> getSession(String id) {
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("Agent not found");
+        }
+        var promptRows = store.tx(db -> store.rows(db, "SELECT system_prompt, prompt_breakdown FROM agent_session_prompt WHERE agent_id = ?", id));
+        var promptRow = promptRows.isEmpty() ? null : promptRows.getFirst();
+        s.systemPrompt = promptRow == null ? null : (String) promptRow.get("system_prompt");
+        s.pendingDeleteAt = pendingDeleteAt(id);
+        s.messages = List.of();
+        if (s.metadata instanceof Map<?, ?> md) {
+            var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+            for (String key : List.of("providerReturn", "manualChoice", "createdByPrincipalId")) {
+                CatalogPage.swapRemove(copy, key);
+            }
+            s.metadata = copy;
+        }
+        var page = new Conversation(store, runtime).page(s, id, 50L, null, null, null,
+                false);
+        var out = AgentModel.sessionWire(s);
+        out.put("steerable", false);
+        Object breakdown;
+        if (!List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
+                "3.17", "3.18", "3.19", "3.20")
+                .contains(s.harnessVersion)) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("available", false);
+            m.put("reason", "harness-predates-breakdown");
+            breakdown = m;
+        } else if (promptRow != null && promptRow.get("prompt_breakdown") instanceof String raw && SerdeJson.parse(raw) instanceof Map<?, ?> stored) {
+            var m = new LinkedHashMap<String, Object>((Map<String, Object>) stored);
+            m.put("available", true);
+            breakdown = m;
+        } else {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("available", false);
+            m.put("reason", "not-recorded");
+            breakdown = m;
+        }
+        out.put("promptBreakdown", breakdown);
+        var messages = new ArrayList<Object>((List<Object>) page.get("messages"));
+        long total = (Long) page.get("totalMessages");
+        long head = ToolBlocks.serializedSize(out);
+        var sizes = new ArrayList<Integer>();
+        long sum = 0;
+        for (Object m : messages) {
+            long size = ToolBlocks.serializedSize(m) + 1;
+            sizes.add((int) size);
+            sum += size;
+        }
+        long budget = Math.max(0, ToolBlocks.SLIM_PAGE_BUDGET - head);
+        int lo = sum <= budget ? 0 : Pagination.budgetPage(sizes, new Newest(), budget)[0];
+        int pageLen = messages.size();
+        messages.subList(0, lo).clear();
+        long firstServed = Math.max(0, total - pageLen) + lo;
+        Object nextToken = lo == 0 ? page.get("nextToken") : Pagination.remintBackward((int) firstServed);
+        out.put("messagesTotal", total);
+        out.put("messagesTruncated", messages.size() < total);
+        out.put("messagesNextToken", nextToken);
+        out.put("messages", messages);
+        return out;
+    }
+
+    /**
+     * {@code agent.rename}: trimmed non-empty name, explicit; {@code
+     * skipIfExplicitlySet}.
+     */
+    Map<String, Object> rename(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("name") instanceof String raw)) {
+            throw RpcException.invalidParams("Missing required parameter: name");
+        }
+        String name = SkillService.rustTrim(raw);
+        if (name.isEmpty()) {
+            throw RpcException.invalidParams("Name cannot be empty");
+        }
+        boolean skip = Boolean.TRUE.equals(p.get("skipIfExplicitlySet"));
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.internal("Agent \"" + id + "\" not found");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        if (skip && s.nameExplicitlySet) {
+            out.put("name", s.name);
+            out.put("skipped", true);
+            return out;
+        }
+        String now = Ids.now();
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET name = ?, name_explicitly_set = 1, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                name, now, id, s.workspaceId));
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("name", name);
+        data.put("nameExplicitlySet", true);
+        events.publishSession("agent:renamed", s.workspaceId, id, data);
+        out.put("name", name);
+        return out;
+    }
+
+    private static final List<String> UPDATE_FIELDS = List.of(
+            "status",
+            "isActive",
+            "acpSessionId",
+            "backendSessionId",
+            "name",
+            "nameExplicitlySet",
+            "model",
+            "reasoningEffort",
+            "provider",
+            "systemPrompt",
+            "specialist",
+            "taskNoteId",
+            "skipAutoCommit",
+            "completionReport",
+            "completionReportTimestamp",
+            "delegationDepth",
+            "initialMessage",
+            "contextReferences",
+            "imageBlocks",
+            "fileBlocks",
+            "isBackground",
+            "notificationsMuted",
+            "pinned",
+            "permissionPolicy");
+
+    private static final List<String> STATUSES = List.of("pending", "active", "idle", "error", "deleted", "Idle",
+            "Waiting", "Completed", "Processing");
+
+    private static String optionalString(Object v, String field) {
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s) {
+            return s;
+        }
+        throw RpcException.invalidParams("invalid params: agent.update: `" + field + "` must be a string or null");
+    }
+
+    private static boolean bool(Object v, String field) {
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        throw RpcException.invalidParams("invalid params: agent.update: `" + field + "` must be a boolean");
+    }
+
+    private static String serdeKind(Object v) {
+        return switch (v) {
+            case null -> "unit value";
+            case Boolean b -> "boolean `" + b + "`";
+            case Long l -> (l < 0 ? "integer `" : "integer `") + l + "`";
+            case Double d -> "floating point `" + Json.write(d) + "`";
+            case List<?> l -> "sequence";
+            case Map<?, ?> m -> "map";
+            default -> "value";
+        };
+    }
+
+    /**
+     * {@code agent.update}: a partial change set over the allow-listed
+     * fields, the store's provider / acpSessionId invariants, preference-only
+     * narrow writes, and {@code agent:renamed} (name alone) or
+     * {@code agent:updated}.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> update(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!p.containsKey("changes")) {
+            throw RpcException.invalidParams("Missing required parameter: changes");
+        }
+        if (!(p.get("changes") instanceof Map<?, ?> raw)) {
+            throw RpcException.invalidParams("invalid params: agent.update: `changes` must be an object");
+        }
+        var changes = new LinkedHashMap<String, Object>((Map<String, Object>) raw);
+        boolean remember;
+        Object rs = changes.containsKey("rememberSpecialist") ? changes.get("rememberSpecialist") : null;
+        CatalogPage.swapRemove(changes, "rememberSpecialist");
+        if (rs == null) {
+            remember = false;
+        } else if (rs instanceof Boolean b) {
+            remember = b;
+        } else {
+            throw RpcException.invalidParams("invalid params: agent.update: `rememberSpecialist` must be a boolean");
+        }
+        if (remember && !changes.containsKey("specialist")) {
+            throw RpcException.invalidParams("invalid params: agent.update: remembering requires `specialist` in changes");
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("Agent not found");
+        }
+        var promptRows = store.tx(db -> store.rows(db, "SELECT system_prompt FROM agent_session_prompt WHERE agent_id = ?", id));
+        s.systemPrompt = promptRows.isEmpty() ? null : (String) promptRows.getFirst().get("system_prompt");
+        String priorModel = s.model;
+        String priorPrompt = s.systemPrompt;
+        String priorSpecialist = s.specialist;
+        String storedProvider = s.provider;
+        String storedAcp = s.acpSessionId;
+        for (String key : changes.keySet()) {
+            if (!UPDATE_FIELDS.contains(key)) {
+                throw RpcException.invalidParams("invalid params: agent.update: unknown field `" + key + "` in `changes`");
+            }
+        }
+        boolean onlyName = changes.containsKey("name");
+        for (var e : changes.entrySet()) {
+            String key = e.getKey();
+            Object v = e.getValue();
+            if (!key.equals("name")) {
+                onlyName = false;
+            }
+            switch (key) {
+                case "status" -> {
+                    if (v instanceof String st) {
+                        if (!STATUSES.contains(st)) {
+                            throw RpcException.invalidParams("invalid params: agent.update: invalid status: unknown variant `" + st + "`, expected one of `pending`, `active`, `idle`, `error`, `deleted`, `Idle`, `Waiting`, `Completed`, `Processing`");
+                        }
+                        s.status = st;
+                    } else {
+                        throw RpcException.invalidParams("invalid params: agent.update: invalid status: invalid type: " + serdeKind(v) + ", expected string or map");
+                    }
+                }
+                case "isActive" -> s.isActive = bool(v, "isActive");
+                case "acpSessionId" -> s.acpSessionId = optionalString(v, "acpSessionId");
+                case "backendSessionId" -> s.backendSessionId = optionalString(v, "backendSessionId");
+                case "name" -> {
+                    if (!(v instanceof String n)) {
+                        throw RpcException.invalidParams("invalid params: agent.update: `name` must be a string");
+                    }
+                    s.name = n;
+                    s.nameExplicitlySet = true;
+                }
+                case "nameExplicitlySet" -> s.nameExplicitlySet = bool(v, "nameExplicitlySet");
+                case "model" -> s.model = optionalString(v, "model");
+                case "reasoningEffort" -> {
+                    String eff = optionalString(v, "reasoningEffort");
+                    s.reasoningEffort = eff == null || SkillService.rustTrim(eff).isEmpty()
+                            ? null
+                            : eff;
+                }
+                case "provider" -> s.provider = optionalString(v, "provider");
+                case "systemPrompt" -> s.systemPrompt = optionalString(v, "systemPrompt");
+                case "specialist" -> {
+                    String spec = optionalString(v, "specialist");
+                    if (spec == null && s.metadata instanceof Map<?, ?> md) {
+                        var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+                        CatalogPage.swapRemove(copy, "specialistIsOrchestrator");
+                        s.metadata = copy;
+                    }
+                    s.specialist = spec;
+                }
+                case "taskNoteId" -> s.taskNoteId = optionalString(v, "taskNoteId");
+                case "skipAutoCommit" -> s.skipAutoCommit = bool(v, "skipAutoCommit");
+                case "completionReport" -> s.completionReport = optionalString(v, "completionReport");
+                case "completionReportTimestamp" -> s.completionReportTimestamp = optionalString(v, "completionReportTimestamp");
+                case "delegationDepth" -> {
+                    if (v == null) {
+                        s.delegationDepth = null;
+                    } else if (v instanceof Long l) {
+                        s.delegationDepth = l;
+                    } else {
+                        throw RpcException.invalidParams("invalid params: agent.update: `delegationDepth` must be an integer");
+                    }
+                }
+                case "initialMessage" -> s.initialMessage = optionalString(v, "initialMessage");
+                case "contextReferences" -> s.contextReferences = v;
+                case "imageBlocks" -> s.imageBlocks = v;
+                case "fileBlocks" -> s.fileBlocks = v;
+                case "isBackground" -> s.isBackground = bool(v, "isBackground");
+                case "notificationsMuted" -> s.notificationsMuted = bool(v, "notificationsMuted");
+                case "pinned" -> s.pinned = bool(v, "pinned");
+                case "permissionPolicy" -> {
+                    if (v == null) {
+                        s.permissionPolicy = null;
+                    } else if (v instanceof String pol && List.of("interactive", "allow", "auto", "deny").contains(SkillService.rustTrim(pol)
+                            .toLowerCase(Locale.ROOT))) {
+                        s.permissionPolicy = SkillService.rustTrim(pol).toLowerCase(Locale.ROOT);
+                    } else {
+                        throw RpcException.invalidParams("invalid params: agent.update: `permissionPolicy` must be one of interactive, allow, auto, deny or null");
+                    }
+                }
+                default -> throw new IllegalStateException(key);
+            }
+        }
+        if (!Objects.equals(s.systemPrompt, priorPrompt) || !Objects.equals(s.specialist, priorSpecialist)) {
+            if (s.metadata instanceof Map<?, ?> md && md.containsKey("chiefPromptVersion")) {
+                var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+                CatalogPage.swapRemove(copy, "chiefPromptVersion");
+                s.metadata = copy;
+            }
+        }
+        boolean preferenceOnly = !changes.isEmpty() && changes.keySet()
+                .stream()
+                .allMatch(k -> List.of("notificationsMuted", "pinned", "permissionPolicy").contains(k));
+        if (!preferenceOnly) {
+            if (storedAcp != null && !Objects.equals(s.provider, storedProvider)
+                    || storedAcp == null && s.acpSessionId != null && !Objects.equals(s.provider, storedProvider)) {
+                throw RpcException.internal("agent provider is immutable once set (first real use)");
+            }
+            if (storedAcp != null && !storedAcp.equals(s.acpSessionId)) {
+                throw RpcException.internal("acpSessionId is write-once");
+            }
+            s.updatedAt = Ids.now();
+            boolean effort = changes.containsKey("reasoningEffort");
+            store.tx(db -> {
+                store.exec(
+                        db,
+                        "UPDATE agent_session SET backend_session_id=?, acp_session_id=?, name=?, name_explicitly_set=?, model=?, provider=?, status=?, is_active=?, " + "updated_at=?, specialist=?, task_note_id=?, skip_auto_commit=?, completion_report=?, completion_report_timestamp=?, " + "delegation_depth=?, initial_message=?, context_references=?, image_blocks=?, file_blocks=?, is_background=?, metadata=?, " + "reasoning_effort_auto=CASE WHEN ? THEN 0 WHEN reasoning_effort IS ? THEN reasoning_effort_auto ELSE 0 END, reasoning_effort=? " + "WHERE id=? AND workspace_id=?",
+                        s.backendSessionId,
+                        s.acpSessionId,
+                        s.name,
+                        s.nameExplicitlySet ? 1L : 0L,
+                        s.model,
+                        s.provider,
+                        s.status,
+                        s.isActive ? 1L : 0L,
+                        s.updatedAt,
+                        s.specialist,
+                        s.taskNoteId,
+                        s.skipAutoCommit ? 1L : 0L,
+                        s.completionReport,
+                        s.completionReportTimestamp,
+                        s.delegationDepth,
+                        s.initialMessage,
+                        s.contextReferences == null ? null : Json.write(s.contextReferences),
+                        s.imageBlocks == null ? null : Json.write(s.imageBlocks),
+                        s.fileBlocks == null ? null : Json.write(s.fileBlocks),
+                        s.isBackground ? 1L : 0L,
+                        s.metadata == null ? null : Json.write(s.metadata),
+                        effort ? 1L : 0L,
+                        s.reasoningEffort,
+                        s.reasoningEffort,
+                        id,
+                        s.workspaceId);
+                if (changes.containsKey("notificationsMuted")) {
+                    store.exec(db, "UPDATE agent_session SET notifications_muted = ? WHERE id = ?",
+                            s.notificationsMuted ? 1L : 0L, id);
+                }
+                if (changes.containsKey("pinned")) {
+                    store.exec(db, "UPDATE agent_session SET pinned = ? WHERE id = ?",
+                            s.pinned ? 1L : 0L, id);
+                }
+                if (s.systemPrompt != null) {
+                    store.exec(db, "INSERT INTO agent_session_prompt (agent_id, system_prompt) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET " + "system_prompt = excluded.system_prompt, prompt_breakdown = NULL WHERE system_prompt IS NOT excluded.system_prompt",
+                            id, s.systemPrompt);
+                } else {
+                    store.exec(db, "DELETE FROM agent_session_prompt WHERE agent_id = ? AND system_prompt IS NOT NULL", id);
+                }
+                return null;
+            });
+        } else {
+            store.tx(db -> {
+                if (changes.containsKey("notificationsMuted")) {
+                    store.exec(db, "UPDATE agent_session SET notifications_muted = ? WHERE id = ?",
+                            s.notificationsMuted ? 1L : 0L, id);
+                }
+                if (changes.containsKey("pinned")) {
+                    store.exec(db, "UPDATE agent_session SET pinned = ? WHERE id = ?",
+                            s.pinned ? 1L : 0L, id);
+                }
+                return null;
+            });
+        }
+        if (changes.containsKey("permissionPolicy")) {
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET permission_policy = ? WHERE id = ?", s.permissionPolicy, id));
+        }
+        if (changes.containsKey("model") && !Objects.equals(s.model, priorModel)) {
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET resolved_model = NULL WHERE id = ?", id));
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.putAll(changes);
+        if (changes.containsKey("permissionPolicy")) {
+            data.put("permissionPolicy", s.permissionPolicy);
+        }
+        if (data.containsKey("name")) {
+            data.put("nameExplicitlySet", s.nameExplicitlySet);
+        }
+        events.publishSession(onlyName ? "agent:renamed" : "agent:updated", s.workspaceId, id, data);
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM agent_session WHERE id = ?", id));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("agent", liteOf(rows.getFirst()));
+        return out;
+    }
+
+    /**
+     * {@code agent.markSeen}: advance {@code metadata.lastSeenMessageId}
+     * (never backward when both ids are in the transcript), a guarded single
+     * key write without touching {@code updated_at}, and {@code agent:updated}.
+     */
+    Map<String, Object> markSeen(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("messageId") instanceof String raw)) {
+            throw RpcException.invalidParams("Missing required parameter: messageId");
+        }
+        String ws = requireWorkspace(p);
+        String messageId = SkillService.rustTrim(raw);
+        if (messageId.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: messageId is required");
+        }
+        if (messageId.getBytes(StandardCharsets.UTF_8).length > 256) {
+            throw RpcException.invalidParams("invalid params: messageId exceeds maximum length of 256");
+        }
+        for (int attempt = 0; attempt < 4; attempt++) {
+            var s = load(id);
+            if (s == null || !s.workspaceId.equals(ws)) {
+                throw RpcException.notFound("not found: agent session " + id);
+            }
+            String current = s.metadata instanceof Map<?, ?> md && md.get("lastSeenMessageId") instanceof String c && !c.isEmpty()
+                    ? c
+                    : null;
+            if (messageId.equals(current)) {
+                var same = new LinkedHashMap<String, Object>();
+                same.put("success", true);
+                same.put("lastSeenMessageId", messageId);
+                return same;
+            }
+            if (current != null) {
+                Long newIdx = messageIndex(id, messageId);
+                Long curIdx = messageIndex(id, current);
+                if (newIdx != null && curIdx != null && newIdx < curIdx) {
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("success", true);
+                    out.put("lastSeenMessageId", current);
+                    return out;
+                }
+            }
+            String expected = current;
+            int wrote = store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(CASE WHEN metadata IS NULL OR NOT json_valid(metadata) THEN '{}' " + "WHEN json_type(metadata) = 'object' THEN metadata ELSE json_object('priorNonObjectMetadata', json(metadata)) END, " + "'$.lastSeenMessageId', ?) WHERE id = ? AND workspace_id = ? AND " + "-- bug #38: an empty stored marker counts as absent here too, as on the read side\n" + "(CASE WHEN metadata IS NOT NULL AND json_valid(metadata) AND json_type(metadata) = 'object' " + "THEN NULLIF(json_extract(metadata, '$.lastSeenMessageId'), '') END) IS ?",
+                    messageId, id, ws, expected));
+            if (wrote == 0) {
+                continue;
+            }
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", id);
+            data.put("lastSeenMessageId", messageId);
+            events.publishSession("agent:updated", ws, id, data);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("lastSeenMessageId", messageId);
+            return out;
+        }
+        throw RpcException.internal("agent.markSeen: seen-marker CAS did not settle after 4 attempts for agent " + id);
+    }
+
+    private Long messageIndex(String agentId, String messageId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT (SELECT COUNT(*) FROM agent_message p WHERE p.agent_id = m.agent_id AND p.seq < m.seq) AS idx FROM agent_message m WHERE m.agent_id = ? AND m.id = ?",
+                agentId, messageId));
+        return rows.isEmpty() ? null : (Long) rows.getFirst().get("idx");
+    }
+
+    private static boolean runningTurn(String status) {
+        return List.of("pending", "active", "Processing").contains(status);
+    }
+
+    private static boolean terminalStatus(String status) {
+        return List.of("Completed", "error", "deleted").contains(status);
+    }
+
+    /** {@code collect_retire_descendants}: every non-deleted descendant. */
+    private List<Session> descendants(String root) {
+        var seen = new HashSet<String>(List.of(root));
+        var frontier = new ArrayList<String>(List.of(root));
+        var out = new ArrayList<Session>();
+        while (!frontier.isEmpty()) {
+            String id = frontier.removeLast();
+            for (var row : store.tx(db -> store.rows(db, "SELECT * FROM agent_session WHERE parent_agent_id = ? ORDER BY created_at, id", id))) {
+                var child = fromRow(row);
+                if (!seen.add(child.id)) {
+                    continue;
+                }
+                frontier.add(child.id);
+                if (!"deleted".equals(child.status)) {
+                    out.add(child);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * {@code agent.retire}: soft-retire the session (a guarded
+     * {@code retired_at} write), stop its process, {@code agent:retired}, and
+     * cascade to idle descendants; refused while a descendant runs a turn.
+     */
+    Map<String, Object> retire(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        String reason = null;
+        if (p.get("reason") != null) {
+            if (!(p.get("reason") instanceof String r)) {
+                throw RpcException.invalidParams("reason must be a string");
+            }
+            reason = r;
+        }
+        var s = load(id);
+        if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        if (s.retiredAt != null) {
+            return alreadyRetired(s.retiredAt);
+        }
+        var family = descendants(id);
+        var active = family.stream()
+                           .filter(c -> c.retiredAt == null && runningTurn(c.status))
+                           .map(c -> c.name + " (" + c.id + ")")
+                           .toList();
+        if (!active.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: cannot retire: "
+                    + active.size()
+                    + " active child agent(s) still running a turn: "
+                    + String.join(", ", active)
+                    + ". Stop them or wait for them to finish, then retire again.");
+        }
+        String now = retireOne(s, reason);
+        if (now == null) {
+            var fresh = load(id);
+            return alreadyRetired(fresh == null ? null : fresh.retiredAt);
+        }
+        String cascade = "parent " + s.name + " retired";
+        for (var child : family) {
+            var fresh = load(child.id);
+            if (fresh == null
+                    || fresh.retiredAt != null
+                    || terminalStatus(fresh.status)
+                    || runningTurn(fresh.status)) {
+                continue;
+            }
+            retireOne(fresh, cascade);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("retiredAt", now);
+        return out;
+    }
+
+    private static Map<String, Object> alreadyRetired(String at) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("retiredAt", at);
+        out.put("alreadyRetired", true);
+        return out;
+    }
+
+    /**
+     * {@code retire_one_session}: the retirement timestamp, or null when
+     * another writer won.
+     */
+    private String retireOne(Session s, String reason) {
+        String now = Ids.now();
+        int changed = store.tx(db -> store.exec(db, "UPDATE agent_session SET retired_at=?, updated_at=? WHERE id=? AND workspace_id=? AND retired_at IS NULL",
+                now, now, s.id, s.workspaceId));
+        if (changed == 0) {
+            return null;
+        }
+        if (runtime.isBusy(s.id)) {
+            runtime.interrupt(s.id);
+        }
+        runtime.stop(s.id);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", s.id);
+        data.put("agentName", s.name);
+        data.put("retiredAt", now);
+        if (reason != null) {
+            data.put("reason", reason);
+        }
+        events.publishSession("agent:retired", s.workspaceId, s.id, data);
+        return now;
+    }
+
+    /**
+     * {@code agent.restore}: clear {@code retiredAt}, {@code agent:restored},
+     * then drain a waiting queue.
+     */
+    Map<String, Object> restore(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        var s = load(id);
+        if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        if (s.retiredAt == null) {
+            out.put("restored", false);
+            return out;
+        }
+        String now = Ids.now();
+        int changed = store.tx(db -> store.exec(db, "UPDATE agent_session SET retired_at=NULL, updated_at=? WHERE id=? AND workspace_id=? AND retired_at IS NOT NULL",
+                now, id, s.workspaceId));
+        if (changed == 0) {
+            out.put("restored", false);
+            return out;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("agentName", s.name);
+        events.publishSession("agent:restored", s.workspaceId, id, data);
+        runtime.drain(load(id));
+        out.put("restored", true);
+        return out;
+    }
+
+    // ---- agent.delete -----------------------------------------------------------------------------
+
+    /**
+     * A scheduled agent delete inside its undo window (in memory, like
+     * workspace deletes).
+     */
+    private record PendingDelete(String workspaceId, String deleteAt, ScheduledFuture<?> timer) {}
+
+    private final Map<String, PendingDelete> pendingDeletes = new ConcurrentHashMap<>();
+
+    private final ScheduledExecutorService deleteTimers = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual()
+            .factory());
+
+    /** The pending deletion deadline of an agent, or null. */
+    String pendingDeleteAt(String agentId) {
+        PendingDelete p = pendingDeletes.get(agentId);
+        return p == null ? null : p.deleteAt();
+    }
+
+    /**
+     * {@code agent.delete}: {@code undoDelayMs > 0} schedules the delete
+     * (clamped to 60 s; a second schedule keeps the first deadline) with
+     * {@code agent:delete-scheduled}; otherwise delete now. An unknown agent
+     * is a successful no-op.
+     */
+    Map<String, Object> delete(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        long delay = 0;
+        Object raw = p.get("undoDelayMs");
+        if (raw != null) {
+            if (!(raw instanceof Long l) || l < 0) {
+                throw RpcException.invalidParams("Invalid parameter: undoDelayMs must be a non-negative integer");
+            }
+            delay = l;
+        }
+        if (delay > 0) {
+            var s = load(id);
+            if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+                throw RpcException.notFound("not found: agent session " + id);
+            }
+            String deleteAt;
+            synchronized (pendingDeletes) {
+                PendingDelete existing = pendingDeletes.get(id);
+                if (existing != null) {
+                    deleteAt = existing.deleteAt();
+                } else {
+                    long ms = Math.min(delay, 60_000);
+                    deleteAt = Ids.iso(Instant.now().plusMillis(ms));
+                    var timer = deleteTimers.schedule(() -> {
+                        if (pendingDeletes.remove(id) != null) {
+                            try {
+                                deleteNow(id, s.workspaceId);
+                            } catch (RuntimeException e) {
+                                System.getLogger("intentd.agents").log(Level.WARNING, "scheduled agent delete failed: " + e.getMessage());
+                            }
+                        }
+                    },
+                            ms, TimeUnit.MILLISECONDS);
+                    pendingDeletes.put(id, new PendingDelete(s.workspaceId, deleteAt, timer));
+                    var data = new LinkedHashMap<String, Object>();
+                    data.put("agentId", id);
+                    data.put("workspaceId", s.workspaceId);
+                    data.put("deleteAt", deleteAt);
+                    events.publishSession("agent:delete-scheduled", s.workspaceId, id, data);
+                }
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("scheduled", true);
+            out.put("deleteAt", deleteAt);
+            return out;
+        }
+        deleteNow(id, ws);
+        return Map.of("success", true);
+    }
+
+    /**
+     * {@code agent_delete_with_claim}: stop, remove every owned row, {@code
+     * agent:deleted}.
+     */
+    private void deleteNow(String id, String ws) {
+        var s = load(id);
+        if (s != null && ws != null && !ws.equals(s.workspaceId)) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        PendingDelete pending = pendingDeletes.remove(id);
+        if (pending != null) {
+            pending.timer().cancel(false);
+        }
+        if (s == null) {
+            return;
+        }
+        if (runtime.isBusy(id)) {
+            runtime.interrupt(id);
+        }
+        runtime.stop(id);
+        queue.drop(id);
+        store.tx(
+                db -> {
+                    store.exec(db, "DELETE FROM agent_message_payload WHERE agent_id = ?", id);
+                    store.exec(db, "DELETE FROM agent_message WHERE agent_id = ?", id);
+                    store.exec(db, "DELETE FROM agent_queue WHERE agent_id = ?", id);
+                    store.exec(db, "DELETE FROM interrupted_agent WHERE agent_id = ? AND workspace_id = ?", id, s.workspaceId);
+                    store.exec(db, "DELETE FROM agent_session WHERE id = ? AND workspace_id = ?", id, s.workspaceId);
+                    return null;
+                });
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("agentName", s.name);
+        if (s.parentAgentId != null) {
+            data.put("parentAgentId", s.parentAgentId);
+        }
+        events.publishSession("agent:deleted", s.workspaceId, id, data);
+    }
+
+    /**
+     * {@code agent.cancelDelete}: {@code {cancelled}}; an unknown agent is
+     * {@code false}.
+     */
+    Map<String, Object> cancelDelete(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        var s = load(id);
+        if (s == null) {
+            return Map.of("cancelled", false);
+        }
+        if (ws != null && !ws.equals(s.workspaceId)) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        PendingDelete pending = pendingDeletes.remove(id);
+        boolean cancelled = pending != null && pending.timer().cancel(false);
+        if (cancelled) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", id);
+            data.put("workspaceId", s.workspaceId);
+            events.publishSession("agent:delete-cancelled", s.workspaceId, id, data);
+        }
+        return Map.of("cancelled", cancelled);
+    }
+
+    /**
+     * {@code agent.summary}: status, message count, tool-call counts by name
+     * (sorted), timestamps and the last assistant text; {@code workspaceId}
+     * is required but not matched, as in intentd.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> summary(Map<String, Object> p) {
+        requireWorkspace(p);
+        String id = requireAgentId(p);
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.internal("Agent \"" + id + "\" not found");
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT role, content FROM agent_message WHERE agent_id = ? ORDER BY seq", id));
+        var counts = new TreeMap<String, Long>(Comparator.comparing((String k) -> k.getBytes(StandardCharsets.UTF_8), Arrays::compareUnsigned));
+        String lastResponse = null;
+        boolean sawAssistant = false;
+        for (int i = rows.size() - 1; i >= 0; i--) {
+            var r = rows.get(i);
+            Object content = SerdeJson.parse((String) r.get("content"));
+            if (content instanceof List<?> blocks) {
+                for (Object b : blocks) {
+                    if (b instanceof Map<?, ?> m && "tool_use".equals(m.get("type"))) {
+                        counts.merge(m.get("name") instanceof String n ? n : "unknown", 1L,
+                                Long::sum);
+                    }
+                }
+            }
+            if (!sawAssistant && "assistant".equals(r.get("role"))) {
+                sawAssistant = true;
+                var texts = new ArrayList<String>();
+                if (content instanceof List<?> blocks) {
+                    for (Object b : blocks) {
+                        if (b instanceof Map<?, ?> m && "text".equals(m.get("type")) && m.get("text") instanceof String t) {
+                            texts.add(t);
+                        }
+                    }
+                }
+                String trimmed = SkillService.rustTrim(String.join(" ", texts));
+                lastResponse = trimmed.isEmpty() ? null : trimmed;
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", id);
+        out.put("agentName", s.name);
+        out.put("status", s.status);
+        out.put("messageCount", (long) rows.size());
+        out.put("toolCallCounts", new LinkedHashMap<String, Object>(counts));
+        out.put("createdAt", s.createdAt);
+        out.put("updatedAt", s.updatedAt);
+        if (lastResponse != null) {
+            out.put("lastResponse", lastResponse);
+        }
+        return out;
+    }
+
     Session load(String id) {
         var rows = store.tx(db -> store.rows(db, "SELECT * FROM agent_session WHERE id = ?", id));
         return rows.isEmpty() ? null : fromRow(rows.getFirst());
@@ -471,6 +1320,7 @@ public final class AgentService {
 
     private Map<String, Object> liteOf(Map<String, Object> row) {
         var s = fromRow(row);
+        s.pendingDeleteAt = pendingDeleteAt(s.id);
         long count = row.get("message_count") instanceof Long l ? l : 0;
         var assistant = AgentPreview.decodeColumn(row.get("last_assistant_preview"));
         var preview = assistant == null ? new Preview(null, null) : AgentPreview.lastResponseAndDigest(assistant);

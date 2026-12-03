@@ -80,7 +80,116 @@ final class AcpMapping {
             }
             return new Chunk(text, text, thought);
         }
-        return new Chunk(content, null, thought);
+        Map<String, Object> typed = normalizeBlock(block);
+        return typed == null ? null : new Chunk(typed, null, thought);
+    }
+
+    /**
+     * A {@code ContentBlock} as the ACP schema re-serializes it: the tag
+     * first, declared fields in order, unknown fields dropped, lenient
+     * ({@code DefaultOnError}) fields that fail omitted; null when a required
+     * field fails (the notification does not parse).
+     */
+    static Map<String, Object> normalizeBlock(Map<?, ?> b) {
+        if (!(b.get("type") instanceof String type)) {
+            return null;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("type", type);
+        switch (type) {
+            case "text" -> {
+                putAnnotations(out, b);
+                if (!(b.get("text") instanceof String t)) {
+                    return null;
+                }
+                out.put("text", t);
+            }
+            case "image", "audio" -> {
+                putAnnotations(out, b);
+                if (!(b.get("data") instanceof String d) || !(b.get("mimeType") instanceof String mt)) {
+                    return null;
+                }
+                out.put("data", d);
+                out.put("mimeType", mt);
+                if (type.equals("image") && b.get("uri") instanceof String u) {
+                    out.put("uri", u);
+                }
+            }
+            case "resource_link" -> {
+                putAnnotations(out, b);
+                putString(out, b, "description");
+                putString(out, b, "mimeType");
+                if (!(b.get("name") instanceof String n) || !(b.get("uri") instanceof String u)) {
+                    return null;
+                }
+                out.put("name", n);
+                if (b.get("size") instanceof Long size) {
+                    out.put("size", size);
+                }
+                putString(out, b, "title");
+                out.put("uri", u);
+            }
+            case "resource" -> {
+                putAnnotations(out, b);
+                if (!(b.get("resource") instanceof Map<?, ?> r)) {
+                    return null;
+                }
+                var res = new LinkedHashMap<String, Object>();
+                if (r.get("text") instanceof String t && r.get("uri") instanceof String u) {
+                    putString(res, r, "mimeType");
+                    res.put("text", t);
+                    res.put("uri", u);
+                } else if (r.get("blob") instanceof String blob && r.get("uri") instanceof String u) {
+                    res.put("blob", blob);
+                    putString(res, r, "mimeType");
+                    res.put("uri", u);
+                } else {
+                    return null;
+                }
+                putMeta(res, r);
+                out.put("resource", res);
+            }
+            default -> {
+                return null;
+            }
+        }
+        putMeta(out, b);
+        return out;
+    }
+
+    private static void putString(Map<String, Object> out, Map<?, ?> b,
+            String key) {
+        if (b.get(key) instanceof String s) {
+            out.put(key, s);
+        }
+    }
+
+    private static void putMeta(Map<String, Object> out, Map<?, ?> b) {
+        if (b.get("_meta") instanceof Map<?, ?> m) {
+            out.put("_meta", m);
+        }
+    }
+
+    private static void putAnnotations(Map<String, Object> out, Map<?, ?> b) {
+        if (!(b.get("annotations") instanceof Map<?, ?> a)) {
+            return;
+        }
+        var ann = new LinkedHashMap<String, Object>();
+        if (a.get("audience") instanceof List<?> roles) {
+            var kept = new ArrayList<Object>();
+            for (Object r : roles) {
+                if ("assistant".equals(r) || "user".equals(r)) {
+                    kept.add(r);
+                }
+            }
+            ann.put("audience", kept);
+        }
+        putString(ann, a, "lastModified");
+        if (a.get("priority") instanceof Number n) {
+            ann.put("priority", n.doubleValue());
+        }
+        putMeta(ann, a);
+        out.put("annotations", ann);
     }
 
     private static Usage usage(Map<String, Object> u) {
