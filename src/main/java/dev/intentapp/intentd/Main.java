@@ -33,6 +33,7 @@ import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SettingsService;
 import dev.intentapp.intentd.service.SettingsService.Pin;
 import dev.intentapp.intentd.service.SetupService;
+import dev.intentapp.intentd.service.SpecialistService;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
@@ -180,6 +181,9 @@ public final class Main {
             providers.cleanupPending();
             providers.migrateRemoteChoices();
             providers.register(router);
+            var specialists = new SpecialistService(store);
+            specialists.useSettings(settings);
+            specialists.register(router);
             git.use(settings, events);
             scripts.useSettings(settings);
             scripts.restoreAtBoot();

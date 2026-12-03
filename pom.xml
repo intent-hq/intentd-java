@@ -24,6 +24,12 @@
       <artifactId>sqlite-jdbc</artifactId>
       <version>${sqlite.version}</version>
     </dependency>
+    <dependency>
+      <!-- YAML 1.2 for Claude agent frontmatter (intentd uses serde_yaml 0.9). -->
+      <groupId>org.snakeyaml</groupId>
+      <artifactId>snakeyaml-engine</artifactId>
+      <version>2.9</version>
+    </dependency>
   </dependencies>
 
   <build>

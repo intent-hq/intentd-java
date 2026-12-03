@@ -6,6 +6,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/providers/providers\\.json"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/specialists/.*"
       }
     ]
   }

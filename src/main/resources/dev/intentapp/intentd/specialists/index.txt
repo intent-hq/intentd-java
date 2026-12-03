@@ -1,0 +1,8 @@
+chief-of-staff
+developer
+pr-reviewer
+ralph
+ui-designer
+vulnerability-scanner
+product-manager
+maintenance-coordinator
