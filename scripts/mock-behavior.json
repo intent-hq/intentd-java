@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-monpage",
+   "response": "paged",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "monitors page",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nawait ws.script.create('PageA', 'sleep 30', 'command', { scriptId: 'page-a', purpose: 'saved' });\nawait ws.script.create('PageB', 'sleep 30', 'command', { scriptId: 'page-b', purpose: 'saved' });\nawait ws.script.start('page-a');\nawait ws.script.start('page-b');\nconst out = {};\nconst first = await ws.script.monitorsPage({ limit: 1 });\nout.first = [first.view, first.monitors.length, Object.keys(first.monitors[0]).join(','), typeof first.nextCursor];\nconst second = await ws.script.monitorsPage({ limit: 1, cursor: first.nextCursor });\nout.second = [second.monitors.length, second.monitors[0].scriptId !== first.monitors[0].scriptId, 'nextCursor' in second];\nout.all = (await ws.script.monitorsPage()).monitors.map((m) => m.scriptName).sort().join(',');\nout.bad = [await tryit(() => ws.script.monitorsPage({ cursor: 'x' })), await tryit(() => ws.script.monitorsPage({ limit: 0 }))];\nawait ws.script.stop('page-a');\nawait ws.script.stop('page-b');\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-wssearch",
    "response": "searched",
    "emitToolBlocks": true,

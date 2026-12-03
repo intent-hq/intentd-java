@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.IntSupplier;
 
 import dev.intentapp.intentd.Version;
@@ -19,6 +20,18 @@ import dev.intentapp.intentd.transport.WssController;
  * system.shutdown}.
  */
 public final class SystemService {
+    /** The startup attempt id, minted once per daemon process. */
+    static final String STARTUP_ATTEMPT = UUID.randomUUID().toString();
+
+    /** When startup began (class initialization, early in boot). */
+    private static final long STARTED_NANOS = System.nanoTime();
+
+    /**
+     * The startup span, fixed when the RPC surface is registered (the daemon is
+     * then ready).
+     */
+    private static volatile long READY_MS;
+
     private final Store store;
     private final IntSupplier clientCount;
     private final Runnable shutdown;
@@ -36,7 +49,25 @@ public final class SystemService {
     }
 
     public void register(Router router) {
+        READY_MS = (System.nanoTime() - STARTED_NANOS) / 1_000_000;
         router.register("client.hello", this::hello);
+        // Startup status (§3.6): this daemon listens only once ready, so every snapshot is terminal.
+        router.register(
+                "system.startupStatus",
+                (p, c) -> {
+                    if (!p.raw().isEmpty()) {
+                        throw new RpcException(RpcException.INVALID_PARAMS, "Invalid params", null);
+                    }
+                    var snapshot = new LinkedHashMap<String, Object>();
+                    snapshot.put("startupStatus", 1L);
+                    snapshot.put("daemonVersion", Version.DAEMON);
+                    snapshot.put("attemptId", STARTUP_ATTEMPT);
+                    snapshot.put("phase", "ready");
+                    snapshot.put("elapsedMs", READY_MS);
+                    snapshot.put("phaseElapsedMs", 0L);
+                    snapshot.put("progressAgeMs", 0L);
+                    return snapshot;
+                });
         router.register("system.status", (p, c) -> status());
         router.register("system.shutdown",
                 (p, c) -> {

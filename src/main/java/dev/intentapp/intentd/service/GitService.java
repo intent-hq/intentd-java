@@ -55,6 +55,8 @@ public final class GitService {
         router.register("git.stage", (p, c) -> pathOp(p, "stage"));
         router.register("git.unstage", (p, c) -> pathOp(p, "unstage"));
         router.register("git.discard", (p, c) -> pathOp(p, "discard"));
+        router.register("git.stageHunk", (p, c) -> hunkOp(p, false));
+        router.register("git.unstageHunk", (p, c) -> hunkOp(p, true));
         router.register("git.commits", (p, c) -> commits(p));
         router.register("git.commitDetails", (p, c) -> commitDetails(p));
         router.register("git.showFile", (p, c) -> showFile(p));
@@ -341,6 +343,73 @@ public final class GitService {
         m.put("ok", true);
         m.put("paths", paths);
         return m;
+    }
+
+    /**
+     * {@code git_stage_hunk} / {@code git_unstage_hunk}: one file's hunk patch
+     * into or out of the index.
+     */
+    private Map<String, Object> hunkOp(Params p, boolean reverse) {
+        String id = requireWorkspace(p);
+        String filePath = requireStr(p, "filePath");
+        String patch = requireStr(p, "hunkPatch");
+        String what = reverse ? "Failed to unstage hunk" : "Failed to stage hunk";
+        Optional<WorkspaceRow> w = store.tx(db -> store.findWorkspace(db, id));
+        if (w.isPresent() && "Retired".equals(w.get().str("status"))) {
+            throw WorkspaceService.retired(id);
+        }
+        if (w.isEmpty()) {
+            throw RpcException.internal(what + ": not found: workspace " + id);
+        }
+        Path worktree = worktreePath(w.get());
+        if (worktree == null) {
+            throw RpcException.internal(what + ": workspace has no worktree");
+        }
+        validateSingleFilePatch(filePath, patch);
+        String[] base = reverse ? new String[] {"apply", "--cached", "--reverse"} : new String[] {"apply", "--cached"};
+        Result direct = GitCli.runInput(worktree, patch, base);
+        if (!direct.ok()) {
+            String[] threeWay = Arrays.copyOf(base, base.length + 1);
+            threeWay[base.length] = "--3way";
+            Result retry = GitCli.runInput(worktree, patch, threeWay);
+            if (!retry.ok()) {
+                throw RpcException.internal(applyError(retry, threeWay) + " (direct-apply error: " + applyError(direct, base) + ")");
+            }
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", true);
+        return m;
+    }
+
+    private static String applyError(Result r, String[] args) {
+        String err = r.err() == null ? "" : r.err().strip();
+        return err.isEmpty() ? "git " + String.join(" ", args) + " failed" : err;
+    }
+
+    /**
+     * {@code validate_single_file_patch}: every header must be exactly {@code
+     * a/PATH b/PATH}.
+     */
+    static void validateSingleFilePatch(String filePath, String patch) {
+        String expected = filePath.strip();
+        if (expected.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: filePath is required");
+        }
+        String header = "a/" + expected + " b/" + expected;
+        int count = 0;
+        for (String line : patch.split("\r?\n", -1)) {
+            if (!line.startsWith("diff --git ")) {
+                continue;
+            }
+            count++;
+            String rest = line.substring("diff --git ".length());
+            if (!rest.equals(header)) {
+                throw RpcException.invalidParams("invalid params: hunkPatch targets `" + rest + "`, expected `" + header + "`");
+            }
+        }
+        if (count == 0) {
+            throw RpcException.invalidParams("invalid params: hunkPatch is missing a `diff --git a/… b/…` header");
+        }
     }
 
     // ---- history -----------------------------------------------------------------------------

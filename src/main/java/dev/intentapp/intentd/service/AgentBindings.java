@@ -716,7 +716,12 @@ final class AgentBindings implements Bindings {
                 String id = reqStr(a, "monitorId", null);
                 return monitorCall(() -> runtime.scriptMonitors.get(ws, id, session.id));
             }
-            case "monitorsPage" -> throw new HostError("unsupported: ws.script.monitorsPage is not available in this daemon yet; use ws.script.monitors()");
+            case "monitorsPage" -> {
+                var options = new LinkedHashMap<String, Object>();
+                a.forEach((k, v) -> options.put(String.valueOf(k), v));
+                options.put("view", "summary");
+                return monitorCall(() -> runtime.scriptMonitors.listView(ws, session.id, options));
+            }
             case "list" -> {
                 if (a.containsKey("view") && "summary".equals(a.get("view"))) {
                     throw new HostError("use script.listPage for summary pages");

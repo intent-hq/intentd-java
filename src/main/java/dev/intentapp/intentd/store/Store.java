@@ -964,6 +964,19 @@ public final class Store implements AutoCloseable {
         INSERT OR IGNORE INTO workspace (id, title, branch, status, attention, skip_worktree, is_remote, archived, tags, created_at, updated_at)
         VALUES ('__chief__', 'Chief of Staff', '', 'Active', 'none', 0, 0, 0, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
         """,
+        // intent-store 0007 + 0050: composer drafts per (workspace, agent, client).
+        """
+        CREATE TABLE IF NOT EXISTS draft (
+          workspace_id TEXT NOT NULL,
+          agent_id     TEXT NOT NULL,
+          client_id    TEXT NOT NULL REFERENCES client_identity(client_id) ON DELETE CASCADE,
+          text         TEXT NOT NULL,
+          updated_at   TEXT NOT NULL,
+          attachments  TEXT,
+          PRIMARY KEY (workspace_id, agent_id, client_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_draft_client ON draft(client_id);
+        """,
     };
 
     /**

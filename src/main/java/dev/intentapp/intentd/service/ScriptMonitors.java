@@ -78,16 +78,13 @@ public final class ScriptMonitors {
     }
 
     public void register(Router r) {
-        r.register(
-                "scriptMonitor.list",
+        r.register("scriptMonitor.list",
                 (p, c) -> {
                     String ws = requireWs(p);
                     String agent = p.raw().get("agentId") instanceof String a && !a.isEmpty()
                             ? a
                             : null;
-                    var out = new LinkedHashMap<String, Object>();
-                    out.put("monitors", list(ws, agent));
-                    return out;
+                    return listView(ws, agent, p.raw());
                 });
         r.register("scriptMonitor.get",
                 (p, c) -> get(requireWs(p), p.requireString("monitorId"), null));
@@ -140,6 +137,90 @@ public final class ScriptMonitors {
     }
 
     /** {@code script_monitors} for the list reads. */
+    /**
+     * {@code script_monitor_list_view}: the full list, or a summary page
+     * ({@code view: "summary"}, newest first, keyset cursor).
+     */
+    Map<String, Object> listView(String ws, String agent, Map<String, Object> options) {
+        var o = ScriptService.parseOptions(options);
+        if (!o.summary()) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("monitors", list(ws, agent));
+            return out;
+        }
+        var scopeList = new ArrayList<Object>(List.of("scriptMonitor.list", ws, "summary", "active"));
+        scopeList.add(agent);
+        String scope = Json.write(scopeList);
+        String[] before = ScriptService.boundary(o, scope);
+        var keys = store.tx(
+                db -> store.rows(
+                        db,
+                        "SELECT created_at, id FROM script_monitor WHERE workspace_id = ? AND state = 'active' AND (? IS NULL OR agent_id = ?) " + "AND (? IS NULL OR (created_at, id) < (?, ?)) ORDER BY created_at DESC, id DESC LIMIT ?",
+                        ws,
+                        agent,
+                        agent,
+                        before == null ? null : before[0],
+                        before == null ? null : before[0],
+                        before == null ? null : before[1],
+                        (long) o.limit() + 1));
+        boolean more = keys.size() > o.limit();
+        if (more) {
+            keys = keys.subList(0, o.limit());
+        }
+        var rows = new ArrayList<Object>();
+        for (var k : keys) {
+            var r = store.tx(db -> store.rows(db, "SELECT id, workspace_id, agent_id, script_id, run_id, row_json, created_at FROM script_monitor WHERE id = ?",
+                    k.get("id")));
+            if (r.isEmpty()) {
+                continue;
+            }
+            var m = r.getFirst();
+            Map<?, ?> row;
+            try {
+                row = m.get("row_json") instanceof String j && Json.parse(j) instanceof Map<?, ?> mm
+                        ? mm
+                        : Map.of();
+            } catch (RuntimeException e) {
+                row = Map.of();
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("monitorId", m.get("id"));
+            out.put("workspaceId", m.get("workspace_id"));
+            out.put("agentId", m.get("agent_id"));
+            out.put("scriptId", m.get("script_id"));
+            out.put("runId", m.get("run_id"));
+            putNonNull(out, "scriptName", row.get("scriptName"));
+            putNonNull(out, "mode", row.get("mode"));
+            out.put("state", "active");
+            out.put("createdAt", m.get("created_at"));
+            putNonNull(out, "expiresAt", row.get("expiresAt"));
+            putNonNull(out, "lineCount", row.get("lineCount"));
+            if (row.get("outputPattern") instanceof String pattern) {
+                String prefix = ScriptService.bytePrefix(pattern, 160);
+                out.put("outputPatternPreview", prefix);
+                out.put("outputPatternTruncated", pattern.getBytes(StandardCharsets.UTF_8).length > prefix.getBytes(StandardCharsets.UTF_8).length);
+            }
+            rows.add(out);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("view", "summary");
+        out.put("monitors", rows);
+        if (more) {
+            var last = keys.getLast();
+            out.put(
+                    "nextCursor",
+                    ScriptService.cursor(scope, (String) last.get("created_at"),
+                            (String) last.get("id")));
+        }
+        return out;
+    }
+
+    private static void putNonNull(Map<String, Object> m, String k, Object v) {
+        if (v != null) {
+            m.put(k, v);
+        }
+    }
+
     public List<Object> list(String ws, String agent) {
         return new ArrayList<>(rows(ws, agent));
     }
