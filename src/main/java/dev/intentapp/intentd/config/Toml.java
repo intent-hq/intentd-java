@@ -1,10 +1,12 @@
 package dev.intentapp.intentd.config;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import dev.intentapp.intentd.json.Json;
 
 /**
  * A TOML document that keeps its text: {@link #values()} parses it into nested
@@ -358,9 +360,116 @@ public final class Toml {
         if (d == 0) {
             return (1 / d < 0) ? "-0" : "0";
         }
-        return new BigDecimal(Double.toString(d))
-                .stripTrailingZeros()
-                .toPlainString();
+        return (d < 0 ? "-" : "") + Json.shortest(Math.abs(d)).toPlainString();
+    }
+
+    /**
+     * Rust's {@code str} Debug: quoted; {@code \0 \t \r \n \\ \"} escaped;
+     * non-printable characters (control, format, private use, unassigned,
+     * separators other than space) and grapheme extenders as a backslash, "u"
+     * and the hex code point in braces.
+     */
+    private static final int[] OTHER_GRAPHEME_EXTEND = {
+        0x09BE,
+        0x09D7,
+        0x0B3E,
+        0x0B57,
+        0x0BBE,
+        0x0BD7,
+        0x0CC0,
+        0x0CC2,
+        0x0CC7,
+        0x0CC8,
+        0x0CCA,
+        0x0CCB,
+        0x0CD5,
+        0x0CD6,
+        0x0D3E,
+        0x0D57,
+        0x0DCF,
+        0x0DDF,
+        0x1715,
+        0x1734,
+        0x1B35,
+        0x1B3B,
+        0x1B3D,
+        0x1B43,
+        0x1B44,
+        0x1BAA,
+        0x1BF2,
+        0x1BF3,
+        0x200C,
+        0x302E,
+        0x302F,
+        0xA953,
+        0xA9C0,
+        0xFF9E,
+        0xFF9F,
+        0x111C0,
+        0x11235,
+        0x1133E,
+        0x1134D,
+        0x11357,
+        0x113B8,
+        0x113C2,
+        0x113C5,
+        0x113C7,
+        0x113C8,
+        0x113C9,
+        0x113CF,
+        0x114B0,
+        0x114BD,
+        0x115AF,
+        0x116B6,
+        0x11930,
+        0x1193D,
+        0x1D165,
+        0x1D16E,
+        0x1D16F,
+        0x1D170,
+        0x1D171,
+        0x1D172
+    };
+
+    /**
+     * Unicode's {@code Other_Grapheme_Extend}: grapheme extenders that are not
+     * marks.
+     */
+    private static boolean isOtherGraphemeExtend(int cp) {
+        return (cp >= 0xE0020 && cp <= 0xE007F) || Arrays.binarySearch(OTHER_GRAPHEME_EXTEND, cp) >= 0;
+    }
+
+    public static String rustDebug(String s) {
+        var out = new StringBuilder("\"");
+        s.codePoints().forEach(cp -> {
+            switch (cp) {
+                case 0 -> out.append("\\0");
+                case '\t' -> out.append("\\t");
+                case '\r' -> out.append("\\r");
+                case '\n' -> out.append("\\n");
+                case '\\' -> out.append("\\\\");
+                case '"' -> out.append("\\\"");
+                default -> {
+                    int type = Character.getType(cp);
+                    boolean hidden = cp != ' ' && switch (type) {
+                                case Character.CONTROL, Character.FORMAT, Character.SURROGATE, Character.PRIVATE_USE, Character.UNASSIGNED, Character.LINE_SEPARATOR, Character.PARAGRAPH_SEPARATOR, Character.SPACE_SEPARATOR, Character.NON_SPACING_MARK, Character.ENCLOSING_MARK ->
+                                        true;
+                                default -> false;
+                            };
+                    if (cp >= 0x323B0 && cp <= 0x3347F) {
+                        hidden = false; // CJK Extension J: assigned in Rust's newer Unicode tables
+                    }
+                    if (hidden || isOtherGraphemeExtend(cp)) {
+                        out.append("\\u{")
+                           .append(Integer.toHexString(cp))
+                           .append('}');
+                    } else {
+                        out.appendCodePoint(cp);
+                    }
+                }
+            }
+        });
+        return out.append('"').toString();
     }
 
     // ---- parsing ---------------------------------------------------------------------------

@@ -1,6 +1,8 @@
 package dev.intentapp.intentd.json;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -133,10 +135,18 @@ public final class Json {
      * round-trip, plain between 1e-5 and 1e16, else {@code 1.5e-7} style.
      */
     static String formatDouble(double d) {
+        return writeDouble(d);
+    }
+
+    /**
+     * serde_json's text for a finite double (also its {@code Unexpected::Float}
+     * text).
+     */
+    public static String writeDouble(double d) {
         if (d == 0) {
             return (1 / d < 0) ? "-0.0" : "0.0";
         }
-        var dec = new BigDecimal(Double.toString(Math.abs(d))).stripTrailingZeros();
+        var dec = shortest(Math.abs(d));
         String digits = dec.unscaledValue().toString();
         int length = digits.length();
         int k = -dec.scale();
@@ -157,15 +167,46 @@ public final class Json {
         } else if (length == 1) {
             out.append(digits)
                .append('e')
+               .append(kk - 1 > 0 ? "+" : "")
                .append(kk - 1);
         } else {
             out.append(digits, 0, 1)
                .append('.')
                .append(digits, 1, length)
                .append('e')
+               .append(kk - 1 > 0 ? "+" : "")
                .append(kk - 1);
         }
         return out.toString();
+    }
+
+    /**
+     * ryu's choice for a positive finite double: the fewest significant
+     * digits that parse back to {@code d}, and of those the closest to its
+     * exact value ({@code Double.toString} can keep an extra digit, as in
+     * {@code 4.9E-324}).
+     */
+    public static BigDecimal shortest(double d) {
+        var exact = new BigDecimal(d);
+        for (int p = 1; p <= 17; p++) {
+            BigDecimal best = null;
+            for (var mode : new RoundingMode[] {RoundingMode.FLOOR, RoundingMode.CEILING}) {
+                var c = exact.round(new MathContext(p, mode));
+                if (c.doubleValue() != d) {
+                    continue;
+                }
+                int cmp = best == null ? -1 : c.subtract(exact)
+                        .abs()
+                        .compareTo(best.subtract(exact).abs());
+                if (cmp < 0 || (cmp == 0 && !c.unscaledValue().testBit(0))) {
+                    best = c; // a tie goes to the even last digit
+                }
+            }
+            if (best != null) {
+                return best.stripTrailingZeros();
+            }
+        }
+        return new BigDecimal(Double.toString(d)).stripTrailingZeros();
     }
 
     private static void writeString(String s, StringBuilder out) {

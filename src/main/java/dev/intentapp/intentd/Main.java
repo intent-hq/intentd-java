@@ -22,6 +22,8 @@ import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PrimitiveService;
+import dev.intentapp.intentd.service.RepoConfigService;
+import dev.intentapp.intentd.service.RulesService;
 import dev.intentapp.intentd.service.SearchService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SettingsService;
@@ -129,6 +131,7 @@ public final class Main {
             var git = new GitService(store);
             git.register(router);
             new FileService(store, git, dataDir).register(router);
+            new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             var server = new ServerService(config, tokens, cert, wss);
@@ -142,6 +145,7 @@ public final class Main {
             settings.onServerChanges(server::check, server::apply);
             settings.register(router);
             workspaces.useSettings(settings);
+            new RulesService(store, settings).register(router);
             git.use(settings, events);
 
             if (insecure) {

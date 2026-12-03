@@ -643,6 +643,17 @@ public final class SettingsService {
                 : v;
     }
 
+    /**
+     * A setting changed outside {@code settings.*} (for example
+     * {@code endUserRules} by {@code rules.update}): bump the revision and
+     * publish {@code settings:changed}.
+     */
+    public synchronized long publishExternalChange(Map<String, Object> change) {
+        long rev = revision.incrementAndGet();
+        publishChanged(List.of(change), rev);
+        return rev;
+    }
+
     private void publishChanged(List<Map<String, Object>> changes, long rev) {
         var data = new LinkedHashMap<String, Object>();
         data.put("changes", changes);
