@@ -1,0 +1,171 @@
+package com.intent.intentd.transport;
+
+import com.intent.intentd.rpc.Router;
+import com.intent.intentd.rpc.RpcException;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.channels.Channels;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Unix-domain socket transport with newline-delimited JSON-RPC framing (protocol §1.1). Each
+ * connection gets a virtual thread; requests on one connection are pipelined on further virtual
+ * threads and responses are written whole under a per-connection lock.
+ */
+public final class UdsServer implements AutoCloseable {
+    private static final Logger LOG = System.getLogger("intentd.uds");
+
+    private final Path socketPath;
+    private final Router router;
+    private final Set<SocketChannel> clients = ConcurrentHashMap.newKeySet();
+    private ServerSocketChannel server;
+    private volatile boolean closed;
+
+    public UdsServer(Path socketPath, Router router) {
+        this.socketPath = socketPath;
+        this.router = router;
+    }
+
+    public int clientCount() {
+        return clients.size();
+    }
+
+    public void start() throws IOException {
+        Files.createDirectories(socketPath.toAbsolutePath().getParent());
+        if (Files.exists(socketPath)) {
+            if (isLive(socketPath)) throw new IOException("another daemon is listening on " + socketPath);
+            Files.delete(socketPath);
+        }
+        server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        server.bind(UnixDomainSocketAddress.of(socketPath));
+        try {
+            Files.setPosixFilePermissions(socketPath, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem: rely on the data directory's permissions.
+        }
+        Thread.ofVirtual().name("uds-accept").start(this::acceptLoop);
+    }
+
+    private static boolean isLive(Path path) {
+        try (var probe = SocketChannel.open(UnixDomainSocketAddress.of(path))) {
+            return probe.isConnected();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void acceptLoop() {
+        while (!closed) {
+            try {
+                SocketChannel channel = server.accept();
+                clients.add(channel);
+                Thread.ofVirtual().name("uds-conn").start(() -> serve(channel));
+            } catch (IOException e) {
+                if (!closed) LOG.log(Level.WARNING, "accept failed: " + e.getMessage());
+            }
+        }
+    }
+
+    private void serve(SocketChannel channel) {
+        var connection = new LocalConnection();
+        try (channel;
+             InputStream in = new BufferedInputStream(Channels.newInputStream(channel), 64 * 1024);
+             OutputStream out = Channels.newOutputStream(channel)) {
+            Object writeLock = new Object();
+            while (true) {
+                String line;
+                try {
+                    line = readLine(in);
+                } catch (MessageTooLargeException e) {
+                    String error = Router.error(null, new RpcException(RpcException.INVALID_REQUEST,
+                            "Invalid Request: message exceeds " + Router.MAX_MESSAGE_BYTES + " bytes", null));
+                    write(out, writeLock, error);
+                    return;
+                }
+                if (line == null) return;
+                if (line.isBlank()) continue;
+                Thread.ofVirtual().start(() -> {
+                    String response = router.handle(line, connection);
+                    if (response != null) write(out, writeLock, response);
+                });
+            }
+        } catch (IOException e) {
+            if (!closed) LOG.log(Level.DEBUG, "connection ended: " + e.getMessage());
+        } finally {
+            clients.remove(channel);
+        }
+    }
+
+    private static void write(OutputStream out, Object lock, String message) {
+        byte[] bytes = (message + "\n").getBytes(StandardCharsets.UTF_8);
+        synchronized (lock) {
+            try {
+                out.write(bytes);
+                out.flush();
+            } catch (IOException e) {
+                LOG.log(Level.DEBUG, "write failed: " + e.getMessage());
+            }
+        }
+    }
+
+    private static final class MessageTooLargeException extends IOException {}
+
+    /** Reads one {@code \n}-terminated UTF-8 line, or {@code null} at a clean EOF. */
+    private static String readLine(InputStream in) throws IOException {
+        var buf = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') return buf.toString(StandardCharsets.UTF_8);
+            if (buf.size() >= Router.MAX_MESSAGE_BYTES) throw new MessageTooLargeException();
+            buf.write(b);
+        }
+        return buf.size() == 0 ? null : buf.toString(StandardCharsets.UTF_8);
+    }
+
+    private static final class LocalConnection implements Router.Connection {
+        private volatile String clientId;
+
+        @Override
+        public boolean isLocal() {
+            return true;
+        }
+
+        @Override
+        public String clientId() {
+            return clientId;
+        }
+
+        @Override
+        public void setClientId(String clientId) {
+            this.clientId = clientId;
+        }
+    }
+
+    @Override
+    public void close() throws IOException {
+        closed = true;
+        if (server != null) server.close();
+        for (SocketChannel c : clients) {
+            try {
+                c.close();
+            } catch (IOException ignored) {
+                // Already closing.
+            }
+        }
+        Files.deleteIfExists(socketPath);
+    }
+}

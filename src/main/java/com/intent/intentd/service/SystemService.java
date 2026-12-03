@@ -1,0 +1,94 @@
+package com.intent.intentd.service;
+
+import com.intent.intentd.Version;
+import com.intent.intentd.rpc.Params;
+import com.intent.intentd.rpc.Router;
+import com.intent.intentd.rpc.RpcException;
+import com.intent.intentd.store.Store;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.IntSupplier;
+
+/** {@code client.hello} (§5.17), {@code system.status} and {@code system.shutdown}. */
+public final class SystemService {
+    private final Store store;
+    private final IntSupplier clientCount;
+    private final Runnable shutdown;
+    private final long startedAtMillis = System.currentTimeMillis();
+
+    public SystemService(Store store, IntSupplier clientCount, Runnable shutdown) {
+        this.store = store;
+        this.clientCount = clientCount;
+        this.shutdown = shutdown;
+    }
+
+    public void register(Router router) {
+        router.register("client.hello", this::hello);
+        router.register("system.status", (p, c) -> status());
+        router.register("system.shutdown", (p, c) -> {
+            if (!c.isLocal()) throw new RpcException(RpcException.UNAUTHORIZED, "system.shutdown is UDS-only", null);
+            Thread.ofVirtual().start(shutdown);
+            return Map.of("ok", true);
+        });
+    }
+
+    private Map<String, Object> hello(Params p, Router.Connection connection) {
+        String clientId = p.optString("clientId");
+        if (clientId == null) clientId = connection.clientId() != null ? connection.clientId() : Ids.random("cli-", 6);
+        String name = p.optString("name");
+        String id = clientId;
+        store.tx(db -> {
+            store.touchClient(db, id, name, Ids.now());
+            return null;
+        });
+        connection.setClientId(clientId);
+
+        var result = new LinkedHashMap<String, Object>();
+        result.put("clientId", clientId);
+        result.put("protocolVersion", Version.PROTOCOL);
+        result.put("server", server());
+        return result;
+    }
+
+    private static Map<String, Object> server() {
+        var server = new LinkedHashMap<String, Object>();
+        server.put("locality", "local");
+        server.put("hasDisplay", false);
+        server.put("osArch", osArch());
+        server.put("version", Version.DAEMON);
+        server.put("implementation", "intentd-java");
+        server.put("protocolVersion", Version.PROTOCOL);
+        server.put("capabilities", Map.of());
+        return server;
+    }
+
+    private Map<String, Object> status() {
+        var runtime = Runtime.getRuntime();
+        var m = new LinkedHashMap<String, Object>();
+        m.put("running", true);
+        m.put("listenMode", "uds");
+        m.put("transports", List.of("uds"));
+        m.put("port", null);
+        m.put("clients", clientCount.getAsInt());
+        m.put("agents", 0);
+        m.put("version", Version.DAEMON);
+        m.put("implementation", "intentd-java");
+        m.put("uptimeSeconds", (System.currentTimeMillis() - startedAtMillis) / 1000);
+        m.put("protocolVersion", Version.PROTOCOL);
+        m.put("pid", ProcessHandle.current().pid());
+        m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
+        m.put("nativeImage", System.getProperty("org.graalvm.nativeimage.imagecode") != null);
+        return m;
+    }
+
+    private static String osArch() {
+        String os = System.getProperty("os.name", "unknown").toLowerCase();
+        if (os.startsWith("mac")) os = "darwin";
+        else if (os.startsWith("windows")) os = "win32";
+        String arch = System.getProperty("os.arch", "unknown");
+        if (arch.equals("amd64")) arch = "x86_64";
+        if (arch.equals("aarch64") && os.equals("darwin")) arch = "arm64";
+        return os + "/" + arch;
+    }
+}

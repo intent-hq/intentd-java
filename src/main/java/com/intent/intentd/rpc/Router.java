@@ -1,0 +1,106 @@
+package com.intent.intentd.rpc;
+
+import com.intent.intentd.json.Json;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Transport-agnostic JSON-RPC 2.0 dispatcher implementing the envelope rules of protocol §3. */
+public final class Router {
+    public static final int MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
+    public static final int RESPONSE_TOO_LARGE = -32010;
+    private static final Logger LOG = System.getLogger("intentd.rpc");
+
+    @FunctionalInterface
+    public interface Handler {
+        Map<String, Object> handle(Params params, Connection connection);
+    }
+
+    /** Per-connection state visible to handlers. */
+    public interface Connection {
+        boolean isLocal();
+
+        String clientId();
+
+        void setClientId(String clientId);
+    }
+
+    private final Map<String, Handler> handlers = new HashMap<>();
+
+    public Router register(String method, Handler handler) {
+        handlers.put(method, handler);
+        return this;
+    }
+
+    /** Returns the serialized response, or {@code null} for a notification. */
+    public String handle(String message, Connection connection) {
+        Object parsed;
+        try {
+            parsed = Json.parse(message);
+        } catch (Json.ParseException e) {
+            return error(null, new RpcException(-32700, "Parse error: " + e.getMessage(), null));
+        }
+        if (!(parsed instanceof Map<?, ?> rawEnvelope)) {
+            return error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: expected an object", null));
+        }
+        @SuppressWarnings("unchecked")
+        var envelope = (Map<String, Object>) rawEnvelope;
+        boolean isNotification = !envelope.containsKey("id");
+        Object id = envelope.get("id");
+        if (id != null && !(id instanceof String) && !(id instanceof Number)) {
+            return error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: id must be a string, number, or null", null));
+        }
+        if (!"2.0".equals(envelope.get("jsonrpc"))) {
+            return isNotification ? null : error(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\"", null));
+        }
+        if (!(envelope.get("method") instanceof String method) || method.isEmpty()) {
+            return isNotification ? null : error(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: method must be a non-empty string", null));
+        }
+        Map<String, Object> params;
+        Object rawParams = envelope.get("params");
+        if (rawParams == null || rawParams instanceof List<?>) {
+            params = new LinkedHashMap<>();
+        } else if (rawParams instanceof Map<?, ?> map) {
+            @SuppressWarnings("unchecked")
+            var named = (Map<String, Object>) map;
+            params = named;
+        } else {
+            return isNotification ? null : error(id, RpcException.invalidParams("Invalid params: expected an object"));
+        }
+
+        Handler handler = handlers.get(method);
+        if (handler == null) {
+            return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
+        }
+        try {
+            Map<String, Object> result = handler.handle(new Params(params), connection);
+            if (isNotification) return null;
+            var response = new LinkedHashMap<String, Object>();
+            response.put("jsonrpc", "2.0");
+            response.put("id", id);
+            response.put("result", result == null ? Map.of() : result);
+            String serialized = Json.write(response);
+            if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_MESSAGE_BYTES) {
+                return error(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));
+            }
+            return serialized;
+        } catch (RpcException e) {
+            return isNotification ? null : error(id, e);
+        } catch (RuntimeException e) {
+            LOG.log(Level.ERROR, "handler " + method + " failed", e);
+            return isNotification ? null : error(id, new RpcException(RpcException.INTERNAL, "Internal error: " + e.getMessage(), null));
+        }
+    }
+
+    public static String error(Object id, RpcException e) {
+        var response = new LinkedHashMap<String, Object>();
+        response.put("jsonrpc", "2.0");
+        response.put("id", id);
+        response.put("error", e.toError());
+        return Json.write(response);
+    }
+}
