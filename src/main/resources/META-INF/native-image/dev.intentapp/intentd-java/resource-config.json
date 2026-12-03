@@ -9,6 +9,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/specialists/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/intent-app-kit/.*"
       }
     ]
   }

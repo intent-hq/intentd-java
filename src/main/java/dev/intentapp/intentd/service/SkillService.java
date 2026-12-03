@@ -1,0 +1,638 @@
+package dev.intentapp.intentd.service;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
+
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Plugins.Installed;
+import dev.intentapp.intentd.service.Plugins.Loaded;
+import dev.intentapp.intentd.service.Plugins.Paths;
+import dev.intentapp.intentd.service.Plugins.Skill;
+import dev.intentapp.intentd.service.SerdeYaml.YNum;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * Skill discovery and {@code skill.list} (intentd {@code skills.rs}): SKILL.md
+ * files under eight tiers (higher wins a name collision), then enabled
+ * plugins' {@code <plugin>:<skill>} entries, then the bundled {@code
+ * intent-app} kit written to {@code <plugins base>/bundled-skills/}.
+ */
+public final class SkillService {
+    static final String SKILL_FILENAME = "SKILL.md";
+    static final int MAX_SCAN_DEPTH = 4;
+    static final int MAX_SCANNED_DIRECTORIES = 2000;
+    static final int MAX_SCANNED_ENTRIES = 20_000;
+    static final long MAX_SKILL_BYTES = 1024 * 1024;
+    static final long MAX_TOTAL_SKILL_BYTES = 32 * 1024 * 1024;
+    static final String NO_WORKSPACE_CACHE_KEY = "__no_workspace__";
+    static final Set<String> NOISE_DIRECTORIES = Set.of(".git", "node_modules", ".hg", ".svn", ".next", "dist",
+            "build", "coverage", ".turbo");
+    static final String BUNDLED_VERSION_FILE = ".intent-bundled-version";
+
+    /** {@code SkillMetadata}; {@code mcpServers} is not serialized. */
+    record Meta(
+            String name,
+            String description,
+            String location,
+            String resourceDirectory,
+            String scope,
+            String allowedTools,
+            String compatibility) {
+        Meta with(String newName, String newScope) {
+            return new Meta(newName, description, location, resourceDirectory, newScope, allowedTools,
+                    compatibility);
+        }
+
+        Map<String, Object> toWire() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("name", name);
+            m.put("description", description);
+            m.put("location", location);
+            if (resourceDirectory != null) {
+                m.put("resourceDirectory", resourceDirectory);
+            }
+            m.put("scope", scope);
+            if (allowedTools != null) {
+                m.put("allowedTools", allowedTools);
+            }
+            if (compatibility != null) {
+                m.put("compatibility", compatibility);
+            }
+            return m;
+        }
+    }
+
+    private final Store store;
+    private final EventBus events;
+
+    /**
+     * The last listed skills per normalized workspace path ({@code
+     * DISCOVERY_CACHE}).
+     */
+    private final Map<String, List<Meta>> cache = new ConcurrentHashMap<>();
+
+    public SkillService(Store store, EventBus events) {
+        this.store = store;
+        this.events = events;
+    }
+
+    public void register(Router router) {
+        router.register("skill.list", (p, c) -> list(p));
+    }
+
+    // ---- skill.list ---------------------------------------------------------------------------
+
+    Object list(Params p) {
+        Map<String, Object> raw = p.raw();
+        String wsId = raw.get("workspaceId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        if (raw.get("agentId") != null) {
+            if (wsId == null) {
+                throw RpcException.invalidParams("Missing required parameter: workspaceId");
+            }
+            if (!(raw.get("agentId") instanceof String agentId)) {
+                throw RpcException.invalidParams("Missing required parameter: agentId");
+            }
+            workspacePath(wsId);
+            // No agent sessions exist yet (Phase 5b): every agent id is foreign.
+            throw RpcException.invalidParams("agent " + agentId + " is not in this workspace");
+        }
+        if (wsId == null) {
+            throw RpcException.invalidParams("Missing required parameter: workspaceId");
+        }
+        String path = workspacePath(wsId);
+        String normalized = normalize(path);
+        String key = normalized == null ? NO_WORKSPACE_CACHE_KEY : normalized;
+        List<Meta> skills;
+        boolean changed;
+        synchronized (cache) {
+            List<Meta> old = cache.get(key);
+            skills = scan(normalized, null);
+            cache.put(key, skills);
+            changed = old == null ? !skills.isEmpty() : !old.equals(skills);
+        }
+        if (changed) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", wsId);
+            events.publish("skills:changed", wsId, data);
+        }
+        var rows = new ArrayList<Object>();
+        for (Meta m : skills) {
+            rows.add(m.toWire());
+        }
+        return page(rows, raw, wsId);
+    }
+
+    /**
+     * {@code page_skill_list}: the bare array unless {@code limit} / {@code
+     * nextToken} ask for the envelope.
+     */
+    static Object page(List<Object> rows, Map<String, Object> params, String wsId) {
+        boolean paged = CatalogPage.pagingRequested(params);
+        String scope = "skill.list:" + wsId;
+        var envelope = new LinkedHashMap<String, Object>();
+        envelope.put("skills", List.of());
+        envelope.put("nextToken", "x".repeat(128 + wsId.getBytes(StandardCharsets.UTF_8).length));
+        var page = CatalogPage.pageRows(rows, params, scope, CatalogPage.rowBudget(envelope),
+                row -> CatalogPage.omitBody(row, "description"));
+        if (!paged) {
+            return page.rows();
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("skills", page.rows());
+        out.put("nextToken", page.nextToken());
+        return out;
+    }
+
+    /** {@code worktree_path}: the worktree, else the repository path, else empty. */
+    private String workspacePath(String id) {
+        var w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found"));
+        for (String col : List.of("worktree_path", "repository_path")) {
+            String v = w.str(col);
+            if (v != null && !v.isEmpty()) {
+                return v;
+            }
+        }
+        return "";
+    }
+
+    /** {@code normalize_workspace_path}: trimmed and canonical, else null. */
+    static String normalize(String path) {
+        String t = path.strip();
+        if (t.isEmpty()) {
+            return null;
+        }
+        try {
+            return Path.of(t)
+                    .toRealPath()
+                    .toString();
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@code discover_skills_sync}: fresh discovery for a workspace path
+     * (canonicalized) with an optional home override.
+     */
+    static List<Meta> discoverSync(Path workspace, Path home) {
+        String ws = null;
+        if (workspace != null) {
+            try {
+                ws = workspace.toRealPath().toString();
+            } catch (IOException | RuntimeException e) {
+                ws = null;
+            }
+        }
+        return scan(ws, home, relocatedPlugins(home));
+    }
+
+    /**
+     * Bug fix (intentd's specialists pass their derived home, so discovery
+     * read and wrote {@code <home>/.intent} even when {@code
+     * INTENTD_USER_PLUGINS_DIR} moves the user plugins): when the home is the
+     * process home, use the user plugin paths.
+     */
+    private static Paths relocatedPlugins(Path home) {
+        if (home == null || !home.equals(Paths.home())) {
+            return null;
+        }
+        return Paths.user();
+    }
+
+    // ---- scan ---------------------------------------------------------------------------------
+
+    private record Target(Path root, int precedence, String scope) {}
+
+    private record Found(Meta meta, int precedence) {}
+
+    /** {@code ScanState}: the shared bounds of one scan. */
+    static final class ScanState {
+        int scannedDirectories;
+        int scannedEntries;
+        final Map<Path, Integer> directories = new HashMap<>();
+        long skillBytes;
+        final Set<Path> files = new HashSet<>();
+    }
+
+    private static Path nonEmptyEnv(String name) {
+        String v = System.getenv(name);
+        return v == null || v.isEmpty()
+                ? null
+                : Path.of(v);
+    }
+
+    /** {@code get_scan_targets} in precedence order. */
+    private static List<Target> targets(String workspace, Path homeOverride) {
+        Path home = homeOverride != null ? homeOverride : Paths.home();
+        Path claude = nonEmptyEnv("CLAUDE_CONFIG_DIR");
+        if (claude == null && home != null) {
+            claude = home.resolve(".claude");
+        }
+        var out = new ArrayList<Target>();
+        if (home != null) {
+            out.add(new Target(home.resolve(".agents/skills"), 1, "user"));
+        }
+        if (claude != null) {
+            out.add(new Target(claude.resolve("skills"), 2, "user"));
+        }
+        if (home != null) {
+            out.add(new Target(home.resolve(".augment/skills"), 3, "user"));
+            out.add(new Target(home.resolve(".intent/skills"), 4, "user"));
+        }
+        if (workspace != null) {
+            Path ws = Path.of(workspace);
+            out.add(new Target(ws.resolve(".agents").resolve("skills"), 5,
+                    "project"));
+            out.add(new Target(ws.resolve(".claude").resolve("skills"), 6,
+                    "project"));
+            out.add(new Target(ws.resolve(".augment").resolve("skills"), 7,
+                    "project"));
+            out.add(new Target(ws.resolve(".intent").resolve("skills"), 8,
+                    "project"));
+        }
+        return out;
+    }
+
+    /** {@code scan_skills_sync}: the name-sorted skills. */
+    static List<Meta> scan(String workspace, Path homeOverride) {
+        return scan(workspace, homeOverride, null);
+    }
+
+    /** {@code pluginOverride} replaces the plugin paths derived from the home. */
+    static List<Meta> scan(String workspace, Path homeOverride, Paths pluginOverride) {
+        var byName = new TreeMap<String, Found>(Plugins::byteOrder);
+        var state = new ScanState();
+        Paths pluginPaths = pluginOverride != null
+                ? pluginOverride
+                : homeOverride != null ? new Paths(homeOverride.resolve(".intent")) : Paths.user();
+        var all = targets(workspace, homeOverride);
+        for (Target target : all.reversed()) {
+            for (Path file : findSkillFiles(target.root(), state)) {
+                Meta parsed = parseSkillFile(file, state);
+                if (parsed == null) {
+                    continue;
+                }
+                Found existing = byName.get(parsed.name());
+                if (existing == null || target.precedence() >= existing.precedence()) {
+                    byName.put(
+                            parsed.name(),
+                            new Found(parsed.with(parsed.name(), target.scope()),
+                                    target.precedence()));
+                }
+            }
+        }
+        if (pluginPaths != null) {
+            for (Installed installed : Plugins.listInstalled(pluginPaths)) {
+                Loaded plugin = installed.plugin();
+                if (plugin == null || !installed.entry().enabled()) {
+                    continue;
+                }
+                for (Skill skill : plugin.skills()) {
+                    Meta parsed = parseSkillFile(skill.file(), state);
+                    if (parsed == null) {
+                        continue;
+                    }
+                    String name = Plugins.skillName(plugin.name(), parsed.name());
+                    byName.putIfAbsent(name, new Found(parsed.with(name, parsed.scope()), 0));
+                }
+            }
+            Path dir = pluginPaths.bundledSkillsDir().resolve(IntentAppKit.SKILL_NAME);
+            try {
+                writeBundledSkill(dir);
+            } catch (IOException | RuntimeException e) {
+                // intentd logs a warning and lists whatever is there.
+            }
+            Meta parsed = parseSkillFile(dir.resolve(SKILL_FILENAME), state);
+            if (parsed != null) {
+                byName.putIfAbsent(parsed.name(), new Found(parsed.with(parsed.name(), "user"), 0));
+            }
+        }
+        var out = new ArrayList<Meta>();
+        for (Found f : byName.values()) {
+            out.add(f.meta());
+        }
+        return out;
+    }
+
+    private static List<Path> findSkillFiles(Path root, ScanState state) {
+        if (!Files.exists(root)) {
+            return List.of();
+        }
+        var out = new ArrayList<Path>();
+        walk(root, 0, state, out);
+        return out;
+    }
+
+    private static void walk(Path current, int depth, ScanState state,
+            List<Path> out) {
+        if (state.scannedDirectories >= MAX_SCANNED_DIRECTORIES) {
+            return;
+        }
+        Path canonical;
+        try {
+            canonical = current.toRealPath();
+        } catch (IOException | RuntimeException e) {
+            return;
+        }
+        Integer best = state.directories.get(canonical);
+        if (best != null && best <= depth) {
+            return;
+        }
+        state.directories.put(canonical, depth);
+        state.scannedDirectories++;
+        var names = new ArrayList<String>();
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(current)) {
+            var it = ds.iterator();
+            while (state.scannedEntries < MAX_SCANNED_ENTRIES) {
+                if (!it.hasNext()) {
+                    break;
+                }
+                Path entry;
+                try {
+                    entry = it.next();
+                } catch (RuntimeException e) {
+                    break;
+                }
+                state.scannedEntries++;
+                names.add(entry.getFileName().toString());
+            }
+        } catch (IOException | RuntimeException e) {
+            return;
+        }
+        names.sort(Plugins::byteOrder);
+        if (names.contains(SKILL_FILENAME)) {
+            Path skill = current.resolve(SKILL_FILENAME);
+            try {
+                Path real = skill.toRealPath();
+                if (Files.isRegularFile(skill) && state.files.add(real)) {
+                    out.add(skill);
+                }
+                return;
+            } catch (IOException | RuntimeException e) {
+                // A broken SKILL.md link: keep descending.
+            }
+        }
+        if (depth >= MAX_SCAN_DEPTH) {
+            return;
+        }
+        for (String name : names) {
+            if (NOISE_DIRECTORIES.contains(name)) {
+                continue;
+            }
+            Path child = current.resolve(name);
+            if (Files.isDirectory(child)) {
+                walk(child, depth + 1, state, out);
+                if (state.scannedDirectories >= MAX_SCANNED_DIRECTORIES) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static final Object BUNDLED_WRITE = new Object();
+
+    /**
+     * {@code write_bundled_skill}: rewrite the kit unless its marker names this
+     * build's kit.
+     */
+    static void writeBundledSkill(Path dir) throws IOException {
+        String version = IntentAppKit.skillVersion();
+        if (current(dir, version)) {
+            return;
+        }
+        synchronized (BUNDLED_WRITE) {
+            if (current(dir, version)) {
+                return;
+            }
+            Path parent = dir.getParent();
+            Files.createDirectories(parent);
+            Path staging = parent.resolve("." + IntentAppKit.SKILL_NAME + ".tmp-" + ProcessHandle.current().pid());
+            Plugins.removeQuietly(staging);
+            for (var e : IntentAppKit.skillFiles()) {
+                Path file = staging.resolve(e.getKey());
+                Files.createDirectories(file.getParent());
+                Files.write(file, e.getValue());
+            }
+            Files.writeString(staging.resolve(BUNDLED_VERSION_FILE), version);
+            try {
+                Plugins.removeDirAll(dir);
+            } catch (NoSuchFileException e) {
+                // nothing to replace
+            } catch (IOException e) {
+                Plugins.removeQuietly(staging);
+                throw e;
+            }
+            try {
+                Files.move(staging, dir);
+            } catch (IOException e) {
+                Plugins.removeQuietly(staging);
+                throw e;
+            }
+        }
+    }
+
+    private static boolean current(Path dir, String version) {
+        try {
+            return Files.readString(dir.resolve(BUNDLED_VERSION_FILE)).equals(version);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    // ---- SKILL.md -----------------------------------------------------------------------------
+
+    /**
+     * {@code parse_skill_file}: null when unreadable, too large or missing name
+     * / description.
+     */
+    static Meta parseSkillFile(Path path, ScanState state) {
+        long len;
+        try {
+            if (!Files.isRegularFile(path)) {
+                return null;
+            }
+            len = Files.size(path);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+        if (len > MAX_SKILL_BYTES) {
+            return null;
+        }
+        long budget = Math.min(Math.max(0, MAX_TOTAL_SKILL_BYTES - state.skillBytes), MAX_SKILL_BYTES);
+        if (budget == 0) {
+            return null;
+        }
+        byte[] bytes;
+        try (InputStream in = Files.newInputStream(path)) {
+            bytes = in.readNBytes((int) budget + 1);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+        state.skillBytes += bytes.length;
+        if (bytes.length > budget) {
+            return null;
+        }
+        String content;
+        try {
+            content = StandardCharsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+        String[] fields = parseContent(content);
+        if (fields == null || fields[0] == null || fields[1] == null) {
+            return null;
+        }
+        String resource = null;
+        try {
+            Path parent = path.toRealPath().getParent();
+            if (parent != null && !Objects.equals(parent, path.getParent())) {
+                resource = parent.toString();
+            }
+        } catch (IOException | RuntimeException e) {
+            resource = null;
+        }
+        return new Meta(fields[0], fields[1], path.toString(), resource, "user",
+                fields[2], fields[3]);
+    }
+
+    /**
+     * {@code parse_skill_content}: name, description, allowed-tools,
+     * compatibility; null without frontmatter.
+     */
+    static String[] parseContent(String content) {
+        String normalized = content.replace("\r\n", "\n");
+        if (!normalized.startsWith("---\n")) {
+            return null;
+        }
+        String after = normalized.substring(4);
+        int end = after.indexOf("\n---");
+        if (end < 0) {
+            return null;
+        }
+        String text = after.substring(0, end);
+        Map<?, ?> yaml = frontmatter(text);
+        if (yaml == null) {
+            yaml = frontmatter(quoteMalformed(text));
+        }
+        if (yaml == null) {
+            return null;
+        }
+        return new String[] {scalar(yaml, "name"), scalar(yaml, "description"), scalar(yaml, "allowed-tools"),
+                scalar(yaml, "compatibility")};
+    }
+
+    /** {@code parse_frontmatter_yaml}: a mapping (tags removed), else null. */
+    private static Map<?, ?> frontmatter(String text) {
+        try {
+            return SerdeYaml.untag(SerdeYaml.parseValue(text)) instanceof Map<?, ?> m ? m : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** {@code normalize_scalar} of {@code mapping.get(key)}. */
+    private static String scalar(Map<?, ?> yaml, String key) {
+        return switch (yaml.get(key)) {
+            case String s -> {
+                String t = rustTrim(s);
+                yield t.isEmpty() ? null : t;
+            }
+            case YNum n -> n.toString();
+            case Boolean b -> b.toString();
+            case null, default -> null;
+        };
+    }
+
+    /** {@code str::trim}: Unicode White_Space at both ends. */
+    static String rustTrim(String s) {
+        int a = 0;
+        int b = s.length();
+        while (a < b && Plugins.rustWhitespace(s.codePointAt(a))) {
+            a += Character.charCount(s.codePointAt(a));
+        }
+        while (b > a && Plugins.rustWhitespace(s.codePointBefore(b))) {
+            b -= Character.charCount(s.codePointBefore(b));
+        }
+        return s.substring(a, b);
+    }
+
+    /**
+     * {@code str::lines}: split at {@code \n} (a preceding {@code \r} dropped);
+     * no final empty line.
+     */
+    static List<String> lines(String text) {
+        var out = new ArrayList<String>();
+        int start = 0;
+        while (start < text.length()) {
+            int nl = text.indexOf('\n', start);
+            if (nl < 0) {
+                out.add(text.substring(start));
+                break;
+            }
+            String line = text.substring(start, nl);
+            out.add(line.endsWith("\r") ? line.substring(0, line.length() - 1) : line);
+            start = nl + 1;
+        }
+        return out;
+    }
+
+    /**
+     * {@code quote_malformed_scalar_values}: quote unquoted values that hold a
+     * colon.
+     */
+    static String quoteMalformed(String text) {
+        var out = new ArrayList<String>();
+        for (String line : lines(text)) {
+            int colon = line.indexOf(':');
+            if (colon < 0) {
+                out.add(line);
+                continue;
+            }
+            String prefix = line.substring(0, colon + 1);
+            String value = rustTrim(line.substring(colon + 1));
+            if (value.isEmpty()
+                    || value.startsWith("\"")
+                    || value.startsWith("'")
+                    || value.startsWith("[")
+                    || value.startsWith("{")
+                    || value.equals("|")
+                    || value.equals(">")
+                    || value.equals("|-")
+                    || value.equals(">-")
+                    || !value.contains(":")) {
+                out.add(line);
+                continue;
+            }
+            out.add(prefix + " \"" + value.replace("\"", "\\\"") + "\"");
+        }
+        return String.join("\n", out);
+    }
+}

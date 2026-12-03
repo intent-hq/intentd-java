@@ -24,6 +24,8 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Plugins.Paths;
+import dev.intentapp.intentd.service.SkillService.Meta;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -107,6 +109,24 @@ public final class SpecialistService {
         return home == null || home.isEmpty()
                 ? null
                 : Path.of(home, ".intent", "specialists");
+    }
+
+    /**
+     * {@code home_for_user_dir}: the home whose skills a user tier sees (the
+     * process home for a relocated tier, else the parent of {@code
+     * <home>/.intent/specialists}).
+     */
+    static Path homeForUserDir(Path userDir) {
+        if (userDir.equals(nonEmptyEnv("INTENTD_USER_SPECIALISTS_DIR"))) {
+            return Paths.home();
+        }
+        Path intent = userDir.getParent();
+        if (intent == null || intent.getFileName() == null || !intent.getFileName()
+                .toString()
+                .equals(".intent")) {
+            return null;
+        }
+        return intent.getParent();
     }
 
     static Path defaultBundledDir() {
@@ -602,8 +622,11 @@ public final class SpecialistService {
         if (acc.values()
                .stream()
                .anyMatch(d -> d.containsKey("requiredSkills"))) {
-            // No skills are discovered yet (skill.list comes with its step).
             var available = new TreeSet<String>();
+            Path home = t.userDir() == null ? null : homeForUserDir(t.userDir());
+            for (Meta m : SkillService.discoverSync(workspace, home)) {
+                available.add(m.name());
+            }
             for (var d : acc.values()) {
                 if (d.get("requiredSkills") instanceof List<?> req) {
                     var missing = req.stream()
