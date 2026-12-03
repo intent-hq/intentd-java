@@ -669,6 +669,126 @@ public final class SpecialistService {
                 .get(id);
     }
 
+    /**
+     * {@code alias_target}: the smallest canonical id whose {@code aliases}
+     * claim {@code alias}.
+     */
+    String aliasTarget(Tiers t, String alias, Path workspace) {
+        try {
+            validateId(alias);
+        } catch (RpcException e) {
+            return null;
+        }
+        for (var e : catalog(t, workspace)
+                .definitions()
+                .entrySet()) {
+            if (e.getValue().get("aliases") instanceof List<?> a && a.contains(alias)) {
+                return e.getKey();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code canonical_id}: a known id, else the specialist claiming it as an
+     * alias, else null.
+     */
+    String canonicalId(String id, Path workspace) {
+        Tiers t = tiers();
+        if (resolveDirect(t, id, workspace) != null) {
+            return id;
+        }
+        return aliasTarget(t, id, workspace);
+    }
+
+    /** {@code resolve}: direct, else through an alias. */
+    Map<String, Object> resolve(String id, Path workspace) {
+        Tiers t = tiers();
+        var def = resolveDirect(t, id, workspace);
+        if (def != null) {
+            return def;
+        }
+        String canonical = aliasTarget(t, id, workspace);
+        return canonical == null ? null : resolveDirect(t, canonical, workspace);
+    }
+
+    /**
+     * {@code canonical_id_or_err}: the strict form for the spawn / update seams
+     * (retired ralph rejected).
+     */
+    String canonicalIdOrErr(String id, Path workspace) {
+        var catalog = new TreeMap<>(catalog(tiers(), workspace).definitions());
+        catalog.remove("ralph");
+        String canonical = canonicalId(id, workspace);
+        if (canonical != null && catalog.get(canonical) instanceof Map<String, Object> def) {
+            if (def.get("unsupportedFields") instanceof List<?> fields) {
+                throw RpcException.invalidParams("invalid params: Claude agent " + canonical + " uses settings Intent cannot apply: " + String.join(", ",
+                        fields.stream()
+                              .filter(String.class::isInstance)
+                              .map(String.class::cast)
+                              .toList())
+                        + ". Edit the original agent file or create an Intent specialist with the required behavior.");
+            }
+            if (def.get("missingSkills") instanceof List<?> skills) {
+                throw RpcException.invalidParams("invalid params: Claude agent " + canonical + " requires skills that are unavailable: " + String.join(", ",
+                        skills.stream()
+                              .filter(String.class::isInstance)
+                              .map(String.class::cast)
+                              .toList())
+                        + ". Restore the required skills or update the original agent file.");
+            }
+            return canonical;
+        }
+        throw RpcException.invalidParams("invalid params: unknown specialist: " + id + " (known specialists: " + String.join(", ", catalog.keySet()) + "; aliases are accepted)");
+    }
+
+    /**
+     * {@code resolve_is_orchestrator}: the folded {@code role} directive, else
+     * the legacy name fallback.
+     */
+    boolean isOrchestrator(String id, Path workspace) {
+        String canonical = canonicalId(id, workspace);
+        String state = null; // null = absent, "" = cleared, else the role
+        boolean unknown = canonical == null;
+        if (!unknown) {
+            Tiers t = tiers();
+            var direct = resolveDirect(t, canonical, workspace);
+            if (direct != null && direct.get("importedFrom") != null) {
+                return false;
+            }
+            var contents = new ArrayList<String>();
+            if (t.embedded().get(canonical) instanceof String c) {
+                contents.add(c);
+            }
+            Path project = workspace == null ? null : workspace.resolve(".intent").resolve("specialists");
+            for (Path dir : new Path[] {t.bundledDir(), t.userDir(), project}) {
+                if (dir != null && readUtf8(dir.resolve(canonical + ".md")) instanceof String c) {
+                    contents.add(c);
+                }
+            }
+            for (String c : contents) {
+                if (parseFrontmatter(c)
+                        .fields()
+                        .get("role") instanceof String v
+                        && ROLE_VALUES.contains(v)) {
+                    state = v;
+                }
+            }
+        }
+        if (state != null) {
+            return state.equals("orchestrator");
+        }
+        return id.equals("spec-writer") || id.equals("coordinator");
+    }
+
+    /** {@code resolve_display_name}: the frontmatter {@code name}, or null. */
+    String displayName(String id, Path workspace) {
+        var def = resolve(id, workspace);
+        return def != null && def.get("name") instanceof String n && !n.isEmpty()
+                ? n
+                : null;
+    }
+
     Map<String, Object> inheritedBelow(Tiers t, String id, String scope,
             Path workspace) {
         String content = t.embedded().get(id);

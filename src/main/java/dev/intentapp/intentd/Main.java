@@ -196,6 +196,7 @@ public final class Main {
             var agents = new AgentService(store, events);
             agents.useSettings(settings);
             agents.useGit(git);
+            agents.useSpecialists(specialists);
             agents.usePty(pty);
             agents.useSetup(setup);
             agents.register(router);

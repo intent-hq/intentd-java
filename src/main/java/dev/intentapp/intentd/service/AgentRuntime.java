@@ -1380,10 +1380,10 @@ final class AgentRuntime {
      * stored row id.
      */
     Map<String, Object> appendMessage(String agentId, String id, String role,
-            List<Map<String, Object>> content, Map<String, Object> metadata, String createdAt) {
+            Object content, Map<String, Object> metadata, String createdAt) {
         List<Row> payloads = List.of();
         String json;
-        if (MessagePayloads.needsExtraction(content)) {
+        if (content instanceof List<?> list && MessagePayloads.needsExtraction(list)) {
             @SuppressWarnings("unchecked")
             var stored = (List<Object>) Json.parse(Json.write(content));
             payloads = MessagePayloads.extract(stored);
@@ -1443,10 +1443,16 @@ final class AgentRuntime {
      */
     void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message,
             String turnId) {
+        if (Conversation.isQualifiedMonitor(message.get("content"), message.get("metadata"))) {
+            return;
+        }
         var payload = new LinkedHashMap<String, Object>();
         payload.put("agentId", agentId);
         payload.put("messageId", message.get("id"));
         payload.put("role", message.get("role"));
+        if (message.get("metadata") instanceof Map<?, ?> md && md.get("userAppMessageId") instanceof String app && !SkillService.rustTrim(app).isEmpty()) {
+            payload.put("appMessageId", SkillService.rustTrim(app));
+        }
         if (turnId != null) {
             payload.put("turnId", turnId);
         }

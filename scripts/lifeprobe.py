@@ -26,7 +26,8 @@ def main():
             text = text.replace(i, k)
         text = re.sub(r'"(createdAt|updatedAt|lastActivity)": "[^"]+"', r'"\1": "<t>"', text)
         text = re.sub(r'Agent [0-9a-f]{6}', 'Agent <hex>', text)
-        text = re.sub(r'"(id|principalId)": "[0-9a-f-]{36}"', r'"\1": "<uuid>"', text)
+        text = re.sub(r'known specialists: [^;]*;', 'known specialists: <list>;', text)
+        text = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', '<uuid>', text)
         return json.loads(text)
 
     def events():
@@ -85,6 +86,47 @@ def main():
             "missing": ms(workspaceId=ws),
         },
     })
+    def msg(r):
+        if not isinstance(r, dict):
+            return r
+        m = dict(r)
+        extra["<m" + str(len(extra)) + ">"] = m["id"]
+        m["timestamp"] = "<t>" if m.get("timestamp", "").startswith("20") and m["timestamp"] != "2026-01-01T00:00:00Z" else m.get("timestamp")
+        return m
+    sub.events(0.3)
+    am = lambda **p: call("agent.appendMessage", agentId=agent, **p)
+    a1 = am(role="user", contentBlocks=[{"type": "text", "text": "hello"}], metadata={"userAppMessageId": " app-1 ", "fromPrincipalId": "forged"})
+    a2 = am(role="assistant", content=[{"type": "text", "text": "hi"}, {"type": "tool_use", "name": "bash", "input": {"x": 1}}], metadata={"fromPrincipalId": "forged", "keep": 1})
+    a3 = am(role="system", contentBlocks="plain string")
+    appended = {"user": msg(a1["message"]), "assistant": msg(a2["message"]), "system": msg(a3["message"])}
+    appendEvents = events()
+    rep = call("agent.replaceMessages", agentId=agent, messages=[
+        {"role": "user", "contentBlocks": [{"type": "text", "text": "one"}], "timestamp": "2026-01-01T00:00:00Z", "metadata": {"humanAuthor": {"x": 1}, "a": 2}},
+        {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+    ])
+    replaced = [msg(m) for m in rep["messages"]] if isinstance(rep, dict) else rep
+    out["messages"] = hide({
+        "append": appended,
+        "appendEvents": appendEvents,
+        "replace": replaced,
+        "replaceEvents": events(),
+        "after": {k: v for k, v in call("agent.get", agentId=agent)["agent"].items() if k in ("messageCount", "lastUserMessage", "lastAgentResponse", "lastMessageRole", "lastToolUse")},
+        "errors": {
+            "badRole": am(role="robot", contentBlocks=[]),
+            "noRole": am(contentBlocks=[]),
+            "noContent": am(role="user"),
+            "badMeta": am(role="user", contentBlocks=[], metadata=5),
+            "unknown": call("agent.appendMessage", agentId="agent-nope", role="user", contentBlocks=[]),
+            "replaceNotArray": call("agent.replaceMessages", agentId=agent, messages={}),
+            "replaceMissing": call("agent.replaceMessages", agentId=agent),
+            "replaceBadEntry": call("agent.replaceMessages", agentId=agent, messages=[5]),
+            "replaceNoRole": call("agent.replaceMessages", agentId=agent, messages=[{"content": []}]),
+            "replaceBadRole": call("agent.replaceMessages", agentId=agent, messages=[{"role": "x", "content": []}]),
+            "replaceNoContent": call("agent.replaceMessages", agentId=agent, messages=[{"role": "user"}]),
+            "replaceBadTs": call("agent.replaceMessages", agentId=agent, messages=[{"role": "user", "content": [], "timestamp": 5}]),
+            "replaceUnknown": call("agent.replaceMessages", agentId="agent-nope", messages=[]),
+        },
+    })
     other = call("agent.create", workspaceId=ws, provider="mock", name="Keeper")["agent"]["id"]
     extra["<other>"] = other
     ids = lambda r: [a["name"] for a in r["agents"]] if isinstance(r, dict) else r
@@ -129,6 +171,25 @@ def main():
             "scheduleUnknown": call("agent.delete", agentId="agent-nope", undoDelayMs=10),
             "cancelOtherWs": call("agent.cancelDelete", agentId=agent, workspaceId="nope"),
         },
+    })
+    named = call("agent.create", workspaceId=ws, provider="mock", name="Picker")["agent"]["id"]
+    extra["<named>"] = named
+    before = call("agent.getCreationPreferences", workspaceId=ws)
+    remembered = call("agent.update", agentId=named, changes={"specialist": "developer", "rememberSpecialist": True})
+    out["creationPreferences"] = hide({
+        "before": before,
+        "updateOk": isinstance(remembered, dict) and remembered.get("success"),
+        "after": call("agent.getCreationPreferences", workspaceId=ws),
+        "errors": {"noWs": call("agent.getCreationPreferences"), "unknownWs": call("agent.getCreationPreferences", workspaceId="nope")},
+    })
+    up = lambda **c: call("agent.update", agentId=named, changes=c)
+    md = lambda r: ({k: v for k, v in (call("agent.getSession", agentId=named)["session"].get("metadata") or {}).items()
+                     if k == "specialistIsOrchestrator"} | {"specialist": call("agent.getSession", agentId=named)["session"].get("specialist")}) if isinstance(r, dict) else r
+    out["specialistUpdate"] = hide({
+        "known": md(up(specialist="product-manager")),
+        "cleared": md(up(specialist=None)),
+        "unknown": up(specialist="bogus"),
+        "retiredRalph": up(specialist="ralph"),
     })
     print(json.dumps(out))
 

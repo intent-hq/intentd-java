@@ -96,6 +96,27 @@ public final class AgentService {
         this.settings = settings;
     }
 
+    private SpecialistService specialists;
+
+    public void useSpecialists(SpecialistService specialists) {
+        this.specialists = specialists;
+    }
+
+    /** {@code git_ops::worktree_path}-like: the workspace's checkout, or null. */
+    private Path workspacePath(String workspaceId) {
+        var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
+        if (w == null) {
+            return null;
+        }
+        for (String col : List.of("path", "worktree_path", "repository_path")) {
+            String v = w.str(col);
+            if (v != null && !v.isEmpty()) {
+                return Path.of(v);
+            }
+        }
+        return null;
+    }
+
     public void useGit(GitService git) {
         this.git = git;
     }
@@ -137,6 +158,9 @@ public final class AgentService {
                 (p, c) ->
                         Map.of("session", getSession(requireAgentId(p.raw()))));
         router.register("agent.rename", (p, c) -> rename(p.raw()));
+        router.register("agent.getCreationPreferences", (p, c) -> creationPreferences(p.raw()));
+        router.register("agent.appendMessage", (p, c) -> appendMessage(p.raw()));
+        router.register("agent.replaceMessages", (p, c) -> replaceMessages(p.raw()));
         router.register("agent.listUserMessages",
                 (p, c) -> {
                     String id = requireAgentId(p.raw());
@@ -762,9 +786,17 @@ public final class AgentService {
                 case "systemPrompt" -> s.systemPrompt = optionalString(v, "systemPrompt");
                 case "specialist" -> {
                     String spec = optionalString(v, "specialist");
-                    if (spec == null && s.metadata instanceof Map<?, ?> md) {
-                        var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
-                        CatalogPage.swapRemove(copy, "specialistIsOrchestrator");
+                    if (spec == null) {
+                        if (s.metadata instanceof Map<?, ?> md) {
+                            var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+                            CatalogPage.swapRemove(copy, "specialistIsOrchestrator");
+                            s.metadata = copy;
+                        }
+                    } else if (specialists != null) {
+                        var wp = workspacePath(s.workspaceId);
+                        spec = specialists.canonicalIdOrErr(spec, wp);
+                        var copy = s.metadata instanceof Map<?, ?> md ? new LinkedHashMap<String, Object>((Map<String, Object>) md) : new LinkedHashMap<String, Object>();
+                        copy.put("specialistIsOrchestrator", specialists.isOrchestrator(spec, wp));
                         s.metadata = copy;
                     }
                     s.specialist = spec;
@@ -878,6 +910,14 @@ public final class AgentService {
                     store.exec(db, "UPDATE agent_session SET pinned = ? WHERE id = ?",
                             s.pinned ? 1L : 0L, id);
                 }
+                return null;
+            });
+        }
+        if (remember && manualForeground(s) && !preferenceOnly) {
+            var pref = new LinkedHashMap<String, Object>();
+            pref.put("specialistId", s.specialist);
+            store.tx(db -> {
+                store.setSetting(db, "workspace.agentCreationPreferences:" + s.workspaceId, Json.write(pref));
                 return null;
             });
         }
@@ -1478,6 +1518,229 @@ public final class AgentService {
             Thread.currentThread().interrupt();
         }
         return null;
+    }
+
+    private static final List<String> MESSAGE_ROLES = List.of("user", "assistant", "tool", "system");
+
+    private static void validateRole(String role) {
+        if (!MESSAGE_ROLES.contains(role)) {
+            throw RpcException.invalidParams("invalid params: invalid message role `" + role + "` (expected one of user|assistant|tool|system)");
+        }
+    }
+
+    /**
+     * {@code strip_principal_attribution}: drop daemon-owned attribution keys
+     * (swap-remove order).
+     */
+    @SuppressWarnings("unchecked")
+    static Object stripPrincipalAttribution(Object metadata) {
+        if (!(metadata instanceof Map<?, ?> m)) {
+            return metadata;
+        }
+        var obj = new LinkedHashMap<String, Object>((Map<String, Object>) m);
+        for (String key : List.of("submissionIds", "recoverySources", "fromPrincipalId", "humanAuthor", "mergedMessageMetadata")) {
+            CatalogPage.swapRemove(obj, key);
+        }
+        return obj;
+    }
+
+    /** The wire {@code AgentMessage} of a stored row. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> wireMessage(
+            String id,
+            String agentId,
+            long seq,
+            String role,
+            Object content,
+            Object metadata,
+            String createdAt) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", id);
+        m.put("agentId", agentId);
+        m.put("seq", seq);
+        m.put("role", role);
+        m.put("contentBlocks", content);
+        if (metadata != null) {
+            m.put("metadata", metadata);
+        }
+        if (metadata instanceof Map<?, ?> md && md.get("userAppMessageId") instanceof String app && !SkillService.rustTrim(app).isEmpty()) {
+            m.put("appMessageId", SkillService.rustTrim(app));
+        }
+        m.put("timestamp", createdAt);
+        return m;
+    }
+
+    /**
+     * {@code agent.appendMessage}: one row (refused mid-turn); user rows get
+     * the caller's attribution, other roles lose client-supplied stamps;
+     * {@code agent:message} / {@code agent:last-message}.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> appendMessage(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("role") instanceof String role)) {
+            throw RpcException.invalidParams("Missing required parameter: role");
+        }
+        Object content = p.containsKey("contentBlocks") ? p.get("contentBlocks") : p.get("content");
+        if (!p.containsKey("contentBlocks") && !p.containsKey("content")) {
+            throw RpcException.invalidParams("Missing required parameter: contentBlocks");
+        }
+        Object rawMetadata = p.get("metadata");
+        Object metadata = role.equals("user") ? stampPrincipalAttribution(rawMetadata) : stripPrincipalAttribution(rawMetadata);
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("Agent not found");
+        }
+        if (runtime.isBusy(id)) {
+            throw RpcException.invalidParams("invalid params: agent.appendMessage: session " + id + " is busy — cannot mutate transcript during an active turn");
+        }
+        validateRole(role);
+        String now = Ids.now();
+        String messageId = EventBus.uuidV7();
+        runtime.appendMessage(id, messageId, role, content, (Map<String, Object>) metadata,
+                now);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ? AND workspace_id = ?",
+                now, id, s.workspaceId));
+        var seqRows = store.tx(db -> store.rows(db, "SELECT seq FROM agent_message WHERE id = ? AND agent_id = ?", messageId, id));
+        long seq = seqRows.isEmpty() ? 0 : (Long) seqRows.getFirst().get("seq");
+        var event = new LinkedHashMap<String, Object>();
+        event.put("id", messageId);
+        event.put("role", role);
+        event.put("content", content);
+        event.put("metadata", metadata);
+        runtime.publishMessageEvents(s.workspaceId, id, event, null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put(
+                "message",
+                wireMessage(messageId, id, seq, role, content, metadata,
+                        now));
+        return out;
+    }
+
+    /**
+     * {@code agent.replaceMessages}: replace the whole transcript (refused
+     * mid-turn) with fresh ids and seqs, recompute the preview columns,
+     * {@code agent:updated {replacedCount}}.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> replaceMessages(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!p.containsKey("messages")) {
+            throw RpcException.invalidParams("Missing required parameter: messages");
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.notFound("Agent not found");
+        }
+        if (runtime.isBusy(id)) {
+            throw RpcException.invalidParams("invalid params: agent.replaceMessages: session " + id + " is busy — cannot mutate transcript during an active turn");
+        }
+        if (!(p.get("messages") instanceof List<?> raw)) {
+            throw RpcException.invalidParams("invalid params: agent.replaceMessages: `messages` must be an array");
+        }
+        record Parsed(String role, Object content, Object metadata,
+                      String createdAt) {}
+        var parsed = new ArrayList<Parsed>();
+        String fallback = Ids.now();
+        for (int i = 0; i < raw.size(); i++) {
+            if (!(raw.get(i) instanceof Map<?, ?> obj)) {
+                throw RpcException.invalidParams("invalid params: agent.replaceMessages: `messages[" + i + "]` must be an object");
+            }
+            if (!(obj.get("role") instanceof String role)) {
+                throw RpcException.invalidParams("invalid params: agent.replaceMessages: `messages[" + i + "].role` is required");
+            }
+            validateRole(role);
+            if (!obj.containsKey("contentBlocks") && !obj.containsKey("content")) {
+                throw RpcException.invalidParams("invalid params: agent.replaceMessages: `messages[" + i + "].contentBlocks` is required");
+            }
+            Object content = obj.containsKey("contentBlocks") ? obj.get("contentBlocks") : obj.get("content");
+            Object metadata = obj.get("metadata");
+            if (metadata instanceof Map<?, ?> md) {
+                var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+                CatalogPage.swapRemove(copy, "humanAuthor");
+                metadata = copy;
+            }
+            Object ts = obj.containsKey("timestamp") ? obj.get("timestamp") : obj.get("createdAt");
+            String createdAt;
+            if (ts == null) {
+                createdAt = fallback;
+            } else if (ts instanceof String t) {
+                createdAt = t;
+            } else {
+                throw RpcException.invalidParams("invalid params: agent.replaceMessages: `messages[" + i + "].timestamp` must be a string");
+            }
+            parsed.add(new Parsed(role, content, metadata, createdAt));
+        }
+        store.tx(db -> store.exec(db, "DELETE FROM agent_message WHERE agent_id = ?", id));
+        var inserted = new ArrayList<Object>();
+        String assistantPreview = null;
+        String userPreview = null;
+        String lastRole = null;
+        String lastId = null;
+        Object lastTool = null;
+        for (int i = 0; i < parsed.size(); i++) {
+            var m = parsed.get(i);
+            String messageId = EventBus.uuidV7();
+            runtime.appendMessage(id, messageId, m.role(), m.content(),
+                    (Map<String, Object>) m.metadata(), m.createdAt());
+            if (m.role().equals("user") || m.role().equals("assistant")) {
+                if (m.role().equals("assistant")) {
+                    assistantPreview = AgentPreview.previewColumn("assistant", m.content());
+                } else {
+                    userPreview = AgentPreview.previewColumn("user", m.content());
+                }
+                lastRole = m.role();
+                lastId = messageId;
+                lastTool = AgentPreview.lastToolUse(m.content());
+            }
+            inserted.add(wireMessage(messageId, id, i, m.role(),
+                    m.content(), m.metadata(), m.createdAt()));
+        }
+        String ap = assistantPreview;
+        String up = userPreview;
+        String lr = lastRole;
+        String li = lastId;
+        String lt = lastTool == null ? null : Json.write(lastTool);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET last_assistant_preview = ?, last_user_preview = ?, last_message_role = ?, last_message_id = ?, last_tool_use_preview = ? WHERE id = ?",
+                ap, up, lr, li, lt, id));
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("replacedCount", (long) inserted.size());
+        events.publishSession("agent:updated", s.workspaceId, id, data);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("messages", inserted);
+        return out;
+    }
+
+    /**
+     * {@code agent.getCreationPreferences}: the workspace's remembered
+     * specialist ({@code {}} when none).
+     */
+    Object creationPreferences(Map<String, Object> p) {
+        String ws = requireWorkspace(p);
+        store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("not found: workspace " + ws));
+        var raw = store.tx(db -> store.getSetting(db, "workspace.agentCreationPreferences:" + ws));
+        if (raw.isEmpty()) {
+            return new LinkedHashMap<String, Object>();
+        }
+        try {
+            return SerdeJson.parse(raw.get());
+        } catch (RuntimeException e) {
+            throw RpcException.internal("decode agent creation preferences: " + e.getMessage());
+        }
+    }
+
+    /** {@code is_manual_foreground_agent}. */
+    private static boolean manualForeground(Session s) {
+        boolean agentCreated = s.metadata instanceof Map<?, ?> md && List.of("createdByAgentId", "sponsorAgentId", "taskNoteId")
+                .stream()
+                .anyMatch(k -> md.get(k) != null);
+        return s.parentAgentId == null
+                && s.taskNoteId == null
+                && !s.isBackground
+                && !agentCreated;
     }
 
     Session load(String id) {
