@@ -74,6 +74,19 @@
   </build>
 
   <profiles>
+    <!-- ja resolves the project with `mvn compile -Djig.maven.project=...`: skip the format check
+         there, so code navigation (ja describe / find) keeps working while sources are mid-edit. -->
+    <profile>
+      <id>ja-resolve</id>
+      <activation>
+        <property>
+          <name>jig.maven.project</name>
+        </property>
+      </activation>
+      <properties>
+        <fmt.skip>true</fmt.skip>
+      </properties>
+    </profile>
     <profile>
       <id>native</id>
       <build>
