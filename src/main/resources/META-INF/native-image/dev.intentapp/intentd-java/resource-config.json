@@ -12,6 +12,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/intent-app-kit/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/agent-instructions/.*"
       }
     ]
   }
