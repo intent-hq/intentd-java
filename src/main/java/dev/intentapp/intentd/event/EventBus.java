@@ -117,12 +117,31 @@ public final class EventBus {
 
     private void publish(String type, String workspaceId, Map<String, Object> actor,
                          String sessionId, Map<String, Object> data, boolean transientOnly) {
-        publishAttributed(type, workspaceId, attributeToCaller(actor), sessionId, data,
-                transientOnly);
+        publishAttributed(type, workspaceId, attributeToCaller(actor), sessionId, null,
+                data, transientOnly);
     }
 
-    private void publishAttributed(String type, String workspaceId, Map<String, Object> actor,
-            String sessionId, Map<String, Object> data, boolean transientOnly) {
+    /**
+     * An agent-actored event with event-level {@code metadata} (stored, not
+     * sent).
+     */
+    public void publishAgentWithMetadata(String type, String workspaceId, String agentId,
+            Map<String, Object> metadata, Map<String, Object> data) {
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", agentId);
+        publishAttributed(type, workspaceId, actor, agentId, metadata, data,
+                false);
+    }
+
+    private void publishAttributed(
+            String type,
+            String workspaceId,
+            Map<String, Object> actor,
+            String sessionId,
+            Map<String, Object> metadata,
+            Map<String, Object> data,
+            boolean transientOnly) {
         var event = new LinkedHashMap<String, Object>();
         event.put("type", type);
         event.put("workspaceId", workspaceId);
@@ -131,6 +150,9 @@ public final class EventBus {
         event.put("actor", actor);
         if (sessionId != null) {
             event.put("sessionId", sessionId);
+        }
+        if (metadata != null) {
+            event.put("metadata", metadata);
         }
         event.put("data", data);
         if (store != null && !TRANSIENT.contains(type) && !transientOnly) {
@@ -143,6 +165,7 @@ public final class EventBus {
                         type,
                         actor,
                         sessionId,
+                        metadata,
                         data);
                 return null;
             });
@@ -343,10 +366,19 @@ public final class EventBus {
             return () -> subscriber.subscriptions.contains(this) ? frame.get() : null;
         }
 
+        /**
+         * {@code build_event_notification}: the event carries exactly type,
+         * workspaceId, id, timestamp, actor and data (session, correlation
+         * and metadata are not sent).
+         */
         private String eventFrame(Map<String, Object> event) {
+            var wire = new LinkedHashMap<String, Object>();
+            for (String k : List.of("type", "workspaceId", "id", "timestamp", "actor", "data")) {
+                wire.put(k, event.get(k));
+            }
             var params = new LinkedHashMap<String, Object>();
             params.put("subscriptionId", id);
-            params.put("event", event);
+            params.put("event", wire);
             var frame = new LinkedHashMap<String, Object>();
             frame.put("jsonrpc", "2.0");
             frame.put("method", "events.event");

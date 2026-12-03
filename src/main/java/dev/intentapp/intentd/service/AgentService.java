@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,10 +50,15 @@ public final class AgentService {
     private volatile GitService git;
     final AgentRuntime runtime;
 
+    private final AgentQueue queue;
+
     public AgentService(Store store, EventBus events) {
         this.store = store;
         this.events = events;
         this.runtime = new AgentRuntime(store, events);
+        this.queue = new AgentQueue(store, events);
+        this.runtime.queue = queue;
+        queue.rehydrate();
         this.runtime.defaultPolicy = () -> setting("agents.permissionPolicy") instanceof String v && List.of("interactive", "allow", "auto", "deny").contains(v.strip()
                         .toLowerCase(Locale.ROOT))
                 ? v.strip().toLowerCase(Locale.ROOT)
@@ -84,6 +90,9 @@ public final class AgentService {
         router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
+        router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
+        router.register("agent.queueMessage", (p, c) -> queueMessage(p.raw()));
+        router.register("agent.removeQueuedMessage", (p, c) -> removeQueuedMessage(p.raw()));
         router.register("agent.stop",
                 (p, c) -> {
                     runtime.interrupt(requireAgentId(p.raw()));
@@ -530,6 +539,20 @@ public final class AgentService {
         var blocks = new ArrayList<Map<String, Object>>();
         blocks.add(block);
         String now = Ids.now();
+        queue.nextSubmissionOrder();
+        if (!runtime.tryBegin(id)) {
+            // send_message_claimed: the slot is taken, so the send queues.
+            var queued = queue.enqueue(id, messageId, content, null, null, metadata,
+                    false, true);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("queued", true);
+            out.put("queuedMessage", queued.entry().toValue(queued.position()));
+            out.put("turnId", queued.entry().turnId);
+            queued.entry().attachCorrelation(out);
+            queue.persistAndPublish(id, s.workspaceId);
+            return out;
+        }
         String turnId = "user-msg-" + UUID.randomUUID();
         var message = runtime.appendMessage(id, messageId, "user", blocks, metadata, now);
         store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
@@ -606,6 +629,173 @@ public final class AgentService {
         out.remove("recoverySources");
         out.put("submissionIds", new ArrayList<Object>(List.of(id)));
         return out;
+    }
+
+    // ---- queue ----------------------------------------------------------------------------------
+
+    /**
+     * {@code AGENT_QUEUE_DEFAULT_LIMIT} / {@code MAX_LIMIT} / {@code
+     * PAGE_BUDGET_BYTES}.
+     */
+    static final int QUEUE_DEFAULT_LIMIT = 50;
+
+    static final int QUEUE_MAX_LIMIT = 200;
+    static final int QUEUE_PAGE_BUDGET = 480_000;
+
+    /**
+     * {@code agent.getQueue}: the shared snapshot with authors, paged by an
+     * opaque offset token; an agent of another workspace is not found.
+     */
+    Map<String, Object> getQueue(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        Long limit = null;
+        if (p.get("limit") != null) {
+            if (!(p.get("limit") instanceof Long l)) {
+                throw RpcException.invalidParams("limit must be an integer");
+            }
+            limit = l;
+        }
+        String token = null;
+        if (p.get("nextToken") != null) {
+            if (!(p.get("nextToken") instanceof String t)) {
+                throw RpcException.invalidParams("nextToken must be a string");
+            }
+            token = t;
+        }
+        var session = load(id);
+        if (ws != null && (session == null || !ws.equals(session.workspaceId))) {
+            if (session == null) {
+                throw RpcException.notFound("not found: agent session " + id);
+            }
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        var entries = queue.snapshot(id);
+        if (session != null) {
+            queue.attachAuthors(session.workspaceId, entries);
+        }
+        var scope = new ArrayList<Object>(List.of("agent.getQueue", id));
+        int size = (int) (limit == null ? QUEUE_DEFAULT_LIMIT : Math.min(Math.max(limit, 1), QUEUE_MAX_LIMIT));
+        int start = 0;
+        if (token != null) {
+            Object c;
+            try {
+                c = Json.parse(token);
+            } catch (RuntimeException e) {
+                c = null;
+            }
+            if (c instanceof Map<?, ?> cursor
+                    && Long.valueOf(1).equals(cursor.get("version"))
+                    && scope.equals(cursor.get("scope"))
+                    && cursor.get("offset") instanceof Long off
+                    && off >= 0) {
+                start = (int) Math.min(off, Integer.MAX_VALUE);
+            } else {
+                throw RpcException.invalidParams("invalid params: invalid or mismatched nextToken");
+            }
+        }
+        int total = entries.size();
+        var window = entries.subList(Math.min(start, total), Math.min(total, start + size));
+        int kept = fitRowsToBudget(window, QUEUE_PAGE_BUDGET);
+        int end = start + kept;
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queueLength", (long) total);
+        out.put("queue", new ArrayList<Object>(window.subList(0, kept)));
+        if (end < total) {
+            var next = new LinkedHashMap<String, Object>();
+            next.put("version", 1L);
+            next.put("scope", scope);
+            next.put("offset", (long) end);
+            out.put("nextToken", Json.write(next));
+        } else {
+            out.put("nextToken", null);
+        }
+        return out;
+    }
+
+    /**
+     * {@code fit_rows_to_budget}: how many rows fit the byte budget (at least
+     * one).
+     */
+    static int fitRowsToBudget(List<? extends Object> rows, int budget) {
+        long total = 2;
+        for (int i = 0; i < rows.size(); i++) {
+            long size = Json.write(rows.get(i)).getBytes(StandardCharsets.UTF_8).length + 1;
+            if (i > 0 && total + size > budget) {
+                return i;
+            }
+            total += size;
+        }
+        return rows.size();
+    }
+
+    /**
+     * {@code agent.queueMessage}: enqueue a user message, then drain an idle
+     * agent.
+     */
+    Map<String, Object> queueMessage(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("content") instanceof String content)) {
+            throw RpcException.invalidParams("Missing required parameter: content");
+        }
+        String messageId = null;
+        if (p.containsKey("messageId")) {
+            if (!(p.get("messageId") instanceof String m) || m.isEmpty()) {
+                throw RpcException.invalidParams("messageId must be a nonempty string");
+            }
+            messageId = m;
+        }
+        Object rawMetadata = p.get("messageMetadata");
+        if (rawMetadata != null && !(rawMetadata instanceof Map<?, ?>)) {
+            throw RpcException.invalidParams("messageMetadata must be an object");
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before interacting");
+        }
+        Map<String, Object> metadata = stampPrincipalAttribution(rawMetadata);
+        var queued = queue.enqueue(
+                id,
+                messageId != null ? messageId : "user-msg-" + UUID.randomUUID(),
+                content,
+                null,
+                null,
+                metadata,
+                false,
+                true);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queuedMessage", queued.entry().toValue(queued.position()));
+        out.put("turnId", queued.entry().turnId);
+        queue.persistAndPublish(id, s.workspaceId);
+        runtime.drain(s);
+        return out;
+    }
+
+    /**
+     * {@code agent.removeQueuedMessage}: idempotent; republishes only when
+     * something was removed.
+     */
+    Map<String, Object> removeQueuedMessage(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("messageId") instanceof String messageId)) {
+            throw RpcException.invalidParams("Missing required parameter: messageId");
+        }
+        if (queue.remove(id, messageId)) {
+            var s = load(id);
+            if (s != null) {
+                queue.persistAndPublish(id, s.workspaceId);
+            } else {
+                queue.persist(id);
+            }
+        }
+        return Map.of("success", true);
     }
 
     // ---- get / list -----------------------------------------------------------------------------

@@ -37,7 +37,9 @@ def main():
     out["createUnnamed"] = hide(b)
     out["get"] = hide(call("agent.get", agentId=ids["a"]))
     out["list"] = hide(call("agent.list", workspaceId=ws))
-    out["events"] = hide([[e["event"]["type"], e["event"].get("sessionId"), e["event"]["data"]] for e in sub.events(0.5)])
+    live = sub.events(0.5)
+    stored = {r["id"]: r.get("sessionId") for r in call("event.query", workspaceId=ws, eventType="agent:created")}
+    out["events"] = hide([[e["event"]["type"], stored.get(e["event"]["id"]), "sessionId" in e["event"], e["event"]["data"]] for e in live])
     out["errors"] = hide({
         "agentId": call("agent.create", workspaceId=ws, agentId="x"),
         "noWs": call("agent.create"),

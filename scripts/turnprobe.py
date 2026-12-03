@@ -49,7 +49,7 @@ def main():
     for e in got:
         if e["type"] == "agent:stream:end" and "messageId" in e["data"]:
             ids["reply"] = e["data"]["messageId"]
-    out["events"] = hide([[e["type"], e.get("sessionId") == agent, e["data"]] for e in got])
+    out["events"] = hide([[e["type"], e["data"].get("agentId") == agent, e["data"]] for e in got])
     out["actors"] = hide(sorted({(e["type"], json.dumps(e["actor"])) for e in got}))
     stored = call("event.query", workspaceId=ws)
     stored = stored.get("events", stored) if isinstance(stored, dict) else stored
@@ -76,7 +76,7 @@ def main():
             break
     out["fs"] = {
         "idle": [e["data"].get("finishReason") for e in got if e["type"] == "agent:idle"],
-        "fileChanged": [[e["actor"], e.get("sessionId") == a2, e["data"]] for e in got if e["type"] == "file:changed"],
+        "fileChanged": [[e["actor"], "sessionId" in e, e["data"]] for e in got if e["type"] == "file:changed"],
         "permission": [[e["type"], e["actor"]["type"], {k: v for k, v in e["data"].items() if k not in ("requestId", "timestamp")}]
                        for e in got if e["type"].startswith("agent:permission:")],
         "onDisk": open(os.path.join(w2["worktreePath"], "notes", "a.txt")).read(),
@@ -99,7 +99,7 @@ def main():
             if any(pred(e) for e in batch):
                 got += [e["event"] for e in sub.events(0.4)]
                 break
-        return [[e["type"], e["actor"]["type"], e["data"]] for e in got if e.get("sessionId") == a3]
+        return [[e["type"], e["actor"]["type"], e["data"]] for e in got if e["data"].get("agentId") == a3 or e["data"].get("sessionId") == a3]
 
     parked = call("agent.sendMessage", agentId=a3, workspaceId=ws, content="please park-test now")
     ids["parkedUser"] = parked["messageId"]

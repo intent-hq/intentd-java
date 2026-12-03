@@ -6,12 +6,14 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -50,6 +52,21 @@ final class AgentRuntime {
     private final Store store;
     private final EventBus events;
     private final Map<String, Live> live = new ConcurrentHashMap<>();
+
+    /** The in-flight turn slots ({@code slots}): agents with a turn admitted. */
+    final Set<String> busy = ConcurrentHashMap.newKeySet();
+
+    /** The send queues, set by {@link AgentService}. */
+    AgentQueue queue;
+
+    /** {@code try_begin_turn}: claim the agent's turn slot; false when busy. */
+    boolean tryBegin(String agentId) {
+        return busy.add(agentId);
+    }
+
+    boolean isBusy(String agentId) {
+        return busy.contains(agentId);
+    }
 
     /**
      * The shared PTY host for {@code terminal/*}; null answers them as
@@ -837,13 +854,35 @@ final class AgentRuntime {
         events.publishAgent("agent:status-changed", s.workspaceId, s.id, data);
     }
 
+    /**
+     * One turn, then intentd's worker exit: a completed turn ends ({@code
+     * end_turn}: status idle, slot released) and the queue drains; a failed
+     * turn releases the slot; a stopped one was already ended by {@code
+     * agent.stop}.
+     */
     private void runTurn(Session s, String text, String turnId) {
+        String outcome = "failed";
+        try {
+            outcome = turnBody(s, text, turnId);
+        } finally {
+            if (outcome.equals("done")) {
+                setStatus(s, "idle", false, false);
+                busy.remove(s.id);
+                queue.persist(s.id);
+                drain(s);
+            } else if (outcome.equals("failed")) {
+                busy.remove(s.id);
+            }
+        }
+    }
+
+    private String turnBody(Session s, String text, String turnId) {
         Live l;
         try {
             l = ensureLive(s);
         } catch (Failure f) {
             failed(s, f.getMessage(), turnId);
-            return;
+            return "failed";
         }
         l.turn.lock();
         try {
@@ -871,14 +910,14 @@ final class AgentRuntime {
                 outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity);
             } catch (AcpConnection.Failure f) {
                 if (!release(l, t)) {
-                    return;
+                    return "aborted";
                 }
                 setStatus(s, "error", false, false);
                 failed(s, f.getMessage(), turnId);
-                return;
+                return "failed";
             }
             if (!release(l, t)) {
-                return;
+                return "aborted";
             }
             t.flushText();
             boolean persisted = false;
@@ -920,8 +959,10 @@ final class AgentRuntime {
             }
             stampSessionSummary(s.id, idle);
             idle.put("isWaitingForOtherAgents", false);
-            events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
-            setStatus(s, "idle", false, false);
+            if (!queue.hasReadyToSend(s.id)) {
+                events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+            }
+            return "done";
         } finally {
             l.turn.unlock();
         }
@@ -1019,6 +1060,7 @@ final class AgentRuntime {
         }
         if (blocks != null) {
             setStatus(s, "idle", false, false);
+            busy.remove(s.id);
         }
         var end = new LinkedHashMap<String, Object>();
         end.put("agentId", s.id);
@@ -1034,7 +1076,11 @@ final class AgentRuntime {
         idle.put("reason", "interrupted");
         idle.put("status", "idle");
         stampSessionSummary(s.id, idle);
-        events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+        if (!queue.hasReadyToSend(s.id)) {
+            events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+        }
+        queue.persist(s.id);
+        drain(s);
     }
 
     /**
@@ -1056,6 +1102,208 @@ final class AgentRuntime {
             idle.put("completionReport", report);
             idle.put("report", report);
         }
+    }
+
+    // ---- queue drain (agent_manager::try_drain_queue) --------------------------------------------
+
+    /** {@code DEQUEUE_WAIT_ANNOTATION_MIN_MS}, overridable for tests. */
+    static long dequeueWaitMinMs() {
+        String v = System.getenv("INTENTD_DEQUEUE_WAIT_MIN_MS");
+        try {
+            return v == null ? 5_000 : Long.parseLong(v.strip());
+        } catch (NumberFormatException e) {
+            return 5_000;
+        }
+    }
+
+    /**
+     * {@code try_drain_queue}: when the agent is free and ready entries wait,
+     * deliver two or more as one combined turn, else the first alone.
+     */
+    void drain(Session s) {
+        if (isBusy(s.id) || !queue.hasReadyToSend(s.id)) {
+            return;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT status, retired_at, workspace_id FROM agent_session WHERE id = ?", s.id));
+        if (rows.isEmpty()) {
+            queue.drop(s.id);
+            return;
+        }
+        if ("error".equals(rows.getFirst().get("status")) || rows.getFirst().get("retired_at") != null) {
+            return;
+        }
+        if (!tryBegin(s.id)) {
+            return;
+        }
+        var batch = queue.dequeueReadyBatch(s.id, 2);
+        if (batch != null && !batch.isEmpty()) {
+            flush(s, batch);
+            return;
+        }
+        var next = queue.dequeue(s.id);
+        if (next == null) {
+            busy.remove(s.id);
+            return;
+        }
+        queue.persist(s.id);
+        annotateDequeueWait(next);
+        stampQueuedMessageId(next);
+        queue.publishProcessing(s.id, s.workspaceId, List.of(next));
+        if (!next.persisted) {
+            persistUser(s, next, next.turnId);
+        }
+        queue.finishDraining(s.id);
+        queue.publishUpdated(s.id, s.workspaceId);
+        startTurn(s, next.content, next.turnId);
+    }
+
+    /**
+     * {@code prepare_flush_turn_claimed}: one combined turn, one stored row per
+     * entry.
+     */
+    private void flush(Session s, List<QueuedMessage> entries) {
+        queue.persist(s.id);
+        for (var e : entries) {
+            annotateDequeueWait(e);
+            stampQueuedMessageId(e);
+        }
+        stampFlushBatchId(entries);
+        queue.publishProcessing(s.id, s.workspaceId, entries);
+        String combinedTurn = entries.getFirst().turnId;
+        for (var e : entries) {
+            if (!e.persisted) {
+                persistUser(s, e, combinedTurn);
+                e.persisted = true;
+            }
+        }
+        queue.finishDraining(s.id);
+        queue.publishUpdated(s.id, s.workspaceId);
+        startTurn(s, combinedPrompt(entries), combinedTurn);
+    }
+
+    /** {@code flush_combined_prompt}: wire-only, never stored. */
+    static String combinedPrompt(List<QueuedMessage> entries) {
+        var out = new StringBuilder(entries.size() + " queued messages while you were working");
+        for (int i = 0; i < entries.size(); i++) {
+            out.append("\n\nMessage #")
+               .append(i + 1)
+               .append(":\n")
+               .append(entries.get(i).content);
+        }
+        return out.toString();
+    }
+
+    /**
+     * {@code annotate_dequeue_wait}: an entry that waited at least the
+     * threshold gets the harness wait note and {@code queueInfo.queuedAt /
+     * waitedMs}.
+     */
+    @SuppressWarnings("unchecked")
+    static void annotateDequeueWait(QueuedMessage m) {
+        if (m.messageMetadata instanceof Map<?, ?> md && md.get("monitorId") != null) {
+            return;
+        }
+        if (m.persisted || m.content.contains(Harness.DEQUEUE_WAIT_NOTE_PREFIX)) {
+            return;
+        }
+        Instant queued;
+        try {
+            queued = Instant.parse(m.queuedAt);
+        } catch (RuntimeException e) {
+            return;
+        }
+        long elapsedMs = Duration.between(queued, Instant.now()).toMillis();
+        if (elapsedMs < dequeueWaitMinMs()) {
+            return;
+        }
+        var h = Harness.latest();
+        m.content = m.content + "\n\n" + h.dequeueWaitNote(m.queuedAt, h.waitDuration(elapsedMs / 1000));
+        var info = new LinkedHashMap<String, Object>();
+        info.put("queuedAt", m.queuedAt);
+        info.put("waitedMs", Math.max(0, elapsedMs));
+        if (m.messageMetadata == null) {
+            var md = new LinkedHashMap<String, Object>();
+            md.put("queueInfo", info);
+            m.messageMetadata = md;
+        } else if (m.messageMetadata instanceof Map<?, ?> md) {
+            ((Map<String, Object>) md).putIfAbsent("queueInfo", info);
+        }
+    }
+
+    /**
+     * {@code stamp_queued_message_id}: correlation ids plus {@code
+     * queueInfo.queuedMessageId}.
+     */
+    @SuppressWarnings("unchecked")
+    static void stampQueuedMessageId(QueuedMessage m) {
+        m.stampCorrelation();
+        if (m.persisted) {
+            return;
+        }
+        var md = (Map<String, Object>) m.messageMetadata;
+        if (!(md.get("queueInfo") instanceof Map<?, ?>)) {
+            md.put("queueInfo", new LinkedHashMap<String, Object>());
+        }
+        ((Map<String, Object>) md.get("queueInfo")).put("queuedMessageId", m.id);
+    }
+
+    /**
+     * {@code stamp_flush_batch_id}: one shared {@code queueInfo.batchId} for a
+     * flush of two or more.
+     */
+    @SuppressWarnings("unchecked")
+    static void stampFlushBatchId(List<QueuedMessage> entries) {
+        if (entries.size() < 2) {
+            return;
+        }
+        String batch = UUID.randomUUID().toString();
+        for (var m : entries) {
+            if (m.persisted) {
+                continue;
+            }
+            if (m.messageMetadata == null) {
+                m.messageMetadata = new LinkedHashMap<String, Object>();
+            }
+            if (m.messageMetadata instanceof Map<?, ?> md) {
+                var map = (Map<String, Object>) md;
+                if (!map.containsKey("queueInfo")) {
+                    map.put("queueInfo", new LinkedHashMap<String, Object>());
+                }
+                if (map.get("queueInfo") instanceof Map<?, ?> qi) {
+                    ((Map<String, Object>) qi).putIfAbsent("batchId", batch);
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code persist_user}: a drained entry's user row under a fresh id; the
+     * text block carries the entry's metadata minus the correlation, app id
+     * and principal keys.
+     */
+    @SuppressWarnings("unchecked")
+    private void persistUser(Session s, QueuedMessage m, String turnId) {
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", m.content);
+        if (m.messageMetadata instanceof Map<?, ?> md) {
+            var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+            copy.remove("submissionIds");
+            copy.remove("recoverySources");
+            copy.remove("userAppMessageId");
+            copy.remove(Principals.FROM_PRINCIPAL_ID);
+            if (!copy.isEmpty()) {
+                block.put("messageMetadata", copy);
+            }
+        } else if (m.messageMetadata != null) {
+            block.put("messageMetadata", m.messageMetadata);
+        }
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        String now = Ids.now();
+        var message = appendMessage(s.id, "user-msg-" + UUID.randomUUID(), "user", blocks,
+                m.messageMetadata instanceof Map<?, ?> md ? (Map<String, Object>) md : null, now);
+        publishMessageEvents(s.workspaceId, s.id, message, turnId);
     }
 
     /** Stops every live process (shutdown). */

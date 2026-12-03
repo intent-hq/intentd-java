@@ -2283,7 +2283,22 @@ public final class Store implements AutoCloseable {
             String sessionId,
             Object data)
             throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("INSERT INTO event (id, workspace_id, timestamp, event_type, actor, session_id, data_json) VALUES (?,?,?,?,?,?,?)")) {
+        insertEvent(c, id, workspaceId, timestamp, type, actor,
+                sessionId, null, data);
+    }
+
+    public void insertEvent(
+            Connection c,
+            String id,
+            String workspaceId,
+            String timestamp,
+            String type,
+            Object actor,
+            String sessionId,
+            Object metadata,
+            Object data)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO event (id, workspace_id, timestamp, event_type, actor, session_id, data_json, metadata_json) VALUES (?,?,?,?,?,?,?,?)")) {
             ps.setString(1, id);
             ps.setString(2, workspaceId);
             ps.setString(3, timestamp);
@@ -2291,6 +2306,7 @@ public final class Store implements AutoCloseable {
             ps.setString(5, Json.write(actor));
             ps.setString(6, sessionId);
             ps.setString(7, Json.write(data));
+            ps.setString(8, metadata == null ? null : Json.write(metadata));
             ps.executeUpdate();
         }
     }
