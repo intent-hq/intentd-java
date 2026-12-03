@@ -102,6 +102,32 @@ check "id null gets a response" '"id":null,"result"' "$(raw '{"jsonrpc":"2.0","i
 check "notification gets no response" '<no response>' "$(raw '{"jsonrpc":"2.0","method":"system.status"}')"
 check "positional params are coerced to {}" '"running":true' "$(raw '{"jsonrpc":"2.0","id":2,"method":"system.status","params":[1,2]}')"
 
+# ---- Events (§6.1–6.5) ----
+events() { python3 -I "$root/scripts/eventprobe.py" "$sock" "$@" 2>&1 || true; }
+flow="$(events flow)"
+check "events.subscribe returns a ws-sub id" '"subscriptionId": "ws-sub-' "$flow"
+check "workspace and note mutations arrive in order" \
+  '"events": "workspace:created,note:created:create,note:updated:update,note:deleted:delete"' "$flow"
+check "events.event carries exactly type/workspaceId/id/timestamp/actor/data, a UUIDv7 id and the system actor" \
+  '"shape": "ok"' "$flow"
+check "workspace:created carries workspaceId and workspace" '"workspacePayload": true' "$flow"
+check "note events carry noteId, title and action" '"noteData": {"noteId": "note-' "$flow"
+filters="$(events filters)"
+check "a workspaceId-scoped subscription sees only that workspace" '"scoped": true' "$filters"
+check "an exact type matches only that type, across workspaces" '"exact": true' "$filters"
+check "replaceGroup removes the earlier subscription" '"replaced": true' "$filters"
+unsub="$(events unsubscribe)"
+check "events.unsubscribe succeeds, then stops delivery" '"first": {"success": true}' "$unsub"
+check "a second events.unsubscribe is success:false" '"again": {"success": false}' "$unsub"
+check "nothing arrives after unsubscribe" '"afterwards": 0' "$unsub"
+check "another connection cannot unsubscribe it" '"success": false' "$(events foreign)"
+check "empty eventTypes is invalid-params" '"code": "invalid-params"' "$(events call events.subscribe '{"eventTypes":[]}')"
+check "missing eventTypes is invalid-params" 'eventTypes must be a non-empty array' "$(events call events.subscribe '{}')"
+check "events.unsubscribe without an id is invalid-params" 'subscriptionId is required' "$(events call events.unsubscribe '{}')"
+race="$(events reply-first 3)"
+check "events flow while subscribing under load" 'ok' "$([[ "$race" =~ events=[1-9] ]] && echo ok)"
+check "every subscribe reply precedes its first event under load" 'early=0' "$race"
+
 check "data survives a restart (stop)" '"ok":true' "$(call system.shutdown)"
 wait "$daemon" || true
 "$bin" --data-dir "$data" serve 2>>"$data/daemon.log" &
@@ -152,6 +178,12 @@ check "/tunnel (not ported) is 404" '404' "$(probe "${p[@]}" status header - /tu
 
 check "JSON-RPC over WSS" '"transports":["uds","wss"]' "$(probe "${p[@]}" call system.status)"
 check "notes are shared across transports" '"java-port"' "$(probe "${p[@]}" call workspace.list)"
+probe "${p[@]}" subscribe '{"eventTypes":["note:*"],"workspaceId":"java-port"}' 1 >"$data/sub.out" &
+subscriber=$!
+for _ in $(seq 1 100); do grep -q ready "$data/sub.out" 2>/dev/null && break; sleep 0.05; done
+call note.create '{"workspaceId":"java-port","title":"Over UDS"}' >/dev/null
+wait "$subscriber" || true
+check "a WSS subscriber receives events from UDS mutations" 'events note:created' "$(cat "$data/sub.out")"
 check "system.shutdown over WSS is -32001" '"code":-32001' "$(probe "${p[@]}" call system.shutdown)"
 check "server.pairingInfo over WSS is -32001" '"code":-32001' "$(probe "${p[@]}" call server.pairingInfo)"
 check "disabling WSS from WSS is refused" 'use UDS' \

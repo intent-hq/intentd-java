@@ -126,6 +126,27 @@ def main():
             if op == 0x8:
                 print(f"closed {close_code(payload)}")
                 return
+    elif args.cmd == "subscribe":  # subscribe PARAMS COUNT: prints "ready", then COUNT event types
+        sock, status = upgrade(args)
+        assert status == 101, status
+        send_frame(sock, 0x1, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "events.subscribe",
+                                          "params": json.loads(args.rest[0])}).encode())
+        sock.settimeout(10)
+        want, got = int(args.rest[1]), []
+        try:
+            while len(got) < want:
+                op, payload = recv_frame(sock)
+                if op == 0x9:
+                    send_frame(sock, 0xA, payload)
+                elif op == 0x1:
+                    frame = json.loads(payload)
+                    if frame.get("id") == 1:
+                        print("ready " + frame["result"]["subscriptionId"], flush=True)
+                    elif frame.get("method") == "events.event":
+                        got.append(frame["params"]["event"]["type"])
+        except socket.timeout:
+            pass
+        print("events " + ",".join(got))
     elif args.cmd == "fragmented":
         sock, _ = upgrade(args)
         msg = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "system.status"}).encode()

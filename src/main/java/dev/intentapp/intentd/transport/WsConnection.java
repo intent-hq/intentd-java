@@ -13,6 +13,8 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
@@ -48,6 +50,8 @@ final class WsConnection implements Connection {
     private volatile long lastPongNanos = System.nanoTime();
     private volatile boolean closed;
     private volatile String clientId;
+    private final List<Runnable> closeActions = new ArrayList<>();
+    private boolean ended;
 
     WsConnection(Socket socket, InputStream in, OutputStream out,
                  Router router, Duration heartbeatInterval, Duration heartbeatTimeout) {
@@ -72,6 +76,22 @@ final class WsConnection implements Connection {
     @Override
     public void setClientId(String clientId) {
         this.clientId = clientId;
+    }
+
+    @Override
+    public void send(String message) {
+        sendText(message);
+    }
+
+    @Override
+    public void onClose(Runnable action) {
+        synchronized (closeActions) {
+            if (!ended) {
+                closeActions.add(action);
+                return;
+            }
+        }
+        action.run();
     }
 
     /** Runs the read loop until the connection ends. */
@@ -167,12 +187,7 @@ final class WsConnection implements Connection {
                             close(INVALID_PAYLOAD, "invalid UTF-8");
                             return;
                         }
-                        Thread.ofVirtual().start(() -> {
-                            String response = router.handle(text, this);
-                            if (response != null) {
-                                sendText(response);
-                            }
-                        });
+                        Thread.ofVirtual().start(() -> router.handle(text, this, this::sendText));
                     }
                 }
                 case OP_BINARY -> {
@@ -246,6 +261,16 @@ final class WsConnection implements Connection {
         } catch (IOException ignored) {
             // Already closed.
         }
+        List<Runnable> actions;
+        synchronized (closeActions) {
+            if (ended) {
+                return;
+            }
+            ended = true;
+            actions = List.copyOf(closeActions);
+            closeActions.clear();
+        }
+        actions.forEach(Runnable::run);
     }
 
     private void sendFrame(int opcode, byte[] payload) {

@@ -8,6 +8,8 @@ import java.util.concurrent.CountDownLatch;
 
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.TokenStore;
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.event.EventService;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
@@ -95,9 +97,11 @@ public final class Main {
             var wss = new WssController(new WsServer(cert, tokens, router, wsOptions), config, portOverride());
 
             var uds = new UdsServer(socket, router);
-            var workspaces = new WorkspaceService(store);
+            var events = new EventBus();
+            new EventService(events).register(router);
+            var workspaces = new WorkspaceService(store, events);
             workspaces.register(router);
-            new NoteService(store, workspaces).register(router);
+            new NoteService(store, workspaces, events).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);

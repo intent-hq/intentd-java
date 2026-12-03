@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
@@ -25,10 +26,12 @@ public final class NoteService {
 
     private final Store store;
     private final WorkspaceService workspaces;
+    private final EventBus events;
 
-    public NoteService(Store store, WorkspaceService workspaces) {
+    public NoteService(Store store, WorkspaceService workspaces, EventBus events) {
         this.store = store;
         this.workspaces = workspaces;
+        this.events = events;
     }
 
     public void register(Router router) {
@@ -99,6 +102,7 @@ public final class NoteService {
             store.insertNote(db, row);
             return null;
         });
+        publishChange("note:created", row, "create");
         var result = new LinkedHashMap<String, Object>();
         result.put("note", toWire(row));
         result.put("convertedCount", 0);
@@ -150,6 +154,7 @@ public final class NoteService {
                     store.updateNote(db, next);
                     return next;
                 });
+        publishChange("note:updated", updated, "update");
         return Map.of("note", toWire(updated));
     }
 
@@ -157,7 +162,7 @@ public final class NoteService {
         String workspaceId = p.requireString("workspaceId");
         String noteId = p.requireString("noteId");
         Long expected = p.optLong("expectedVersion");
-        String deletedId = store.tx(db -> {
+        NoteRow deleted = store.tx(db -> {
             NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
             if (cur.isDefault()) {
                 throw RpcException.invalidParams("The spec note cannot be deleted");
@@ -166,13 +171,23 @@ public final class NoteService {
                 throw RpcException.conflict(toWire(cur));
             }
             store.deleteNote(db, workspaceId, cur.id());
-            return cur.id();
+            return cur;
         });
+        publishChange("note:deleted", deleted, "delete");
         var result = new LinkedHashMap<String, Object>();
         result.put("ok", true);
-        result.put("noteId", deletedId);
+        result.put("noteId", deleted.id());
         result.put("deleted", true);
         return result;
+    }
+
+    /** The intentd {@code note_change_event} payload. */
+    private void publishChange(String type, NoteRow note, String action) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("noteId", note.id());
+        data.put("title", note.title());
+        data.put("action", action);
+        events.publish(type, note.workspaceId(), data);
     }
 
     private static void rejectLineNumbered(String content, String param) {

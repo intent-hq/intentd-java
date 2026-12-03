@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -18,9 +19,11 @@ import dev.intentapp.intentd.store.Store.WorkspaceRow;
  */
 public final class WorkspaceService {
     private final Store store;
+    private final EventBus events;
 
-    public WorkspaceService(Store store) {
+    public WorkspaceService(Store store, EventBus events) {
         this.store = store;
+        this.events = events;
     }
 
     public void register(Router router) {
@@ -79,7 +82,12 @@ public final class WorkspaceService {
                                     now));
                     return w;
                 });
-        return Map.of("workspace", toWire(row));
+        Map<String, Object> workspace = toWire(row);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", row.id());
+        data.put("workspace", workspace);
+        events.publish("workspace:created", row.id(), data);
+        return Map.of("workspace", workspace);
     }
 
     private Map<String, Object> list(Params p) {

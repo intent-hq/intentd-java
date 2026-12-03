@@ -3,10 +3,12 @@ package dev.intentapp.intentd.rpc;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
@@ -19,6 +21,7 @@ public final class Router {
     public static final int MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
     public static final int RESPONSE_TOO_LARGE = -32010;
     private static final Logger LOG = System.getLogger("intentd.rpc");
+    private static final ScopedValue<List<Runnable>> AFTER_REPLY = ScopedValue.newInstance();
 
     @FunctionalInterface
     public interface Handler {
@@ -32,6 +35,18 @@ public final class Router {
         String clientId();
 
         void setClientId(String clientId);
+
+        /**
+         * Writes one server-initiated frame, such as a notification.
+         * Thread-safe and best effort.
+         */
+        void send(String message);
+
+        /**
+         * Runs {@code action} once when the connection ends, or now if it has
+         * already ended.
+         */
+        void onClose(Runnable action);
     }
 
     private final Map<String, Handler> handlers = new HashMap<>();
@@ -41,8 +56,37 @@ public final class Router {
         return this;
     }
 
+    /**
+     * Runs {@code action} after the current request's reply is written (or
+     * after the handler returns, for a notification). Only callable from a
+     * handler.
+     */
+    public static void afterReply(Runnable action) {
+        AFTER_REPLY.get().add(action);
+    }
+
+    /**
+     * Handles one message: passes the serialized response to {@code reply}
+     * (nothing for a notification), then runs the actions handlers queued with
+     * {@link #afterReply}.
+     */
+    public void handle(String message, Connection connection, Consumer<String> reply) {
+        var after = new ArrayList<Runnable>();
+        String response = ScopedValue.where(AFTER_REPLY, after).call(() -> handle(message, connection));
+        if (response != null) {
+            reply.accept(response);
+        }
+        for (Runnable action : after) {
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                LOG.log(Level.ERROR, "after-reply action failed", e);
+            }
+        }
+    }
+
     /** Returns the serialized response, or {@code null} for a notification. */
-    public String handle(String message, Connection connection) {
+    String handle(String message, Connection connection) {
         Object parsed;
         try {
             parsed = Json.parse(message);

@@ -16,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -93,11 +95,13 @@ public final class UdsServer implements AutoCloseable {
     }
 
     private void serve(SocketChannel channel) {
-        var connection = new LocalConnection();
+        LocalConnection connection = null;
         try (channel;
              InputStream in = new BufferedInputStream(Channels.newInputStream(channel), 64 * 1024);
              OutputStream out = Channels.newOutputStream(channel)) {
             Object writeLock = new Object();
+            connection = new LocalConnection(out, writeLock);
+            var conn = connection;
             while (true) {
                 String line;
                 try {
@@ -113,12 +117,7 @@ public final class UdsServer implements AutoCloseable {
                 if (line.isBlank()) {
                     continue;
                 }
-                Thread.ofVirtual().start(() -> {
-                    String response = router.handle(line, connection);
-                    if (response != null) {
-                        write(out, writeLock, response);
-                    }
-                });
+                Thread.ofVirtual().start(() -> router.handle(line, conn, response -> write(out, writeLock, response)));
             }
         } catch (IOException e) {
             if (!closed) {
@@ -126,6 +125,9 @@ public final class UdsServer implements AutoCloseable {
             }
         } finally {
             clients.remove(channel);
+            if (connection != null) {
+                connection.closed();
+            }
         }
     }
 
@@ -160,7 +162,16 @@ public final class UdsServer implements AutoCloseable {
     }
 
     private static final class LocalConnection implements Connection {
+        private final OutputStream out;
+        private final Object writeLock;
+        private final List<Runnable> closeActions = new ArrayList<>();
+        private boolean ended;
         private volatile String clientId;
+
+        LocalConnection(OutputStream out, Object writeLock) {
+            this.out = out;
+            this.writeLock = writeLock;
+        }
 
         @Override
         public boolean isLocal() {
@@ -175,6 +186,32 @@ public final class UdsServer implements AutoCloseable {
         @Override
         public void setClientId(String clientId) {
             this.clientId = clientId;
+        }
+
+        @Override
+        public void send(String message) {
+            write(out, writeLock, message);
+        }
+
+        @Override
+        public void onClose(Runnable action) {
+            synchronized (closeActions) {
+                if (!ended) {
+                    closeActions.add(action);
+                    return;
+                }
+            }
+            action.run();
+        }
+
+        void closed() {
+            List<Runnable> actions;
+            synchronized (closeActions) {
+                ended = true;
+                actions = List.copyOf(closeActions);
+                closeActions.clear();
+            }
+            actions.forEach(Runnable::run);
         }
     }
 
