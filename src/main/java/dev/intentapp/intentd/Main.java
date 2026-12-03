@@ -17,6 +17,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AssetService;
+import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
@@ -130,7 +131,9 @@ public final class Main {
             new SearchService(store, events, workspaces).register(router);
             var git = new GitService(store);
             git.register(router);
-            new FileService(store, git, dataDir).register(router);
+            var files = new FileService(store, git, dataDir);
+            files.register(router);
+            new AttachmentService(store, files, workspaces).register(router);
             new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
