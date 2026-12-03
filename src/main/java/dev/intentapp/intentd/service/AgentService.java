@@ -93,6 +93,8 @@ public final class AgentService {
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
         router.register("agent.queueMessage", (p, c) -> queueMessage(p.raw()));
         router.register("agent.removeQueuedMessage", (p, c) -> removeQueuedMessage(p.raw()));
+        router.register("agent.editQueuedMessage", (p, c) -> editQueuedMessage(p.raw()));
+        router.register("agent.sendQueuedMessageNow", (p, c) -> sendQueuedMessageNow(p.raw()));
         router.register("agent.stop",
                 (p, c) -> {
                     runtime.interrupt(requireAgentId(p.raw()));
@@ -775,6 +777,107 @@ public final class AgentService {
         out.put("turnId", queued.entry().turnId);
         queue.persistAndPublish(id, s.workspaceId);
         runtime.drain(s);
+        return out;
+    }
+
+    /**
+     * {@code agent.sendQueuedMessageNow}: deliver one queued entry at once. A
+     * busy turn is preempted ({@code preempted_by_message}, by the user); the
+     * entry's row keeps its id and is stored before {@code
+     * agent:queue:processing}. When the slot is lost to a racing send the
+     * entry goes back to the head of the queue. Steering ({@code mode:
+     * "steer"}) is not ported and delivers like {@code "interrupt"}.
+     */
+    Map<String, Object> sendQueuedMessageNow(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("messageId") instanceof String messageId)) {
+            throw RpcException.invalidParams("Missing required parameter: messageId");
+        }
+        requireWorkspace(p);
+        Object mode = p.get("mode");
+        if (mode != null && !"interrupt".equals(mode) && !"steer".equals(mode)) {
+            throw RpcException.invalidParams("mode must be \"interrupt\" or \"steer\"");
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before interacting");
+        }
+        var entry = queue.take(id, messageId);
+        if (entry == null) {
+            throw RpcException.invalidParams("invalid params: queued message not found: " + messageId);
+        }
+        AgentRuntime.annotateDequeueWait(entry);
+        AgentRuntime.stampQueuedMessageId(entry);
+        queue.persist(id);
+        var by = new LinkedHashMap<String, Object>();
+        by.put("kind", "user");
+        if (runtime.isBusy(id)) {
+            runtime.interrupt(id, "preempted_by_message", by);
+        }
+        if (!runtime.tryBegin(id)) {
+            entry.userOrigin = true;
+            int position = queue.requeueFront(id, entry);
+            var restored = entry.copy().toValue(position);
+            queue.persistAndPublish(id, s.workspaceId);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("queued", true);
+            out.put("queuedMessage", restored);
+            return out;
+        }
+        if (!entry.persisted) {
+            var block = new LinkedHashMap<String, Object>();
+            block.put("type", "text");
+            block.put("text", entry.content);
+            var blocks = new ArrayList<Map<String, Object>>();
+            blocks.add(block);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> md = entry.messageMetadata instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+            var message = runtime.appendMessage(id, entry.id, "user", blocks, md,
+                    Ids.now());
+            runtime.publishMessageEvents(s.workspaceId, id, message, entry.turnId);
+        }
+        queue.publishProcessing(id, s.workspaceId, List.of(entry));
+        queue.finishDraining(id);
+        queue.publishUpdated(id, s.workspaceId);
+        runtime.startTurn(s, entry.content, entry.turnId);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queued", false);
+        out.put("messageId", entry.id);
+        out.put("turnId", entry.turnId);
+        return out;
+    }
+
+    /**
+     * {@code agent.editQueuedMessage}: republishes the queue; releasing a draft
+     * lets the queue drain.
+     */
+    Map<String, Object> editQueuedMessage(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("messageId") instanceof String messageId)) {
+            throw RpcException.invalidParams("Missing required parameter: messageId");
+        }
+        if (!(p.get("content") instanceof String content)) {
+            throw RpcException.invalidParams("Missing required parameter: content");
+        }
+        Boolean editing = p.get("editing") instanceof Boolean b ? b : null;
+        var edited = queue.edit(id, messageId, content, editing);
+        var s = load(id);
+        if (s != null) {
+            queue.persistAndPublish(id, s.workspaceId);
+            if (edited.wasEditing() && !edited.nowEditing()) {
+                runtime.drain(s);
+            }
+        } else {
+            queue.persist(id);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queuedMessage", edited.value());
         return out;
     }
 

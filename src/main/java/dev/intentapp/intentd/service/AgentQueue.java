@@ -9,6 +9,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Caller;
+import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -195,6 +197,147 @@ final class AgentQueue {
     void finishDraining(String agentId) {
         synchronized (lock) {
             draining.remove(agentId);
+        }
+    }
+
+    /**
+     * The outcome of {@link #edit}: the edited entry's wire value and the
+     * editing flag before and after.
+     */
+    record Edited(Map<String, Object> value, boolean wasEditing, boolean nowEditing) {}
+
+    /**
+     * {@code agent_edit_queued_message_op}'s locked part: replace a queued
+     * entry's text and optionally hold or release it as a draft ({@code
+     * editing}). A draft held while more text merged in keeps that text
+     * around the edited part ({@code editPrepended} / {@code editAppended}).
+     */
+    Edited edit(String agentId, String messageId, String content,
+                Boolean editing) {
+        synchronized (lock) {
+            var queue = live.get(agentId);
+            int position = -1;
+            if (queue != null) {
+                for (int i = 0; i < queue.size(); i++) {
+                    if (queue.get(i).matchesSubmission(messageId)) {
+                        position = i;
+                        break;
+                    }
+                }
+            }
+            if (position < 0) {
+                throw RpcException.internal("Queued message not found");
+            }
+            var e = queue.get(position);
+            if (e.messageMetadata instanceof Map<?, ?> md && "discussion_message".equals(md.get("type"))) {
+                throw RpcException.invalidParams("invalid params: discussion requests are immutable; use discussion.stopAgent to cancel");
+            }
+            boolean was = e.editing;
+            String editId = was ? (e.editingMessageId != null ? e.editingMessageId : e.id) : e.id;
+            if (!messageId.equals(editId)) {
+                throw RpcException.invalidParams("invalid params: queued edit conflict: this draft was combined into another queued message; refresh before editing");
+            }
+            Object restamped = restamp(e);
+            if (was
+                    && Boolean.TRUE.equals(editing)
+                    && (!e.editPrepended.isEmpty() || !e.editAppended.isEmpty())) {
+                String draft = e.content.startsWith(e.editPrepended) ? e.content.substring(e.editPrepended.length()) : null;
+                if (draft != null && draft.endsWith(e.editAppended)) {
+                    draft = draft.substring(0, draft.length() - e.editAppended.length());
+                } else {
+                    draft = null;
+                }
+                if (!content.equals(draft)) {
+                    throw RpcException.invalidParams("invalid params: queued edit conflict: this message received more text while another draft was held; finish that edit before starting another");
+                }
+            }
+            if (was && !Boolean.FALSE.equals(editing)) {
+                if (!content.equals(e.content)) {
+                    content = e.editPrepended + content + e.editAppended;
+                }
+            } else if (!was && Boolean.TRUE.equals(editing)) {
+                if (e.content.startsWith(content) && e.content.substring(content.length()).startsWith("\n\n")) {
+                    e.editAppended = e.content.substring(content.length());
+                    content = e.content;
+                }
+            } else {
+                String appended = e.editAppended;
+                String prepended = e.editPrepended;
+                e.editAppended = "";
+                e.editPrepended = "";
+                if (!content.equals(e.content)) {
+                    content = prepended + content + appended;
+                }
+            }
+            e.content = content;
+            if (restamped != KEEP) {
+                e.messageMetadata = restamped;
+            }
+            if (editing != null) {
+                e.editing = editing;
+                if (!editing) {
+                    e.editingMessageId = null;
+                } else if (!was) {
+                    e.editingMessageId = e.id;
+                }
+            }
+            return new Edited(e.copy().toValue(position), was,
+                    e.editing);
+        }
+    }
+
+    private static final Object KEEP = new Object();
+
+    /**
+     * {@code QueuedEditSender::attribute} for the bound person: a
+     * human-authored entry's metadata is re-stamped (correlation keys
+     * dropped) with its merged contributions kept; others stay as they are.
+     */
+    @SuppressWarnings("unchecked")
+    private static Object restamp(QueuedMessage e) {
+        boolean person = Caller.principalId() != null;
+        Map<?, ?> md = e.messageMetadata instanceof Map<?, ?> m ? m : null;
+        boolean human = e.userOrigin || Principals.stampedPrincipal(md) != null;
+        if (!person || !human) {
+            return KEEP;
+        }
+        Map<String, Object> stamped = AgentService.stampPrincipalAttribution(e.messageMetadata);
+        if (md != null && md.containsKey("mergedMessageMetadata") && stamped != null) {
+            stamped.put("mergedMessageMetadata", md.get("mergedMessageMetadata"));
+        }
+        return stamped;
+    }
+
+    /**
+     * {@code take_queued_message_for_send}: the entry matching {@code
+     * submissionId}, moved to the draining overlay; null when absent.
+     */
+    QueuedMessage take(String agentId, String submissionId) {
+        synchronized (lock) {
+            var queue = live.get(agentId);
+            if (queue == null) {
+                return null;
+            }
+            for (int i = 0; i < queue.size(); i++) {
+                if (queue.get(i).matchesSubmission(submissionId)) {
+                    var m = queue.remove(i);
+                    draining.computeIfAbsent(agentId, k -> new ArrayList<>()).add(m);
+                    return m;
+                }
+            }
+            return null;
+        }
+    }
+
+    /** {@code requeue_front}: back at the head of the queue; its position (0). */
+    int requeueFront(String agentId, QueuedMessage m) {
+        synchronized (lock) {
+            var drains = draining.get(agentId);
+            if (drains != null) {
+                drains.remove(m);
+            }
+            live.computeIfAbsent(agentId, k -> new ArrayList<>()).addFirst(m);
+            return 0;
         }
     }
 

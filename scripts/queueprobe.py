@@ -90,6 +90,36 @@ def main():
     idle_q = call("agent.queueMessage", agentId=agent, content="idle queue")
     delivered = until(lambda e: e["type"] == "agent:idle", 20)
     out["idleQueue"] = hide({"reply": idle_q, "types": [e["type"] for e in delivered]})
+    # editQueuedMessage holds and releases a draft; sendQueuedMessageNow preempts a parked turn.
+    a2 = call("agent.create", workspaceId=ws, provider="mock", name="Editor")["agent"]["id"]
+    ids["a2"] = a2
+    sub.events(0.3)
+    call("agent.sendMessage", agentId=a2, workspaceId=ws, content="please park-test again")
+    until(lambda e: e["type"] == "agent:stream:status" and e["data"]["agentId"] == a2)
+    call("agent.sendMessage", agentId=a2, workspaceId=ws, content="edit me", messageId="m-edit")
+    held = call("agent.editQueuedMessage", agentId=a2, messageId="m-edit", content="edit me", editing=True)
+    held_queue = call("agent.getQueue", agentId=a2)
+    released = call("agent.editQueuedMessage", agentId=a2, messageId="m-edit", content="edited text", editing=False)
+    sub.events(0.4)
+    out["edit"] = hide({
+        "held": held, "heldQueue": held_queue, "released": released,
+        "unknown": call("agent.editQueuedMessage", agentId=a2, messageId="nope", content="x"),
+        "missing": call("agent.editQueuedMessage", agentId=a2, messageId="m-edit"),
+    })
+    out["sendNowErrors"] = hide({
+        "unknownEntry": call("agent.sendQueuedMessageNow", agentId=a2, workspaceId=ws, messageId="nope"),
+        "badMode": call("agent.sendQueuedMessageNow", agentId=a2, workspaceId=ws, messageId="m-edit", mode="x"),
+        "noWs": call("agent.sendQueuedMessageNow", agentId=a2, messageId="m-edit"),
+        "unknownAgent": call("agent.sendQueuedMessageNow", agentId="agent-nope", workspaceId=ws, messageId="m-edit"),
+    })
+    now = call("agent.sendQueuedMessageNow", agentId=a2, workspaceId=ws, messageId="m-edit")
+    sent = until(lambda e: e["type"] == "agent:idle" and e["data"]["agentId"] == a2, 30)
+    for e in sent:
+        if e["type"] == "agent:stream:end" and e["data"].get("stopReason") == "interrupted" and "messageId" in e["data"]:
+            ids["preempted"] = e["data"]["messageId"]
+        if e["type"] == "agent:stream:end" and "stopReason" not in e["data"] and "messageId" in e["data"]:
+            ids["nowReply"] = e["data"]["messageId"]
+    out["sendNow"] = hide({"reply": now, "events": [[e["type"], e["data"]] for e in sent if e["data"].get("agentId") == a2]})
     print(json.dumps(out))
 
 

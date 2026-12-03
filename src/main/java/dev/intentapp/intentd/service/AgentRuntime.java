@@ -1020,9 +1020,23 @@ final class AgentRuntime {
      * emits nothing.
      */
     void interrupt(String agentId) {
+        interrupt(agentId, "user_stop", null);
+    }
+
+    /**
+     * {@code interrupt_inner} for {@code reason}: {@code user_stop} (agent.stop)
+     * or {@code preempted_by_message} (a send-now preempting the turn, which
+     * returns false and does nothing when no turn is in flight, and skips the
+     * idle event and the drain). True when a turn was cut.
+     */
+    boolean interrupt(String agentId, String reason, Map<String, Object> interruptedBy) {
+        boolean preemption = reason.equals("preempted_by_message");
         Live l = live.get(agentId);
         if (l == null || l.acpSessionId == null) {
-            return;
+            return false;
+        }
+        if (preemption && l.transcript == null) {
+            return false;
         }
         Session s = l.session;
         Transcript t = l.transcript;
@@ -1047,7 +1061,10 @@ final class AgentRuntime {
             meta.put("interrupted", true);
             meta.put("stopReason", "interrupted");
             meta.put("status", "interrupted");
-            meta.put("interruptReason", "user_stop");
+            meta.put("interruptReason", reason);
+            if (preemption && interruptedBy != null) {
+                meta.put("interruptedBy", interruptedBy);
+            }
             var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
             publishMessageEvents(s.workspaceId, s.id, message, null);
             interruptedId = t.messageId;
@@ -1065,12 +1082,18 @@ final class AgentRuntime {
         var end = new LinkedHashMap<String, Object>();
         end.put("agentId", s.id);
         end.put("stopReason", "interrupted");
-        end.put("interruptReason", "user_stop");
+        end.put("interruptReason", reason);
+        if (preemption && interruptedBy != null) {
+            end.put("interruptedBy", interruptedBy);
+        }
         if (interruptedId != null) {
             end.put("messageId", interruptedId);
         }
         AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(texts));
         events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
+        if (preemption) {
+            return true;
+        }
         var idle = new LinkedHashMap<String, Object>();
         idle.put("agentId", s.id);
         idle.put("reason", "interrupted");
@@ -1081,6 +1104,7 @@ final class AgentRuntime {
         }
         queue.persist(s.id);
         drain(s);
+        return true;
     }
 
     /**
