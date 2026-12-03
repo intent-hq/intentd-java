@@ -88,6 +88,21 @@ public final class EventBus {
         publish(type, workspaceId, null, data, transientOnly);
     }
 
+    /**
+     * intentd's {@code publish_agent_event}: the {@code {type: "agent", id}}
+     * actor and the agent id as {@code sessionId}; the stream firehose
+     * ({@code chat:stream:delta}, {@code agent:stream:activity}) is delivered
+     * without being stored.
+     */
+    public void publishAgent(String type, String workspaceId, String agentId,
+            Map<String, Object> data) {
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", agentId);
+        boolean firehose = type.equals("chat:stream:delta") || type.equals("agent:stream:activity");
+        publish(type, workspaceId, actor, agentId, data, firehose);
+    }
+
     /** An event attributed to {@code actor} (an agent's own side effects). */
     public void publishAs(String type, String workspaceId, Map<String, Object> actor,
                           String sessionId, Map<String, Object> data) {

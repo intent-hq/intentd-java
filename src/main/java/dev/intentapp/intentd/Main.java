@@ -195,6 +195,7 @@ public final class Main {
             var agents = new AgentService(store, events);
             agents.useSettings(settings);
             agents.useGit(git);
+            agents.usePty(pty);
             agents.register(router);
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);

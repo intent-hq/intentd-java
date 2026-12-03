@@ -9,13 +9,20 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
 import dev.intentapp.intentd.service.AcpMapping.Notice;
@@ -24,6 +31,7 @@ import dev.intentapp.intentd.service.AcpMapping.Usage;
 import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
 import dev.intentapp.intentd.service.AgentModel.Session;
+import dev.intentapp.intentd.service.AgentTerminals.Reply;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -43,6 +51,12 @@ final class AgentRuntime {
     private final EventBus events;
     private final Map<String, Live> live = new ConcurrentHashMap<>();
 
+    /**
+     * The shared PTY host for {@code terminal/*}; null answers them as
+     * unsupported.
+     */
+    volatile PtyHost pty;
+
     AgentRuntime(Store store, EventBus events) {
         this.store = store;
         this.events = events;
@@ -58,6 +72,9 @@ final class AgentRuntime {
         final Activity activity = new Activity();
         Path root;
         Session session;
+
+        /** PTYs this agent created with {@code terminal/create}. */
+        final Set<Long> terminals = ConcurrentHashMap.newKeySet();
     }
 
     static final class Failure extends RuntimeException {
@@ -155,31 +172,215 @@ final class AgentRuntime {
                 fileRequest(l, r);
                 return;
             }
-            if (r.method().equals("session/request_permission") && r.params() instanceof Map<?, ?> p && p.get("options") instanceof List<?> options) {
-                String chosen = null;
-                for (Object o : options) {
-                    if (o instanceof Map<?, ?> opt
-                            && opt.get("kind") instanceof String kind
-                            && kind.startsWith("allow")
-                            && opt.get("optionId") instanceof String id) {
-                        chosen = id;
-                        break;
-                    }
-                }
+            if (r.method().equals("session/request_permission")) {
+                permission(l, r);
+                return;
+            }
+            if (r.method().equals("cursor/ask_question")) {
                 var outcome = new LinkedHashMap<String, Object>();
-                if (chosen == null) {
-                    outcome.put("outcome", "cancelled");
-                } else {
-                    outcome.put("outcome", "selected");
-                    outcome.put("optionId", chosen);
-                }
+                outcome.put("outcome", "skipped");
+                outcome.put("reason", "No one can answer questions in this session; continue with your best judgement and state any assumptions.");
                 l.conn.respondResult(r.id(), Map.of("outcome", outcome));
+                return;
+            }
+            if (r.method().startsWith("terminal/")) {
+                AgentTerminals.handle(pty, l, r);
+                return;
+            }
+            if (r.method().equals("cursor/task")) {
+                l.conn.respondResult(r.id(), new LinkedHashMap<String, Object>());
                 return;
             }
             l.conn.respondError(r.id(), -32601, "method not found: " + r.method(), null);
         } catch (AcpConnection.Failure ignored) {
             // the agent went away
         }
+    }
+
+    // ---- permissions (intent_acp::permission + handler) -------------------------------------------
+
+    static final Duration PERMISSION_TIMEOUT = Duration.ofMinutes(5);
+    private final AtomicLong permissionCounter = new AtomicLong();
+
+    /** Outstanding interactive prompts: request id → [data, future outcome]. */
+    record PendingPermission(Map<String, Object> data, CompletableFuture<Map<String, Object>> outcome) {}
+
+    final Map<String, PendingPermission> pendingPermissions = new ConcurrentHashMap<>();
+
+    /** {@code assess_risk_level}. */
+    static String riskLevel(String title) {
+        String lower = title.toLowerCase(Locale.ROOT);
+        for (String h : List.of("delete", "remove", "execute", "write", "modify", "create",
+                "launch")) {
+            if (lower.contains(h)) {
+                return "high";
+            }
+        }
+        for (String w : List.of("read", "view", "list", "get")) {
+            if (lower.contains(w)) {
+                return "low";
+            }
+        }
+        return "medium";
+    }
+
+    private static Map<String, Object> optionView(String id, String label, boolean destructive,
+            String kind, String scope) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", id);
+        m.put("label", label);
+        m.put("description", null);
+        m.put("destructive", destructive);
+        if (kind != null) {
+            m.put("kind", kind);
+        }
+        if (scope != null) {
+            m.put("scope", scope);
+        }
+        return m;
+    }
+
+    /** {@code normalize_options}: the agent's options, or Allow / Deny. */
+    static List<Map<String, Object>> normalizeOptions(List<?> options) {
+        var out = new ArrayList<Map<String, Object>>();
+        if (options.isEmpty()) {
+            out.add(optionView("allow_once", "Allow", false, "allow_once", null));
+            out.add(optionView("reject_once", "Deny", true, "reject_once", null));
+            return out;
+        }
+        for (Object o : options) {
+            var opt = (Map<?, ?>) o;
+            String kind = opt.get("kind") instanceof String k && List.of("allow_once", "allow_always", "reject_once", "reject_always").contains(k)
+                    ? k
+                    : null;
+            String label = (String) opt.get("name");
+            String scope = null;
+            if ("allow_always".equals(kind)) {
+                String lower = label.toLowerCase(Locale.ROOT);
+                if (lower.contains("this session") || lower.contains("this conversation")) {
+                    scope = "chat";
+                }
+            }
+            out.add(optionView((String) opt.get("optionId"), label,
+                    kind != null && kind.startsWith("reject"), kind, scope));
+        }
+        return out;
+    }
+
+    /**
+     * {@code select_option}: the first option whose destructiveness matches,
+     * else the first.
+     */
+    static String selectOption(List<Map<String, Object>> options, boolean allow) {
+        for (var o : options) {
+            if ((Boolean) o.get("destructive") != allow) {
+                return (String) o.get("id");
+            }
+        }
+        return options.isEmpty() ? null : (String) options.getFirst().get("id");
+    }
+
+    String policyFor(Session s) {
+        String own = s.permissionPolicy == null ? null : s.permissionPolicy.strip().toLowerCase(Locale.ROOT);
+        if (own != null && List.of("interactive", "allow", "auto", "deny").contains(own)) {
+            return own;
+        }
+        return defaultPolicy.get();
+    }
+
+    volatile Supplier<String> defaultPolicy = () -> "allow";
+
+    private static boolean validOptions(Object raw) {
+        if (!(raw instanceof List<?> list)) {
+            return false;
+        }
+        for (Object o : list) {
+            if (!(o instanceof Map<?, ?> m)
+                    || !(m.get("optionId") instanceof String)
+                    || !(m.get("name") instanceof String)
+                    || !(m.get("kind") instanceof String)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private Map<String, Object> agentActor(Session s) {
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", s.id);
+        actor.put("name", s.name);
+        return actor;
+    }
+
+    private void permission(Live l, Incoming r) throws AcpConnection.Failure {
+        if (!(r.params() instanceof Map<?, ?> p)
+                || !(p.get("sessionId") instanceof String)
+                || !(p.get("toolCall") instanceof Map<?, ?> tc)
+                || !(tc.get("toolCallId") instanceof String)
+                || !validOptions(p.get("options"))) {
+            l.conn.respondError(r.id(), -32602, "invalid params: invalid permission request", null);
+            return;
+        }
+        Session s = l.session;
+        String requestId = "perm_" + System.currentTimeMillis() + "_" + permissionCounter.incrementAndGet();
+        String title = tc.get("title") instanceof String t ? t : "Permission required";
+        Object rawInput = tc.get("rawInput");
+        var options = normalizeOptions((List<?>) p.get("options"));
+        String risk = riskLevel(title);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("requestId", requestId);
+        data.put("sessionId", s.id);
+        data.put("title", title);
+        data.put("description", rawInput == null ? null : "Tool input: " + Json.write(rawInput));
+        data.put("options", options);
+        data.put("agentName", s.name);
+        data.put("riskLevel", risk);
+        data.put("timestamp", System.currentTimeMillis());
+        String policy = policyFor(s);
+        Boolean allow = switch (policy) {
+            case "allow" -> true;
+            case "deny" -> false;
+            case "auto" -> risk.equals("low");
+            default -> null;
+        };
+        Map<String, Object> outcome;
+        if (allow != null) {
+            events.publishAs("agent:permission:request", s.workspaceId,
+                    agentActor(s), s.id, data);
+            String selected = selectOption(options, allow);
+            outcome = new LinkedHashMap<>();
+            if (selected != null) {
+                outcome.put("outcome", "selected");
+                outcome.put("optionId", selected);
+            } else {
+                outcome.put("outcome", "cancelled");
+            }
+        } else {
+            var pending = new PendingPermission(data, new CompletableFuture<>());
+            pendingPermissions.put(requestId, pending);
+            events.publishAs("agent:permission:request", s.workspaceId,
+                    agentActor(s), s.id, data);
+            try {
+                outcome = pending.outcome().get(PERMISSION_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                pendingPermissions.remove(requestId);
+                outcome = new LinkedHashMap<>();
+                outcome.put("outcome", "cancelled");
+            }
+        }
+        var resolved = new LinkedHashMap<String, Object>();
+        resolved.put("requestId", requestId);
+        resolved.put("outcome", outcome);
+        events.publishAs("agent:permission:resolved", s.workspaceId,
+                agentActor(s), s.id, resolved);
+        l.conn.respondResult(r.id(), Map.of("outcome", outcome));
+    }
+
+    /** {@code respond_permission}: whether a pending prompt took the outcome. */
+    boolean respondPermission(String requestId, Map<String, Object> outcome) {
+        PendingPermission p = pendingPermissions.remove(requestId);
+        return p != null && p.outcome().complete(outcome);
     }
 
     // ---- fs/* (intent_acp::fs + handler) ----------------------------------------------------------
@@ -234,24 +435,53 @@ final class AgentRuntime {
         return resolved;
     }
 
-    private static String missingField(Map<?, ?> p, String... fields) {
-        for (String f : fields) {
-            if (!(p.get(f) instanceof String)) {
-                return f;
-            }
+    /**
+     * An optional {@code u32} read with serde_with's {@code DefaultOnError}:
+     * anything else is absent.
+     */
+    private static Long u32(Object v) {
+        return v instanceof Long n && n >= 0 && n <= 0xFFFFFFFFL
+                ? n
+                : null;
+    }
+
+    /**
+     * ACP's {@code line} (1-based first line) and {@code limit} (most lines)
+     * window over a read. intentd ignores both and returns the whole file;
+     * the port applies them. Line 0 reads from the start.
+     */
+    static String lineWindow(String content, Long line, Long limit) {
+        if (line == null && limit == null) {
+            return content;
         }
-        return null;
+        long skip = line == null || line == 0
+                ? 0
+                : line - 1;
+        long take = limit == null ? Long.MAX_VALUE : limit;
+        int start = 0;
+        for (long i = 0;
+             i < skip && start < content.length();
+             i++) {
+            int nl = content.indexOf('\n', start);
+            start = nl < 0 ? content.length() : nl + 1;
+        }
+        int end = start;
+        for (long i = 0;
+             i < take && end < content.length();
+             i++) {
+            int nl = content.indexOf('\n', end);
+            end = nl < 0 ? content.length() : nl + 1;
+        }
+        return content.substring(start, end);
     }
 
     private void fileRequest(Live l, Incoming r) throws AcpConnection.Failure {
         boolean write = r.method().equals("fs/write_text_file");
-        if (!(r.params() instanceof Map<?, ?> p)) {
-            l.conn.respondError(r.id(), -32602, "invalid params: invalid type: null, expected struct", null);
-            return;
-        }
-        String missing = write ? missingField(p, "sessionId", "path", "content") : missingField(p, "sessionId", "path");
-        if (missing != null) {
-            l.conn.respondError(r.id(), -32602, "invalid params: missing field `" + missing + "`", null);
+        Map<?, ?> p;
+        try {
+            p = write ? AgentTerminals.struct(r.params(), "WriteTextFileRequest", 4, List.of("sessionId", "path", "content")) : AgentTerminals.struct(r.params(), "ReadTextFileRequest", 5, List.of("sessionId", "path"));
+        } catch (Reply e) {
+            l.conn.respondError(r.id(), e.code, e.getMessage(), null);
             return;
         }
         Path path;
@@ -263,7 +493,7 @@ final class AgentRuntime {
         }
         if (!write) {
             try {
-                String content = Plugins.readUtf8(path);
+                String content = lineWindow(Plugins.readUtf8(path), u32(p.get("line")), u32(p.get("limit")));
                 l.conn.respondResult(r.id(), Map.of("content", content));
             } catch (IOException e) {
                 l.conn.respondError(r.id(), -32603, "filesystem error: read " + path + ": " + FileService.ioText(e), null);
@@ -309,6 +539,21 @@ final class AgentRuntime {
         boolean pendingThought;
         final Map<String, Integer> toolUse = new LinkedHashMap<>();
         final Map<String, Integer> toolResult = new LinkedHashMap<>();
+
+        /**
+         * When this turn last sent {@code agent:stream:activity} ({@code
+         * System.nanoTime}).
+         */
+        Long lastActivityEmit;
+
+        /** The turn's start ({@code turnStartedAt}). */
+        String startedAt;
+
+        /**
+         * Set by {@code agent.stop}: the turn is over, its worker must not
+         * persist or emit.
+         */
+        boolean aborted;
 
         Transcript(String messageId) {
             this.messageId = messageId;
@@ -363,12 +608,23 @@ final class AgentRuntime {
         }
     }
 
+    /** {@code ACTIVITY_THROTTLE}: at most one activity frame per second per turn. */
+    static final Duration ACTIVITY_THROTTLE = Duration.ofSeconds(1);
+
     private void onNotification(Session s, Live l, Map<String, Object> note) {
         l.activity.touch();
         Transcript t = l.transcript;
         if (t == null) {
             return;
         }
+        synchronized (t) {
+            if (!t.aborted) {
+                route(s, t, note);
+            }
+        }
+    }
+
+    private void route(Session s, Transcript t, Map<String, Object> note) {
         var mapped = AcpMapping.map((String) note.get("method"), note.get("params"));
         switch (mapped) {
             case null -> {
@@ -396,7 +652,17 @@ final class AgentRuntime {
                 if (c.text() != null) {
                     delta.put("textOffset", (long) (t.text.toString().getBytes(StandardCharsets.UTF_8).length - c.text().getBytes(StandardCharsets.UTF_8).length));
                 }
-                events.publishSession("chat:stream:delta", s.workspaceId, s.id, delta);
+                events.publishAgent("chat:stream:delta", s.workspaceId, s.id, delta);
+                long now = System.nanoTime();
+                if (t.lastActivityEmit == null || now - t.lastActivityEmit >= ACTIVITY_THROTTLE.toNanos()) {
+                    t.lastActivityEmit = now;
+                    var activity = new LinkedHashMap<String, Object>();
+                    activity.put("agentId", s.id);
+                    activity.put("messageId", t.messageId);
+                    AgentPreview.stamp(activity,
+                            AgentPreview.liveResponseAndDigest(t.textBlocks(), !t.text.isEmpty() && !t.pendingThought));
+                    events.publishAgent("agent:stream:activity", s.workspaceId, s.id, activity);
+                }
             }
             case ToolCall tc -> recordTool(s, t, tc);
             case Usage u -> {
@@ -447,7 +713,7 @@ final class AgentRuntime {
             data.put("resultBlockIndex", (long) result);
             data.put("resultBlockId", t.blockId(result));
         }
-        events.publishSession("agent:tool:call", s.workspaceId, s.id, data);
+        events.publishAgent("agent:tool:call", s.workspaceId, s.id, data);
     }
 
     // ---- messages -------------------------------------------------------------------------------
@@ -471,16 +737,16 @@ final class AgentRuntime {
                     metadata == null ? null : Json.write(metadata),
                     createdAt);
             if (role.equals("user") || role.equals("assistant")) {
-                var texts = new ArrayList<String>();
-                for (var b : content) {
-                    if ("text".equals(b.get("type")) && b.get("text") instanceof String tx) {
-                        texts.add(tx);
-                    }
-                }
                 String column = role.equals("user") ? "last_user_preview" : "last_assistant_preview";
-                String preview = role.equals("user") ? userText(texts) : lastResponse(texts);
-                store.exec(db, "UPDATE agent_session SET " + column + " = ?, last_message_role = ?, last_message_id = ?, last_tool_use_preview = NULL WHERE id = ?",
-                        preview, role, id, agentId);
+                var toolUse = AgentPreview.lastToolUse(content);
+                store.exec(
+                        db,
+                        "UPDATE agent_session SET " + column + " = ?, last_message_role = ?, last_message_id = ?, last_tool_use_preview = ? WHERE id = ?",
+                        AgentPreview.previewColumn(role, content),
+                        role,
+                        id,
+                        toolUse == null ? null : Json.write(toolUse),
+                        agentId);
             }
             return null;
         });
@@ -491,42 +757,7 @@ final class AgentRuntime {
         return m;
     }
 
-    static String userText(List<String> blocks) {
-        String text = SkillService.rustTrim(String.join("\n", blocks));
-        return text.isEmpty() ? null : text;
-    }
-
-    /**
-     * {@code last_response_and_digest_from_blocks}' response half (digest spans
-     * stripped).
-     */
-    static String lastResponse(List<String> blocks) {
-        String last = null;
-        for (String block : blocks) {
-            String text = SkillService.rustTrim(block);
-            if (text.isEmpty()) {
-                continue;
-            }
-            String cleaned = SkillService.rustTrim(text.replaceAll("(?s)<agent_digest>.*?</agent_digest>", ""));
-            if (cleaned.isEmpty()) {
-                continue;
-            }
-            String line = null;
-            for (String l : SkillService.lines(cleaned)) {
-                if (!SkillService.rustTrim(l).isEmpty()) {
-                    line = SkillService.rustTrim(l);
-                }
-            }
-            last = line != null ? line : cleaned.codePoints()
-                    .limit(200)
-                    .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append)
-                    .toString();
-        }
-        return last;
-    }
-
-    void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message,
-            List<String> texts) {
+    void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message) {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("agentId", agentId);
         payload.put("messageId", message.get("id"));
@@ -537,9 +768,14 @@ final class AgentRuntime {
         if (role.equals("user") || role.equals("assistant")) {
             last.put("lastMessageRole", role);
             last.put("lastMessageId", message.get("id"));
-            String preview = role.equals("assistant") ? lastResponse(texts) : userText(texts);
+            var texts = AgentPreview.textBlocks(message.get("content"));
+            String preview = role.equals("assistant") ? AgentPreview.lastResponseAndDigest(texts).response() : AgentPreview.userText(texts);
             if (preview != null) {
                 last.put(role.equals("assistant") ? "lastAgentResponse" : "lastUserMessage", preview);
+            }
+            var toolUse = AgentPreview.lastToolUse(message.get("content"));
+            if (toolUse != null) {
+                last.put("lastToolUse", toolUse);
             }
         }
         events.publishSession("agent:last-message", workspaceId, agentId, last);
@@ -554,9 +790,25 @@ final class AgentRuntime {
                 .start(() -> runTurn(s, text));
     }
 
-    private void setStatus(String agentId, String status) {
-        store.tx(db -> store.exec(db, "UPDATE agent_session SET status = ?, updated_at = ? WHERE id = ?",
-                status, Ids.now(), agentId));
+    /**
+     * {@code persist_status(_with_stop_reason)}: stores the status and
+     * publishes {@code agent:status-changed}; {@code clearStop} also clears
+     * the stop reason (a new turn).
+     */
+    private void setStatus(Session s, String status, boolean active,
+                           boolean clearStop) {
+        String ts = Ids.now();
+        store.tx(db -> store.exec(db, clearStop ? "UPDATE agent_session SET status = ?, is_active = ?, updated_at = ?, stop_reason = NULL, stop_reason_timestamp = NULL WHERE id = ?" : "UPDATE agent_session SET status = ?, is_active = ?, updated_at = ? WHERE id = ?",
+                status, active ? 1 : 0, ts, s.id));
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", s.id);
+        data.put("status", status);
+        data.put("isActive", active);
+        if (clearStop) {
+            data.put("stopReason", null);
+            data.put("stopReasonTimestamp", null);
+        }
+        events.publishAgent("agent:status-changed", s.workspaceId, s.id, data);
     }
 
     private void runTurn(Session s, String text) {
@@ -569,9 +821,10 @@ final class AgentRuntime {
         }
         l.turn.lock();
         try {
-            setStatus(s.id, "active");
+            setStatus(s, "active", true, true);
             var t = new Transcript(EventBus.uuidV7());
             String started = Ids.now();
+            t.startedAt = started;
             l.transcript = t;
             l.activity.touch();
             var prompt = new ArrayList<Object>();
@@ -579,16 +832,28 @@ final class AgentRuntime {
             block.put("type", "text");
             block.put("text", text);
             prompt.add(block);
+            var status = new LinkedHashMap<String, Object>();
+            status.put("agentId", s.id);
+            status.put("workspaceId", s.workspaceId);
+            status.put("phase", "prompt");
+            status.put("message", "Sent prompt\u2026");
+            status.put("level", "info");
+            status.put("timestamp", System.currentTimeMillis());
+            events.publishAgent("agent:stream:status", s.workspaceId, s.id, status);
             PromptOutcome outcome;
             try {
                 outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity);
             } catch (AcpConnection.Failure f) {
-                l.transcript = null;
-                setStatus(s.id, "error");
+                if (!release(l, t)) {
+                    return;
+                }
+                setStatus(s, "error", false, false);
                 failed(s, f.getMessage());
                 return;
             }
-            l.transcript = null;
+            if (!release(l, t)) {
+                return;
+            }
             t.flushText();
             boolean persisted = false;
             String stop = outcome.stopReason();
@@ -602,10 +867,9 @@ final class AgentRuntime {
                     meta.put("finishReason", stop);
                 }
                 var message = appendMessage(s.id, t.messageId, "assistant", t.blocks, meta, ended);
-                publishMessageEvents(s.workspaceId, s.id, message, t.textBlocks());
+                publishMessageEvents(s.workspaceId, s.id, message);
                 persisted = true;
             }
-            setStatus(s.id, "idle");
             var end = new LinkedHashMap<String, Object>();
             end.put("agentId", s.id);
             if (persisted) {
@@ -614,11 +878,8 @@ final class AgentRuntime {
             if (abnormal) {
                 end.put("finishReason", stop);
             }
-            String preview = lastResponse(t.textBlocks());
-            if (preview != null) {
-                end.put("lastAgentResponse", preview);
-            }
-            events.publishSession("agent:stream:end", s.workspaceId, s.id, end);
+            AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(t.textBlocks()));
+            events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
             var idle = new LinkedHashMap<String, Object>();
             idle.put("agentId", s.id);
             idle.put("reason", "stream_complete");
@@ -631,7 +892,8 @@ final class AgentRuntime {
             idle.put("agentName", s.name);
             idle.put("isBackground", s.isBackground);
             idle.put("isWaitingForOtherAgents", false);
-            events.publishSession("agent:idle", s.workspaceId, s.id, idle);
+            events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+            setStatus(s, "idle", false, false);
         } finally {
             l.turn.unlock();
         }
@@ -660,7 +922,100 @@ final class AgentRuntime {
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("error", error);
-        events.publishSession("agent:failed", s.workspaceId, s.id, data);
+        events.publishAgent("agent:failed", s.workspaceId, s.id, data);
+    }
+
+    /**
+     * Ends the live turn {@code t} for its worker: false when {@code agent.stop}
+     * already took it over.
+     */
+    private static boolean release(Live l, Transcript t) {
+        synchronized (t) {
+            if (t.aborted) {
+                return false;
+            }
+            l.transcript = null;
+            return true;
+        }
+    }
+
+    /**
+     * {@code agent.stop} ({@code AgentManager::interrupt}, reason {@code
+     * user_stop}): saves the streamed-so-far reply as an interrupted row,
+     * sends {@code session/cancel}, marks the agent idle, then emits the
+     * interrupted {@code agent:stream:end} and {@code agent:idle}. An agent
+     * with no live session is stopped like intentd's kill fallback, which
+     * emits nothing.
+     */
+    void interrupt(String agentId) {
+        Live l = live.get(agentId);
+        if (l == null || l.acpSessionId == null) {
+            return;
+        }
+        Session s = l.session;
+        Transcript t = l.transcript;
+        List<Map<String, Object>> blocks = null;
+        if (t != null) {
+            synchronized (t) {
+                if (!t.aborted && l.transcript == t) {
+                    t.aborted = true;
+                    l.transcript = null;
+                    t.flushText();
+                    blocks = new ArrayList<>(t.blocks);
+                }
+            }
+        }
+        String interruptedId = null;
+        var texts = new ArrayList<String>();
+        if (blocks != null) {
+            String ended = Ids.now();
+            var meta = new LinkedHashMap<String, Object>();
+            meta.put("turnStartedAt", t.startedAt);
+            meta.put("turnEndedAt", ended);
+            meta.put("interrupted", true);
+            meta.put("stopReason", "interrupted");
+            meta.put("status", "interrupted");
+            meta.put("interruptReason", "user_stop");
+            var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
+            publishMessageEvents(s.workspaceId, s.id, message);
+            interruptedId = t.messageId;
+            texts.addAll(AgentPreview.textBlocks(blocks));
+        }
+        try {
+            AcpSession.cancel(l.conn, l.acpSessionId);
+        } catch (RuntimeException e) {
+            // the transport already closed
+        }
+        if (blocks != null) {
+            setStatus(s, "idle", false, false);
+        }
+        var end = new LinkedHashMap<String, Object>();
+        end.put("agentId", s.id);
+        end.put("stopReason", "interrupted");
+        end.put("interruptReason", "user_stop");
+        if (interruptedId != null) {
+            end.put("messageId", interruptedId);
+        }
+        AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(texts));
+        events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
+        var fresh = store.tx(db -> store.rows(db, "SELECT name, is_background, notifications_muted, completion_report FROM agent_session WHERE id = ?", s.id));
+        var idle = new LinkedHashMap<String, Object>();
+        idle.put("agentId", s.id);
+        idle.put("reason", "interrupted");
+        idle.put("status", "idle");
+        if (!fresh.isEmpty()) {
+            var row = fresh.getFirst();
+            idle.put("agentName", row.get("name"));
+            idle.put("isBackground", Long.valueOf(1).equals(row.get("is_background")));
+            if (Long.valueOf(1).equals(row.get("notifications_muted"))) {
+                idle.put("notificationsMuted", true);
+            }
+            if (row.get("completion_report") instanceof String report) {
+                idle.put("completionReport", report);
+                idle.put("report", report);
+            }
+        }
+        events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
     }
 
     /** Stops every live process (shutdown). */
@@ -668,6 +1023,7 @@ final class AgentRuntime {
         for (var l : live.values()) {
             l.conn.close();
             McpService.reapProcess(l.process);
+            AgentTerminals.release(pty, l);
         }
         live.clear();
     }
@@ -678,6 +1034,7 @@ final class AgentRuntime {
         if (l != null) {
             l.conn.close();
             McpService.reapProcess(l.process);
+            AgentTerminals.release(pty, l);
         }
     }
 }

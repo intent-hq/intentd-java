@@ -3,14 +3,17 @@ package dev.intentapp.intentd.service;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
+import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -49,6 +52,10 @@ public final class AgentService {
         this.store = store;
         this.events = events;
         this.runtime = new AgentRuntime(store, events);
+        this.runtime.defaultPolicy = () -> setting("agents.permissionPolicy") instanceof String v && List.of("interactive", "allow", "auto", "deny").contains(v.strip()
+                        .toLowerCase(Locale.ROOT))
+                ? v.strip().toLowerCase(Locale.ROOT)
+                : "allow";
     }
 
     /** Stops every live agent process (daemon shutdown). */
@@ -64,11 +71,23 @@ public final class AgentService {
         this.git = git;
     }
 
+    /** The shared PTY host that serves agents' {@code terminal/*} requests. */
+    public void usePty(PtyHost pty) {
+        runtime.pty = pty;
+    }
+
     public void register(Router router) {
         router.register("agent.create", (p, c) -> create(p.raw()));
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));
         router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
+        router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
+        router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
+        router.register("agent.stop",
+                (p, c) -> {
+                    runtime.interrupt(requireAgentId(p.raw()));
+                    return Map.of("success", true);
+                });
     }
 
     // ---- params ---------------------------------------------------------------------------------
@@ -275,7 +294,7 @@ public final class AgentService {
         out.put(
                 "agent",
                 lite(s, 0, null, null, null, null,
-                        null));
+                        null, null));
         return out;
     }
 
@@ -290,13 +309,11 @@ public final class AgentService {
             String lastUser,
             String digest,
             String role,
-            String lastId) {
+            String lastId,
+            Object lastToolUse) {
         var m = AgentModel.lite(s, messageCount, lastAgent, lastUser, digest, role,
-                lastId);
-        String policy = s.permissionPolicy;
-        if (policy == null) {
-            return m;
-        }
+                lastId, lastToolUse);
+        String policy = runtime.policyFor(s);
         var out = new LinkedHashMap<String, Object>();
         m.forEach((k, v) -> {
             out.put(k, v);
@@ -431,14 +448,64 @@ public final class AgentService {
     private Map<String, Object> liteOf(Map<String, Object> row) {
         var s = fromRow(row);
         long count = row.get("message_count") instanceof Long l ? l : 0;
+        var assistant = AgentPreview.decodeColumn(row.get("last_assistant_preview"));
+        var preview = assistant == null ? new Preview(null, null) : AgentPreview.lastResponseAndDigest(assistant);
+        var user = AgentPreview.decodeColumn(row.get("last_user_preview"));
+        Object toolUse = null;
+        if (row.get("last_tool_use_preview") instanceof String raw) {
+            try {
+                toolUse = Json.parse(raw);
+            } catch (RuntimeException e) {
+                // corrupt: degrade to none
+            }
+        }
         return lite(
                 s,
                 count,
-                (String) row.get("last_assistant_preview"),
-                (String) row.get("last_user_preview"),
-                null,
+                preview.response(),
+                user == null ? null : AgentPreview.userText(user),
+                preview.digest(),
                 (String) row.get("last_message_role"),
-                (String) row.get("last_message_id"));
+                (String) row.get("last_message_id"),
+                toolUse);
+    }
+
+    // ---- permissions ----------------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> respondPermission(Map<String, Object> p) {
+        if (!(p.get("requestId") instanceof String requestId)) {
+            throw RpcException.invalidParams("Missing required parameter: requestId");
+        }
+        if (p.get("outcome") == null) {
+            throw RpcException.invalidParams("Missing required parameter: outcome");
+        }
+        Map<String, Object> outcome = null;
+        if (p.get("outcome") instanceof Map<?, ?> o) {
+            if ("selected".equals(o.get("outcome")) && o.get("optionId") instanceof String id) {
+                outcome = new LinkedHashMap<>();
+                outcome.put("outcome", "selected");
+                outcome.put("optionId", id);
+            } else if ("cancelled".equals(o.get("outcome"))) {
+                outcome = new LinkedHashMap<>();
+                outcome.put("outcome", "cancelled");
+            }
+        }
+        if (outcome == null) {
+            throw RpcException.invalidParams("invalid params: agent.respondPermission: malformed `outcome` (expected { outcome: \"selected\", optionId } or { outcome: \"cancelled\" })");
+        }
+        return Map.of("resolved", runtime.respondPermission(requestId, outcome));
+    }
+
+    Map<String, Object> pendingPermissions(Map<String, Object> p) {
+        String agentId = p.get("agentId") instanceof String a ? a : null;
+        var out = new ArrayList<Object>();
+        for (var pending : runtime.pendingPermissions.values()) {
+            if (agentId == null || agentId.equals(pending.data().get("sessionId"))) {
+                out.add(pending.data());
+            }
+        }
+        return Map.of("requests", out);
     }
 
     // ---- sendMessage ----------------------------------------------------------------------------
@@ -462,7 +529,7 @@ public final class AgentService {
         String now = Ids.now();
         var message = runtime.appendMessage(id, messageId, "user", blocks, null, now);
         store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
-        runtime.publishMessageEvents(s.workspaceId, id, message, List.of(content));
+        runtime.publishMessageEvents(s.workspaceId, id, message);
         runtime.startTurn(s, content);
         var out = new LinkedHashMap<String, Object>();
         out.put("success", true);

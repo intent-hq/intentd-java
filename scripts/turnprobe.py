@@ -29,6 +29,7 @@ def main():
         for k, i in ids.items():
             text = text.replace(i, "<" + k + ">")
         text = re.sub(r'"(createdAt|updatedAt|lastActivity|turnStartedAt|turnEndedAt)": "[^"]+"', r'"\1": "<t>"', text)
+        text = re.sub(r'"timestamp": \d+', '"timestamp": "<ms>"', text)
         return json.loads(text)
 
     sub.events(0.3)
@@ -41,11 +42,16 @@ def main():
         batch = [e["event"] for e in sub.events(0.5)]
         got += batch
         if any(e["type"] in ("agent:idle", "agent:failed") for e in batch):
+            got += [e["event"] for e in sub.events(0.5)]
             break
     for e in got:
         if e["type"] == "agent:stream:end" and "messageId" in e["data"]:
             ids["reply"] = e["data"]["messageId"]
     out["events"] = hide([[e["type"], e.get("sessionId") == agent, e["data"]] for e in got])
+    out["actors"] = hide(sorted({(e["type"], json.dumps(e["actor"])) for e in got}))
+    stored = call("event.query", workspaceId=ws)
+    stored = stored.get("events", stored) if isinstance(stored, dict) else stored
+    out["stored"] = sorted({e["type"] for e in stored}) if isinstance(stored, list) else stored
     out["agent"] = hide(call("agent.get", agentId=agent)["agent"])
 
     # fs/* client requests: the "fs-test" rule of MOCK_AGENT_BEHAVIOR writes, reads, and expects refusals.
@@ -69,9 +75,57 @@ def main():
     out["fs"] = {
         "idle": [e["data"].get("finishReason") for e in got if e["type"] == "agent:idle"],
         "fileChanged": [[e["actor"], e.get("sessionId") == a2, e["data"]] for e in got if e["type"] == "file:changed"],
+        "permission": [[e["type"], e["actor"]["type"], {k: v for k, v in e["data"].items() if k not in ("requestId", "timestamp")}]
+                       for e in got if e["type"].startswith("agent:permission:")],
         "onDisk": open(os.path.join(w2["worktreePath"], "notes", "a.txt")).read(),
+        "reply": call("agent.get", agentId=a2)["agent"].get("lastAgentResponse"),
+        "wsTerminals": call("terminal.list", workspaceId=w2["id"])["terminals"],
     }
     out["fs"] = json.loads(json.dumps(out["fs"]).replace(a2, "<a2>"))
+
+    # agent.stop: a turn parked by the mock's parkIfPromptContains rule, then a normal turn, then a stop while idle.
+    a3 = call("agent.create", workspaceId=ws, provider="mock", name="Stopper")["agent"]["id"]
+    ids["a3"] = a3
+    sub.events(0.3)
+
+    def until(pred, limit=20):
+        got = []
+        deadline = time.time() + limit
+        while time.time() < deadline:
+            batch = [e["event"] for e in sub.events(0.3)]
+            got += batch
+            if any(pred(e) for e in batch):
+                got += [e["event"] for e in sub.events(0.4)]
+                break
+        return [[e["type"], e["actor"]["type"], e["data"]] for e in got if e.get("sessionId") == a3]
+
+    parked = call("agent.sendMessage", agentId=a3, workspaceId=ws, content="please park-test now")
+    ids["parkedUser"] = parked["messageId"]
+    before = until(lambda e: e["type"] == "agent:stream:status")
+    stopped = call("agent.stop", agentId=a3)
+    after = until(lambda e: e["type"] == "agent:idle")
+    for e in after:
+        if e[0] == "agent:stream:end" and "messageId" in e[2]:
+            ids["marker"] = e[2]["messageId"]
+    again = call("agent.sendMessage", agentId=a3, workspaceId=ws, content="hello again")
+    ids["againUser"] = again["messageId"]
+    resumed = until(lambda e: e["type"] == "agent:idle")
+    for e in resumed:
+        if e[0] == "agent:stream:end" and "messageId" in e[2]:
+            ids["againReply"] = e[2]["messageId"]
+    idle_stop = call("agent.stop", agentId=a3)
+    idle_events = until(lambda e: e["type"] == "agent:idle", 5)
+    out["stop"] = hide({
+        "reply": stopped,
+        "parkedTypes": [e[0] for e in before],
+        "after": after,
+        "resumedTypes": [e[0] for e in resumed],
+        "resumedReply": [e[2].get("lastAgentResponse") for e in resumed if e[0] == "agent:stream:end"],
+        "agent": {k: v for k, v in call("agent.get", agentId=a3)["agent"].items() if k in ("status", "isActive", "messageCount", "lastAgentResponse", "lastMessageRole", "lastMessageId")},
+        "idleStop": [idle_stop, idle_events],
+        "unknown": call("agent.stop", agentId="agent-nope"),
+        "missing": call("agent.stop"),
+    })
     print(json.dumps(out))
 
 

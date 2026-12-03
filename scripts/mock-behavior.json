@@ -1,0 +1,276 @@
+{
+ "response": "Hi there.\nAll done.",
+ "rules": [
+  {
+   "ifPromptContains": "fs-test",
+   "response": "fs ok",
+   "clientCalls": [
+    {
+     "method": "fs/write_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "notes/a.txt",
+      "content": "hello file"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "notes/a.txt"
+     },
+     "assertResult": {
+      "content": "hello file"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "../escape.txt"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "outside workspace scope"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "etc-link/hostname"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "outside workspace scope"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "path": "x"
+     },
+     "assertError": {
+      "code": -32602,
+      "message": "missing field `sessionId`"
+     }
+    },
+    {
+     "method": "fs/write_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "notes/lines.txt",
+      "content": "l1\nl2\nl3"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "notes/lines.txt",
+      "line": 2,
+      "limit": 1
+     },
+     "assertResult": {
+      "content": "l2\n"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": "notes/lines.txt",
+      "line": 3
+     },
+     "assertResult": {
+      "content": "l3"
+     }
+    },
+    {
+     "method": "fs/read_text_file",
+     "params": {
+      "sessionId": "mock-session-1",
+      "path": 5
+     },
+     "assertError": {
+      "code": -32602,
+      "message": "invalid type: integer `5`, expected path string"
+     }
+    },
+    {
+     "method": "terminal/create",
+     "params": {
+      "sessionId": "mock-session-1",
+      "command": "sh",
+      "args": [
+       "-c",
+       "printf 'out:%s:%s' \"$FOO\" \"$(cat notes/a.txt)\"; exit 3"
+      ],
+      "env": [
+       {
+        "name": "FOO",
+        "value": "bar"
+       }
+      ]
+     }
+    },
+    {
+     "method": "terminal/wait_for_exit",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertResult": {
+      "exitCode": 3
+     }
+    },
+    {
+     "method": "terminal/output",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertResult": {
+      "output": "out:bar:hello file",
+      "truncated": false,
+      "exitStatus": {
+       "exitCode": 3
+      }
+     }
+    },
+    {
+     "method": "terminal/release",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertResult": {}
+    },
+    {
+     "method": "terminal/output",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "terminal error: not found: pty-"
+     }
+    },
+    {
+     "method": "terminal/create",
+     "params": {
+      "sessionId": "mock-session-1",
+      "command": "sleep",
+      "args": [
+       "300"
+      ]
+     }
+    },
+    {
+     "method": "terminal/kill",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertResult": {}
+    },
+    {
+     "method": "terminal/wait_for_exit",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "$terminalId"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "terminal error: not found: pty-"
+     }
+    },
+    {
+     "method": "terminal/output",
+     "params": {
+      "sessionId": "mock-session-1",
+      "terminalId": "bogus"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "terminal error: unknown terminal bogus"
+     }
+    },
+    {
+     "method": "terminal/create",
+     "params": {
+      "sessionId": "mock-session-1"
+     },
+     "assertError": {
+      "code": -32602,
+      "message": "invalid params: missing field `command`"
+     }
+    },
+    {
+     "method": "terminal/create",
+     "params": {
+      "sessionId": "mock-session-1",
+      "command": "/no/such/program"
+     },
+     "assertError": {
+      "code": -32603,
+      "message": "terminal error: internal error: "
+     }
+    },
+    {
+     "method": "terminal/resize",
+     "params": {
+      "sessionId": "mock-session-1"
+     },
+     "assertError": {
+      "code": -32601,
+      "message": "method not found: terminal/resize"
+     }
+    },
+    {
+     "method": "terminal/create",
+     "params": {
+      "sessionId": "mock-session-1",
+      "command": "sleep",
+      "args": [
+       "300"
+      ]
+     }
+    },
+    {
+     "method": "session/request_permission",
+     "params": {
+      "sessionId": "mock-session-1",
+      "toolCall": {
+       "toolCallId": "t1",
+       "title": "Write the notes file",
+       "rawInput": {
+        "path": "notes/a.txt"
+       }
+      },
+      "options": [
+       {
+        "optionId": "ok",
+        "name": "Allow",
+        "kind": "allow_once"
+       },
+       {
+        "optionId": "no",
+        "name": "Deny",
+        "kind": "reject_once"
+       }
+      ]
+     },
+     "assertResult": {
+      "outcome": {
+       "outcome": "selected",
+       "optionId": "ok"
+      }
+     }
+    }
+   ]
+  }
+ ],
+ "parkIfPromptContains": "park-test"
+}

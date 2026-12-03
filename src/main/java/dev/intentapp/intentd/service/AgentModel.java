@@ -223,7 +223,8 @@ final class AgentModel {
             String lastUserMessage,
             String digest,
             String lastMessageRole,
-            String lastMessageId) {
+            String lastMessageId,
+            Object lastToolUse) {
         var m = new LinkedHashMap<String, Object>();
         m.put("id", s.id);
         m.put("workspaceId", s.workspaceId);
@@ -255,6 +256,7 @@ final class AgentModel {
         opt(m, "lastUserMessage", lastUserMessage);
         opt(m, "lastMessageRole", lastMessageRole);
         opt(m, "lastMessageId", lastMessageId);
+        opt(m, "lastToolUse", lastToolUse);
         opt(m, "digest", digest);
         opt(m, "contextReferences", s.contextReferences);
         opt(m, "fileBlocks", s.fileBlocks);

@@ -1057,9 +1057,16 @@ async function handlePrompt(id, params) {
   // Each entry in active.clientCalls is { method, params, assertResult?, assertError? }.
   // We issue the call, await the daemon's response, and optionally assert on it.
   const clientCalls = Array.isArray(active.clientCalls) ? active.clientCalls : [];
+  // intentd-java addition: a "$terminalId" param value stands for the id the
+  // last terminal/create returned, so a rule can chain terminal calls.
+  let lastTerminalId;
   for (const call of clientCalls) {
     try {
-      const resp = await callClientService(call.method, call.params);
+      const params = call.params && typeof call.params === 'object'
+        ? Object.fromEntries(Object.entries(call.params).map(([k, v]) => [k, v === '$terminalId' ? lastTerminalId : v]))
+        : call.params;
+      const resp = await callClientService(call.method, params);
+      if (call.method === 'terminal/create' && typeof resp?.terminalId === 'string') lastTerminalId = resp.terminalId;
       log(`client call ok: ${call.method} → ${JSON.stringify(resp).slice(0, 120)}`);
       // If assertError was set, the call should have failed but succeeded instead
       if (call.assertError !== undefined) {
