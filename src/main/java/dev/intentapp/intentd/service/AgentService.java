@@ -1705,7 +1705,10 @@ public final class AgentService {
      * or null.
      */
     private static Map<String, Object> auggieStats(String acpSessionId) {
-        Path bin = Path.of(System.getProperty("user.home"), ".augment", "bin", "auggie");
+        Path bin = PathUtils.homeDir()
+                .resolve(".augment")
+                .resolve("bin")
+                .resolve("auggie");
         if (!Files.isExecutable(bin)) {
             bin = null;
             for (String dir : System.getenv()

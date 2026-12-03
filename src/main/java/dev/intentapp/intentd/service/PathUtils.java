@@ -12,8 +12,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+
+import dev.intentapp.intentd.service.CliEnv.CodexEnvNames;
+import dev.intentapp.intentd.service.CliEnv.Credentials;
 
 /**
  * intent-core's {@code path_utils}: the directories a daemon started outside
@@ -24,7 +28,12 @@ import java.util.concurrent.TimeUnit;
 final class PathUtils {
     private PathUtils() {}
 
+    /** {@code dirs::home_dir}: {@code $HOME}, else the account's home. */
     static Path homeDir() {
+        String env = System.getenv("HOME");
+        if (env != null && !env.isEmpty()) {
+            return Path.of(env);
+        }
         String h = System.getProperty("user.home");
         return h == null || h.isEmpty()
                 ? null
@@ -46,8 +55,21 @@ final class PathUtils {
     private static final String PATH_START = "__INTENT_PATH_S__";
     private static final String PATH_END = "__INTENT_PATH_E__";
     private static final String ENV_START = "__INTENT_ENV_S__";
+    private static final String ENV_END = "__INTENT_ENV_E__";
 
     private static volatile List<Path> loginDirs;
+    private static volatile Credentials loginCredentials;
+
+    /**
+     * {@code login_shell_credential_env} / {@code
+     * login_shell_codex_env_names}: allow-listed credentials from the same
+     * capture (secrets: never log them).
+     */
+    static Credentials loginShellCredentials() {
+        loginShellDirs();
+        Credentials c = loginCredentials;
+        return c != null ? c : new Credentials(new TreeMap<>(), new CodexEnvNames());
+    }
 
     /**
      * {@code login_shell_dirs}: the login shell's PATH, captured once ({@code
@@ -58,7 +80,11 @@ final class PathUtils {
         if (dirs == null) {
             synchronized (PathUtils.class) {
                 if (loginDirs == null) {
-                    loginDirs = captureLoginShell();
+                    var dirsCaptured = captureLoginShell();
+                    if (loginCredentials == null) {
+                        loginCredentials = new Credentials(new TreeMap<>(), new CodexEnvNames());
+                    }
+                    loginDirs = dirsCaptured;
                 }
                 dirs = loginDirs;
             }
@@ -87,6 +113,8 @@ final class PathUtils {
                 + PATH_END
                 + "'  \"$PATH\"; printf '"
                 + ENV_START
+                + "'; /usr/bin/env -0 2>/dev/null || /usr/bin/awk 'BEGIN{for(k in ENVIRON)printf \"%s=%s%c\",k,ENVIRON[k],0}' 2>/dev/null || true; printf '"
+                + ENV_END
                 + "'";
         var command = new ArrayList<String>();
         // The shell must not share the daemon's controlling terminal (intentd: setsid in pre_exec).
@@ -136,6 +164,15 @@ final class PathUtils {
                     dirs.add(Path.of(d));
                 }
             }
+            String payload = "";
+            int envEnd = text.lastIndexOf(ENV_END);
+            if (envEnd >= 0) {
+                int envStart = text.substring(0, envEnd).lastIndexOf(ENV_START);
+                if (envStart >= 0) {
+                    payload = text.substring(envStart + ENV_START.length(), envEnd);
+                }
+            }
+            loginCredentials = CliEnv.captureCredentials(payload);
             return dirs;
         } catch (IOException e) {
             return null;

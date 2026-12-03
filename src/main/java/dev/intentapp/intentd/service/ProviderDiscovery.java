@@ -696,12 +696,39 @@ final class ProviderDiscovery {
      */
     static Boolean versionOk(Requirement r, String output) {
         for (String token : SkillService.splitWhitespace(output)) {
-            long[] v = semver(token.startsWith("v") ? token.substring(1) : token);
+            String t = token.startsWith("v") ? token.substring(1) : token;
+            int plus = t.indexOf('+');
+            String noBuild = plus >= 0 ? t.substring(0, plus) : t;
+            int dash = noBuild.indexOf('-');
+            String core = dash >= 0 ? noBuild.substring(0, dash) : noBuild;
+            String pre = dash >= 0 ? noBuild.substring(dash + 1) : null;
+            if ((plus >= 0 && t.substring(plus + 1).isEmpty())
+                    || (pre != null && pre.isEmpty())) {
+                continue;
+            }
+            long[] v = semver(core);
             if (v != null) {
-                return compare(v, r.minimum()) >= 0;
+                int c = compare(v, r.minimum());
+                // A prerelease sorts below its release (semver precedence).
+                return pre == null ? c >= 0 : c > 0;
             }
         }
         return null;
+    }
+
+    /**
+     * The bundled fallback package spec ({@code <cliPackage>@<version>}), or
+     * null.
+     */
+    static String bundledSpec(String providerId) {
+        Requirement r = requirement(providerId);
+        if (r == null
+                || r.bundled() == null
+                || !(adapterPackages().get(providerId) instanceof Map<?, ?> mapping)
+                || !(mapping.get("cliPackage") instanceof String pkg)) {
+            return null;
+        }
+        return pkg + "@" + r.bundled();
     }
 
     // ---- payload --------------------------------------------------------------------------------

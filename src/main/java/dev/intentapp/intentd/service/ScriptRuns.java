@@ -154,7 +154,7 @@ final class ScriptRuns {
     }
 
     static String enhancedShellPath() {
-        var dirs = enhancedPathDirs(System.getProperty("user.home"));
+        var dirs = enhancedPathDirs(String.valueOf(PathUtils.homeDir()));
         return dirs.isEmpty() ? null : String.join(File.pathSeparator, dirs);
     }
 

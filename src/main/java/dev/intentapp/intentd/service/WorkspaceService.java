@@ -560,9 +560,8 @@ public final class WorkspaceService {
         if (dir != null) {
             return Path.of(dir);
         }
-        String home = System.getProperty("user.home");
-        return Path.of(home == null ? System.getProperty("java.io.tmpdir") : home, "intent",
-                "workspaces");
+        Path home = PathUtils.homeDir();
+        return (home == null ? Path.of(System.getProperty("java.io.tmpdir")) : home).resolve("intent").resolve("workspaces");
     }
 
     private Object setting(String path) {
@@ -571,7 +570,7 @@ public final class WorkspaceService {
 
     static String expandTilde(String path) {
         if (path.equals("~") || path.startsWith("~/")) {
-            return System.getProperty("user.home") + path.substring(1);
+            return String.valueOf(PathUtils.homeDir()) + path.substring(1);
         }
         return path;
     }

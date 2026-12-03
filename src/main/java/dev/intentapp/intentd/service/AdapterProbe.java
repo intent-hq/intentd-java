@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -26,6 +27,11 @@ import java.util.stream.Stream;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.service.AcpConnection.Failure;
+import dev.intentapp.intentd.service.InstalledCli.Cli;
+import dev.intentapp.intentd.service.InstalledCli.Context;
+import dev.intentapp.intentd.service.InstalledCli.Context.Observed;
+import dev.intentapp.intentd.service.InstalledCli.DiscoveryError;
+import dev.intentapp.intentd.service.InstalledCli.Identity;
 
 /**
  * intentd's ephemeral ACP adapter launch ({@code acp_adapter}) and one-shot
@@ -122,6 +128,12 @@ final class AdapterProbe {
         /** Request {@code _meta} for {@code session/new}. */
         Object sessionMeta;
 
+        /** An installed-CLI launch (Codex / Claude Code through the pinned adapter). */
+        Cli installedCli;
+
+        /** The installed context prepared for this launch. */
+        Prepared prepared;
+
         private Command(Path program, List<String> args, boolean viaNpx) {
             this.program = program;
             this.args = new ArrayList<>(args);
@@ -129,7 +141,18 @@ final class AdapterProbe {
         }
 
         static Command npx(Path npx, String pkg) {
-            return new Command(npx, npxRunArgs(pkg), true);
+            var c = new Command(npx, npxRunArgs(pkg), true);
+            for (var cli : Cli.values()) {
+                if (pkg.equals(ModelCatalog.npxPackage(cli.providerId))) {
+                    c.installedCli = cli;
+                }
+            }
+            return c;
+        }
+
+        Command args(List<String> extra) {
+            args.addAll(extra);
+            return this;
         }
 
         static Command binary(Path bin, List<String> args) {
@@ -198,6 +221,115 @@ final class AdapterProbe {
                 keys.forEach(env::remove);
             }
         }
+    }
+
+    // ---- installed CLI ---------------------------------------------------------------------------
+
+    /**
+     * {@code PreparedInstalled}: the selected context, its observed identity,
+     * and the exact environment and folder the adapter runs with.
+     */
+    record Prepared(Context context, Identity identity, Map<String, String> env,
+                    Path cwd, Path npxDir, Path codexHome) {
+        void release() {
+            if (npxDir != null) {
+                deleteTree(npxDir);
+            }
+            if (codexHome != null) {
+                deleteTree(codexHome);
+            }
+        }
+    }
+
+    /**
+     * {@code CatalogUnavailable}: why an installed catalog command could not be
+     * prepared.
+     */
+    static final class Unavailable extends Exception {
+        final String kind;
+
+        Unavailable(String reason, String kind) {
+            super(reason, null, false, false);
+            this.kind = kind;
+        }
+    }
+
+    /**
+     * {@code prepare_installed_catalog}: discover the installed (or already
+     * bundled) CLI, fingerprint its context, isolate Codex's home, and
+     * select the launch (a confirmed-old CLI switches to the bundled copy).
+     */
+    static Command prepareInstalledCatalog(Command cmd) throws Unavailable {
+        if (cmd.installedCli == null) {
+            throw new Unavailable("catalog requires an installed CLI", null);
+        }
+        Context ctx;
+        try {
+            ctx = Context.discoverOrBundled(cmd.installedCli, false).withCatalogFingerprint();
+        } catch (DiscoveryError e) {
+            throw new Unavailable(e.getMessage(), e.cliMissing ? ModelCatalog.CLI_MISSING : null);
+        } catch (IOException e) {
+            throw new Unavailable(e.getMessage(), null);
+        }
+        Path npxDir = null;
+        Path codexHome = null;
+        try {
+            if (cmd.viaNpx) {
+                npxDir = createNpxLaunchDir();
+            }
+            if (cmd.installedCli == Cli.CODEX) {
+                codexHome = ModelCatalog.isolatedCodexHome(ctx.codexHome());
+            }
+        } catch (IOException e) {
+            if (npxDir != null) {
+                deleteTree(npxDir);
+            }
+            throw new Unavailable("installed CLI isolation failed: " + FileService.ioText(e), null);
+        }
+        Path cwd = npxDir != null ? npxDir : cmd.workingDir();
+        var overrides = new LinkedHashMap<String, String>();
+        overrides.put("PATH", ProviderDiscovery.spawnPath(cmd.program));
+        for (String[] kv : cmd.envs) {
+            overrides.put(kv[0], kv[1]);
+        }
+        if (codexHome != null) {
+            overrides.put("CODEX_HOME", codexHome.toString());
+        }
+        var env = new TreeMap<String, String>();
+        ctx.apply(env, overrides);
+        for (String key : cmd.removed) {
+            env.remove(key);
+        }
+        if (cmd.viaNpx) {
+            env.keySet().removeIf(AdapterProbe::isNpmWorkspaceSelectorEnv);
+        }
+        Observed observed;
+        try {
+            observed = ctx.selectLaunch(env, cwd);
+        } catch (IOException e) {
+            if (npxDir != null) {
+                deleteTree(npxDir);
+            }
+            if (codexHome != null) {
+                deleteTree(codexHome);
+            }
+            throw new Unavailable(e.getMessage(), null);
+        }
+        ctx.applySelection(env);
+        cmd.prepared = new Prepared(ctx, observed.identity(), env, cwd, npxDir,
+                codexHome);
+        return cmd;
+    }
+
+    /** {@code installed_key}. */
+    static String installedKey(Command cmd) {
+        return cmd.prepared == null ? null : cmd.prepared.context().key(cmd.prepared.identity());
+    }
+
+    /** {@code installed_still_current}. */
+    static boolean installedStillCurrent(Command cmd) {
+        Prepared p = cmd.prepared;
+        return p == null || p.context().stillCurrent(p.identity(), p.env(), p.cwd());
     }
 
     // ---- failures ------------------------------------------------------------------------------
@@ -272,6 +404,7 @@ final class AdapterProbe {
         AcpConnection conn;
         final LinkedBlockingQueue<Map<String, Object>> notifications = new LinkedBlockingQueue<>();
         Path npxDir;
+        boolean ownsNpxDir = true;
         boolean released;
 
         /**
@@ -286,7 +419,7 @@ final class AdapterProbe {
             try {
                 McpService.reapProcess(process);
             } finally {
-                if (npxDir != null) {
+                if (npxDir != null && ownsNpxDir) {
                     deleteTree(npxDir);
                 }
                 slots().release();
@@ -345,7 +478,21 @@ final class AdapterProbe {
         var sp = new Spawned();
         try {
             Path processCwd = cmd.workingDir();
-            if (cmd.viaNpx) {
+            Prepared prep = cmd.prepared;
+            if (prep != null) {
+                // Validate the original runtime again at the launch boundary.
+                try {
+                    var now = prep.context().observe(prep.env(), prep.cwd());
+                    if (!now.identity().equals(prep.identity())) {
+                        throw ProbeError.spawn(ModelCatalog.INSTALLED_SOURCE_CHANGED);
+                    }
+                } catch (IOException e) {
+                    throw ProbeError.spawn(e.getMessage());
+                }
+                sp.npxDir = prep.npxDir();
+                sp.ownsNpxDir = false;
+                processCwd = prep.cwd();
+            } else if (cmd.viaNpx) {
                 try {
                     sp.npxDir = createNpxLaunchDir();
                 } catch (IOException e) {
@@ -362,7 +509,12 @@ final class AdapterProbe {
             argv.add(cmd.program.toString());
             argv.addAll(cmd.args);
             var pb = new ProcessBuilder(argv).directory(processCwd.toFile());
-            cmd.apply(pb.environment(), processCwd);
+            if (prep != null) {
+                pb.environment().clear();
+                pb.environment().putAll(prep.env());
+            } else {
+                cmd.apply(pb.environment(), processCwd);
+            }
             if (sp.npxDir != null) {
                 String preload = sp.npxDir.resolve(NPX_ENV_PRELOAD_FILE)
                                    .toString()
@@ -394,7 +546,7 @@ final class AdapterProbe {
             return sp;
         } catch (ProbeError e) {
             if (sp.process == null) {
-                if (sp.npxDir != null) {
+                if (sp.npxDir != null && sp.ownsNpxDir) {
                     deleteTree(sp.npxDir);
                 }
                 s.release();

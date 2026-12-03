@@ -17,9 +17,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
@@ -29,6 +31,9 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AdapterProbe.CliOutput;
 import dev.intentapp.intentd.service.AdapterProbe.Command;
 import dev.intentapp.intentd.service.AdapterProbe.ProbeError;
+import dev.intentapp.intentd.service.AdapterProbe.Unavailable;
+import dev.intentapp.intentd.service.InstalledCli.Cli;
+import dev.intentapp.intentd.service.ProviderArgs.Inputs;
 
 /**
  * intentd's per-provider model catalog ({@code model_catalog} +
@@ -223,6 +228,10 @@ public final class ModelCatalog {
 
     private void recordOutcome(String provider, String key, Fetch f,
             long now) {
+        // A finisher for a replaced installed selection records nothing.
+        if (key.startsWith("installed-") && !key.equals(installedKey(provider))) {
+            return;
+        }
         if (f.models() != null) {
             clearNegative(provider);
             if (!f.models().isEmpty()) {
@@ -283,6 +292,9 @@ public final class ModelCatalog {
         }
         Fetch fetched = cell.join();
         finishInflight(provider, key, cell);
+        if (key.startsWith("installed-") && !key.equals(installedKey(provider))) {
+            return new Resolved(null, false, INSTALLED_SOURCE_CHANGED, null);
+        }
         if (fetched.models() != null) {
             return new Resolved(new ArrayList<>(fetched.models()), false, fetched.warning(), null);
         }
@@ -517,7 +529,11 @@ public final class ModelCatalog {
                 yield bin == null ? "cursor-executable-v1:missing" : sha256Key("cursor-executable-v1:", bin);
             }
             case "auggie" -> AUGGIE_CATALOG_VERSION;
-            case "claude-code", "codex", "pi" -> {
+            case "claude-code", "codex" -> {
+                String key = installedKey(s.id());
+                yield key != null ? key : "installed-unobserved";
+            }
+            case "pi" -> {
                 String pkg = npxPackage(s.id());
                 yield pkg == null ? "" : pkg;
             }
@@ -550,7 +566,13 @@ public final class ModelCatalog {
             case "pi" -> fetchPi();
             case "cursor" -> fetchCursor(ProviderDiscovery.findProviderBinary("cursor", "cursor-agent", pathOverride("cursor")));
             case "antigravity" -> fetchAntigravity(ProviderDiscovery.findProviderBinary("antigravity", "agy", pathOverride("antigravity")));
-            case "claude-code", "codex" -> fetchPinnedAdapter(provider);
+            case "claude-code", "codex" -> {
+                try {
+                    yield fetchInstalledAt(provider, installedModelCommand(provider), null);
+                } catch (Unavailable u) {
+                    yield new Fetch(null, provider + ": " + u.getMessage(), u.kind);
+                }
+            }
             case "auggie" -> new Fetch(null, "auggie CLI unavailable or returned no models", null);
             case "dsh" -> ProviderDiscovery.findProviderBinary("dsh", "dsh", pathOverride("dsh")) == null ? Fetch.unavailable("dsh", "dsh binary not found") : Fetch.unavailable("dsh", "model discovery is not available in this daemon yet");
             default -> Fetch.unavailable(provider, "no dynamic model source");
@@ -612,35 +634,33 @@ public final class ModelCatalog {
         }
     }
 
+    // ---- installed CLIs (Claude Code, Codex) ------------------------------------------------
+
+    static final String INSTALLED_SOURCE_CHANGED = "installed CLI or authentication/configuration changed during model discovery; refresh again";
+
     /**
-     * claude-code / codex: the pinned npx adapter (Codex under an isolated
-     * {@code CODEX_HOME} seeded with {@code auth.json}).
+     * One installed selection: when it was observed, its cache key, its command
+     * or failure.
      */
-    Fetch fetchPinnedAdapter(String provider) {
-        boolean codex = provider.equals("codex");
-        Path npx = codex ? ProviderDiscovery.findCodexNpx() : ProviderDiscovery.findNpx();
-        String pkg = npxPackage(provider);
-        if (npx == null || pkg == null) {
-            return new Fetch(null, provider + ": " + missingAdapterMessage(provider), PREREQUISITE_MISSING);
+    private record Selection(long observedNanos, String key, Command cmd,
+            Unavailable err) {}
+
+    private final Map<String, Selection> installed = new HashMap<>();
+    private final Map<String, ReentrantLock> installedLocks = new ConcurrentHashMap<>();
+
+    static boolean isInstalledCli(String provider) {
+        return Cli.forProvider(provider) != null;
+    }
+
+    String installedKey(String provider) {
+        synchronized (installed) {
+            Selection s = installed.get(provider);
+            return s == null ? null : s.key();
         }
-        var cmd = Command.npx(npx, pkg);
-        Path home = null;
-        try {
-            if (codex) {
-                try {
-                    home = isolatedCodexHome();
-                } catch (IOException e) {
-                    return Fetch.unavailable(provider, "installed CLI isolation failed: " + FileService.ioText(e));
-                }
-                cmd.env("CODEX_HOME", home.toString());
-                return probe(provider, cmd, ProviderModelParse::parseCodexAcpModels, false);
-            }
-            return probe(provider, cmd, v -> ProviderModelParse.parseAcpModels(v, "claude-code"), false);
-        } finally {
-            if (home != null) {
-                AdapterProbe.deleteTree(home);
-            }
-        }
+    }
+
+    static String unavailableKey(String provider, String kind) {
+        return kind == null ? "installed-unavailable:" + provider : "installed-unavailable:" + provider + ":" + kind;
     }
 
     /** {@code missing_one_shot_adapter_message}. */
@@ -648,22 +668,190 @@ public final class ModelCatalog {
         return provider.equals("codex") ? "Codex requires Node.js with npx to run the pinned codex-acp adapter. Install Node.js (with npm) on the daemon host and try again." : provider + ": no adapter could be resolved (binary not found and npx unavailable)";
     }
 
-    static Path isolatedCodexHome() throws IOException {
+    /** {@code guard_npx_version}: npm 7.7+ (permissive when the probe fails). */
+    static String staleNpxReason(Path npx) {
+        String out = ProviderDiscovery.cachedVersion(npx);
+        long[] found = out == null ? null : ProviderDiscovery.parseCliVersion(out);
+        if (found == null) {
+            return null;
+        }
+        long[] min = {7, 7, 0};
+        for (int i = 0; i < 3; i++) {
+            int c = Long.compareUnsigned(found[i], min[i]);
+            if (c > 0) {
+                return null;
+            }
+            if (c < 0) {
+                Path node = ProviderDiscovery.findNode();
+                return "invalid input: npx at "
+                        + npx
+                        + " is npm "
+                        + found[0]
+                        + "."
+                        + found[1]
+                        + "."
+                        + found[2]
+                        + ", which cannot run the pinned adapter — npm 7.7+ is required"
+                        + (node == null ? "" : " while the detected node is " + node)
+                        + ". Remove the stale global npm/npx, or put the Node installation's bin directory ahead of it on PATH, so npx comes from the same Node as node.";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code installed_model_command}: the one-shot launch, prepared for the
+     * catalog.
+     */
+    static Command installedModelCommand(String provider) throws Unavailable {
+        Map<String, Object> config = ProviderService.provider(provider);
+        if (config == null) {
+            throw new Unavailable("unknown provider", null);
+        }
+        boolean codex = provider.equals("codex");
+        Path npx = codex ? ProviderDiscovery.findCodexNpx() : ProviderDiscovery.findNpx();
+        String pkg = npxPackage(provider);
+        if (npx == null || pkg == null) {
+            throw new Unavailable(missingAdapterMessage(provider), PREREQUISITE_MISSING);
+        }
+        var cmd = Command.npx(npx, pkg).args(ProviderArgs.buildArgs(config, Inputs.of(null)));
+        ProviderArgs.buildEnvForSpawn(config, null, null, null, true, null).forEach(cmd::env);
+        if (codex) {
+            cmd.env("CODEX_CONFIG", InstalledCli.CODEX_SUBAGENT_POLICY_CONFIG);
+        } else {
+            cmd.sessionMeta = claudeProbeSessionMeta();
+        }
+        String stale = staleNpxReason(npx);
+        if (stale != null) {
+            throw new Unavailable(stale, null);
+        }
+        return AdapterProbe.prepareInstalledCatalog(cmd);
+    }
+
+    /**
+     * {@code one_shot_session_shape("claude-code", "", None,
+     * OneShotTools::None)}'s meta.
+     */
+    static Map<String, Object> claudeProbeSessionMeta() {
+        var options = new LinkedHashMap<String, Object>();
+        options.put("tools", new ArrayList<>());
+        options.put("settingSources", new ArrayList<>(List.of("user")));
+        options.put("strictMcpConfig", true);
+        var claude = new LinkedHashMap<String, Object>();
+        claude.put("options", options);
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put("systemPrompt", "You are a text-only utility answering a single request. Reply with the requested output and nothing else.");
+        meta.put("claudeCode", claude);
+        return meta;
+    }
+
+    /** {@code fetch_installed_models_at}. */
+    Fetch fetchInstalledAt(String provider, Command cmd, String key) {
+        List<Map<String, Object>> rows = null;
+        ProbeError err = null;
+        try {
+            rows = provider.equals("codex") ? AdapterProbe.runAcpProbe(cmd, ProviderModelParse::parseCodexAcpModels) : AdapterProbe.runAcpProbe(cmd, v -> ProviderModelParse.parseAcpModels(v, "claude-code"));
+        } catch (ProbeError e) {
+            err = e;
+        }
+        if (!AdapterProbe.installedStillCurrent(cmd)) {
+            synchronized (installed) {
+                Selection s = installed.get(provider);
+                if (s != null && s.key().equals(key)) {
+                    installed.remove(provider);
+                }
+            }
+            return Fetch.unavailable(provider, INSTALLED_SOURCE_CHANGED);
+        }
+        return finish(provider, rows, err);
+    }
+
+    /** {@code resolve_installed_for} (Default configuration). */
+    Resolved resolveInstalled(String provider, boolean force) {
+        long requested = System.nanoTime();
+        var lock = installedLocks.computeIfAbsent(provider, k -> new ReentrantLock());
+        Selection selection;
+        lock.lock();
+        try {
+            Selection prior;
+            synchronized (installed) {
+                prior = installed.get(provider);
+            }
+            if (prior != null
+                    && (prior.observedNanos() - requested >= 0 || (!force && System.nanoTime() - prior.observedNanos() < 60_000_000_000L))) {
+                selection = prior;
+            } else {
+                Command cmd = null;
+                Unavailable err = null;
+                try {
+                    cmd = installedModelCommand(provider);
+                } catch (Unavailable e) {
+                    err = e;
+                }
+                String key = cmd != null ? AdapterProbe.installedKey(cmd) : null;
+                if (key == null) {
+                    key = unavailableKey(provider, err == null ? null : err.kind);
+                }
+                selection = new Selection(System.nanoTime(), key, cmd, err);
+                synchronized (installed) {
+                    installed.put(provider, selection);
+                }
+                if (prior != null && prior.cmd() != null && prior.cmd().prepared != null) {
+                    var old = prior.cmd().prepared;
+                    // An in-flight probe may still run in the old folders; release them later.
+                    Thread.ofVirtual().start(() -> {
+                        try {
+                            Thread.sleep(Duration.ofMinutes(5));
+                        } catch (InterruptedException ignored) {
+                            // release now
+                        }
+                        old.release();
+                    });
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        String key = selection.key();
+        Selection sel = selection;
+        Resolved r = resolveWithCache(provider, key, force, nowMs(),
+                () -> sel.err() != null ? new Fetch(null, sel.err().getMessage(),
+                        sel.err().kind)
+                        : fetchInstalledAt(provider, sel.cmd(), key));
+        if (!key.equals(installedKey(provider))) {
+            return new Resolved(null, false, INSTALLED_SOURCE_CHANGED, null);
+        }
+        return r;
+    }
+
+    /**
+     * {@code isolated_codex_home}: a fresh private {@code CODEX_HOME} with the
+     * user's {@code auth.json} and a minimal {@code config.toml} seed (model
+     * routing and provider transport only; never MCP servers or hooks).
+     */
+    static Path isolatedCodexHome(Path userDir) throws IOException {
         Path dir;
         try {
             dir = Files.createTempDirectory("intentd-codex-home-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
         } catch (UnsupportedOperationException e) {
             dir = Files.createTempDirectory("intentd-codex-home-");
         }
-        String env = System.getenv("CODEX_HOME");
-        Path user = env != null && !env.isEmpty()
-                ? Path.of(env)
-                : ProviderDiscovery.home() == null ? null : ProviderDiscovery.home().resolve(".codex");
-        if (user != null && Files.isRegularFile(user.resolve("auth.json"))) {
-            try {
-                Files.copy(user.resolve("auth.json"), dir.resolve("auth.json"));
-            } catch (IOException e) {
-                LOG.warning("failed to seed auth.json into isolated CODEX_HOME (probe will run logged-out): " + e);
+        if (userDir != null) {
+            Path auth = userDir.resolve("auth.json");
+            if (Files.isRegularFile(auth)) {
+                try {
+                    Files.copy(auth, dir.resolve("auth.json"));
+                } catch (IOException e) {
+                    LOG.warning("failed to seed auth.json into isolated CODEX_HOME (probe will run logged-out): " + e);
+                }
+            }
+            String seed = CodexSeed.minimalConfigSeed(userDir.resolve("config.toml"));
+            if (seed != null) {
+                try {
+                    Files.writeString(dir.resolve("config.toml"), seed);
+                } catch (IOException e) {
+                    LOG.warning("failed to seed minimal config.toml into isolated CODEX_HOME (probe will use adapter presets): " + e);
+                }
             }
         }
         return dir;
@@ -865,9 +1053,14 @@ public final class ModelCatalog {
         if (source == null) {
             return staticResponse(providerId, "no dynamic model discovery for provider '" + providerId + "'");
         }
-        String key = versionKey(source);
-        Resolved r = resolveWithCache(providerId, key, force, nowMs(),
-                () -> fetch(providerId));
+        Resolved r;
+        if (isInstalledCli(providerId)) {
+            r = resolveInstalled(providerId, force);
+        } else {
+            String key = versionKey(source);
+            r = resolveWithCache(providerId, key, force, nowMs(),
+                    () -> fetch(providerId));
+        }
         Map<String, Object> out;
         if (r.models() != null) {
             out = new LinkedHashMap<>();
