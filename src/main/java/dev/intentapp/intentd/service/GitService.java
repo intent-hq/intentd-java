@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -52,6 +54,11 @@ public final class GitService {
         router.register("git.diffs", (p, c) -> diffs(p));
         router.register("git.branchDiff", (p, c) -> branchDiff(p));
         router.register("git.agentCommit", (p, c) -> agentCommit(p));
+        router.register("git.createBranch", (p, c) -> branchWrite(p, "create"));
+        router.register("git.checkoutBranch", (p, c) -> branchWrite(p, "checkout"));
+        router.register("git.renameBranch", (p, c) -> branchWrite(p, "rename"));
+        router.register("git.removeLockFile", (p, c) -> removeLockFile(p));
+        router.register("git.checkMergeConflicts", (p, c) -> checkMergeConflicts(p));
         router.register("git.getBranches", (p, c) -> getBranches(p));
         router.register("git.branchStatus", (p, c) -> branchStatus(p));
         router.register("git.getRemoteUrl", (p, c) -> remoteUrl(p));
@@ -855,6 +862,254 @@ public final class GitService {
         m.put("hash", out.hash());
         m.put("files", out.files());
         m.put("fileCount", (long) out.files().size());
+        return m;
+    }
+
+    // ---- branch writes -----------------------------------------------------------------------
+
+    /**
+     * A workspace for a write: refused when retired; a lookup failure is
+     * "<what>: not found: workspace <id>".
+     */
+    private WorkspaceRow writeWorkspace(String id, String what) {
+        Optional<WorkspaceRow> w = store.tx(db -> store.findWorkspace(db, id));
+        if (w.isPresent() && "Retired".equals(w.get().str("status"))) {
+            throw WorkspaceService.retired(id);
+        }
+        return w.orElse(null);
+    }
+
+    private Path writeWorktree(WorkspaceRow w, String id, String what) {
+        if (w == null) {
+            throw RpcException.internal(what + ": not found: workspace " + id);
+        }
+        Path wt = worktreePath(w);
+        if (wt == null) {
+            throw RpcException.internal(what + ": workspace has no worktree");
+        }
+        return wt;
+    }
+
+    private static boolean validRefName(Path repo, String branch) {
+        return GitCli.run(repo, "check-ref-format", "refs/heads/" + branch).ok();
+    }
+
+    /**
+     * libgit2's checkout_tree (safe) refusal, from git's list of files that
+     * block the switch.
+     */
+    private static RpcException checkoutError(Result r) {
+        long n = r.err()
+                  .lines()
+                  .filter(l -> l.startsWith("\t"))
+                  .count();
+        if (n > 0) {
+            return RpcException.internal(n + (n == 1 ? " conflict prevents checkout" : " conflicts prevent checkout"));
+        }
+        return RpcException.internal(r.err().strip());
+    }
+
+    private void publishStatus(String wsId, Path wt) {
+        if (events == null) {
+            return;
+        }
+        var status = new LinkedHashMap<String, Object>();
+        status.put("workspaceId", wsId);
+        Map<String, Object> st;
+        try {
+            st = GitStatus.toWire(GitStatus.status(wt));
+        } catch (RpcException e) {
+            st = GitStatus.emptyWire();
+        }
+        status.put("status", st);
+        events.publish("changes:git-status", wsId, status);
+    }
+
+    private void publishBranch(String wsId, String op, String branch,
+            String old) {
+        if (events == null) {
+            return;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", wsId);
+        data.put("operation", "branch");
+        data.put("branchOp", op);
+        data.put("branch", branch);
+        if (old != null) {
+            data.put("oldBranch", old);
+        }
+        events.publish("git:branch", wsId, data);
+    }
+
+    private final Map<Path, Object> worktreeLocks = new ConcurrentHashMap<>();
+
+    private Object lockFor(Path wt) {
+        return worktreeLocks.computeIfAbsent(wt.toAbsolutePath().normalize(),
+                k -> new Object());
+    }
+
+    /**
+     * {@code git.createBranch} / {@code git.checkoutBranch} / {@code
+     * git.renameBranch}.
+     */
+    private Map<String, Object> branchWrite(Params p, String op) {
+        String id = requireWorkspace(p);
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", true);
+        if (op.equals("rename")) {
+            String oldName = requireStr(p, "oldBranchName");
+            String newName = requireStr(p, "newBranchName");
+            WorkspaceRow w = writeWorkspace(id, "Failed to rename branch");
+            if (oldName.isBlank()) {
+                throw RpcException.invalidParams("invalid params: oldBranchName cannot be empty");
+            }
+            String trimmed = newName.strip();
+            if (trimmed.isEmpty()) {
+                throw RpcException.invalidParams("invalid params: newBranchName cannot be empty");
+            }
+            m.put("oldBranch", oldName);
+            m.put("newBranch", trimmed);
+            if (oldName.equals(trimmed)) {
+                return m;
+            }
+            Path wt = writeWorktree(w, id, "Failed to rename branch");
+            synchronized (lockFor(wt)) {
+                if (GitCli.commitOf(wt, "refs/heads/" + oldName) == null && !GitCli.run(wt, "show-ref", "--verify", "-q", "refs/heads/" + oldName).ok()) {
+                    throw RpcException.internal("cannot locate local branch '" + oldName + "'");
+                }
+                if (!validRefName(wt, trimmed)) {
+                    throw RpcException.internal("the given reference name 'refs/heads/" + trimmed + "' is not valid");
+                }
+                if (GitCli.run(wt, "show-ref", "--verify", "-q", "refs/heads/" + trimmed).ok()) {
+                    throw RpcException.internal("failed to write reference 'refs/heads/" + trimmed + "': a reference with that name already exists.");
+                }
+                Result r = GitCli.run(wt, "branch", "-m", oldName, trimmed);
+                if (!r.ok()) {
+                    throw RpcException.internal(r.err().strip());
+                }
+            }
+            publishBranch(w.id(), "rename", trimmed, oldName);
+            publishStatus(w.id(), wt);
+            return m;
+        }
+        String branch = requireStr(p, "branchName");
+        boolean checkout = true;
+        if (op.equals("create") && p.raw().containsKey("checkout")) {
+            Object v = p.raw().get("checkout");
+            checkout = Boolean.TRUE.equals(v) || "true".equals(v);
+        }
+        String what = op.equals("create") ? "Failed to create branch" : "Failed to checkout branch";
+        WorkspaceRow w = writeWorkspace(id, what);
+        if (branch.isBlank()) {
+            throw RpcException.invalidParams("invalid params: branchName is required");
+        }
+        Path wt = writeWorktree(w, id, what);
+        synchronized (lockFor(wt)) {
+            if (op.equals("create")) {
+                String head = GitCli.commitOf(wt, "HEAD");
+                if (head == null) {
+                    Result sym = GitCli.run(wt, "symbolic-ref", "-q", "HEAD");
+                    throw RpcException.internal("reference '"
+                            + (sym.ok() ? sym.out().strip() : "HEAD")
+                            + "' not found");
+                }
+                if (!validRefName(wt, branch)) {
+                    throw RpcException.internal("the given reference name 'refs/heads/" + branch + "' is not valid");
+                }
+                if (GitCli.run(wt, "show-ref", "--verify", "-q", "refs/heads/" + branch).ok()) {
+                    throw RpcException.internal("failed to write reference 'refs/heads/" + branch + "': a reference with that name already exists.");
+                }
+                Result made = GitCli.run(wt, "branch", "--no-track", branch, head);
+                if (!made.ok()) {
+                    throw RpcException.internal(made.err().strip());
+                }
+            } else if (GitCli.commitOf(wt, "refs/heads/" + branch) == null) {
+                throw RpcException.internal("revspec 'refs/heads/" + branch + "' not found");
+            }
+            if (checkout) {
+                Result r = GitCli.run(wt, "checkout", "-q", branch, "--");
+                if (!r.ok()) {
+                    throw checkoutError(r);
+                }
+            }
+        }
+        publishBranch(w.id(), op, branch, null);
+        if (checkout) {
+            publishStatus(w.id(), wt);
+        }
+        m.put("branch", branch);
+        return m;
+    }
+
+    /** {@code git.removeLockFile}: delete the worktree's {@code index.lock}. */
+    private Map<String, Object> removeLockFile(Params p) {
+        String id = requireWorkspace(p);
+        WorkspaceRow w = writeWorkspace(id, "Failed to remove lock file");
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", true);
+        if (w != null && w.flag("is_remote")) {
+            m.put("removed", false);
+            return m;
+        }
+        Path wt = writeWorktree(w, id, "Failed to remove lock file");
+        Result gitDir = GitCli.run(wt, "rev-parse", "--absolute-git-dir");
+        if (!gitDir.ok()) {
+            throw RpcException.internal(gitDir.err().strip());
+        }
+        Path lock = Path.of(gitDir.out().strip(), "index.lock");
+        boolean removed;
+        synchronized (lockFor(wt)) {
+            try {
+                removed = Files.deleteIfExists(lock);
+            } catch (IOException e) {
+                throw RpcException.internal("failed to remove " + lock + ": " + e.getMessage());
+            }
+        }
+        m.put("removed", removed);
+        return m;
+    }
+
+    // ---- merge conflicts ---------------------------------------------------------------------
+
+    private Map<String, Object> checkMergeConflicts(Params p) {
+        String id = requireWorkspace(p);
+        String target = p.raw().get("targetBranch") instanceof String s ? s : null;
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.internal("Could not find workspace git info"));
+        Path wt = worktreePath(w);
+        if (wt == null) {
+            throw RpcException.internal("Could not find workspace git info");
+        }
+        String current = GitStatus.currentBranch(wt);
+        if (current.isEmpty()) {
+            throw RpcException.internal("Failed to get current branch: No branch checked out (detached HEAD?)");
+        }
+        if (target == null) {
+            for (String name : List.of("main", "master")) {
+                if (GitCli.run(wt, "show-ref", "--verify", "-q", "refs/heads/" + name).ok()) {
+                    target = name;
+                    break;
+                }
+            }
+            if (target == null) {
+                throw RpcException.internal("Could not determine target branch. Please specify a targetBranch parameter.");
+            }
+        }
+        var m = new LinkedHashMap<String, Object>();
+        if (current.equals(target)) {
+            m.put("hasConflicts", false);
+            m.put("conflictedFiles", List.of());
+            m.put("targetBranch", target);
+            m.put("currentBranch", current);
+            return m;
+        }
+        List<String> conflicts = GitMerge.conflicts(wt, current, target);
+        m.put("hasConflicts", conflicts != null && !conflicts.isEmpty());
+        m.put("conflictedFiles", conflicts == null ? List.of() : conflicts);
+        if (conflicts == null) {
+            m.put("cannotDetermine", true);
+        }
+        m.put("targetBranch", target);
+        m.put("currentBranch", current);
         return m;
     }
 }

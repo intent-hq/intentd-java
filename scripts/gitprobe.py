@@ -223,6 +223,32 @@ def main():
         "hashIsHead": checkpoint["hash"] == git(wt, "rev-parse", "HEAD"),
         "errors": [ac(message="x", userRequested=True), ac(message="x"), ac(message="x", files=["nope.txt"]), ac(message="x", files=["README.md"]), ac(files=["a"])],
     }
+    # Branch writes, lock-file removal and merge-conflict checks on the packing workspace.
+    bw = lambda m, **p: err(c.call(m, {"workspaceId": pw["id"], **p}))
+    git(pwt, "config", "user.name", "Probe")
+    git(pwt, "config", "user.email", "probe@example.com")
+    with open(os.path.join(pwt, "mid0.txt"), "w") as f:
+        f.write("ours\n")
+    git(pwt, "commit", "-qam", "ours")
+    lock = git(pwt, "rev-parse", "--absolute-git-dir") + "/index.lock"
+    open(lock, "w").close()
+    bwrites = {
+        "create": bw("git.createBranch", branchName="side", checkout=False), "head1": git(pwt, "rev-parse", "--abbrev-ref", "HEAD"),
+        "exists": bw("git.createBranch", branchName="side"), "bad": bw("git.createBranch", branchName="a..b"), "blank": bw("git.createBranch", branchName=" "),
+        "lock": bw("git.removeLockFile"), "lockAgain": bw("git.removeLockFile"),
+        "checkout": bw("git.checkoutBranch", branchName="side"), "head2": git(pwt, "rev-parse", "--abbrev-ref", "HEAD"),
+        "missing": bw("git.checkoutBranch", branchName="nope"),
+    }
+    with open(os.path.join(pwt, "mid0.txt"), "w") as f:
+        f.write("theirs\n")
+    git(pwt, "commit", "-qam", "theirs")
+    bwrites["conflict"] = bw("git.checkMergeConflicts", targetBranch="packing")
+    bwrites["clean"] = bw("git.checkMergeConflicts", targetBranch="side")
+    bwrites["rename"] = bw("git.renameBranch", oldBranchName="side", newBranchName=" side2 ")
+    bwrites["head3"] = git(pwt, "rev-parse", "--abbrev-ref", "HEAD")
+    bwrites["renameMissing"] = bw("git.renameBranch", oldBranchName="ghost", newBranchName="x")
+    bwrites["renameSame"] = bw("git.renameBranch", oldBranchName="x", newBranchName="x")
+    bwrites["noTarget"] = bw("git.checkMergeConflicts")
     missing = os.path.join(scratch, "nope")
     branches = {
         "local": c.call("git.getBranches", {"repoPath": repo})["result"],
@@ -238,7 +264,7 @@ def main():
                    err(c.call("git.branchStatus", {"workspaceId": "ghost", "gitRootId": "wgr-1", "branchName": "x"}))],
     }
     branches["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2]] for e in branches["errors"]]
-    print(json.dumps({"agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
+    print(json.dumps({"branchWrites": bwrites, "agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
                       "checkedOut": checked_out, "noLeftover": leftover, "refresh": refresh, "skipped": skipped,
                       "plain": plain, "cleaned": cleaned, "errors": errors}))
 
