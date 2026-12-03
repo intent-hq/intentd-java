@@ -15,6 +15,7 @@
     <main.class>dev.intentapp.intentd.Main</main.class>
     <sqlite.version>3.50.3.0</sqlite.version>
     <native.plugin.version>0.11.1</native.plugin.version>
+    <fmt.skip>false</fmt.skip>
   </properties>
 
   <dependencies>
@@ -27,6 +28,25 @@
 
   <build>
     <plugins>
+      <plugin>
+        <!-- Fails the build when a Java source is not `ja fmt` formatted; -Dfmt.skip bypasses it. -->
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.1</version>
+        <executions>
+          <execution>
+            <id>check-fmt</id>
+            <phase>validate</phase>
+            <goals>
+              <goal>exec</goal>
+            </goals>
+            <configuration>
+              <executable>${project.basedir}/scripts/check-fmt.sh</executable>
+              <skip>${fmt.skip}</skip>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>

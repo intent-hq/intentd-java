@@ -43,6 +43,10 @@ mvn -Pnative package          # → target/intentd-java (native)
 mvn package                   # → target/intentd-java-0.1.0-SNAPSHOT.jar (JVM)
 ```
 
+Every build first runs `scripts/check-fmt.sh` (`jfmt --check`, the formatter behind `ja fmt`)
+and fails if a Java source is not formatted. Run `ja fmt` to fix it. The check needs
+`ja` on `PATH` (or `JFMT=/path/to/jfmt`); `-Dfmt.skip` bypasses it.
+
 ## Run
 
 ```sh
