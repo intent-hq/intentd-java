@@ -5,7 +5,7 @@
         "pattern": "dev/intentapp/intentd/config/settings-.*\\.json"
       },
       {
-        "pattern": "dev/intentapp/intentd/providers/providers\\.json"
+        "pattern": "dev/intentapp/intentd/providers/.*\\.json"
       },
       {
         "pattern": "dev/intentapp/intentd/specialists/.*"
@@ -18,6 +18,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/agent-instructions/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/acp/.*"
       }
     ]
   }

@@ -64,6 +64,17 @@ def main():
         "tilde": call("host.directoryStatus", path="~")["path"] == home,
         "noParam": call("host.directoryStatus"),
     })
+    disc = call("host.providerDiscovery")
+    base = {"id", "displayName", "command", "installed", "hasNpxFallback", "npxOnly"}
+    out["providerDiscovery"] = {
+        "keys": sorted(disc),
+        "ids": [p["id"] for p in disc["providers"]],
+        "baseKeys": all(base <= set(p) for p in disc["providers"]),
+        "cortexGate": next(p for p in disc["providers"] if p["id"] == "cortex").get("gatedOff"),
+        "claudeCli": {k: v for k, v in next(p for p in disc["providers"] if p["id"] == "claude-code").items()
+                      if k in ("npxPackage", "cliCommand", "cliRequirement", "cliVersionRange", "cliMinimumVersion")},
+        "npxKeys": sorted(disc["npx"]),
+    }
     print(json.dumps(out))
 
 

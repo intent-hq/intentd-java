@@ -46,6 +46,7 @@ public final class HostService {
         router.register("host.findBinary", (p, c) -> findBinary(p.raw()));
         router.register("host.toolAvailability", (p, c) -> toolAvailability(p.raw()));
         router.register("host.env", (p, c) -> env());
+        router.register("host.providerDiscovery", (p, c) -> providerDiscovery());
         router.register("host.listDirectory", (p, c) -> listDirectory(p.raw()));
         router.register("host.createDirectory", (p, c) -> createDirectory(p.raw()));
         router.register("host.directoryStatus", (p, c) -> directoryStatus(p.raw()));
@@ -708,6 +709,39 @@ public final class HostService {
             out.put("relativePathFromGitRoot", relative);
         }
         return out;
+    }
+
+    // ---- provider discovery ---------------------------------------------------------------------
+
+    /** The {@code providers.paths} overrides. */
+    Map<String, String> providerPaths() {
+        var out = new LinkedHashMap<String, String>();
+        if (settings != null && settings.effective("providers.paths") instanceof Map<?, ?> m) {
+            m.forEach((k, v) -> {
+                if (k instanceof String key && v instanceof String val) {
+                    out.put(key, val);
+                }
+            });
+        }
+        return out;
+    }
+
+    /**
+     * {@code host.providerDiscovery}: provider availability and the npx
+     * launcher (empty in orchestrator mode).
+     */
+    Map<String, Object> providerDiscovery() {
+        if (settings != null && "orchestrator".equals(settings.effective("daemon.mode"))) {
+            var npx = new LinkedHashMap<String, Object>();
+            npx.put("resolvedPath", null);
+            npx.put("version", null);
+            npx.put("versionOk", false);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("providers", List.of());
+            out.put("npx", npx);
+            return out;
+        }
+        return ProviderDiscovery.discover(providerPaths());
     }
 
     // ---- env ------------------------------------------------------------------------------------
