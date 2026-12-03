@@ -25,6 +25,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.event.EventBus;
@@ -42,6 +43,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.MessagePayloads.Row;
+import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
@@ -58,6 +60,8 @@ import dev.intentapp.intentd.store.Store;
  * spawns so far.
  */
 final class AgentRuntime {
+    private static final Logger LOG = Logger.getLogger(AgentRuntime.class.getName());
+
     static final Duration INITIALIZE_TIMEOUT = AcpSession.envMillis("INTENTD_ACP_INITIALIZE_TIMEOUT_MS", Duration.ofSeconds(30));
 
     private final Store store;
@@ -408,6 +412,9 @@ final class AgentRuntime {
         Path root;
         Session session;
 
+        /** Removes launch folders and rules files after the tree is reaped. */
+        Runnable cleanup = () -> {};
+
         /** PTYs this agent created with {@code terminal/create}. */
         final Set<Long> terminals = ConcurrentHashMap.newKeySet();
     }
@@ -437,8 +444,13 @@ final class AgentRuntime {
         if (existing != null && existing.process.isAlive() && !existing.conn.stdoutClosed()) {
             return existing;
         }
+        if (existing != null) {
+            McpService.reapProcess(existing.process);
+            existing.cleanup.run();
+            live.remove(s.id, existing);
+        }
         if (!"mock".equals(s.provider)) {
-            throw new Failure("provider " + s.provider + " cannot be launched by intentd-java yet");
+            return launchProvider(s);
         }
         String script = System.getenv("MOCK_AGENT_SCRIPT_PATH");
         if (script == null) {
@@ -477,6 +489,176 @@ final class AgentRuntime {
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);
         return l;
+    }
+
+    /**
+     * A real provider's child ({@code ensure_started} for a local agent): the
+     * launch from {@link ProviderLaunch}, the system prompt by the provider's
+     * injection mechanism (rules file, env config, session meta, or the first
+     * turn), {@code initialize}, {@code authenticate} where supported, {@code
+     * session/new}, the bypass mode under the allow policy, and the stored
+     * model ({@code session/set_model} or {@code session/set_config_option}).
+     */
+    @SuppressWarnings("unchecked")
+    private Live launchProvider(Session s) {
+        Path cwd = cwd(s.workspaceId);
+        String prompt = assembleSystemPrompt(s, cwd);
+        Map<String, Object> cfg = ProviderService.provider(s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider);
+        if (cfg == null) {
+            throw new Failure("unknown provider: " + s.provider);
+        }
+        String injection = (String) cfg.get("injectionMechanism");
+        Path rulesPath = null;
+        if (prompt != null && ("RulesFileFlag".equals(injection) || "EnvConfig".equals(injection))) {
+            try {
+                rulesPath = Files.createTempFile("intentd-rules-", ".md");
+                Files.writeString(rulesPath, prompt);
+            } catch (IOException e) {
+                throw new Failure("write rules file failed: " + FileService.ioText(e));
+            }
+        }
+        String policy = policyFor(s);
+        Launch launch;
+        try {
+            launch = ProviderLaunch.build(s.provider, s.model, s.reasoningEffort, cwd, policy, setting,
+                    rulesPath == null ? null : rulesPath.toString());
+        } catch (ProviderLaunch.Failure f) {
+            deleteQuietly(rulesPath);
+            throw new Failure(f.getMessage());
+        }
+        var argv = new ArrayList<String>();
+        if (Files.isExecutable(Path.of("/usr/bin/setsid"))) {
+            argv.add("/usr/bin/setsid");
+        }
+        argv.addAll(launch.argv);
+        var pb = new ProcessBuilder(argv).directory(launch.processCwd.toFile());
+        pb.environment().clear();
+        pb.environment().putAll(launch.env);
+        Process p;
+        try {
+            p = pb.start();
+        } catch (IOException e) {
+            launch.release();
+            deleteQuietly(rulesPath);
+            throw new Failure("spawn provider failed: failed to spawn provider: " + launch.argv.getFirst() + ": " + FileService.ioText(e));
+        }
+        var patterns = new ArrayList<String>();
+        if (cfg.get("authErrorPatterns") instanceof List<?> pats) {
+            for (Object o : pats) {
+                patterns.add(String.valueOf(o));
+            }
+        }
+        var l = new Live();
+        l.process = p;
+        l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
+                patterns);
+        l.conn.onNotification(n -> onNotification(s, l, n));
+        l.root = cwd;
+        l.session = s;
+        Path rules = rulesPath;
+        l.cleanup = () -> {
+            launch.release();
+            deleteQuietly(rules);
+        };
+        l.conn.onRequest(r -> onRequest(l, r));
+        try {
+            initialize(l.conn);
+            if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
+                var auth = new LinkedHashMap<String, Object>();
+                auth.put("methodId", "none");
+                l.conn.request("authenticate", auth);
+            }
+            boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
+            var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
+            var created = AcpSession.newSession(l.conn, cwd.toString(), new ArrayList<>(), meta);
+            l.acpSessionId = (String) created.get("sessionId");
+            if ("allow".equals(policy) && !"codex".equals(launch.providerId)) {
+                String mode = ProviderLaunch.preferredBypassMode(cfg, created.get("modes"));
+                if (mode != null) {
+                    var req = new LinkedHashMap<String, Object>();
+                    req.put("sessionId", l.acpSessionId);
+                    req.put("modeId", mode);
+                    try {
+                        l.conn.request("session/set_mode", req);
+                    } catch (AcpConnection.Failure f) {
+                        LOG.warning("session/set_mode failed on advertised mode; falling back to local AllowAll auto-approve");
+                    }
+                }
+            }
+            applySessionModel(l, cfg, launch.providerId, s.model);
+            if ("FirstTurnPrepend".equals(injection)) {
+                prependPending.add(s.id);
+            }
+        } catch (AcpConnection.Failure f) {
+            McpService.reapProcess(p);
+            l.cleanup.run();
+            throw new Failure(f.getMessage());
+        }
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
+        live.put(s.id, l);
+        return l;
+    }
+
+    private static void deleteQuietly(Path p) {
+        if (p != null) {
+            try {
+                Files.deleteIfExists(p);
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+    }
+
+    /**
+     * {@code apply_session_model}: {@code session/set_model} for set-model
+     * providers, {@code session/set_config_option} (model) for config-option
+     * providers (a required option fails the start).
+     */
+    private void applySessionModel(Live l, Map<String, Object> cfg, String providerId,
+            String stored)
+            throws AcpConnection.Failure {
+        String target = ProviderLaunch.localModelTarget(providerId, stored);
+        if (target == null) {
+            return;
+        }
+        if (Boolean.TRUE.equals(cfg.get("supportsSetModel"))) {
+            var req = new LinkedHashMap<String, Object>();
+            req.put("sessionId", l.acpSessionId);
+            req.put("modelId", target);
+            try {
+                l.conn.request("session/set_model", req, AcpSession.setupTimeout());
+            } catch (AcpConnection.Failure f) {
+                LOG.warning("session/set_model failed; provider keeps its default model");
+            }
+        }
+        if (Boolean.TRUE.equals(cfg.get("supportsConfigOptionModel"))) {
+            String value = Boolean.TRUE.equals(cfg.get("configOptionModelStripsEffort")) ? ProviderLaunch.splitCodexModelEffort(target)[0] : target;
+            if (value.isEmpty()) {
+                return;
+            }
+            var req = new LinkedHashMap<String, Object>();
+            req.put("sessionId", l.acpSessionId);
+            req.put("configId", "model");
+            req.put("value", value);
+            try {
+                l.conn.request("session/set_config_option", req, AcpSession.setupTimeout());
+            } catch (AcpConnection.Failure f) {
+                if (Boolean.TRUE.equals(cfg.get("configOptionModelRequired"))) {
+                    if (f.rpcCode != null && f.rpcCode == -32602) {
+                        throw new AcpConnection.Failure("rpc", "invalid params: Could not apply "
+                                + cfg.get("shortName")
+                                + " model '"
+                                + value
+                                + "': "
+                                + f.getMessage()
+                                + ". Select a supported model and retry.",
+                                f.rpcCode);
+                    }
+                    throw new AcpConnection.Failure("rpc", "session/set_config_option failed: " + f.getMessage(), f.rpcCode);
+                }
+                LOG.warning("session/set_config_option failed; provider keeps its default model");
+            }
+        }
     }
 
     static void initialize(AcpConnection conn) throws AcpConnection.Failure {
@@ -2004,6 +2186,7 @@ final class AgentRuntime {
             l.conn.close();
             McpService.reapProcess(l.process);
             AgentTerminals.release(pty, l);
+            l.cleanup.run();
         }
         live.clear();
     }
@@ -2015,6 +2198,7 @@ final class AgentRuntime {
             l.conn.close();
             McpService.reapProcess(l.process);
             AgentTerminals.release(pty, l);
+            l.cleanup.run();
         }
     }
 }
