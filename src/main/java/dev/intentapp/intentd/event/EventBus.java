@@ -3,7 +3,6 @@ package dev.intentapp.intentd.event;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.security.SecureRandom;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,6 +14,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.service.Ids;
 
 /**
  * In-process event bus behind {@code events.subscribe} (protocol §6). Events
@@ -44,7 +44,7 @@ public final class EventBus {
         event.put("type", type);
         event.put("workspaceId", workspaceId);
         event.put("id", uuidV7());
-        event.put("timestamp", Instant.now().toString());
+        event.put("timestamp", Ids.now());
         event.put("actor", SYSTEM_ACTOR);
         event.put("data", data);
         for (Subscriber subscriber : subscribers.values()) {

@@ -13,6 +13,7 @@ import dev.intentapp.intentd.event.EventService;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SystemService;
@@ -102,6 +103,8 @@ public final class Main {
             var workspaces = new WorkspaceService(store, events);
             workspaces.register(router);
             new NoteService(store, workspaces, events).register(router);
+            // intentd's assets root: <data-dir>/assets.
+            new AssetService(dataDir.resolve("assets")).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);

@@ -220,6 +220,29 @@ check "an unknown parentId is accepted, as in intentd" '"parentId":"no-such-note
 call note.delete "{\"workspaceId\":\"java-port\",\"noteId\":\"$parent\"}" >/dev/null
 check "deleting a parent clears its children's parentId" '"parentId":null' "$(op note.get "$child")"
 
+# ---- Assets (§5.2 note.saveAsset / readAsset / readAssetChunk) ----
+saved="$(call note.saveAsset '{"workspaceId":"java-port","data":"aGVsbG8=","mimeType":"image/png","originalName":"hi.png"}')"
+aid="$(printf '%s' "$saved" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["assetId"])')"
+check "saveAsset ids are <base36 millis>-<intentd's DefaultHasher hash8><ext>" 'ok' "$([[ "$aid" =~ ^[0-9a-z]+-fb1cafa5\.png$ ]] && echo ok || echo "$aid")"
+check "saveAsset returns the path under <data-dir>/assets and a workspace-asset url" "\"path\":\"$data/assets/java-port/$aid\",\"url\":\"workspace-asset://java-port/$aid\"}" "$saved"
+meta_expect="$(printf '{\n  "id": "%s",\n  "originalName": "hi.png",\n  "mimeType": "image/png",\n  "size": 5,\n  "createdAt": "' "$aid")"
+check "the sidecar is intentd's pretty meta JSON" "$meta_expect" "$(cat "$data/assets/java-port/$aid.meta.json")"
+check "a data: URL prefix is stripped before hashing and decoding" '-fb1cafa5.jpg"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"data:image/jpeg;base64,aGVsbG8=","mimeType":"image/jpeg"}')"
+check "readAsset by id returns the data" "{\"assetId\":\"$aid\",\"mimeType\":\"image/png\",\"data\":\"aGVsbG8=\",\"sizeKb\":0}" "$(call note.readAsset "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\"}")"
+check "readAsset by workspace-asset url" "\"data\":\"aGVsbG8=\"" "$(call note.readAsset "{\"workspaceId\":\"java-port\",\"asset\":\"workspace-asset://java-port/$aid\"}")"
+check "readAsset maxBytes adds truncated and totalBytes" '"sizeKb":0,"truncated":false,"totalBytes":5}' "$(call note.readAsset "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"maxBytes\":1}")"
+check "readAsset maxBytes must be a positive integer" 'maxBytes must be a positive integer' "$(call note.readAsset "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"maxBytes\":0}")"
+check "readAssetChunk serves one window" "{\"content\":\"ZWxs\",\"bytesRead\":3,\"size\":5,\"assetId\":\"$aid\",\"mimeType\":\"image/png\"}" \
+  "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"offset\":1,\"length\":3}")"
+check "readAssetChunk past the end reads nothing" '"content":"","bytesRead":0,"size":5' "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"offset\":10,\"length\":3}")"
+check "readAssetChunk length 0 is invalid-params" '"code":-32602,"message":"length must be positive"' "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"offset\":0,\"length\":0}")"
+check "readAssetChunk without offset is invalid-params" 'Missing required parameter: offset' "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"length\":3}")"
+check "an unsupported MIME type is invalid-params" '"code":-32602,"message":"unsupported asset MIME type: text/plain"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"aGVsbG8=","mimeType":"text/plain"}')"
+check "bad base64 is -32603 with the base64 crate's message" '"code":-32603,"message":"Failed to save asset: Invalid padding"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"QQ","mimeType":"image/png"}')"
+check "a missing asset is -32603" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"nope.png"}')"
+check "an asset id cannot leave the workspace folder" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"../../intentd.db"}')"
+check "a malformed workspace-asset url is -32603" 'Invalid workspace-asset URL format: workspace-asset://x' "$(call note.readAsset '{"workspaceId":"java-port","asset":"workspace-asset://x"}')"
+
 # ---- note.updateMetadata and note.listTasks (§5.2) ----
 md="$(newnote Meta 'body')"
 check "note.updateMetadata sets title and tags and bumps rev" '"ok":true,"noteId":"'"$md"'","title":"Renamed","tags":["a","b"],"updatedAt":"' \
