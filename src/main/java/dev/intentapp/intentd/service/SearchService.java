@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -19,6 +20,8 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.FileSearch.ContentResult;
+import dev.intentapp.intentd.service.FileSearch.Opts;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.EventQuery;
 import dev.intentapp.intentd.store.Store.EventRow;
@@ -35,8 +38,11 @@ import dev.intentapp.intentd.store.Store.NoteFtsOptions;
  * paged by a keyset {@code nextToken} that re-anchors on its last hits. Unlike
  * intentd, the streamed {@code search:result} / {@code search:done} events are
  * not stored in the event log (intentd stores them and never ages them out).
- * Not ported yet: {@code search.codebase}, {@code search.fileNames}, {@code
- * search.inFiles} (need worktrees) and {@code search.messages} (needs agents).
+ * {@code search.messages} uses the agent message FTS index;
+ * {@code search.fileNames} / {@code search.inFiles} / {@code search.codebase}
+ * walk the worktree like the {@code ignore} crate ({@link FileSearch});
+ * {@code search.codebase} has no context engine and always takes the content
+ * search fallback.
  */
 public final class SearchService {
     static final int MATCH_LIMIT_DEFAULT = 50;
@@ -62,6 +68,9 @@ public final class SearchService {
         router.register("search.notes", (p, c) -> searchNotes(p));
         router.register("search.events", (p, c) -> searchEvents(p));
         router.register("search.messages", (p, c) -> searchMessages(p));
+        router.register("search.fileNames", (p, c) -> searchFileNames(p));
+        router.register("search.inFiles", (p, c) -> searchInFiles(p));
+        router.register("search.codebase", (p, c) -> searchCodebase(p));
         router.register("search.cancel",
                 (p, c) -> {
                     if (!(p.raw().get("requestId") instanceof String id)) {
@@ -541,6 +550,131 @@ public final class SearchService {
             }
         }
         return deliver(requestId, workspaceId, matches, flag);
+    }
+
+    // ---- file search (intent-search) -----------------------------------------------------------
+
+    static final long IN_FILES_MAX_RESULTS_DEFAULT = 500;
+    static final long IN_FILES_MAX_RESULTS_MAX = 2000;
+    static final long INLINE_MATCHES_BUDGET_BYTES = 480_000;
+
+    private static String requireWs(Params p) {
+        if (p.raw().get("workspaceId") instanceof String w && !w.isEmpty()) {
+            return w;
+        }
+        throw RpcException.invalidParams("workspaceId is required");
+    }
+
+    private static String requireStrP(Params p, String name) {
+        if (p.raw().get(name) instanceof String s) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** {@code search_root}: the workspace's worktree path, or null. */
+    private Path searchRoot(String ws) {
+        var w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("not found: workspace " + ws));
+        return GitService.worktreePath(w);
+    }
+
+    private static String requestIdOf(Params p) {
+        return p.raw().get("requestId") instanceof String r ? r : "srch-" + UUID.randomUUID();
+    }
+
+    private Map<String, Object> searchFileNames(Params p) {
+        String ws = requireWs(p);
+        String pattern = requireStrP(p, "pattern");
+        Integer limit = p.raw().get("limit") instanceof Long n && n >= 0
+                ? (int) Math.min(n, Integer.MAX_VALUE)
+                : null;
+        String requestId = requestIdOf(p);
+        var root = searchRoot(ws);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("requestId", requestId);
+        if (root == null) {
+            out.put("files", List.of());
+            out.put("truncated", false);
+            return out;
+        }
+        var flag = new AtomicBoolean();
+        running.put(requestId, flag);
+        try {
+            var r = FileSearch.fileNames(root, pattern, limit, flag);
+            out.put("files", r.files());
+            out.put("truncated", r.truncated());
+            return out;
+        } finally {
+            running.remove(requestId);
+        }
+    }
+
+    private Map<String, Object> searchInFiles(Params p) {
+        String ws = requireWs(p);
+        String query = requireStrP(p, "query");
+        var parsed = FileSearch.parseOpts(p.raw().get("opts"));
+        long max = Math.min(parsed.maxResults() == null ? IN_FILES_MAX_RESULTS_DEFAULT : parsed.maxResults(), IN_FILES_MAX_RESULTS_MAX);
+        var opts = new Opts(parsed.caseSensitive(), parsed.regex(), parsed.globs(),
+                max, INLINE_MATCHES_BUDGET_BYTES);
+        String requestId = requestIdOf(p);
+        var root = searchRoot(ws);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("requestId", requestId);
+        if (root == null) {
+            out.put("matches", List.of());
+            out.put("truncated", false);
+            return out;
+        }
+        var flag = new AtomicBoolean();
+        running.put(requestId, flag);
+        try {
+            var r = FileSearch.inFiles(root, query, opts, flag);
+            out.put("matches", r.matches());
+            out.put("truncated", r.truncated());
+            return out;
+        } finally {
+            running.remove(requestId);
+        }
+    }
+
+    /**
+     * {@code search_codebase} without a context engine: content hits with a
+     * symbol heuristic.
+     */
+    private Map<String, Object> searchCodebase(Params p) {
+        String ws = requireWs(p);
+        String query = requireStrP(p, "query");
+        String requestId = requestIdOf(p);
+        var root = searchRoot(ws);
+        if (root == null) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("requestId", requestId);
+            out.put("matches", List.of());
+            return out;
+        }
+        var flag = new AtomicBoolean();
+        running.put(requestId, flag);
+        ContentResult r;
+        try {
+            r = FileSearch.inFiles(root, query, new Opts(false, false, List.of(), null, null), flag);
+        } catch (RpcException e) {
+            running.remove(requestId);
+            throw e;
+        }
+        var matches = new ArrayList<Object>();
+        for (var m : r.matches()) {
+            String symbol = FileSearch.extractSymbol((String) m.get("preview"));
+            var cm = new LinkedHashMap<String, Object>();
+            cm.put("file", m.get("file"));
+            if (symbol != null) {
+                cm.put("symbol", symbol);
+            }
+            cm.put("line", m.get("line"));
+            cm.put("preview", m.get("preview"));
+            cm.put("score", symbol != null ? 1.0 : 0.5);
+            matches.add(cm);
+        }
+        return deliver(requestId, ws, matches, flag);
     }
 
     /**

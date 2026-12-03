@@ -52,6 +52,7 @@ import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
 import dev.intentapp.intentd.service.TerminalService;
 import dev.intentapp.intentd.service.WorkspaceService;
+import dev.intentapp.intentd.service.WorkspaceStats;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.HostAddresses;
@@ -230,6 +231,7 @@ public final class Main {
             eventSubs.healOnStartup();
             agents.startWatches();
             new CrossWorkspace(store).register(router);
+            new WorkspaceStats(store).register(router);
             var hostExec = new HostExec(store);
             hostExec.register(router);
             agents.useHostExec(hostExec);

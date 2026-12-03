@@ -942,6 +942,22 @@ public final class Store implements AutoCloseable {
          SELECT RAISE(ABORT,'script monitor lifecycle fence');
         END;
         """,
+        // intent-store 0036 + 0041: workspace context items and the UI context.
+        """
+        CREATE TABLE IF NOT EXISTS workspace_context_item (
+            workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            id           TEXT NOT NULL,
+            ordinal      INTEGER NOT NULL,
+            payload      TEXT NOT NULL,
+            PRIMARY KEY (workspace_id, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workspace_context_item_workspace_ordinal
+            ON workspace_context_item(workspace_id, ordinal);
+        CREATE TABLE IF NOT EXISTS workspace_ui_context (
+            workspace_id TEXT PRIMARY KEY REFERENCES workspace(id) ON DELETE CASCADE,
+            payload      TEXT NOT NULL
+        );
+        """,
     };
 
     /**

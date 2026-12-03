@@ -353,7 +353,9 @@ final class AgentRuntime {
                     : setting.apply("agentFeatures." + k);
             return !Boolean.FALSE.equals(v);
         };
-        Object autoCommit = workspace == null ? null : workspace.cols().get("auto_commit_enabled");
+        // WORKSPACE_COLUMNS does not select auto_commit_enabled: read the override directly.
+        var overrideRows = store.tx(db -> store.rows(db, "SELECT auto_commit_enabled FROM workspace WHERE id = ?", s.workspaceId));
+        Object autoCommit = overrideRows.isEmpty() ? null : overrideRows.getFirst().get("auto_commit_enabled");
         boolean autoCommitEnabled = autoCommit instanceof Long l ? l != 0 : !Boolean.FALSE.equals(setting.apply("git.autoCommit"));
         Map<String, McpServerState> servers = null;
         McpService m = mcp;

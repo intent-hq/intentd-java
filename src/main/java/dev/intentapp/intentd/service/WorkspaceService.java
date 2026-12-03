@@ -81,6 +81,15 @@ public final class WorkspaceService {
         router.register("workspace.get", (p, c) -> get(p));
         router.register("workspace.list", (p, c) -> list(p));
         router.register("workspace.update", (p, c) -> update(p));
+        router.register("workspace.getAutoCommit", (p, c) -> getAutoCommit(p));
+        router.register("workspace.setAutoCommit", (p, c) -> setAutoCommit(p));
+        router.register("git.getConfig", (p, c) -> gitConfig(p));
+        router.register("system.capabilities", (p, c) -> capabilities());
+        router.register("workspace.getContext", (p, c) -> getContext(p));
+        router.register("workspace.getTokenUsage", (p, c) -> getTokenUsage(p));
+        router.register("workspace.updateContext", (p, c) -> updateContext(p));
+        router.register("workspace.getUiContext", (p, c) -> getUiContext(p));
+        router.register("workspace.updateUiContext", (p, c) -> updateUiContext(p));
         router.register("workspace.archive",
                 (p, c) -> Map.of("workspace", archive(requireWorkspaceId(p))));
         router.register("workspace.unarchive",
@@ -2068,6 +2077,284 @@ public final class WorkspaceService {
     static RpcException retired(String id) {
         return new RpcException(RpcException.INVALID_PARAMS, "workspace " + id + " is retired; its folder on disk was deleted",
                 GitCli.ordered("code", "workspace-retired", "workspaceId", id));
+    }
+
+    // ---- autoCommit / git config / capabilities ------------------------------------------------
+
+    private static String workspaceIdParam(Params p) {
+        if (p.raw().get("workspaceId") instanceof String s && !s.isEmpty()) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: workspaceId");
+    }
+
+    private boolean globalAutoCommit() {
+        return !(settings != null && Boolean.FALSE.equals(settings.effective("git.autoCommit")));
+    }
+
+    /**
+     * {@code get_workspace_auto_commit}: the workspace override, else the
+     * global setting.
+     */
+    private Map<String, Object> getAutoCommit(Params p) {
+        String id = workspaceIdParam(p);
+        var out = new LinkedHashMap<String, Object>();
+        if (CHIEF_ID.equals(id)) {
+            out.put("enabled", globalAutoCommit());
+            out.put("source", "global");
+        } else {
+            var rows = store.tx(db -> store.rows(db, "SELECT auto_commit_enabled FROM workspace WHERE id = ?", id));
+            if (rows.isEmpty()) {
+                throw RpcException.notFound("Workspace not found");
+            }
+            Object v = rows.getFirst().get("auto_commit_enabled");
+            if (v instanceof Number n) {
+                out.put("enabled", n.longValue() != 0);
+                out.put("source", "workspace");
+            } else {
+                out.put("enabled", globalAutoCommit());
+                out.put("source", "global");
+            }
+        }
+        var wrapped = new LinkedHashMap<String, Object>();
+        wrapped.put("autoCommit", out);
+        return wrapped;
+    }
+
+    /** {@code set_workspace_auto_commit}. */
+    private Map<String, Object> setAutoCommit(Params p) {
+        String id = workspaceIdParam(p);
+        Object raw = p.raw().get("enabled");
+        if (raw == null) {
+            throw RpcException.invalidParams("Missing required parameter: enabled (boolean)");
+        }
+        if (!(raw instanceof Boolean enabled)) {
+            throw RpcException.invalidParams("Invalid parameter: enabled must be a boolean");
+        }
+        if (CHIEF_ID.equals(id)) {
+            throw RpcException.invalidParams("invalid params: cannot set autoCommit on chief workspace");
+        }
+        int n = store.tx(db -> store.exec(db, "UPDATE workspace SET auto_commit_enabled = ? WHERE id = ?",
+                enabled ? 1L : 0L, id));
+        if (n == 0) {
+            throw RpcException.notFound("Workspace not found");
+        }
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("autoCommitEnabled", enabled);
+        publishUpdated(id, changes);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("enabled", enabled);
+        out.put("source", "workspace");
+        var wrapped = new LinkedHashMap<String, Object>();
+        wrapped.put("autoCommit", out);
+        return wrapped;
+    }
+
+    /**
+     * {@code git_get_config}: the repository's .git/config text (linked
+     * worktrees resolved), else "".
+     */
+    private Map<String, Object> gitConfig(Params p) {
+        String id = GitService.requireWorkspace(p);
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("not found: workspace " + id));
+        String content = "";
+        Path path = GitService.worktreePath(w);
+        if (path != null && !w.flag("is_remote")) {
+            content = readGitConfig(path);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("config", content);
+        return out;
+    }
+
+    static String readGitConfig(Path path) {
+        Path git = path.resolve(".git");
+        Path config;
+        if (Files.isRegularFile(git)) {
+            try {
+                String trimmed = SkillService.rustTrim(Files.readString(git));
+                String gitdir = trimmed.startsWith("gitdir:") ? SkillService.rustTrim(trimmed.substring(7)) : trimmed;
+                if (gitdir.length() > 1 && gitdir.startsWith("\"") && gitdir.endsWith("\"")) {
+                    gitdir = gitdir.substring(1, gitdir.length() - 1);
+                }
+                Path gitdirPath = Path.of(gitdir).isAbsolute() ? Path.of(gitdir) : path.resolve(gitdir);
+                try {
+                    String common = SkillService.rustTrim(Files.readString(gitdirPath.resolve("commondir")));
+                    config = gitdirPath.resolve(common).resolve("config");
+                } catch (IOException e) {
+                    config = gitdirPath.resolve("config");
+                }
+            } catch (IOException e) {
+                config = git.resolve("config");
+            }
+        } else {
+            config = git.resolve("config");
+        }
+        try {
+            return Files.readString(config);
+        } catch (IOException e) {
+            Path current = path;
+            for (int i = 0; i < 5; i++) {
+                Path parent = current.getParent();
+                if (parent == null) {
+                    break;
+                }
+                try {
+                    return Files.readString(parent.resolve(".git").resolve("config"));
+                } catch (IOException ignored) {
+                    current = parent;
+                }
+            }
+            return "";
+        }
+    }
+
+    /** {@code get_token_usage}: the last scan's snapshot, else the empty default. */
+    private Map<String, Object> getTokenUsage(Params p) {
+        String id = workspaceIdParam(p);
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found"));
+        Object usage = w.str("token_usage") == null ? null : Json.parse(w.str("token_usage"));
+        if (usage == null) {
+            var totals = new LinkedHashMap<String, Object>();
+            totals.put("inputTokens", 0L);
+            totals.put("outputTokens", 0L);
+            totals.put("cacheReadTokens", 0L);
+            totals.put("cacheCreationTokens", 0L);
+            var def = new LinkedHashMap<String, Object>();
+            def.put("byAgentId", new LinkedHashMap<String, Object>());
+            def.put("totals", totals);
+            def.put("byModel", new LinkedHashMap<String, Object>());
+            def.put("lastScanAt", null);
+            usage = def;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("tokenUsage", usage);
+        return out;
+    }
+
+    private void requireWorkspaceRow(String id) {
+        if (store.tx(db -> store.findWorkspace(db, id)).isEmpty()) {
+            throw RpcException.notFound("Workspace not found");
+        }
+    }
+
+    private List<Object> contextItems(String id) {
+        var rows = store.tx(db -> store.rows(db, "SELECT payload FROM workspace_context_item WHERE workspace_id = ? ORDER BY ordinal", id));
+        var out = new ArrayList<Object>();
+        for (var r : rows) {
+            out.add(Json.parse((String) r.get("payload")));
+        }
+        return out;
+    }
+
+    private Map<String, Object> getContext(Params p) {
+        String id = workspaceIdParam(p);
+        requireWorkspaceRow(id);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("items", contextItems(id));
+        return out;
+    }
+
+    /**
+     * {@code require_context_items}: objects with a unique nonblank string
+     * {@code id}.
+     */
+    private Map<String, Object> updateContext(Params p) {
+        String id = workspaceIdParam(p);
+        Object raw = p.raw().get("items");
+        if (raw == null) {
+            throw RpcException.invalidParams("items is required");
+        }
+        if (!(raw instanceof List<?> arr)) {
+            throw RpcException.invalidParams("items must be an array");
+        }
+        var items = new ArrayList<Map<String, Object>>();
+        var seen = new HashSet<String>();
+        for (int idx = 0; idx < arr.size(); idx++) {
+            Object entry = arr.get(idx);
+            if (!(entry instanceof Map<?, ?> m)) {
+                throw RpcException.invalidParams("items[" + idx + "] is not a valid ContextItem: invalid type: " + RepoConfigFile.unexpected(entry) + ", expected struct ContextItem");
+            }
+            if (!m.containsKey("id")) {
+                throw RpcException.invalidParams("items[" + idx + "] is not a valid ContextItem: missing field `id`");
+            }
+            if (!(m.get("id") instanceof String itemId)) {
+                throw RpcException.invalidParams("items[" + idx + "] is not a valid ContextItem: invalid type: " + RepoConfigFile.unexpected(m.get("id")) + ", expected a string");
+            }
+            if (SkillService.rustTrim(itemId).isEmpty()) {
+                throw RpcException.invalidParams("items[" + idx + "].id must be a non-empty string");
+            }
+            if (!seen.add(itemId)) {
+                throw RpcException.invalidParams("items[" + idx + "].id is a duplicate: " + Json.write(itemId));
+            }
+            var item = new LinkedHashMap<String, Object>();
+            item.put("id", itemId);
+            for (var e : m.entrySet()) {
+                if (!"id".equals(e.getKey())) {
+                    item.put(String.valueOf(e.getKey()), e.getValue());
+                }
+            }
+            items.add(item);
+        }
+        requireWorkspaceRow(id);
+        store.tx(db -> {
+            store.exec(db, "DELETE FROM workspace_context_item WHERE workspace_id = ?", id);
+            for (int i = 0; i < items.size(); i++) {
+                store.exec(
+                        db,
+                        "INSERT INTO workspace_context_item (workspace_id, id, ordinal, payload) VALUES (?, ?, ?, ?)",
+                        id,
+                        items.get(i).get("id"),
+                        (long) i,
+                        Json.write(items.get(i)));
+            }
+            return null;
+        });
+        var persisted = contextItems(id);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", id);
+        data.put("items", persisted);
+        events.publish("workspace:context-changed", id, data);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("items", persisted);
+        return out;
+    }
+
+    private Map<String, Object> getUiContext(Params p) {
+        String id = workspaceIdParam(p);
+        requireWorkspaceRow(id);
+        var rows = store.tx(db -> store.rows(db, "SELECT payload FROM workspace_ui_context WHERE workspace_id = ?", id));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("uiContext", rows.isEmpty() ? null : Json.parse((String) rows.getFirst().get("payload")));
+        return out;
+    }
+
+    private Map<String, Object> updateUiContext(Params p) {
+        String id = workspaceIdParam(p);
+        if (!p.raw().containsKey("uiContext")) {
+            throw RpcException.invalidParams("uiContext required");
+        }
+        Object ui = p.raw().get("uiContext");
+        requireWorkspaceRow(id);
+        store.tx(db -> store.exec(db, "INSERT INTO workspace_ui_context (workspace_id, payload) VALUES (?, ?) ON CONFLICT(workspace_id) DO UPDATE SET payload = excluded.payload",
+                id, Json.write(ui)));
+        var rows = store.tx(db -> store.rows(db, "SELECT payload FROM workspace_ui_context WHERE workspace_id = ?", id));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("uiContext", Json.parse((String) rows.getFirst().get("payload")));
+        return out;
+    }
+
+    /**
+     * {@code system_capabilities}: the machine-level capability map, minus
+     * the features this daemon does not serve yet (discussions, guest roles,
+     * session import, remote-agent skills, conversation goals, steering).
+     */
+    static Map<String, Object> capabilities() {
+        var caps = new LinkedHashMap<String, Object>();
+        for (String k : List.of("workspaceLabels", "workspaceAutoArchiveOptOut", "messageBlockPages", "boundedReads", "scriptOutputCursor")) {
+            caps.put(k, 1L);
+        }
+        return caps;
     }
 
     private void publishUpdated(String id, Map<String, Object> changes) {
