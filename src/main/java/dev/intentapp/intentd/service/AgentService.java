@@ -1438,6 +1438,7 @@ public final class AgentService {
 
     private final AgentQueue queue;
     private final ConversationGoals goals;
+    final PendingInput pending;
 
     public AgentService(Store store, EventBus events) {
         this.store = store;
@@ -1446,6 +1447,8 @@ public final class AgentService {
         this.runtime.service = this;
         this.queue = new AgentQueue(store, events);
         this.goals = new ConversationGoals(store, events, this);
+        this.pending = new PendingInput(store, events, this);
+        runtime.pending = pending;
         this.runtime.queue = queue;
         this.runtime.setting = this::setting;
         this.runtime.loadSession = this::load;
@@ -1512,6 +1515,8 @@ public final class AgentService {
         router.register("agent.list", (p, c) -> list(p.raw()));
         router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
         router.register("agent.setGoal", (p, c) -> goals.setGoal(p.raw()));
+        router.register("agent.dismissQuestions", (p, c) -> pending.dismissQuestions(p.raw()));
+        router.register("agent.resolveProposal", (p, c) -> pending.resolveProposal(p.raw()));
         router.register("agent.respondPermission", (p, c) -> respondPermission(p.raw()));
         router.register("agent.pendingPermissions", (p, c) -> pendingPermissions(p.raw()));
         router.register("agent.getQueue", (p, c) -> getQueue(p.raw()));
@@ -3926,6 +3931,18 @@ public final class AgentService {
      * its metadata and no principal stamp. A busy agent gets it queued
      * (non-user origin) and drained at turn end; an idle one runs a turn.
      */
+    /**
+     * {@code move_queued_message_front}: a queued notice jumps ahead of earlier
+     * entries.
+     */
+    void moveQueuedToFront(String agentId, String workspaceId, String submissionId) {
+        var m = queue.take(agentId, submissionId);
+        if (m != null) {
+            queue.requeueFront(agentId, m);
+            queue.persistAndPublish(agentId, workspaceId);
+        }
+    }
+
     Map<String, Object> deliverWake(String workspaceId, String agentId, String content,
             Map<String, Object> metadata, String messageId) {
         content = annotateSender(content, metadata);

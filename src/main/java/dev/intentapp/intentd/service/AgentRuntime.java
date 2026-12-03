@@ -1756,6 +1756,15 @@ final class AgentRuntime {
      */
     void publishMessageEvents(String workspaceId, String agentId, Map<String, Object> message,
             String turnId) {
+        publishMessageEventsOnly(workspaceId, agentId, message, turnId);
+        // Answer intake (§5.5): a question_answers row naming the marked message clears the marker.
+        if (pending != null && "user".equals(message.get("role")) && message.get("metadata") != null) {
+            pending.resolveForAnswer(workspaceId, agentId, message.get("metadata"));
+        }
+    }
+
+    private void publishMessageEventsOnly(String workspaceId, String agentId, Map<String, Object> message,
+            String turnId) {
         if (Conversation.isQualifiedMonitor(message.get("content"), message.get("metadata"))) {
             return;
         }
@@ -1904,6 +1913,9 @@ final class AgentRuntime {
                     return "aborted";
                 }
                 setStatus(s, "error", false, false);
+                if (pending != null) {
+                    pending.attachments.finishTurn(s.id);
+                }
                 failed(s, f.getMessage(), turnId);
                 return "failed";
             }
@@ -1911,6 +1923,13 @@ final class AgentRuntime {
                 return "aborted";
             }
             t.flushText();
+            // Turn-end attachment drain (§7.1): registered question cards become trailing blocks.
+            var trailing = new ArrayList<Map<String, Object>>();
+            if (pending != null) {
+                for (var a : pending.attachments.finishTurn(s.id)) {
+                    trailing.add(t.blocks.get(t.pushBlock(a.resourceItem())));
+                }
+            }
             boolean persisted = false;
             String stop = outcome.stopReason();
             boolean abnormal = !stop.equals("end_turn") && !stop.equals("stream_complete");
@@ -1925,11 +1944,17 @@ final class AgentRuntime {
                 var message = appendMessage(s.id, t.messageId, "assistant", t.blocks, meta, ended);
                 publishMessageEvents(s.workspaceId, s.id, message, turnId);
                 persisted = true;
+                if (pending != null) {
+                    pending.afterTurnPersisted(s.workspaceId, s.id, t.messageId, t.blocks);
+                }
             }
             var end = new LinkedHashMap<String, Object>();
             end.put("agentId", s.id);
             if (persisted) {
                 end.put("messageId", t.messageId);
+            }
+            if (persisted && !trailing.isEmpty()) {
+                end.put("trailingBlocks", trailing);
             }
             if (turnId != null) {
                 end.put("turnId", turnId);
@@ -2331,6 +2356,9 @@ final class AgentRuntime {
      * Set once a graceful shutdown starts: a turn cut by it is interrupted, not
      * failed.
      */
+    /** Questions and proposals ({@code ws.app.question.ask}, pending markers). */
+    PendingInput pending;
+
     volatile boolean shuttingDown;
 
     /**

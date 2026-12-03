@@ -54,6 +54,7 @@ final class AgentBindings implements Bindings {
             case "script" -> script(rest, a);
             case "crossWorkspace" -> crossWorkspace(rest, a);
             case "primitive" -> primitive(rest, a);
+            case "app" -> app(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -61,6 +62,16 @@ final class AgentBindings implements Bindings {
                 yield copy;
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
+        };
+    }
+
+    // ---- app (bindings/app) ---------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private Object app(String method, Map<?, ?> a) {
+        return switch (method) {
+            case "question.ask" -> runtime.pending.ask(session.id, (Map<String, Object>) a);
+            default -> throw new HostError("host: unknown method `app." + method + "`");
         };
     }
 

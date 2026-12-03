@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-question",
+   "response": "asked",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "ask",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst r1 = await ws.app.question.ask({ header: ' Auth ', question: 'Which auth?', options: [{ label: 'OAuth', description: ' Standard ' }, { label: 'Key' }], explanation: '  why  ' });\nconst r2 = await ws.app.question.ask({ header: 'Color', question: 'Pick one', options: [{ label: 'Red' }, { label: 'Blue' }], multiSelect: true });\nlet one; try { await ws.app.question.ask({ header: 'x', question: 'y', options: [{ label: 'only' }] }); } catch (e) { one = short(e); }\nlet none; try { await ws.app.question.ask({}); } catch (e) { none = short(e); }\nlet label; try { await ws.app.question.ask({ header: 'x', question: 'y', options: [{ label: 'a' }, { label: ' ' }] }); } catch (e) { label = short(e); }\nreturn { ok: r1.ok, id: /^tar-[0-9a-f]{12}$/.test(r1.attachmentId) && r1.attachmentId !== r2.attachmentId, message: r1.message, one, none, label };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "fail-turn",
    "response": "never",
    "promptRpcError": {
