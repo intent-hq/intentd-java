@@ -327,6 +327,14 @@ public final class HookService {
                     .toList();
     }
 
+    /** {@code count_active_hooks_by_agent}: scheduled and running hooks. */
+    public long activeCount(String agentId) {
+        return store.tx(db -> store.rows(db, "SELECT COUNT(*) AS n FROM hook WHERE agent_id = ? AND state IN ('scheduled', 'running')", agentId))
+                    .getFirst()
+                    .get("n") instanceof Long l
+                ? l : 0L;
+    }
+
     /** Whether the agent owns an active (scheduled / running) hook. */
     public boolean hasActive(String agentId) {
         Long n = store.tx(db -> store.rows(db, "SELECT COUNT(*) AS n FROM hook WHERE agent_id = ? AND state IN ('scheduled', 'running')", agentId))

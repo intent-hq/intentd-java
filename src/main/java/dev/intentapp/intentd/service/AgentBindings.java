@@ -144,6 +144,207 @@ final class AgentBindings implements Bindings {
         }
     }
 
+    // ---- agent.create (bindings/agent.rs create / create_top_level) ------------------------------
+
+    static final List<String> CREATE_OPTIONS = List.of(
+            "name",
+            "message",
+            "model",
+            "specialist",
+            "provider",
+            "reasoningEffort",
+            "taskNoteId",
+            "isBackground",
+            "behaviorPrompt",
+            "idempotencyKey",
+            "messageMetadata",
+            "topLevel",
+            "placement");
+    static final long DEFAULT_MAX_TOP_LEVEL_AGENTS = 20;
+
+    private static String createStr(Map<String, Object> a, String key) {
+        return a.get(key) instanceof String v ? v : null;
+    }
+
+    private Map<String, Object> createParams(Map<String, Object> a, String name, Map<String, Object> metadata,
+            boolean background) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", session.workspaceId);
+        p.put("name", name);
+        if (createStr(a, "model") != null) {
+            p.put("model", createStr(a, "model"));
+        }
+        if (createStr(a, "specialist") != null) {
+            p.put("specialistId", createStr(a, "specialist"));
+        }
+        if (createStr(a, "provider") != null) {
+            p.put("provider", createStr(a, "provider"));
+        }
+        if (createStr(a, "reasoningEffort") != null) {
+            p.put("reasoningEffort", createStr(a, "reasoningEffort"));
+        }
+        p.put("isBackground", background);
+        p.put("metadata", metadata);
+        return p;
+    }
+
+    /**
+     * The kickoff's sender stamp: the explicit metadata, attributed to this
+     * agent.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> kickoffMetadata(Map<String, Object> a) {
+        var md = a.get("messageMetadata") instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<String, Object>();
+        md.putIfAbsent("type", "agent_message");
+        md.put("fromAgentId", session.id);
+        md.put("fromAgentName", session.name);
+        return md;
+    }
+
+    private void placementCheck(Map<String, Object> a) {
+        if (a.containsKey("placement")) {
+            if (a.get("placement") == null) {
+                throw new HostError("placement must be an object such as { target: \"remote\", os: \"macos\" }; omit it for a local agent");
+            }
+            throw new HostError("unsupported: remote placement is not available in this daemon");
+        }
+    }
+
+    /**
+     * {@code create}: a sub-agent of the caller, watched, started with {@code
+     * message}.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> createChild(Map<String, Object> a) {
+        String name = createStr(a, "name");
+        if (name == null) {
+            throw new HostError("name is required");
+        }
+        String message = createStr(a, "message");
+        if (message == null) {
+            throw new HostError("message is required");
+        }
+        placementCheck(a);
+        var svc = runtime.service;
+        var me = svc.load(session.id);
+        long depth = me != null && me.delegationDepth != null
+                ? me.delegationDepth
+                : 0;
+        if (depth >= AgentService.MAX_DELEGATION_DEPTH) {
+            throw new HostError("Cannot create sub-agent: maximum delegation depth (" + AgentService.MAX_DELEGATION_DEPTH + ") reached. You are at depth " + depth + ". Please complete this task directly instead of delegating further.");
+        }
+        String taskNoteId = createStr(a, "taskNoteId");
+        boolean background = !(a.get("isBackground") instanceof Boolean b) || b;
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("initialMessage", message);
+        metadata.put("isBackground", background);
+        metadata.put("createdByAgentId", session.id);
+        metadata.put("delegationDepth", depth + 1);
+        if (createStr(a, "behaviorPrompt") != null) {
+            metadata.put("behaviorPrompt", createStr(a, "behaviorPrompt"));
+        }
+        if (taskNoteId != null) {
+            metadata.put("taskNoteId", taskNoteId);
+        }
+        var created = svc.create(createParams(a, name, metadata, background), session.id, taskNoteId, null);
+        var agent = (Map<String, Object>) created.get("agent");
+        String childId = (String) agent.get("id");
+        if (taskNoteId != null) {
+            var ap = new LinkedHashMap<String, Object>();
+            ap.put("workspaceId", session.workspaceId);
+            ap.put("noteId", taskNoteId);
+            ap.put("agentId", childId);
+            ap.put("force", true);
+            try {
+                runtime.router.call("task.assignAgent", ap, null);
+            } catch (RuntimeException e) {
+                // intentd ignores the assignment result
+            }
+        }
+        String subscriptionId = null;
+        if (runtime.watches != null) {
+            try {
+                subscriptionId = runtime.watches.register(session.workspaceId, session.workspaceId,
+                        session.id, session.name, childId, true);
+                runtime.watches.publishSubscriptionsChanged(session.workspaceId, session.id);
+            } catch (RuntimeException e) {
+                // intentd logs and continues without the watch
+            }
+        }
+        try {
+            svc.deliverWake(session.workspaceId, childId, message, kickoffMetadata(a), null);
+        } catch (RuntimeException e) {
+            // intentd logs a failed kickoff and still returns the agent
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("id", childId);
+        out.put("agentId", childId);
+        out.put("name", agent.get("name"));
+        out.put("subscriptionId", subscriptionId);
+        return out;
+    }
+
+    /** {@code create_top_level}: an independent peer, sponsored by the caller. */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> createTopLevel(Map<String, Object> a) {
+        String name = createStr(a, "name");
+        if (name == null) {
+            throw new HostError("name is required");
+        }
+        String message = createStr(a, "message");
+        if (message == null) {
+            throw new HostError("message is required");
+        }
+        if (createStr(a, "taskNoteId") != null) {
+            throw new HostError("topLevel: true cannot be combined with taskNoteId — a top-level agent is independent; use ws.agent.delegate (or create without topLevel) to assign a task");
+        }
+        var svc = runtime.service;
+        var me = svc.load(session.id);
+        if (me == null) {
+            throw new HostError("create with topLevel: true could not verify the caller's session (required for the foreground-caller check): not found: agent session " + session.id);
+        }
+        if (me.isBackground) {
+            throw new HostError("create with topLevel: true is only available to foreground top-level agents — background agents cannot create independent top-level agents; use ws.agent.create or ws.agent.delegate to start sub-agents instead");
+        }
+        long cap = DEFAULT_MAX_TOP_LEVEL_AGENTS;
+        Object raw = runtime.setting.apply("agents.maxTopLevelAgents");
+        if (raw instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() >= 0) {
+            cap = (long) n.doubleValue();
+        }
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT COUNT(*) AS n FROM agent_session WHERE workspace_id = ? AND status <> 'deleted' AND retired_at IS NULL AND parent_agent_id IS NULL AND COALESCE(delegation_depth, 0) = 0",
+                session.workspaceId));
+        long live = rows.isEmpty() ? 0 : (Long) rows.getFirst().get("n");
+        if (live >= cap) {
+            throw new HostError("Cannot create top-level agent: the workspace already has " + live + " live top-level agents, at the `agents.maxTopLevelAgents` cap (" + cap + "). Retire or delete an agent, or raise the cap in settings.");
+        }
+        placementCheck(a);
+        String kickoff = "[You were spawned as an independent top-level agent by " + me.name + " (" + session.id + ") (your sponsor). You are a co-equal peer, not a sub-agent: you have no parent and no obligation to report progress or status to your sponsor — `ws.agent.reportToParent` does not apply to you. Use `ws.agent.list` to discover the other agents in this workspace and `ws.agent.send` to reach them.]\n\n" + message;
+        boolean background = a.get("isBackground") instanceof Boolean b && b;
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("initialMessage", kickoff);
+        metadata.put("isBackground", background);
+        metadata.put("sponsorAgentId", session.id);
+        if (createStr(a, "behaviorPrompt") != null) {
+            metadata.put("behaviorPrompt", createStr(a, "behaviorPrompt"));
+        }
+        var created = svc.create(createParams(a, name, metadata, background), null, null, null);
+        var agent = (Map<String, Object>) created.get("agent");
+        String id = (String) agent.get("id");
+        try {
+            svc.deliverWake(session.workspaceId, id, kickoff, kickoffMetadata(a), null);
+        } catch (RuntimeException e) {
+            // intentd logs a failed kickoff and still returns the agent
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("id", id);
+        out.put("agentId", id);
+        out.put("name", agent.get("name"));
+        out.put("sponsorAgentId", session.id);
+        return out;
+    }
+
     // ---- rpc (bindings/rpc.rs) --------------------------------------------------------------------
 
     static final String RPC_ASSISTANT_ONLY = "ws.rpc is only available to the top-level Assistant agent";
@@ -2494,6 +2695,21 @@ final class AgentBindings implements Bindings {
                 out.put("subscriptionId", id);
                 return out;
             }
+            case "create" -> {
+                checkOptions(a, "ws.agent.create", CREATE_OPTIONS);
+                var input = (Map<String, Object>) Json.parse(Json.write(a));
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> Boolean.TRUE.equals(input.get("topLevel")) ? createTopLevel(input) : createChild(input));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                insertAgentLinks(session.workspaceId, v);
+                var where = new LinkedHashMap<String, Object>();
+                where.put("target", "local");
+                v.put("runsOn", where);
+                return v;
+            }
             case "delegate" -> {
                 checkOptions(a, "ws.agent.delegate", DELEGATE_OPTIONS);
                 if (a.get("tasks") instanceof List<?> entries) {
@@ -2778,6 +2994,25 @@ final class AgentBindings implements Bindings {
                     out.add(projectSpecialistRow((Map<String, Object>) o));
                 }
                 return out;
+            }
+            case "resolveBlocker" -> {
+                String reason = reqStr(a, "reason", "reason is required");
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.resolveBlocker(session.workspaceId, session.id, reason));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "machineModels" -> throw new HostError("host: unknown method `agent.machineModels`");
+            case "snapshot" -> {
+                var me = runtime.service.load(session.id);
+                if (me == null || !me.workspaceId.equals(session.workspaceId)) {
+                    throw new HostError("not found: agent session " + session.id);
+                }
+                return runtime.agentSnapshot(me);
             }
             case "requestDiscussion", "reportBlocker" -> {
                 String reason = reqStr(a, "reason", "reason is required");

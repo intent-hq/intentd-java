@@ -159,9 +159,8 @@ final class AgentRuntime {
 
     /**
      * {@code agent_state_snapshot_line}: the snapshot as JSON when the
-     * stateSnapshot feature is on and the snapshot is not trivial. Hooks,
-     * watches, event subscriptions, questions, PR monitors and PRs are not
-     * ported yet and count as none.
+     * stateSnapshot feature is on and the snapshot is not trivial. PR
+     * monitors and PRs are not ported yet and count as none.
      */
     String snapshotLine(Session s) {
         if (!feature(s, "stateSnapshot")) {
@@ -179,6 +178,14 @@ final class AgentRuntime {
         String iso = Ids.now();
         int dot = iso.indexOf('.');
         snap.put("time", dot >= 0 ? iso.substring(0, dot) + "Z" : iso);
+        long hookCount = hooks == null ? 0 : hooks.activeCount(s.id);
+        if (hookCount > 0) {
+            snap.put("hooks", hookCount);
+        }
+        long watchCount = watches == null ? 0 : watches.forParent(s.id).size();
+        if (watchCount > 0) {
+            snap.put("agentWatches", watchCount);
+        }
         long queued = queue.size(s.id);
         var counts = store.tx(db -> store.rows(db, "SELECT COALESCE(SUM(CASE WHEN status NOT IN ('Completed', 'error', 'deleted') AND is_active = 1 THEN 1 ELSE 0 END), 0) AS active, " + "COALESCE(SUM(CASE WHEN status NOT IN ('Completed', 'error', 'deleted') THEN 1 ELSE 0 END), 0) AS unsettled, " + "COALESCE(SUM(CASE WHEN status IN ('pending', 'active', 'Processing', 'Waiting') THEN 1 ELSE 0 END), 0) AS running " + "FROM agent_session WHERE parent_agent_id = ? AND retired_at IS NULL",
                 s.id))
@@ -186,11 +193,19 @@ final class AgentRuntime {
         if (queued > 0) {
             snap.put("queuedMessages", queued);
         }
+        long subscriptionCount = subscriptions == null ? 0 : subscriptions.waitEntries(s.id).size();
+        if (subscriptionCount > 0) {
+            snap.put("eventSubscriptions", subscriptionCount);
+        }
         for (String k : List.of("active", "unsettled", "running")) {
             long n = counts.get(k) instanceof Long l ? l : 0;
             if (n > 0) {
                 snap.put(k + "SubAgents", n);
             }
+        }
+        long questions = pending == null ? 0 : pending.pendingQuestionCount(s.id);
+        if (questions > 0) {
+            snap.put("numQuestionsAsked", questions);
         }
         // count_tasks_by_status: an unknown status counts as the default, not_started.
         var known = List.of("not_started", "waiting", "discussion_needed", "blocked", "in_progress", "review_required",

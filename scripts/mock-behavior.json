@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-agentcreate",
+   "response": "created",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "create",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { await f(); return 'ok'; } catch (e) { return short(e); } };\nconst out = {};\nout.bad = [await tryit(() => ws.agent.create()), await tryit(() => ws.agent.create('x')), await tryit(() => ws.agent.create('x', 'y', { bogus: 1 })), await tryit(() => ws.agent.create('x', 'y', { topLevel: true, taskNoteId: 'n' })), await tryit(() => ws.agent.create('x', 'y', { placement: null }))];\nconst kid = await ws.agent.create('Kid', 'quick hello kid');\nout.kid = [kid.ok, kid.id === kid.agentId, kid.name, typeof kid.subscriptionId, kid.link.startsWith('intent://local/'), kid.runsOn.target];\nconst peer = await ws.agent.create('Peer', 'quick hello peer', { topLevel: true, provider: 'mock' });\nout.peer = [peer.ok, peer.name, typeof peer.sponsorAgentId, 'subscriptionId' in peer];\nconst snap = await ws.agent.snapshot();\nout.snap = Object.keys(snap).join(',');\nout.watches = snap.agentWatches;\nout.noBlocker = (await ws.agent.resolveBlocker('nothing to clear')).resolved;\nawait ws.agent.reportBlocker('stuck on a missing token');\nout.blocked = (await ws.agent.snapshot()).pendingAttention;\nconst res = await ws.agent.resolveBlocker('token provided, verified');\nout.resolved = [res.resolved, res.reason];\nout.after = (await ws.agent.snapshot()).pendingAttention === undefined;\nout.resolveBad = await tryit(() => ws.agent.resolveBlocker('  '));\nreturn out;"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-monpage",
    "response": "paged",
    "emitToolBlocks": true,

@@ -560,6 +560,64 @@ public final class AgentService {
 
     // ---- agent.requestDiscussion / reportBlocker (agent_request_attention_op) -----------------
 
+    /**
+     * {@code agent_resolve_blocker_op}: clear this agent's own blocker when it
+     * is still the observed one; a blocked linked task returns to in_progress.
+     */
+    Map<String, Object> resolveBlocker(String ws, String caller, String reason) {
+        String r = reason == null ? "" : reason.strip();
+        if (r.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: reason is required");
+        }
+        var s = load(caller);
+        if (s == null || !s.workspaceId.equals(ws)) {
+            throw RpcException.notFound("not found: agent session " + caller);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("resolved", false);
+        out.put("reason", r);
+        if (!"blocker".equals(s.attentionRequestKind) || s.attentionRequestReason == null) {
+            return out;
+        }
+        String savedAt = s.attentionRequestTimestamp;
+        int cleared = store.tx(db -> store.exec(db, "UPDATE agent_session SET attention_request_kind = NULL, attention_request_reason = NULL, attention_request_timestamp = NULL " + "WHERE id = ? AND workspace_id = ? AND attention_request_kind = 'blocker' AND attention_request_reason = ? AND attention_request_timestamp IS ?",
+                caller, ws, s.attentionRequestReason, savedAt));
+        if (cleared == 0) {
+            return out;
+        }
+        var pending = deferredAttention.get(caller);
+        if (pending != null && pending.metaKind().equals("blocker-report")) {
+            deferredAttention.remove(caller, pending);
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", caller);
+        data.put("attentionRequestCleared", true);
+        events.publishSession("agent:updated", ws, caller, data);
+        var now = load(caller);
+        if (now != null
+                && Objects.equals(now.taskNoteId, s.taskNoteId)
+                && s.taskNoteId != null
+                && runtime.router != null) {
+            String noteId = s.taskNoteId;
+            var note = store.tx(db -> store.findNote(db, ws, noteId));
+            TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+            if (task != null && "blocked".equals(task.status()) && task.assignedAgentIds().contains(caller)) {
+                var p = new LinkedHashMap<String, Object>();
+                p.put("workspaceId", ws);
+                p.put("noteId", noteId);
+                p.put("status", "in_progress");
+                try {
+                    CallerAgent.runAs(caller, () -> runtime.router.call("task.updateNoteStatus", p, null));
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.attention").log(Level.WARNING, "blocker recovery task transition skipped: " + e.getMessage());
+                }
+            }
+        }
+        out.put("resolved", true);
+        return out;
+    }
+
     record DeferredAttention(String workspaceId, String metaKind, String reason,
             String savedAt, Map<String, Object> data, boolean muted) {}
 
@@ -2171,6 +2229,10 @@ public final class AgentService {
                 && specDef.get("codingAgent") instanceof String coding
                 && !coding.isEmpty()) {
             providerId = coding;
+        }
+        // A sub-agent without a provider (and no specialist pin) inherits its creator's (intent#8479).
+        if (providerId == null && parentAgentId != null) {
+            providerId = inheritableParentProvider(parentAgentId);
         }
         String effective = providerId != null ? providerId : derivedDefaultProvider();
         if (effective == null) {
