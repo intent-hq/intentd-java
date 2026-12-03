@@ -428,6 +428,230 @@ public final class Store implements AutoCloseable {
           PRIMARY KEY (workspace_id, server_id)
         );
         """,
+        // Agent sessions and their tables in intentd's final shape (intent-store 0004 … 0190,
+        // dumped by applying every migration): sessions, messages, payloads, the queue and its
+        // admissions, interrupted agents, task links, usage, metrics; the stats and content
+        // triggers. FTS, search context and the monitor / review tables come with their features.
+        """
+        CREATE TABLE agent_session (
+          id                  TEXT PRIMARY KEY,
+          workspace_id        TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          backend_session_id  TEXT,
+          acp_session_id      TEXT,
+          name                TEXT NOT NULL,
+          name_explicitly_set INTEGER NOT NULL DEFAULT 0,
+          model               TEXT,
+          provider            TEXT,
+          status              TEXT NOT NULL,
+          is_active           INTEGER NOT NULL DEFAULT 0,
+          created_at          TEXT NOT NULL,
+          updated_at          TEXT NOT NULL
+        , parent_agent_id TEXT, specialist TEXT, task_note_id TEXT, skip_auto_commit INTEGER NOT NULL DEFAULT 0, completion_report TEXT, completion_report_timestamp TEXT, delegation_depth INTEGER, initial_message TEXT, context_references TEXT, image_blocks TEXT, is_background INTEGER NOT NULL DEFAULT 0, metadata TEXT, stop_reason TEXT, token_usage TEXT, token_usage_baseline TEXT, resolved_model TEXT, last_turn_model TEXT, last_turn_provider TEXT, last_assistant_preview TEXT, last_user_preview TEXT, attention_request_kind TEXT, attention_request_reason TEXT, attention_request_timestamp TEXT, last_message_role TEXT, stop_reason_timestamp TEXT, reasoning_effort TEXT, effort_levels TEXT, last_message_id TEXT, file_blocks TEXT, task_graph_enabled INTEGER NOT NULL DEFAULT 0, harness_version TEXT NOT NULL DEFAULT '1.0', harness_features TEXT, last_tool_use_preview TEXT, retired_at TEXT, message_count INTEGER NOT NULL DEFAULT 0, assistant_message_count INTEGER NOT NULL DEFAULT 0, conversation_bytes INTEGER NOT NULL DEFAULT 0, notifications_muted INTEGER NOT NULL DEFAULT 0, last_turn_effort TEXT, reasoning_effort_auto INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, permission_policy TEXT, goal TEXT, goal_set_by TEXT);
+        CREATE TABLE agent_session_prompt (
+          agent_id          TEXT PRIMARY KEY NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          system_prompt     TEXT,
+          prompt_breakdown  TEXT
+        );
+        CREATE TABLE agent_message (
+          id         TEXT PRIMARY KEY,
+          agent_id   TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          seq        INTEGER NOT NULL,
+          role       TEXT NOT NULL,
+          content    TEXT NOT NULL,
+          created_at TEXT NOT NULL, metadata TEXT, thumbnails TEXT, usage_model TEXT, usage_origin TEXT,
+          UNIQUE(agent_id, seq)
+        );
+        CREATE TABLE "agent_message_payload" (
+          message_id    TEXT NOT NULL,
+          agent_id      TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          block_ordinal INTEGER NOT NULL,
+          kind          TEXT NOT NULL,
+          encoding      TEXT NOT NULL,
+          body          BLOB NOT NULL,
+          PRIMARY KEY (message_id, block_ordinal, kind)
+        );
+        CREATE TABLE agent_queue (
+          id         TEXT PRIMARY KEY,
+          agent_id   TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          position   INTEGER NOT NULL,
+          payload    TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        , turn_id TEXT);
+        CREATE TABLE agent_queue_admission (
+         id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+         workspace_id TEXT NOT NULL, turn_id TEXT NOT NULL, payload TEXT NOT NULL,
+         created_at TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('pending','accepted','completed'))
+        );
+        CREATE TABLE interrupted_agent (
+          agent_id       TEXT PRIMARY KEY,
+          workspace_id   TEXT NOT NULL,
+          prev_status    TEXT NOT NULL,
+          interrupted_at TEXT NOT NULL,
+          resolution     TEXT NOT NULL DEFAULT 'pending',
+          resolved_at    TEXT
+        , reason TEXT);
+        CREATE TABLE task_agent_link (
+            workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+            note_id      TEXT NOT NULL,
+            task_key     TEXT NOT NULL,
+            task_text    TEXT NOT NULL,
+            agent_id     TEXT NOT NULL,
+            created_at   INTEGER NOT NULL,
+            PRIMARY KEY (workspace_id, note_id, task_key)
+        );
+        CREATE TABLE agent_flipped_completion (
+          agent_id     TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          workspace_id TEXT NOT NULL,
+          task_note_id TEXT NOT NULL,
+          recorded_at  TEXT NOT NULL,
+          PRIMARY KEY (agent_id, workspace_id, task_note_id)
+        );
+        CREATE TABLE agent_dismissal_notice (
+            agent_id TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+            message_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (agent_id, message_id)
+        );
+        CREATE TABLE agent_metrics (
+          agent_id      TEXT NOT NULL,
+          workspace_id  TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          additions     INTEGER NOT NULL DEFAULT 0,
+          deletions     INTEGER NOT NULL DEFAULT 0,
+          files_changed INTEGER NOT NULL DEFAULT 0,
+          updated_at    TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, agent_id)
+        );
+        CREATE TABLE agent_usage_cell (
+          agent_id             TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          model                TEXT NOT NULL,
+          input_tokens         INTEGER NOT NULL DEFAULT 0,
+          output_tokens        INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens    INTEGER NOT NULL DEFAULT 0,
+          cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+          thought_tokens       INTEGER NOT NULL DEFAULT 0,
+          costs_json           TEXT NOT NULL DEFAULT '{}',
+          human_messages       INTEGER NOT NULL DEFAULT 0,
+          agent_messages       INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (agent_id, model)
+        );
+        CREATE TABLE agent_stop_redelivery (
+          agent_id   TEXT PRIMARY KEY REFERENCES agent_session(id) ON DELETE CASCADE,
+          payload    TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX idx_agent_message_id_agent ON agent_message(id, agent_id);
+        CREATE INDEX idx_agent_message_payload_agent ON agent_message_payload(agent_id);
+        CREATE INDEX idx_agent_metrics_agent ON agent_metrics(agent_id);
+        CREATE INDEX idx_agent_queue_agent ON agent_queue(agent_id, position);
+        CREATE INDEX idx_agent_parent ON agent_session(parent_agent_id);
+        CREATE INDEX idx_agent_session_unread_top_level ON agent_session(
+            workspace_id,
+            last_message_id,
+            metadata ->> '$.lastSeenMessageId'
+        ) WHERE parent_agent_id IS NULL
+            AND is_background = 0
+            AND status <> 'deleted'
+            AND last_message_id IS NOT NULL
+            AND last_message_role = 'assistant'
+            AND retired_at IS NULL
+            AND notifications_muted = 0;
+        CREATE INDEX idx_agent_workspace ON agent_session(workspace_id);
+        CREATE INDEX idx_agent_workspace_retired ON agent_session(workspace_id)
+            WHERE retired_at IS NOT NULL;
+        CREATE INDEX idx_interrupted_resolution ON interrupted_agent(resolution);
+        CREATE INDEX idx_interrupted_workspace ON interrupted_agent(workspace_id);
+        CREATE INDEX idx_task_agent_link_agent ON task_agent_link(workspace_id, agent_id);
+        CREATE INDEX idx_task_agent_link_workspace ON task_agent_link(workspace_id);
+        CREATE TRIGGER agent_message_agent_guard_for_payloads
+        BEFORE INSERT ON agent_message
+        WHEN EXISTS (
+          SELECT 1 FROM agent_message_payload p
+          WHERE p.message_id = new.id AND p.agent_id <> new.agent_id
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'agent_message.agent_id does not match its staged agent_message_payload rows');
+        END;
+        CREATE TRIGGER agent_message_payload_after_message_delete
+        AFTER DELETE ON agent_message
+        BEGIN
+          DELETE FROM agent_message_payload WHERE message_id = old.id;
+        END;
+        CREATE TRIGGER agent_session_stats_after_message_delete
+        AFTER DELETE ON agent_message
+        BEGIN
+          UPDATE agent_session SET
+            message_count = message_count - 1,
+            assistant_message_count = assistant_message_count - (old.role = 'assistant'),
+            conversation_bytes = conversation_bytes - OCTET_LENGTH(old.content)
+          WHERE id = old.agent_id;
+        END;
+        CREATE TRIGGER agent_session_stats_after_message_insert
+        AFTER INSERT ON agent_message
+        BEGIN
+          UPDATE agent_session SET
+            message_count = message_count + 1,
+            assistant_message_count = assistant_message_count + (new.role = 'assistant'),
+            conversation_bytes = conversation_bytes + OCTET_LENGTH(new.content)
+          WHERE id = new.agent_id;
+        END;
+        CREATE TRIGGER agent_session_stats_after_message_update
+        AFTER UPDATE OF role, content ON agent_message
+        BEGIN
+          UPDATE agent_session SET
+            assistant_message_count = assistant_message_count
+              + (new.role = 'assistant') - (old.role = 'assistant'),
+            conversation_bytes = conversation_bytes
+              + OCTET_LENGTH(new.content) - OCTET_LENGTH(old.content)
+          WHERE id = new.agent_id;
+        END;
+        CREATE TRIGGER workspace_content_message_insert AFTER INSERT ON agent_message
+        WHEN new.role IN ('user', 'assistant') AND julianday(new.created_at) IS NOT NULL
+        BEGIN
+          UPDATE workspace SET last_content_activity = new.created_at
+          WHERE id = (SELECT workspace_id FROM agent_session WHERE id = new.agent_id)
+            AND (last_content_activity IS NULL OR julianday(last_content_activity) IS NULL
+              OR julianday(new.created_at) > julianday(last_content_activity));
+        END;
+        CREATE TRIGGER workspace_content_message_update AFTER UPDATE OF created_at, role, agent_id ON agent_message
+        WHEN new.role IN ('user', 'assistant') AND julianday(new.created_at) IS NOT NULL
+        BEGIN
+          UPDATE workspace SET last_content_activity = new.created_at
+          WHERE id = (SELECT workspace_id FROM agent_session WHERE id = new.agent_id)
+            AND (last_content_activity IS NULL OR julianday(last_content_activity) IS NULL
+              OR julianday(new.created_at) > julianday(last_content_activity));
+        END;
+        CREATE TRIGGER agent_message_payload_agent_guard
+        BEFORE INSERT ON agent_message_payload
+        WHEN EXISTS (
+          SELECT 1 FROM agent_message m
+          WHERE m.id = new.message_id AND m.agent_id <> new.agent_id
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'agent_message_payload.agent_id does not match the owning agent_message');
+        END;
+        CREATE TRIGGER agent_session_stats_after_payload_delete
+        AFTER DELETE ON agent_message_payload
+        BEGIN
+          UPDATE agent_session SET
+            conversation_bytes = conversation_bytes - OCTET_LENGTH(old.body)
+          WHERE id = old.agent_id;
+        END;
+        CREATE TRIGGER agent_session_stats_after_payload_insert
+        AFTER INSERT ON agent_message_payload
+        BEGIN
+          UPDATE agent_session SET
+            conversation_bytes = conversation_bytes + OCTET_LENGTH(new.body)
+          WHERE id = new.agent_id;
+        END;
+        CREATE TRIGGER agent_session_stats_after_payload_update
+        AFTER UPDATE OF body ON agent_message_payload
+        BEGIN
+          UPDATE agent_session SET
+            conversation_bytes = conversation_bytes
+              - OCTET_LENGTH(old.body) + OCTET_LENGTH(new.body)
+          WHERE id = new.agent_id;
+        END;
+        """,
     };
 
     /**
