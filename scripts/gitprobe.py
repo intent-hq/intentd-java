@@ -153,6 +153,76 @@ def main():
         "badMax": show(filePath="staged.txt", ref="HEAD", maxBytes=0), "noRef": show(filePath="a"),
         "noRepo": err(c.call("git.showFile", {"workspaceId": w4["id"], "filePath": "a", "ref": "HEAD"})),
     }
+    # git.numstat: staged / unstaged / HEAD-to-worktree counts, a branch base, and the fallbacks.
+    with open(os.path.join(wt, "staged.txt"), "a") as f:
+        f.write("x\ny\n")
+    ns = lambda **p: err(c.call("git.numstat", {"workspaceId": w1["id"], **p}))
+    numstat = {
+        "staged": ns(staged=True), "unstaged": ns(staged=False), "all": ns(), "paths": ns(paths=["staged.txt"]),
+        "base": ns(baseRef="main"), "baseSha": ns(baseCommitSha="HEAD~2", targetRef="HEAD~1"), "noBase": ns(baseRef="nope"),
+        "noRepo": err(c.call("git.numstat", {"workspaceId": w4["id"]})), "ghost": err(c.call("git.numstat", {"workspaceId": "ghost"})),
+    }
+    # git.diffs / git.branchDiff: hunks, the EOF marker, packing under maxBytes, nextToken pages.
+    with open(os.path.join(wt, "eof.txt"), "w") as f:
+        f.write("a\nb")
+    dj = lambda **p: c.call("git.diffs", {"workspaceId": w1["id"], **p})
+    one = dj(paths=["eof.txt", os.path.join(wt, "staged.txt")])["result"]
+    staged_rows = dj(staged=True)["result"]
+    commit_rows = dj(commitHash="HEAD~1")["result"]
+    pack = os.path.join(scratch, "pack")
+    git(scratch, "init", "-q", "-b", "main", pack)
+    git(pack, "commit", "-q", "--allow-empty", "-m", "root")
+    pw = create(repositoryPath=pack, branch="packing")["result"]["workspace"]
+    pwt = pw["worktreePath"]
+    with open(os.path.join(pwt, "big.txt"), "w") as f:
+        f.write("x" * 70000 + "\n")
+    for i in range(2):
+        with open(os.path.join(pwt, "mid%d.txt" % i), "w") as f:
+            f.write(("y" * 99 + "\n") * 250)
+    for i in range(700):
+        with open(os.path.join(pwt, "f%03d-%s.txt" % (i, "n" * 40)), "w") as f:
+            f.write("line\n")
+    pages, token, sizes = [], None, []
+    while True:
+        r = c.call("git.diffs", {"workspaceId": pw["id"], "maxBytes": 65536, **({"nextToken": token} if token else {})})["result"]
+        sizes.append(len(json.dumps(r, separators=(",", ":"), ensure_ascii=False).encode()))
+        token = r[-1].get("nextToken") if r and "nextToken" in r[-1] else None
+        pages.append([e for e in r if "path" in e])
+        if not token or len(pages) > 50:
+            break
+    rows = [e for p in pages for e in p]
+    paths_seen = [e["path"] for e in rows]
+    reasons = {}
+    for e in rows:
+        reasons.setdefault(e.get("truncatedReason", "whole"), []).append(e["path"])
+    git(pwt, "add", "-A")
+    git(pwt, "commit", "-qm", "files")
+    bd = c.call("git.branchDiff", {"workspaceId": pw["id"], "baseCommitSha": "HEAD~1", "paths": ["mid0.txt", "f000-" + "n" * 40 + ".txt"]})["result"]
+    diffs = {
+        "one": one, "stagedPaths": [r["path"] for r in staged_rows], "commitPaths": [r["path"] for r in commit_rows],
+        "pages": len(pages), "allUnderBudget": all(sz <= 65536 for sz in sizes), "eachFileOnce": len(paths_seen) == len(set(paths_seen)) == 703,
+        "bigTooLarge": reasons.get("fileTooLarge") == ["big.txt"], "someWhole": len(reasons.get("whole", [])) > 0,
+        "branchDiff": [{k: (v if k not in ("oldContent", "newContent") else len(v)) for k, v in e.items()} for e in bd],
+        "branchTruncated": [sorted(e) for e in c.call("git.branchDiff", {"workspaceId": pw["id"], "baseCommitSha": "HEAD~1", "paths": ["big.txt"], "maxBytes": 65536})["result"]],
+        "errors": [err(dj(paths="x")), err(dj(nextToken="bogus")), err(dj(maxBytes=0)),
+                   err(c.call("git.branchDiff", {"workspaceId": w1["id"]})),
+                   err(c.call("git.branchDiff", {"workspaceId": w1["id"], "baseRef": "main", "nextToken": "eyJ2IjoxLCJtZXRob2QiOiJnaXQuZGlmZnMiLCJhZnRlciI6ImEifQ"}))],
+    }
+    # git.agentCommit: path-limited commits, user checkpoints, message cleanup and the errors.
+    ac = lambda **p: err(c.call("git.agentCommit", {"workspaceId": w1["id"], **p}))
+    no_identity = ac(message="x", files=["eof.txt"])
+    git(wt, "config", "user.name", "Probe")
+    git(wt, "config", "user.email", "probe@example.com")
+    first_commit = ac(message="  add eof\n\n\n\nbody  ", files=["eof.txt"])
+    after_first = {"status": git(wt, "status", "--porcelain").splitlines(), "message": git(wt, "log", "-1", "--format=%B"),
+                   "author": git(wt, "log", "-1", "--format=%an <%ae>")}
+    checkpoint = ac(message="checkpoint", userRequested=True)
+    agent_commit = {
+        "noIdentity": no_identity, "first": {k: v for k, v in first_commit.items() if k != "hash"}, "afterFirst": after_first,
+        "checkpoint": {k: v for k, v in checkpoint.items() if k != "hash"}, "afterCheckpoint": git(wt, "status", "--porcelain").splitlines(),
+        "hashIsHead": checkpoint["hash"] == git(wt, "rev-parse", "HEAD"),
+        "errors": [ac(message="x", userRequested=True), ac(message="x"), ac(message="x", files=["nope.txt"]), ac(message="x", files=["README.md"]), ac(files=["a"])],
+    }
     missing = os.path.join(scratch, "nope")
     branches = {
         "local": c.call("git.getBranches", {"repoPath": repo})["result"],
@@ -168,7 +238,7 @@ def main():
                    err(c.call("git.branchStatus", {"workspaceId": "ghost", "gitRootId": "wgr-1", "branchName": "x"}))],
     }
     branches["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2]] for e in branches["errors"]]
-    print(json.dumps({"showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
+    print(json.dumps({"agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
                       "checkedOut": checked_out, "noLeftover": leftover, "refresh": refresh, "skipped": skipped,
                       "plain": plain, "cleaned": cleaned, "errors": errors}))
 

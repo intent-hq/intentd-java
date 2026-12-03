@@ -42,22 +42,30 @@ final class GitCli {
     }
 
     static Result run(Path dir, Duration timeout, String... args) {
-        return exec(dir, timeout, null, args);
+        return exec(dir, timeout, null, Map.of(), args);
     }
 
     /** {@link #run} with {@code input} written to the process's stdin. */
     static Result runInput(Path dir, String input, String... args) {
-        return exec(dir, Duration.ofSeconds(60), input, args);
+        return exec(dir, Duration.ofSeconds(60), input, Map.of(),
+                args);
+    }
+
+    /** {@link #run} with extra environment and optional stdin. */
+    static Result runEnv(Path dir, Map<String, String> env, String input,
+                         String... args) {
+        return exec(dir, Duration.ofSeconds(60), input, env, args);
     }
 
     private static Result exec(Path dir, Duration timeout, String input,
-            String... args) {
+            Map<String, String> env, String... args) {
         var cmd = new ArrayList<String>();
         cmd.add("git");
         cmd.addAll(List.of(args));
         var pb = new ProcessBuilder(cmd).directory(dir.toFile());
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("LC_ALL", "C");
+        pb.environment().putAll(env);
         try {
             Process p = pb.start();
             if (input != null) {

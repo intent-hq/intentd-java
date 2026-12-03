@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.json.Utf8;
@@ -19,6 +20,8 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitCli.Result;
+import dev.intentapp.intentd.service.GitCommit.Outcome;
+import dev.intentapp.intentd.service.GitDiff.Budget;
 import dev.intentapp.intentd.service.GitHistory.Commit;
 import dev.intentapp.intentd.service.GitStatus.FileStatus;
 import dev.intentapp.intentd.store.Store;
@@ -45,6 +48,10 @@ public final class GitService {
         router.register("git.commits", (p, c) -> commits(p));
         router.register("git.commitDetails", (p, c) -> commitDetails(p));
         router.register("git.showFile", (p, c) -> showFile(p));
+        router.register("git.numstat", (p, c) -> numstat(p));
+        router.register("git.diffs", (p, c) -> diffs(p));
+        router.register("git.branchDiff", (p, c) -> branchDiff(p));
+        router.register("git.agentCommit", (p, c) -> agentCommit(p));
         router.register("git.getBranches", (p, c) -> getBranches(p));
         router.register("git.branchStatus", (p, c) -> branchStatus(p));
         router.register("git.getRemoteUrl", (p, c) -> remoteUrl(p));
@@ -524,5 +531,330 @@ public final class GitService {
         Optional<Path> repo = readRepo(p);
         String content = repo.isEmpty() ? "" : Utf8.lossy(showFileBytes(repo.get(), ref, filePath));
         return boundText(content, max);
+    }
+
+    // ---- numstat -----------------------------------------------------------------------------
+
+    static final String EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+    static String optNonEmpty(Params p, String name) {
+        return p.raw().get(name) instanceof String s && !s.isBlank()
+                ? s
+                : null;
+    }
+
+    /** {@code opt_str_array}: an array's string items, or null when not an array. */
+    static List<String> optStrArray(Params p, String name) {
+        if (!(p.raw().get(name) instanceof List<?> items)) {
+            return null;
+        }
+        return items.stream()
+                    .filter(String.class::isInstance)
+                    .map(String.class::cast)
+                    .toList();
+    }
+
+    /**
+     * {@code resolve_branch_boundary}: the merge-base of {@code target} and
+     * the base branch ({@code origin/<base>} first for a bare name), else
+     * {@code baseSha} when it is {@code target} or one of its ancestors.
+     */
+    static String resolveBoundary(Path repo, String baseRef, String baseSha,
+            String target) {
+        String targetOid = GitCli.commitOf(repo, target);
+        if (targetOid == null) {
+            return null;
+        }
+        if (baseRef != null && !baseRef.isEmpty()) {
+            List<String> candidates = baseRef.contains("/") ? List.of(baseRef) : List.of("origin/" + baseRef, baseRef);
+            for (String cand : candidates) {
+                String oid = GitCli.commitOf(repo, cand);
+                if (oid == null) {
+                    continue;
+                }
+                Result mb = GitCli.run(repo, "merge-base", targetOid, oid);
+                if (mb.ok() && !mb.out().isBlank()) {
+                    return mb.out()
+                             .strip()
+                             .split("\n")[0];
+                }
+            }
+        }
+        if (baseSha != null && !baseSha.isEmpty()) {
+            String oid = GitCli.commitOf(repo, baseSha);
+            if (oid == null) {
+                return null;
+            }
+            if (oid.equals(targetOid) || GitCli.run(repo, "merge-base", "--is-ancestor", oid, targetOid).ok()) {
+                return oid;
+            }
+        }
+        return null;
+    }
+
+    /** {@code build_numstat}. */
+    static List<Map<String, Object>> buildNumstat(Path repo, Boolean staged, String baseRef,
+            String baseSha, String target, List<String> paths) {
+        List<Map<String, Object>> files;
+        if (baseRef != null || baseSha != null) {
+            String boundary = resolveBoundary(repo, baseRef, baseSha, target);
+            if (boundary == null) {
+                return List.of();
+            }
+            // diff_two_dot: both sides peel to trees, else nothing.
+            Result from = GitCli.run(repo, "rev-parse", "--verify", "-q", boundary + "^{tree}");
+            Result to = GitCli.run(repo, "rev-parse", "--verify", "-q", target + "^{tree}");
+            if (!from.ok() || !to.ok()) {
+                return List.of();
+            }
+            files = GitHistory.numstat(
+                    repo,
+                    "diff-tree",
+                    from.out().strip(),
+                    to.out().strip());
+        } else {
+            String head = GitCli.commitOf(repo, "HEAD");
+            if (Boolean.TRUE.equals(staged)) {
+                files = GitHistory.numstat(repo, "diff-index", "--cached",
+                        head == null ? EMPTY_TREE : head);
+            } else if (Boolean.FALSE.equals(staged)) {
+                files = GitHistory.numstat(repo, "diff-files");
+            } else if (head == null) {
+                return List.of();
+            } else {
+                files = GitHistory.numstat(repo, "diff-index", head);
+            }
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        for (var f : files) {
+            if (paths != null && !paths.contains((String) f.get("path"))) {
+                continue;
+            }
+            var m = new LinkedHashMap<String, Object>();
+            m.put("filePath", f.get("path"));
+            m.put("additions", f.get("additions"));
+            m.put("deletions", f.get("deletions"));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private List<Map<String, Object>> numstat(Params p) {
+        String id = requireWorkspace(p);
+        Boolean staged = p.raw().get("staged") instanceof Boolean b ? b : null;
+        String baseRef = optNonEmpty(p, "baseRef");
+        String baseSha = optNonEmpty(p, "baseCommitSha");
+        String target = optNonEmpty(p, "targetRef");
+        List<String> paths = optStrArray(p, "paths");
+        Optional<WorkspaceRow> w = store.tx(db -> store.findWorkspace(db, id));
+        if (w.isEmpty() || w.get().flag("is_remote")) {
+            return List.of();
+        }
+        Path wt = worktreePath(w.get());
+        if (wt == null || !Files.exists(wt.resolve(".git"))) {
+            return List.of();
+        }
+        return buildNumstat(wt, staged, baseRef, baseSha,
+                target == null ? "HEAD" : target, paths);
+    }
+
+    // ---- diffs -------------------------------------------------------------------------------
+
+    /** {@code strict_opt_str_array}. */
+    static List<String> strictStrArray(Params p, String name) {
+        Object v = p.raw().get(name);
+        if (v == null) {
+            return null;
+        }
+        if (!(v instanceof List<?> items) || !items.stream().allMatch(String.class::isInstance)) {
+            throw RpcException.invalidParams("`" + name + "` must be an array of strings");
+        }
+        return items.stream()
+                    .map(String.class::cast)
+                    .toList();
+    }
+
+    /** {@code git_diff_max_bytes}: a positive integer (integral floats too). */
+    static Long diffMaxBytes(Params p) {
+        Object v = p.raw().get("maxBytes");
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Long l && l >= 1) {
+            return l;
+        }
+        if (v instanceof Double d && d >= 1 && d == Math.rint(d)) {
+            return d >= 9.2e18 ? Long.MAX_VALUE : (long) d.doubleValue();
+        }
+        throw RpcException.invalidParams("maxBytes must be a positive integer");
+    }
+
+    private List<Object> diffs(Params p) {
+        String id = requireWorkspace(p);
+        var paths = new ArrayList<String>();
+        List<String> given = strictStrArray(p, "paths");
+        if (given != null) {
+            paths.addAll(given);
+        }
+        if (p.raw().get("path") instanceof String one && !paths.contains(one)) {
+            paths.add(one);
+        }
+        Object stagedRaw = p.raw().get("staged");
+        boolean staged = Boolean.TRUE.equals(stagedRaw) || "true".equals(stagedRaw);
+        String commitHash = p.raw().get("commitHash") instanceof String s ? s : null;
+        Budget budget = Budget.of(diffMaxBytes(p));
+        String token = p.raw().get("nextToken") instanceof String t && !t.isEmpty()
+                ? t
+                : null;
+        String after = token == null ? null : GitDiff.decodeToken("git.diffs", token);
+        Optional<Path> repo = readRepo(p);
+        if (repo.isEmpty()) {
+            return List.of();
+        }
+        List<String> normalized = GitDiff.normalizePaths(repo.get(), paths);
+        return GitDiff.buildDiffs(repo.get(), normalized.isEmpty() ? null : normalized,
+                staged, commitHash, budget, after);
+    }
+
+    private List<Object> branchDiff(Params p) {
+        String id = requireWorkspace(p);
+        String baseRef = optNonEmpty(p, "baseRef");
+        String baseSha = optNonEmpty(p, "baseCommitSha");
+        if (baseRef == null && baseSha == null) {
+            throw RpcException.invalidParams("git.branchDiff requires baseRef or baseCommitSha");
+        }
+        String target = optNonEmpty(p, "targetRef");
+        List<String> paths = optStrArray(p, "paths");
+        Budget budget = Budget.of(diffMaxBytes(p));
+        String token = p.raw().get("nextToken") instanceof String t && !t.isEmpty()
+                ? t
+                : null;
+        String after = token == null ? null : GitDiff.decodeToken("git.branchDiff", token);
+        Optional<WorkspaceRow> w = store.tx(db -> store.findWorkspace(db, id));
+        if (w.isEmpty() || w.get().flag("is_remote")) {
+            return List.of();
+        }
+        Path wt = worktreePath(w.get());
+        if (wt == null || !Files.exists(wt.resolve(".git"))) {
+            return List.of();
+        }
+        return GitDiff.buildBranchDiff(
+                wt,
+                baseRef,
+                baseSha,
+                target == null ? "HEAD" : target,
+                paths,
+                budget,
+                after);
+    }
+
+    // ---- agentCommit -------------------------------------------------------------------------
+
+    static final String AUTO_COMMIT_DISABLED_MSG = "Auto-commit is disabled for this workspace: the user has turned off agent commits here and does not want agents committing. Do not work around this gate — do not commit via raw `git commit` or any other means. Retry `ws.git.commit` with `userRequested: true` only if the user has explicitly asked you to commit.";
+
+    private SettingsService settings;
+    private EventBus events;
+
+    /** Late wiring for the commit gate and its events. */
+    public void use(SettingsService settings, EventBus events) {
+        this.settings = settings;
+        this.events = events;
+    }
+
+    /**
+     * {@code effective_auto_commit}: the workspace override, else the global
+     * {@code git.autoCommit}.
+     */
+    boolean effectiveAutoCommit(String id) {
+        Boolean own = store.tx(db -> store.autoCommitEnabled(db, id));
+        if (own != null) {
+            return own;
+        }
+        return !(settings != null && Boolean.FALSE.equals(settings.effective("git.autoCommit")));
+    }
+
+    /**
+     * {@code git_agent_commit} for a wire caller (no agent context, so no
+     * attribution): explicit {@code files} are committed path-limited, a
+     * user-requested call commits the index, anything else is refused.
+     */
+    private Map<String, Object> agentCommit(Params p) {
+        String id = requireWorkspace(p);
+        String message = requireStr(p, "message");
+        List<String> files = optStrArray(p, "files");
+        Object ur = p.raw().get("userRequested");
+        boolean userRequested = Boolean.TRUE.equals(ur) || "true".equals(ur);
+        String rootId = gitRootId(p);
+        Optional<WorkspaceRow> found = store.tx(db -> store.findWorkspace(db, id));
+        if (found.isPresent() && "Retired".equals(found.get().str("status"))) {
+            throw WorkspaceService.retired(id);
+        }
+        boolean autoCommit = effectiveAutoCommit(id);
+        Path worktree = null;
+        if (rootId != null) {
+            WorkspaceRow w = found.orElseThrow(() -> RpcException.internal("Failed to commit: not found: workspace " + id));
+            worktree = readRoot(w, rootId);
+        }
+        if (!userRequested && !autoCommit) {
+            throw RpcException.internal(AUTO_COMMIT_DISABLED_MSG);
+        }
+        WorkspaceRow w = found.orElseThrow(() -> RpcException.internal("Failed to commit: not found: workspace " + id));
+        if (worktree == null) {
+            worktree = worktreePath(w);
+            if (worktree == null) {
+                throw RpcException.internal("Failed to commit: workspace has no worktree");
+            }
+        }
+        List<String> toCommit;
+        boolean needsStage;
+        if (files != null && !files.isEmpty()) {
+            GitStage.rejectSubmoduleInternal(GitStage.workdir(worktree), GitStage.submodulePaths(worktree, GitStage.index(worktree)), GitStage.ignoresCase(worktree),
+                    files);
+            toCommit = files;
+            needsStage = true;
+        } else if (userRequested) {
+            toCommit = GitCommit.stagedPaths(worktree);
+            needsStage = false;
+        } else if (rootId != null) {
+            throw RpcException.internal("Agent-initiated commit on a registered git root requires an explicit `files` list");
+        } else {
+            throw RpcException.internal("Agent-initiated commit without an agentId cannot be attributed: pass an explicit `files` list");
+        }
+        if (toCommit.isEmpty() && !(userRequested && !needsStage && GitCommit.hasPendingMerge(worktree))) {
+            throw RpcException.internal(userRequested ? "No staged changes found to commit" : "No uncommitted changes found for this agent");
+        }
+        String body = GitCommit.buildMessage(message, null, null);
+        Outcome out = needsStage ? GitCommit.commitPaths(worktree, body, toCommit) : GitCommit.commitIndex(worktree, body);
+        if (events != null) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", w.id());
+            data.put("operation", "commit");
+            data.put("commit", out.hash());
+            data.put("message", message);
+            data.put("files", out.files());
+            if (rootId != null) {
+                data.put("gitRootId", rootId);
+            }
+            events.publish("git:commit", w.id(), data);
+            var status = new LinkedHashMap<String, Object>();
+            status.put("workspaceId", w.id());
+            Map<String, Object> st;
+            try {
+                st = GitStatus.toWire(GitStatus.status(worktree));
+            } catch (RpcException e) {
+                st = GitStatus.emptyWire();
+            }
+            status.put("status", st);
+            if (rootId != null) {
+                status.put("gitRootId", rootId);
+            }
+            events.publish("changes:git-status", w.id(), status);
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", true);
+        m.put("hash", out.hash());
+        m.put("files", out.files());
+        m.put("fileCount", (long) out.files().size());
+        return m;
     }
 }

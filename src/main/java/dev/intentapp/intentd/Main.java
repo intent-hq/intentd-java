@@ -125,7 +125,8 @@ public final class Main {
             new CommentService(store, events, notes).register(router);
             new PrimitiveService(notes).register(router);
             new SearchService(store, events, workspaces).register(router);
-            new GitService(store).register(router);
+            var git = new GitService(store);
+            git.register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             var server = new ServerService(config, tokens, cert, wss);
@@ -139,6 +140,7 @@ public final class Main {
             settings.onServerChanges(server::check, server::apply);
             settings.register(router);
             workspaces.useSettings(settings);
+            git.use(settings, events);
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");

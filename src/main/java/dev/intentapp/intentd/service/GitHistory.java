@@ -1,10 +1,14 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -214,28 +218,86 @@ final class GitHistory {
         }
         Commit c = parse(meta.out().substring(0, meta.out().lastIndexOf('\u001e')));
         String parent = GitCli.commitOf(repo, hash + "^1");
-        var cmd = new ArrayList<>(List.of("diff-tree", "-r", "-z", "--raw", "--numstat", "--no-renames",
-                "--no-color", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv"));
-        if (parent == null) {
-            cmd.add("--root");
-            cmd.add(hash);
-        } else {
-            cmd.add(parent);
-            cmd.add(hash);
+        List<Map<String, Object>> stats = parent == null ? numstat(repo, "diff-tree", "--root", hash) : numstat(repo, "diff-tree", parent, hash);
+        var files = new ArrayList<Object>();
+        var fileDetails = new ArrayList<Object>();
+        for (var st : stats) {
+            files.add(st.get("path"));
+            fileDetails.add(st);
         }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("commitHash", hash);
+        m.put("author", c.author());
+        m.put("authorEmail", c.email());
+        m.put("date", c.date());
+        m.put("message", c.message());
+        m.put("files", files);
+        m.put("fileDetails", fileDetails);
+        return m;
+    }
+
+    /**
+     * libgit2's {@code diff_to_file_summaries} for one git diff command
+     * ({@code diff-tree A B}, {@code diff-index [--cached] HEAD}, {@code
+     * diff-files}): path-ordered {@code { path, additions, deletions }},
+     * binary files 0 / 0, a type change split into a deletion and an
+     * addition counted per side (a work-tree side is read from disk).
+     */
+    static List<Map<String, Object>> numstat(Path repo, String... diffArgs) {
+        var cmd = new ArrayList<String>();
+        // Work-tree diffs go through porcelain "git diff", which refreshes stat data first
+        // (diff-files would list files whose timestamps changed but whose content did not).
+        boolean workTree = diffArgs[0].equals("diff-files") || (diffArgs[0].equals("diff-index") && !List.of(diffArgs).contains("--cached"));
+        cmd.add(workTree ? "diff" : diffArgs[0]);
+        cmd.addAll(List.of("-r", "-z", "--raw", "--no-abbrev", "--numstat", "--no-renames",
+                "--no-color", "--ignore-submodules=none", "--no-ext-diff", "--no-textconv"));
+        cmd.addAll(List.of(diffArgs).subList(1, diffArgs.length));
         Result diff = GitCli.run(repo, cmd.toArray(String[]::new));
         if (!diff.ok()) {
             throw RpcException.internal(diff.err().strip());
         }
         // --raw records (":old new oldsha newsha T\0path\0") come first, then numstat ("a\td\tpath\0").
         var typechanged = new HashMap<String, String[]>();
-        var files = new ArrayList<Object>();
-        var fileDetails = new ArrayList<Object>();
+        var gitlinks = new HashSet<String>();
+        var unmerged = new HashSet<String>();
+        var seenUnmerged = new HashSet<String>();
+        var emptyIta = new HashSet<String>();
+        if (diffArgs[0].equals("diff-files") || diffArgs[0].equals("diff-index")) {
+            for (String rec : GitCli.run(repo, "ls-files", "-u", "-z")
+                    .out()
+                    .split("\0")) {
+                int tab = rec.indexOf('\t');
+                if (tab > 0) {
+                    unmerged.add(rec.substring(tab + 1));
+                }
+            }
+        }
+        boolean filesDiff = diffArgs[0].equals("diff-files");
+        boolean workTreeDiff = diffArgs[0].equals("diff-index") && !List.of(diffArgs).contains("--cached");
+        var out = new ArrayList<Map<String, Object>>();
         String[] recs = diff.out().split("\0", -1);
         for (int i = 0; i < recs.length; i++) {
             String rec = recs[i];
             if (rec.startsWith(":")) {
                 String[] raw = rec.split(" ");
+                if (i + 1 < recs.length
+                        && raw.length >= 5
+                        && raw[0].equals(":160000")
+                        && raw[1].equals("160000")) {
+                    // A pin change or a dirty submodule: libgit2 diffs the two "Subproject commit"
+                    // lines (the work-tree one marked -dirty), so it always counts 1 / 1.
+                    gitlinks.add(recs[i + 1]);
+                }
+                if (filesDiff
+                        && i + 1 < recs.length
+                        && raw.length >= 5
+                        && raw[4].equals("A")) {
+                    // An intent-to-add entry: libgit2 sees an empty index blob, so an empty file is unchanged.
+                    emptyIta.add(recs[i + 1]);
+                }
+                if (i + 1 < recs.length && raw.length >= 5 && raw[4].equals("U")) {
+                    unmerged.add(recs[i + 1]);
+                }
                 if (i + 1 < recs.length && raw.length >= 5 && raw[4].equals("T")) {
                     typechanged.put(recs[i + 1],
                             new String[] {raw[0].substring(1), raw[1], raw[2], raw[3]});
@@ -249,28 +311,25 @@ final class GitHistory {
             }
             long adds = f[0].equals("-") ? 0L : Long.parseLong(f[0]);
             long dels = f[1].equals("-") ? 0L : Long.parseLong(f[1]);
-            if (typechanged.containsKey(f[2])) {
-                // libgit2 (no INCLUDE_TYPECHANGE) splits a type change into a deletion and an
-                // addition, each counted on its own side.
-                String[] t = typechanged.get(f[2]);
-                files.add(f[2]);
-                fileDetails.add(stat(f[2], 0, sideLines(repo, t[0], t[2])));
-                files.add(f[2]);
-                fileDetails.add(stat(f[2], sideLines(repo, t[1], t[3]), 0));
+            String[] t = typechanged.get(f[2]);
+            if (emptyIta.contains(f[2]) && adds == 0 && dels == 0) {
+                continue;
+            }
+            if ((filesDiff || workTreeDiff) && unmerged.contains(f[2])) {
+                // libgit2 lists a conflicted entry once, without a patch: 0 / 0.
+                if (seenUnmerged.add(f[2])) {
+                    out.add(stat(f[2], 0, 0));
+                }
+            } else if (t != null) {
+                out.add(stat(f[2], 0, sideLines(repo, t[0], t[2], null)));
+                out.add(stat(f[2], sideLines(repo, t[1], t[3], f[2]), 0));
+            } else if (gitlinks.contains(f[2])) {
+                out.add(stat(f[2], 1, 1));
             } else {
-                files.add(f[2]);
-                fileDetails.add(stat(f[2], adds, dels));
+                out.add(stat(f[2], adds, dels));
             }
         }
-        var m = new LinkedHashMap<String, Object>();
-        m.put("commitHash", hash);
-        m.put("author", c.author());
-        m.put("authorEmail", c.email());
-        m.put("date", c.date());
-        m.put("message", c.message());
-        m.put("files", files);
-        m.put("fileDetails", fileDetails);
-        return m;
+        return out;
     }
 
     /**
@@ -290,11 +349,26 @@ final class GitHistory {
      * Lines on one side of a split type change: 0 for binary, 1 for a submodule
      * pin.
      */
-    private static long sideLines(Path repo, String mode, String sha) {
+    private static long sideLines(Path repo, String mode, String sha,
+            String workPath) {
         if (mode.equals("160000")) {
             return 1;
         }
-        byte[] b = GitCli.runBytes(repo, "cat-file", "blob", sha);
+        byte[] b;
+        if (sha.matches("0+") && workPath != null) {
+            // The work-tree side: the file, or a symlink's target text.
+            Path p = repo.resolve(workPath);
+            try {
+                b = Files.isSymbolicLink(p) ? Files.readSymbolicLink(p)
+                        .toString()
+                        .getBytes(StandardCharsets.UTF_8)
+                        : Files.readAllBytes(p);
+            } catch (IOException e) {
+                b = null;
+            }
+        } else {
+            b = GitCli.runBytes(repo, "cat-file", "blob", sha);
+        }
         if (b == null || isBinary(b)) {
             return 0;
         }

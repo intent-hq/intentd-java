@@ -619,6 +619,23 @@ public final class Store implements AutoCloseable {
      * The per-workspace {@code git.autoCommit} override seeded at create
      * (store-only).
      */
+    /**
+     * The per-workspace {@code git.autoCommit} override, or null when unset (or
+     * no such workspace).
+     */
+    public Boolean autoCommitEnabled(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT auto_commit_enabled FROM workspace WHERE id = ?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                int v = rs.getInt(1);
+                return rs.wasNull() ? null : v != 0;
+            }
+        }
+    }
+
     public void setAutoCommitEnabled(Connection c, String id, Boolean enabled) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement("UPDATE workspace SET auto_commit_enabled = ? WHERE id = ?")) {
             if (enabled == null) {
