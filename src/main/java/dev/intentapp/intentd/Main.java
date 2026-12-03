@@ -224,6 +224,7 @@ public final class Main {
             eventSubs.register(router);
             agents.useSubscriptions(eventSubs);
             eventSubs.healOnStartup();
+            agents.startWatches();
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);
             agents.useMcp(mcp);

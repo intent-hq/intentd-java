@@ -874,7 +874,7 @@ public final class TaskWriteService {
      * The newest live assignee ({@code scan_assigned_agents().live_session}):
      * a session that exists, is not retired, not deleted and not poisoned.
      */
-    private Map<String, Object> liveAssignee(Connection db, List<String> assigned) throws SQLException {
+    static Map<String, Object> liveAssignee(Store store, Connection db, List<String> assigned) throws SQLException {
         for (int i = assigned.size() - 1; i >= 0; i--) {
             var rows = store.rows(db, "SELECT id, name, status, retired_at, stop_reason FROM agent_session WHERE id = ?",
                     assigned.get(i));
@@ -929,7 +929,7 @@ public final class TaskWriteService {
                             && !force
                             && !task.status().equals("complete")
                             && !task.status().equals("cancelled")) {
-                        var live = liveAssignee(db, task.assignedAgentIds());
+                        var live = liveAssignee(store, db, task.assignedAgentIds());
                         if (live != null) {
                             throw RpcException.invalidParams("invalid params: Task is already being worked by agent "
                                     + live.get("id")

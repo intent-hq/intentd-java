@@ -1056,6 +1056,161 @@ final class AgentBindings implements Bindings {
         throw new HostError(key + " must be a string, got: " + Json.write(v));
     }
 
+    static final List<String> DELEGATE_OPTIONS = List.of(
+            "taskNoteId",
+            "noteId",
+            "taskText",
+            "agentInstructions",
+            "specialist",
+            "model",
+            "provider",
+            "reasoningEffort",
+            "behaviorPrompt",
+            "waitMode",
+            "skipAutoCommit",
+            "isolation",
+            "force",
+            "placement",
+            "tasks",
+            "greedy");
+    static final List<String> PLACEMENT_MEMBERS = List.of("target", "checkout", "os", "arch", "nodeId", "exclusive",
+            "cloudMachineId");
+
+    /** {@code misplaced_member}. */
+    static String misplacedMember(Map<?, ?> params) {
+        for (String member : PLACEMENT_MEMBERS) {
+            if (params.containsKey(member)) {
+                return "`" + member + "` belongs inside `placement`, e.g. { placement: { " + member + ": ... } }";
+            }
+        }
+        return null;
+    }
+
+    /** {@code check_option_keys}. */
+    static void checkOptions(Map<?, ?> params, String what,
+            List<String> accepted) {
+        String misplaced = misplacedMember(params);
+        if (misplaced != null) {
+            throw new HostError(misplaced);
+        }
+        for (Object k : params.keySet()) {
+            if (!accepted.contains(k)) {
+                throw new HostError("unknown option `"
+                        + k
+                        + "` for "
+                        + what
+                        + "; accepted options: "
+                        + String.join(", ", accepted));
+            }
+        }
+    }
+
+    /** {@code pending_send_refusal}: one pending message per sender and target. */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> pendingSendRefusal(String target) {
+        List<Object> queue;
+        try {
+            queue = (List<Object>) fetchQueueWithCount(target)[0];
+        } catch (HostError e) {
+            return null;
+        }
+        String pending = null;
+        for (Object o : queue) {
+            var e = (Map<String, Object>) o;
+            if (!Boolean.TRUE.equals(e.get("editing")) && session.id.equals(e.get("fromAgentId")) && e.get("id") instanceof String id) {
+                pending = id;
+                break;
+            }
+        }
+        if (pending == null) {
+            return null;
+        }
+        var shown = new ArrayList<Object>();
+        for (Object e : queue) {
+            shown.add(truncateEntryContent(e));
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", false);
+        out.put("refused", true);
+        out.put("agentId", target);
+        out.put("error", "send refused: only one pending message per target is allowed, and you already have a pending " + "message (id: " + pending + ") in this agent's queue");
+        out.put("pendingMessageId", pending);
+        out.put("queueLength", (long) queue.size());
+        out.put("queue", shown);
+        out.put("instruction", "Only one pending message per target is allowed. Either keep your existing entry as-is, "
+                + "or re-send ONE message combining everything you want to say with `replacePending: true` in the "
+                + "options-object third argument — it sends the new message and retracts your pending entry in a single "
+                + "call (the entry is only removed after the new message is accepted, so nothing is lost if the send "
+                + "fails; the result reports `replaced`/`replaceOutcome`). Manual removeQueuedMessage + re-send still "
+                + "works but is NOT atomic (the pending entry is gone even if the re-send then fails). Either way the "
+                + "re-sent message lands at the END of the queue.");
+        return out;
+    }
+
+    /** {@code delivery_outcome}. */
+    static String deliveryOutcome(Map<String, Object> obj) {
+        boolean ok = Boolean.TRUE.equals(obj.get("ok")) || Boolean.TRUE.equals(obj.get("success"));
+        if (!ok) {
+            return null;
+        }
+        Map<?, ?> flags = obj.get("result") instanceof Map<?, ?> inner ? inner : obj;
+        if (Boolean.TRUE.equals(flags.get("queued"))) {
+            return "queued";
+        }
+        if (flags.get("turnId") != null || Boolean.TRUE.equals(flags.get("deduplicated"))) {
+            return "delivered";
+        }
+        return null;
+    }
+
+    /** {@code project_specialist_row}. */
+    static Map<String, Object> projectSpecialistRow(Map<String, Object> def) {
+        var row = new LinkedHashMap<String, Object>();
+        for (String k : List.of("id", "name", "description")) {
+            row.put(k,
+                    def.containsKey(k) && def.get(k) != null
+                            ? def.get(k)
+                            : "");
+        }
+        if (Boolean.TRUE.equals(def.get("hidden"))) {
+            row.put("hidden", true);
+        }
+        if (def.get("aliases") instanceof List<?> aliases && !aliases.isEmpty()) {
+            row.put("aliases", new ArrayList<Object>(aliases));
+        }
+        if (def.get("resolvedProvider") instanceof String provider && def.get("resolvedModel") instanceof String model) {
+            var dm = new LinkedHashMap<String, Object>();
+            dm.put("provider", provider);
+            dm.put("model", model);
+            if (def.get("resolvedReasoningEffort") instanceof String effort) {
+                dm.put("reasoningEffort", effort);
+            }
+            row.put("defaultModel", dm);
+        }
+        var options = new ArrayList<Object>();
+        if (def.get("modelOptions") instanceof List<?> opts) {
+            for (Object o : opts) {
+                if (!(o instanceof Map<?, ?> opt) || !(opt.get("model") instanceof String model)) {
+                    continue;
+                }
+                var out = new LinkedHashMap<String, Object>();
+                if (opt.get("provider") instanceof String provider) {
+                    out.put("provider", provider);
+                }
+                out.put("model", model);
+                if (opt.get("hint") instanceof String hint && !hint.isEmpty()) {
+                    out.put("hint", hint);
+                }
+                if (opt.get("reasoningEffort") instanceof String effort) {
+                    out.put("reasoningEffort", effort);
+                }
+                options.add(out);
+            }
+        }
+        row.put("modelOptions", options);
+        return row;
+    }
+
     @SuppressWarnings("unchecked")
     private Object agent(String method, Map<?, ?> a) {
         switch (method) {
@@ -1202,6 +1357,351 @@ final class AgentBindings implements Bindings {
                 out.put("ok", true);
                 out.put("subscriptionId", id);
                 return out;
+            }
+            case "delegate" -> {
+                checkOptions(a, "ws.agent.delegate", DELEGATE_OPTIONS);
+                if (a.get("tasks") instanceof List<?> entries) {
+                    for (Object e : entries) {
+                        if (e instanceof Map<?, ?> m) {
+                            String misplaced = misplacedMember(m);
+                            if (misplaced != null) {
+                                throw new HostError(misplaced);
+                            }
+                        }
+                        if (!(e instanceof String) && !(e instanceof Map<?, ?> m2 && m2.get("taskNoteId") instanceof String)) {
+                            throw new HostError("tasks entries must be task note id strings or { taskNoteId, specialist?, " + "model?, provider?, reasoningEffort?, placement? } objects, got: " + Json.write(e));
+                        }
+                    }
+                }
+                var input = (Map<String, Object>) Json.parse(Json.write(a));
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.delegate(session.workspaceId, input, session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                insertAgentLinks(session.workspaceId, v);
+                if (v.get("agentId") instanceof String) {
+                    var where = new LinkedHashMap<String, Object>();
+                    where.put("target", "local");
+                    v.put("runsOn", where);
+                }
+                return v;
+            }
+            case "send" -> {
+                String target = reqStr(a, "agentId", "agentId is required");
+                String message = reqStr(a, "message", "message is required");
+                boolean replacePending = a.get("replacePending") instanceof Boolean b && b;
+                String priority = optStr(a, "priority");
+                if (priority == null) {
+                    priority = "interrupt";
+                } else if (priority.equals("queue")) {
+                    priority = "normal";
+                }
+                if (callerRetired()) {
+                    throw new HostError("host: this agent session is retired — the session is inert and no further " + "workspace_api calls run (only the user can restore it via agent.restore)");
+                }
+                String messageId = "user-msg-" + UUID.randomUUID();
+                String pendingId = null;
+                var refusal = pendingSendRefusal(target);
+                if (refusal != null) {
+                    if (!replacePending) {
+                        return refusal;
+                    }
+                    pendingId = (String) refusal.get("pendingMessageId");
+                }
+                Object metadata = a.get("messageMetadata");
+                String fprio = priority;
+                Map<String, Object> result;
+                try {
+                    result = CallerAgent.runAs(
+                            session.id,
+                            () -> runtime.service.sendFromAgent(session.workspaceId, target, message, messageId, fprio, metadata,
+                                    session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                Map<String, Object> replaceReport = null;
+                if (replacePending) {
+                    if (pendingId != null) {
+                        boolean removed = runtime.service.removeOwnedQueued(target, pendingId, session.id);
+                        replaceReport = new LinkedHashMap<>();
+                        replaceReport.put("replaced", removed);
+                        replaceReport.put(removed ? "replacedMessageId" : "replaceOutcome", removed ? pendingId : "drained");
+                    } else {
+                        replaceReport = new LinkedHashMap<>();
+                        replaceReport.put("replaced", false);
+                        replaceReport.put("replaceOutcome", "none");
+                    }
+                }
+                String sub = runtime.watches == null ? null : runtime.watches.senderWatch(session.workspaceId, session.id, target);
+                if (sub != null) {
+                    result.put("subscriptionId", sub);
+                    result.put("message", "You will be notified when the agent responds.");
+                }
+                result.putIfAbsent("ok", true);
+                result.put("agentId", target);
+                result.putIfAbsent("messageId", messageId);
+                String delivery = deliveryOutcome(result);
+                if (delivery != null) {
+                    result.put("delivery", delivery);
+                }
+                if (replaceReport != null) {
+                    result.putAll(replaceReport);
+                }
+                return result;
+            }
+            case "sendToTask" -> {
+                String taskNoteId = reqStr(a, "taskNoteId", "taskNoteId is required");
+                String message = reqStr(a, "message", "message is required");
+                boolean replacePending = a.get("replacePending") instanceof Boolean b && b;
+                String priority = optStr(a, "priority");
+                if (priority == null) {
+                    priority = "interrupt";
+                } else if (priority.equals("queue")) {
+                    priority = "normal";
+                }
+                if (callerRetired()) {
+                    throw new HostError("host: this agent session is retired — the session is inert and no further " + "workspace_api calls run (only the user can restore it via agent.restore)");
+                }
+                String guardTarget = null;
+                String pendingId = null;
+                try {
+                    guardTarget = runtime.service.firstAssignee(session.workspaceId, taskNoteId);
+                } catch (RpcException e) {
+                    guardTarget = null;
+                }
+                if (guardTarget != null) {
+                    var refusal = pendingSendRefusal(guardTarget);
+                    if (refusal != null) {
+                        if (!replacePending) {
+                            refusal.put("taskNoteId", taskNoteId);
+                            return refusal;
+                        }
+                        pendingId = (String) refusal.get("pendingMessageId");
+                    } else {
+                        guardTarget = null;
+                    }
+                }
+                Object metadata = a.get("messageMetadata");
+                String messageId = "user-msg-" + UUID.randomUUID();
+                String fprio = priority;
+                Map<String, Object> result;
+                try {
+                    result = CallerAgent.runAs(
+                            session.id,
+                            () -> runtime.service.sendToTask(session.workspaceId, taskNoteId, message, messageId, fprio, metadata,
+                                    session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                String target = result.get("agentId") instanceof String t ? t : null;
+                Map<String, Object> replaceReport = null;
+                if (replacePending) {
+                    replaceReport = new LinkedHashMap<>();
+                    if (pendingId != null && guardTarget != null && guardTarget.equals(target)) {
+                        boolean removed = runtime.service.removeOwnedQueued(target, pendingId, session.id);
+                        replaceReport.put("replaced", removed);
+                        replaceReport.put(removed ? "replacedMessageId" : "replaceOutcome", removed ? pendingId : "drained");
+                    } else if (pendingId != null && guardTarget != null) {
+                        replaceReport.put("replaced", false);
+                        replaceReport.put("replaceOutcome", "reassigned");
+                    } else {
+                        replaceReport.put("replaced", false);
+                        replaceReport.put("replaceOutcome", "none");
+                    }
+                }
+                if (target != null && runtime.watches != null) {
+                    String sub = runtime.watches.senderWatch(session.workspaceId, session.id, target);
+                    if (sub != null) {
+                        result.put("subscriptionId", sub);
+                        result.put("message", "You will be notified when the agent responds.");
+                    }
+                }
+                result.putIfAbsent("ok", true);
+                result.put("taskNoteId", taskNoteId);
+                String delivery = deliveryOutcome(result);
+                if (delivery != null) {
+                    result.put("delivery", delivery);
+                }
+                if (replaceReport != null) {
+                    result.putAll(replaceReport);
+                }
+                return result;
+            }
+            case "wakeOrCreate" -> {
+                String taskNoteId = reqStr(a, "taskNoteId", "taskNoteId is required");
+                String context = reqStr(a, "contextMessage", "contextMessage is required");
+                var depthRow = runtime.store.tx(db -> runtime.store.rows(db, "SELECT delegation_depth FROM agent_session WHERE id = ? AND workspace_id = ?",
+                        session.id, session.workspaceId));
+                long depth = !depthRow.isEmpty() && depthRow.getFirst().get("delegation_depth") instanceof Number d
+                        ? d.longValue()
+                        : 0;
+                if (!depthRow.isEmpty() && depth >= AgentService.MAX_DELEGATION_DEPTH) {
+                    throw new HostError("Cannot delegate task: maximum delegation depth (" + AgentService.MAX_DELEGATION_DEPTH + ") reached. You are at depth " + depth + ". Please complete this task directly instead of delegating further.");
+                }
+                Map<String, Object> create = null;
+                Object options = a.get("options");
+                if (options != null) {
+                    if (!(options instanceof Map<?, ?> om)) {
+                        throw new HostError("wakeOrCreate options must be an object");
+                    }
+                    for (Object k : om.keySet()) {
+                        if (!"create".equals(k)) {
+                            throw new HostError("wakeOrCreate options accept only `create`, not `" + k + "`");
+                        }
+                    }
+                    if (om.get("create") instanceof Map<?, ?> cm) {
+                        checkOptions(cm, "wakeOrCreate options.create", AgentService.WAKE_CREATE_OPTIONS);
+                        create = (Map<String, Object>) Json.parse(Json.write(cm));
+                    } else if (om.get("create") != null) {
+                        throw new HostError("invalid wakeOrCreate options.create: invalid type: " + Json.write(om.get("create")) + ", expected struct AgentWakeCreateOptions");
+                    }
+                }
+                Object metadata = a.get("messageMetadata");
+                String model = optStr(a, "model");
+                String effort = optStr(a, "reasoningEffort");
+                var fcreate = create;
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(
+                            session.id,
+                            () -> runtime.service.wakeOrCreate(session.workspaceId, taskNoteId, context, model, effort, metadata,
+                                    fcreate, session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                v.put("taskNoteId", taskNoteId);
+                insertAgentLinks(session.workspaceId, v);
+                if (v.get("agentId") instanceof String) {
+                    var where = new LinkedHashMap<String, Object>();
+                    where.put("target", "local");
+                    v.put("runsOn", where);
+                }
+                return v;
+            }
+            case "stop", "delete" -> {
+                boolean delete = method.equals("delete");
+                checkOptions(a, "ws.agent." + method,
+                        delete ? List.of("agentId") : List.of("agentId", "reason"));
+                String target = reqStr(a, "agentId", "agentId is required");
+                String reason = optStrStrict(a, "reason");
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.endDescendant(session.id, target, delete, reason));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "retire" -> {
+                String reason = optStr(a, "reason");
+                var p = wsParams();
+                p.put("agentId", session.id);
+                if (reason != null) {
+                    p.put("reason", reason);
+                }
+                var v = (Map<String, Object>) agentRpc("agent.retire", p, session.id);
+                var out = new LinkedHashMap<String, Object>(v);
+                out.putIfAbsent("ok", true);
+                out.put("agentId", session.id);
+                out.put("retired", true);
+                if (reason != null) {
+                    out.put("reason", reason);
+                }
+                return out;
+            }
+            case "removeQueuedMessage" -> {
+                String target = reqStr(a, "agentId", "agentId is required");
+                String messageId = reqStr(a, "messageId", "messageId is required");
+                var gp = wsParams();
+                gp.put("agentId", target);
+                agentRpc("agent.get", gp, target);
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.removeOwnedQueuedOp(target, messageId, session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                v.put("agentId", target);
+                return v;
+            }
+            case "listSpecialists" -> {
+                var p = wsParams();
+                p.put("includeProject", true);
+                var r = (Map<String, Object>) rpc("specialist.list", p);
+                if (!(r.get("specialists") instanceof List<?> specs)) {
+                    throw new HostError("specialist.list returned invalid shape");
+                }
+                var out = new ArrayList<Object>();
+                for (Object o : specs) {
+                    out.add(projectSpecialistRow((Map<String, Object>) o));
+                }
+                return out;
+            }
+            case "requestDiscussion", "reportBlocker" -> {
+                String reason = reqStr(a, "reason", "reason is required");
+                String kind = method.equals("reportBlocker") ? "blocker" : "discussion";
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.requestAttention(session.workspaceId, kind, reason, session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "reportToParent" -> {
+                if (!a.containsKey("report")) {
+                    throw new HostError("report is required");
+                }
+                Object report = a.get("report");
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.reportToParent(session.workspaceId, report, session.id));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "watch" -> {
+                String target = reqStr(a, "agentId", "agentId is required");
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.watches.watch(session.workspaceId, session.id, target));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "unwatch" -> {
+                String sub = optStr(a, "subscriptionId");
+                String target = optStr(a, "agentId");
+                if (sub != null && sub.isEmpty()) {
+                    sub = null;
+                }
+                if (target != null && target.isEmpty()) {
+                    target = null;
+                }
+                if (sub == null && target == null) {
+                    throw new HostError("subscriptionId or agentId is required");
+                }
+                String fsub = sub;
+                String ftarget = target;
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.watches.unwatch(session.id, fsub, ftarget));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
             }
             default -> throw new HostError("host: unknown method `agent." + method + "`");
         }

@@ -1,10 +1,13 @@
 package dev.intentapp.intentd.service;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
 import dev.intentapp.intentd.event.EventBus;
@@ -446,6 +449,134 @@ final class AgentQueue {
     }
 
     /** {@code publish_queue_updated}: write through, then publish. */
+    // ---- held messages (report debounce) -------------------------------------------------------
+
+    /**
+     * {@code enqueue_held_message}: a non-user entry held until {@code
+     * holdUntil}; an existing hold of the same kind for the same child is
+     * replaced in place (content, metadata, hold time).
+     */
+    Enqueued enqueueHeld(String agentId, String content, Object metadata,
+                         String holdKind, String holdUntil, String childAgentId) {
+        synchronized (lock) {
+            var queue = live.computeIfAbsent(agentId, k -> new ArrayList<>());
+            for (int i = 0; i < queue.size(); i++) {
+                var m = queue.get(i);
+                if (holdKind.equals(m.holdKind) && childAgentId.equals(m.childAgentId)) {
+                    m.content = content;
+                    m.messageMetadata = metadata;
+                    m.holdUntil = holdUntil;
+                    m.queuedAt = Ids.now();
+                    return new Enqueued(m.copy(), i);
+                }
+            }
+            var q = new QueuedMessage();
+            q.id = "user-msg-" + UUID.randomUUID();
+            q.turnId = q.id;
+            q.content = content;
+            q.queuedAt = Ids.now();
+            q.messageMetadata = metadata;
+            q.userOrigin = false;
+            q.holdKind = holdKind;
+            q.holdUntil = holdUntil;
+            q.childAgentId = childAgentId;
+            q.correlationOrderKnown = true;
+            queue.add(q);
+            return new Enqueued(q.copy(), queue.size() - 1);
+        }
+    }
+
+    /**
+     * {@code retract_held_message}: remove and return the hold of this kind for
+     * this child.
+     */
+    QueuedMessage retractHeld(String agentId, String childAgentId, String holdKind) {
+        synchronized (lock) {
+            var queue = live.get(agentId);
+            if (queue == null) {
+                return null;
+            }
+            for (int i = 0; i < queue.size(); i++) {
+                var m = queue.get(i);
+                if (holdKind.equals(m.holdKind) && childAgentId.equals(m.childAgentId)) {
+                    return queue.remove(i);
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * {@code is_undelivered_report_wake}: every metadata event is this child's
+     * {@code agent:reportToParent}.
+     */
+    static boolean isUndeliveredReportWake(QueuedMessage m, String childAgentId) {
+        if (!(m.messageMetadata instanceof Map<?, ?> md) || !(md.get("events") instanceof List<?> events) || events.isEmpty()) {
+            return false;
+        }
+        for (Object e : events) {
+            if (!(e instanceof Map<?, ?> ev)
+                    || !"agent:reportToParent".equals(ev.get("type"))
+                    || !(ev.get("data") instanceof Map<?, ?> d)
+                    || !childAgentId.equals(d.get("agentId"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@code retract_flushed_report_messages}: un-held, undelivered report
+     * wakes from this child, oldest first.
+     */
+    List<QueuedMessage> retractFlushedReports(String agentId, String childAgentId) {
+        synchronized (lock) {
+            var queue = live.get(agentId);
+            var removed = new ArrayList<QueuedMessage>();
+            if (queue == null) {
+                return removed;
+            }
+            var it = queue.iterator();
+            while (it.hasNext()) {
+                var m = it.next();
+                if (m.holdKind == null && !m.editing && isUndeliveredReportWake(m, childAgentId)) {
+                    removed.add(m);
+                    it.remove();
+                }
+            }
+            return removed;
+        }
+    }
+
+    /**
+     * {@code flush_expired_hold}: clear an expired hold (within 250 ms of its
+     * time); returns the time to re-arm for, "" when cleared, null when gone.
+     */
+    String flushExpiredHold(String agentId, String messageId) {
+        synchronized (lock) {
+            var queue = live.get(agentId);
+            if (queue == null) {
+                return null;
+            }
+            for (var m : queue) {
+                if (m.id.equals(messageId) && m.holdKind != null) {
+                    try {
+                        long remaining = Duration.between(Instant.now(), Instant.parse(m.holdUntil)).toMillis();
+                        if (remaining > 250) {
+                            return m.holdUntil;
+                        }
+                    } catch (RuntimeException e) {
+                        // unparsable: clear
+                    }
+                    m.holdKind = null;
+                    m.holdUntil = null;
+                    return "";
+                }
+            }
+            return null;
+        }
+    }
+
     void persistAndPublish(String agentId, String workspaceId) {
         persist(agentId);
         publishUpdated(agentId, workspaceId);

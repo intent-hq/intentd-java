@@ -90,6 +90,8 @@ final class AgentRuntime {
     volatile NoteService notes;
     volatile CommentService comments;
     volatile EventSubscriptions subscriptions;
+    volatile CompletionWatches watches;
+    volatile AgentService service;
 
     /**
      * The MCP service (Intent's configured servers for the skills block), when
@@ -1839,10 +1841,16 @@ final class AgentRuntime {
             if (outcome.equals("done")) {
                 setStatus(s, "idle", false, false);
                 busy.remove(s.id);
+                if (service != null) {
+                    service.flushDeferredAttention(s.id);
+                }
                 queue.persist(s.id);
                 drain(s);
             } else if (outcome.equals("failed")) {
                 busy.remove(s.id);
+                if (service != null) {
+                    service.flushDeferredAttention(s.id);
+                }
             }
         }
     }
@@ -1930,7 +1938,7 @@ final class AgentRuntime {
                 idle.put("lastResponseSummary", summary);
             }
             stampSessionSummary(s.id, idle);
-            idle.put("isWaitingForOtherAgents", false);
+            idle.put("isWaitingForOtherAgents", watches != null && !watches.waitingForParent(s.id).isEmpty());
             if (!queue.hasReadyToSend(s.id)) {
                 events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
             }

@@ -1,0 +1,577 @@
+package dev.intentapp.intentd.service;
+
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * Parent→child completion watches ({@code agent_subscriptions.rs}): the
+ * registry behind {@code ws.agent.watch} / {@code unwatch}. A watch wakes its
+ * parent once, when the child settles ({@code agent:idle} with nothing still
+ * pending, {@code agent:failed}, {@code agent:deleted}, {@code
+ * agent:retired}), with the harness {@code completion_wake} text and the
+ * {@code event_notification} metadata; the ungrouped watch is then retired.
+ * Watches are persisted ({@code completion_watch}) and rehydrated at startup.
+ *
+ * <p>Not ported yet: delegation groups ({@code after_all}), report-time wakes
+ * ({@code reportToParent}), monitoring-idle advisories (the child idles while
+ * only its event subscriptions are pending: the watch waits), attention
+ * fan-out, stall suspicion, leases and the deferred-completion redelivery.
+ */
+public final class CompletionWatches {
+    private static final Logger LOG = System.getLogger("intentd.completion-watches");
+
+    record Watch(
+            String id,
+            String parentWorkspaceId,
+            String childWorkspaceId,
+            String parentAgentId,
+            String parentAgentName,
+            String childAgentId,
+            String groupId,
+            String createdAt,
+            boolean reportDelivered,
+            boolean wakeOnAttention,
+            boolean completionOnly) {}
+
+    private final Store store;
+    private final EventBus events;
+    private final AgentService agents;
+    private final AgentRuntime runtime;
+    private final List<Watch> watches = new CopyOnWriteArrayList<>();
+    private final Object lock = new Object();
+
+    /**
+     * {@code delivered_report_ts} per parent|child pair (in memory only, like
+     * intentd).
+     */
+    private final Map<String, String> deliveredReportTs = new ConcurrentHashMap<>();
+
+    /**
+     * {@code stamp_watch_delivered_report_ts}: the report wake for this pair
+     * was handed off.
+     */
+    void stampDeliveredReport(String parent, String child, String reportTs) {
+        deliveredReportTs.put(parent + "|" + child, reportTs);
+    }
+
+    /**
+     * {@code merge_held_report_metadata}: held events first, then the terminal
+     * ones.
+     */
+    @SuppressWarnings("unchecked")
+    static void mergeHeldReportMetadata(Map<String, Object> metadata, Object held) {
+        if (!(held instanceof Map<?, ?> hm) || !(hm.get("events") instanceof List<?> heldEvents) || heldEvents.isEmpty()) {
+            return;
+        }
+        var events = new ArrayList<Object>(heldEvents);
+        if (metadata.get("events") instanceof List<?> existing) {
+            events.addAll(existing);
+        }
+        var types = new ArrayList<Object>();
+        for (Object e : events) {
+            if (e instanceof Map<?, ?> ev && ev.get("type") instanceof String t && !types.contains(t)) {
+                types.add(t);
+            }
+        }
+        metadata.put("eventCount", (long) events.size());
+        metadata.put("eventTypes", types);
+        metadata.put("events", events);
+    }
+
+    CompletionWatches(Store store, EventBus events, AgentService agents,
+                      AgentRuntime runtime) {
+        this.store = store;
+        this.events = events;
+        this.agents = agents;
+        this.runtime = runtime;
+        events.listen(this::onEvent);
+    }
+
+    // ---- registry -----------------------------------------------------------------------------
+
+    /** {@code check_watch_scope}. */
+    static void checkWatchScope(String parentWorkspaceId, String childWorkspaceId) {
+        if (!parentWorkspaceId.equals(childWorkspaceId) && !WorkspaceService.CHIEF_ID.equals(parentWorkspaceId)) {
+            throw RpcException.invalidParams("invalid params: cross-workspace completion watch denied: parent in "
+                    + "workspace "
+                    + parentWorkspaceId
+                    + " may only watch agents in its own workspace (child is in "
+                    + "workspace "
+                    + childWorkspaceId
+                    + "); only chief-workspace parents may watch agents in any "
+                    + "workspace");
+        }
+    }
+
+    List<Watch> forParent(String parentAgentId) {
+        return watches.stream()
+                      .filter(w -> w.parentAgentId.equals(parentAgentId))
+                      .toList();
+    }
+
+    /** {@code waiting_watches_for_parent}: report-delivered watches excluded. */
+    List<Watch> waitingForParent(String parentAgentId) {
+        return watches.stream()
+                      .filter(w -> w.parentAgentId.equals(parentAgentId) && !w.reportDelivered)
+                      .toList();
+    }
+
+    List<Watch> forChild(String childAgentId) {
+        return watches.stream()
+                      .filter(w -> w.childAgentId.equals(childAgentId))
+                      .toList();
+    }
+
+    /**
+     * {@code register_agent_watch_durable} for an explicit watch: a pair that
+     * already has an ungrouped watch adopts it (an ask-only watch is upgraded
+     * to a full one); otherwise a new persisted watch.
+     */
+    String register(String parentWorkspaceId, String childWorkspaceId, String parentAgentId,
+                    String parentAgentName, String childAgentId, boolean explicit) {
+        checkWatchScope(parentWorkspaceId, childWorkspaceId);
+        synchronized (lock) {
+            for (Watch w : watches) {
+                if (w.parentAgentId.equals(parentAgentId) && w.childAgentId.equals(childAgentId) && w.groupId == null) {
+                    if (w.completionOnly || (explicit && !w.wakeOnAttention)) {
+                        var upgraded = new Watch(
+                                w.id,
+                                w.parentWorkspaceId,
+                                w.childWorkspaceId,
+                                w.parentAgentId,
+                                w.parentAgentName,
+                                w.childAgentId,
+                                null,
+                                w.createdAt,
+                                w.reportDelivered,
+                                w.wakeOnAttention || explicit,
+                                false);
+                        watches.set(watches.indexOf(w), upgraded);
+                        persist(upgraded);
+                    }
+                    return w.id;
+                }
+            }
+            var w = new Watch(
+                    UUID.randomUUID().toString(),
+                    parentWorkspaceId,
+                    childWorkspaceId,
+                    parentAgentId,
+                    parentAgentName,
+                    childAgentId,
+                    null,
+                    Ids.now(),
+                    false,
+                    explicit,
+                    false);
+            watches.add(w);
+            persist(w);
+            return w.id;
+        }
+    }
+
+    private void persist(Watch w) {
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT OR REPLACE INTO completion_watch (id, parent_workspace_id, " + "child_workspace_id, parent_agent_id, parent_agent_name, child_agent_id, group_id, report_delivered, " + "wake_on_attention, created_at, completion_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        w.id,
+                        w.parentWorkspaceId,
+                        w.childWorkspaceId,
+                        w.parentAgentId,
+                        w.parentAgentName,
+                        w.childAgentId,
+                        w.groupId,
+                        w.reportDelivered ? 1 : 0,
+                        w.wakeOnAttention ? 1 : 0,
+                        w.createdAt,
+                        w.completionOnly ? 1 : 0));
+    }
+
+    boolean remove(String id) {
+        boolean removed;
+        synchronized (lock) {
+            removed = watches.removeIf(w -> w.id.equals(id));
+        }
+        if (removed) {
+            store.tx(db -> store.exec(db, "DELETE FROM completion_watch WHERE id = ?", id));
+        }
+        return removed;
+    }
+
+    /** {@code remove_all_for_parent} (the parent was deleted or retired). */
+    int removeAllForParent(String parentAgentId) {
+        int n = 0;
+        for (Watch w : forParent(parentAgentId)) {
+            if (remove(w.id)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** {@code publish_subscriptions_changed}. */
+    void publishSubscriptionsChanged(String workspaceId, String parentAgentId) {
+        var waiting = new ArrayList<Object>();
+        for (Watch w : waitingForParent(parentAgentId)) {
+            if (!waiting.contains(w.childAgentId)) {
+                waiting.add(w.childAgentId);
+            }
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", parentAgentId);
+        data.put("isWaitingForOtherAgents", !waiting.isEmpty());
+        data.put("waitingForAgentIds", waiting);
+        events.publishSession("agent:subscriptions-changed", workspaceId, parentAgentId, data);
+    }
+
+    /**
+     * {@code heal_completion_watches_on_startup}: rehydrate rows whose parent
+     * and child are live.
+     */
+    public int healOnStartup() {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM completion_watch ORDER BY created_at"));
+        int loaded = 0;
+        for (var r : rows) {
+            String id = (String) r.get("id");
+            String parent = (String) r.get("parent_agent_id");
+            String child = (String) r.get("child_agent_id");
+            if (!live(parent)) {
+                store.tx(db -> store.exec(db, "DELETE FROM completion_watch WHERE id = ?", id));
+                continue;
+            }
+            if (watches.stream().anyMatch(w -> w.id.equals(id))) {
+                continue;
+            }
+            watches.add(
+                    new Watch(
+                            id,
+                            (String) r.get("parent_workspace_id"),
+                            (String) r.get("child_workspace_id"),
+                            parent,
+                            String.valueOf(r.get("parent_agent_name")),
+                            child,
+                            (String) r.get("group_id"),
+                            (String) r.get("created_at"),
+                            flag(r.get("report_delivered")),
+                            flag(r.get("wake_on_attention")),
+                            flag(r.get("completion_only"))));
+            loaded++;
+        }
+        return loaded;
+    }
+
+    private static boolean flag(Object v) {
+        return v instanceof Number n && n.longValue() != 0;
+    }
+
+    private boolean live(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT status FROM agent_session WHERE id = ?", agentId));
+        return !rows.isEmpty() && !"deleted".equals(rows.getFirst().get("status"));
+    }
+
+    /**
+     * {@code agent_watch_completion_for_sender_op} (SUB-1): arm the sender's
+     * watch on the target it messaged, unless the sender is a delegated
+     * background task, the target's own child, or the target is an
+     * independent top-level foreground agent. Returns the watch id or null.
+     */
+    @SuppressWarnings("unchecked")
+    String senderWatch(String workspaceId, String caller, String target) {
+        var t = store.tx(db -> store.rows(db, "SELECT workspace_id, parent_agent_id, delegation_depth, is_background, " + "metadata FROM agent_session WHERE id = ?", target));
+        if (t.isEmpty()) {
+            return null;
+        }
+        var c = store.tx(db -> store.rows(db, "SELECT name, workspace_id, parent_agent_id, is_background, metadata " + "FROM agent_session WHERE id = ?", caller));
+        Map<String, Object> cmeta = c.isEmpty() || !(c.getFirst().get("metadata") instanceof String cm)
+                ? Map.of()
+                : Json.parse(cm) instanceof Map<?, ?> mm ? (Map<String, Object>) mm : Map.of();
+        if (!c.isEmpty()) {
+            boolean bg = flag(c.getFirst().get("is_background")) || Boolean.TRUE.equals(cmeta.get("isBackground"));
+            if (bg && cmeta.get("createdByAgentId") instanceof String && cmeta.get("taskNoteId") instanceof String) {
+                return null;
+            }
+            if (target.equals(c.getFirst().get("parent_agent_id")) || target.equals(cmeta.get("createdByAgentId"))) {
+                return null;
+            }
+        }
+        var tr = t.getFirst();
+        Map<String, Object> tmeta = tr.get("metadata") instanceof String tm && Json.parse(tm) instanceof Map<?, ?> mm
+                ? (Map<String, Object>) mm
+                : Map.of();
+        boolean child = tr.get("parent_agent_id") != null
+                || (tr.get("delegation_depth") instanceof Number d && d.longValue() >= 1)
+                || tmeta.get("createdByAgentId") instanceof String;
+        boolean background = flag(tr.get("is_background")) || Boolean.TRUE.equals(tmeta.get("isBackground"));
+        if (!child && !background) {
+            return null;
+        }
+        String home = c.isEmpty() ? workspaceId : (String) c.getFirst().get("workspace_id");
+        String name = c.isEmpty() ? "" : String.valueOf(c.getFirst().get("name"));
+        try {
+            String id = register(home, (String) tr.get("workspace_id"), caller, name,
+                    target, false);
+            publishSubscriptionsChanged(home, caller);
+            return id;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    // ---- agent.watch / agent.unwatch (agent_ops.rs) ------------------------------------------
+
+    /**
+     * {@code agent_watch_op}: refuse self, unknown / deleted targets, the
+     * scope gate, an idle target with nothing pending and a reverse watch;
+     * then register and announce.
+     */
+    Map<String, Object> watch(String workspaceId, String caller, String target) {
+        if (caller.equals(target)) {
+            throw RpcException.invalidParams("invalid params: cannot watch yourself");
+        }
+        var t = store.tx(db -> store.rows(db, "SELECT status, workspace_id FROM agent_session WHERE id = ?", target));
+        if (t.isEmpty()) {
+            throw RpcException.notFound("not found: agent session " + target);
+        }
+        if ("deleted".equals(t.getFirst().get("status"))) {
+            throw RpcException.invalidParams("invalid params: unknown agent id: " + target);
+        }
+        var c = store.tx(db -> store.rows(db, "SELECT name, workspace_id FROM agent_session WHERE id = ?", caller));
+        String callerName = c.isEmpty() ? "" : String.valueOf(c.getFirst().get("name"));
+        String home = c.isEmpty() ? workspaceId : (String) c.getFirst().get("workspace_id");
+        String targetWs = (String) t.getFirst().get("workspace_id");
+        checkWatchScope(home, targetWs);
+        if ("idle".equals(t.getFirst().get("status")) && !isWaiting(target, true)) {
+            throw RpcException.invalidParams("invalid params: agent "
+                    + target
+                    + " is idle with nothing pending (no "
+                    + "active hooks, no PR monitors, no event subscriptions, no queued messages, no outgoing waits, no "
+                    + "unresolved attention request or pending questions, no interrupted turn) — it has no future "
+                    + "completion to watch. Wake it instead: agent.send delivers a message and auto-arms a completion "
+                    + "watch on the sender, or agent.wakeOrCreate resumes its task");
+        }
+        if (waitingForParent(target)
+                .stream()
+                .anyMatch(w -> w.childAgentId.equals(caller))) {
+            throw RpcException.invalidParams("invalid params: agent "
+                    + target
+                    + " is already waiting on you ("
+                    + caller
+                    + "): it holds a live completion watch on your completion, so watching it back would create a "
+                    + "mutual wait where each agent waits for the other to settle. Finish your work and settle instead — "
+                    + "agent.reportToParent (if it delegated you) or agent.send delivers your result and wakes it");
+        }
+        String id = register(home, targetWs, caller, callerName, target, true);
+        publishSubscriptionsChanged(home, caller);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("subscriptionId", id);
+        out.put("agentId", target);
+        return out;
+    }
+
+    /** {@code agent_unwatch_op}. */
+    Map<String, Object> unwatch(String caller, String subscriptionId, String target) {
+        var mine = forParent(caller);
+        Watch w = null;
+        if (subscriptionId != null) {
+            w = mine.stream()
+                    .filter(x -> x.id.equals(subscriptionId))
+                    .findFirst()
+                    .orElse(null);
+            if (w == null) {
+                throw RpcException.invalidParams("invalid params: unknown subscription id: " + subscriptionId + " (not owned by caller)");
+            }
+        } else if (target != null) {
+            w = mine.stream()
+                    .filter(x -> x.childAgentId.equals(target) && x.groupId == null)
+                    .findFirst()
+                    .orElse(null);
+        } else {
+            throw RpcException.invalidParams("invalid params: subscriptionId or agentId is required");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        if (w == null) {
+            out.put("removed", false);
+            return out;
+        }
+        if (w.groupId != null) {
+            throw RpcException.invalidParams("invalid params: cannot unwatch a delegation-group watch; use " + "agent.cancelSubscriptions with groupId instead");
+        }
+        boolean removed = remove(w.id);
+        if (removed) {
+            publishSubscriptionsChanged(w.parentWorkspaceId, caller);
+        }
+        out.put("removed", removed);
+        return out;
+    }
+
+    /**
+     * The port of {@code agent_waiting_reasons} it can answer: a busy turn,
+     * queued messages, live event subscriptions, outgoing completion watches.
+     */
+    boolean isWaiting(String agentId, boolean countBusy) {
+        if (countBusy && runtime.isBusy(agentId)) {
+            return true;
+        }
+        if (!agents.queueSnapshot(agentId).isEmpty()) {
+            return true;
+        }
+        if (runtime.subscriptions != null && !runtime.subscriptions.waitEntries(agentId).isEmpty()) {
+            return true;
+        }
+        return !waitingForParent(agentId).isEmpty();
+    }
+
+    // ---- settlement delivery ------------------------------------------------------------------
+
+    private void onEvent(Map<String, Object> event) {
+        String type = (String) event.get("type");
+        if (!(type.equals("agent:idle")
+                || type.equals("agent:failed")
+                || type.equals("agent:deleted")
+                || type.equals("agent:retired"))) {
+            return;
+        }
+        if (!(event.get("data") instanceof Map<?, ?> data) || !(data.get("agentId") instanceof String child)) {
+            return;
+        }
+        if (forChild(child).isEmpty()) {
+            if (type.equals("agent:deleted") || type.equals("agent:retired")) {
+                removeAllForParent(child);
+            }
+            return;
+        }
+        Thread.ofVirtual().start(() -> {
+            try {
+                deliver(child, event);
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "completion delivery for " + child + " failed: " + e.getMessage());
+            }
+            if (type.equals("agent:deleted") || type.equals("agent:retired")) {
+                removeAllForParent(child);
+            }
+        });
+    }
+
+    /** {@code deliver_completion_to_watches} for ungrouped watches. */
+    void deliver(String child, Map<String, Object> event) {
+        String type = (String) event.get("type");
+        var data = (Map<?, ?>) event.get("data");
+        if (type.equals("agent:idle") && isWaiting(child, false)) {
+            return;
+        }
+        var session = store.tx(db -> store.rows(db, "SELECT parent_agent_id, name, completion_report, completion_report_timestamp FROM agent_session WHERE id = ?", child));
+        String sessionReport = session.isEmpty() ? null : (String) session.getFirst().get("completion_report");
+        String sessionReportTs = session.isEmpty() ? null : (String) session.getFirst().get("completion_report_timestamp");
+        String genuineParent = data.get("parentAgentId") instanceof String p && !p.isEmpty()
+                ? p
+                : session.isEmpty() ? null : (String) session.getFirst().get("parent_agent_id");
+        String name = data.get("agentName") instanceof String n
+                ? n
+                : event.get("actor") instanceof Map<?, ?> actor && actor.get("name") instanceof String an
+                        ? an
+                        : null;
+        String report = data.get("completionReport") instanceof String r
+                ? r
+                : data.get("report") instanceof String r2 ? r2 : null;
+        String summary = data.get("lastResponseSummary") instanceof String s ? s : null;
+        String error = data.get("error") instanceof String e ? e : null;
+        for (Watch w : forChild(child)) {
+            if (w.groupId != null) {
+                continue;
+            }
+            if (w.reportDelivered && type.equals("agent:idle")) {
+                remove(w.id);
+                publishSubscriptionsChanged(w.parentWorkspaceId, w.parentAgentId);
+                continue;
+            }
+            if (!remove(w.id)) {
+                continue;
+            }
+            var metadata = EventSubscriptions.notificationMetadata(List.of(event));
+            var retracted = agents.retractReportWakes(w.parentAgentId, w.parentWorkspaceId, child);
+            for (int i = retracted.size() - 1; i >= 0; i--) {
+                mergeHeldReportMetadata(metadata, retracted.get(i).messageMetadata);
+            }
+            String identity = report != null
+                    ? (report.equals(sessionReport) ? sessionReportTs : null)
+                    : sessionReportTs;
+            String delivered = deliveredReportTs.remove(w.parentAgentId + "|" + child);
+            boolean alreadyDelivered = retracted.isEmpty() && identity != null && identity.equals(delivered);
+            String text = completionWake(child, w.parentAgentId.equals(genuineParent), name, type, report,
+                    summary, error, true, alreadyDelivered);
+            publishSubscriptionsChanged(w.parentWorkspaceId, w.parentAgentId);
+            try {
+                agents.deliverWake(w.parentWorkspaceId, w.parentAgentId, text, metadata, null);
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "completion wake to " + w.parentAgentId + " failed: " + e.getMessage());
+            }
+        }
+    }
+
+    /** Harness v1 {@code completion_wake} (unchanged through 3.17). */
+    static String completionWake(
+            String childId,
+            boolean childOfRecipient,
+            String agentName,
+            String eventType,
+            String report,
+            String summary,
+            String error,
+            boolean watchRetired,
+            boolean reportAlreadyDelivered) {
+        String kind = switch (eventType) {
+            case "agent:idle" -> "completed";
+            case "agent:failed" -> "failed";
+            case "agent:deleted" -> "was deleted";
+            case "agent:retired" -> "retired";
+            default -> eventType;
+        };
+        String label = agentName == null ? childId : agentName + " (" + childId + ")";
+        var msg = new StringBuilder("[WORKSPACE EVENTS] ")
+                .append(childOfRecipient ? "Child agent" : "Watched agent")
+                .append(' ')
+                .append(label)
+                .append(' ')
+                .append(kind)
+                .append('.');
+        if (report != null) {
+            if (reportAlreadyDelivered) {
+                msg.append(" Its completion report was already delivered in a previous message (unchanged since).");
+            } else {
+                msg.append(" Report: ").append(report);
+            }
+        } else if (summary != null) {
+            msg.append(" Summary: ").append(summary);
+        }
+        if (error != null) {
+            msg.append(" Error: ").append(error);
+        }
+        if (watchRetired) {
+            if (eventType.equals("agent:deleted")) {
+                msg.append(" NOTE: this wake consumed your one-shot watch on this agent — the watch is now retired. " + "The agent was deleted, so it cannot be re-watched.");
+            } else if (eventType.equals("agent:retired")) {
+                msg.append(" NOTE: this wake consumed your one-shot watch on this agent — the watch is now retired. " + "The agent retired and cannot be re-watched or woken again.");
+            } else {
+                msg.append(" NOTE: this wake consumed your one-shot watch on this agent — the watch is now retired. " + "Call ws.agent.watch(\"")
+                   .append(childId)
+                   .append("\") again to be woken at its next completion.");
+            }
+        }
+        return msg.toString();
+    }
+}

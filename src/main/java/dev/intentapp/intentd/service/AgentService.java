@@ -8,9 +8,11 @@ import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -37,6 +39,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.NoteRow;
 
 /**
  * Agent sessions (intentd {@code agent_ops.rs} / {@code agent_manager.rs}),
@@ -79,6 +82,1292 @@ public final class AgentService {
      * The event-subscription registry ({@code ws.event.subscribe}, the delete /
      * retire teardown).
      */
+    /**
+     * The live queue entries of an agent (the waiting probe of completion
+     * delivery).
+     */
+    List<Map<String, Object>> queueSnapshot(String agentId) {
+        return queue.snapshot(agentId);
+    }
+
+    /**
+     * Starts the completion-watch registry ({@code ws.agent.watch}) and
+     * rehydrates it.
+     */
+    public void startWatches() {
+        runtime.watches = new CompletionWatches(store, events, this, runtime);
+        runtime.watches.healOnStartup();
+    }
+
+    // ---- agent.delegate (agent_ops.rs agent_delegate_op) -------------------------------------
+
+    static final long MAX_DELEGATION_DEPTH = 2;
+
+    private static String firstNonEmpty(Object v) {
+        if (!(v instanceof String s)) {
+            return null;
+        }
+        String t = SkillService.rustTrim(s);
+        return t.isEmpty() ? null : t;
+    }
+
+    /**
+     * {@code truncate_agent_name}: over 100 UTF-16 units → the first 97 (no
+     * split pair) + "...".
+     */
+    static String truncateAgentName(String name) {
+        if (name.length() <= 100) {
+            return name;
+        }
+        int cut = 97;
+        if (Character.isHighSurrogate(name.charAt(cut - 1))) {
+            cut--;
+        }
+        return name.substring(0, cut) + "...";
+    }
+
+    /** Harness v1 {@code delegation_first_message} (unchanged through 3.17). */
+    static String delegationFirstMessage(String body, String title, String noteId) {
+        String preamble = "**Your Task Note:** \""
+                + title
+                + "\" (ID: "
+                + noteId
+                + ")\n"
+                + "This note is your workspace for this task. Update it with your progress, findings, and deliverables.\n"
+                + "\n"
+                + "**SCOPE: Complete THIS task only.** When done, mark it complete and end your session. Do not pick up "
+                + "other tasks.";
+        return body != null && !body.isEmpty()
+                ? body + "\n\n---\n" + preamble
+                : preamble;
+    }
+
+    /**
+     * {@code inheritable_parent_provider}: the parent's provider when it is a
+     * plain (not profile-qualified), registered, enabled provider.
+     */
+    private String inheritableParentProvider(String parent) {
+        var rows = store.tx(db -> store.rows(db, "SELECT provider, metadata FROM agent_session WHERE id = ?", parent));
+        if (rows.isEmpty()
+                || !(rows.getFirst().get("provider") instanceof String provider)
+                || SkillService.rustTrim(provider).isEmpty()
+                || provider.contains("@")
+                || provider(provider) == null) {
+            return null;
+        }
+        if (setting("providers.enabled") instanceof Map<?, ?> enabled && Boolean.FALSE.equals(enabled.get(provider))) {
+            return null;
+        }
+        return provider;
+    }
+
+    /**
+     * {@code agent_delegate_op} for one task: the child's first message
+     * (instructions, task text or the task note, plus the task-note
+     * preamble), depth / scope / occupancy guards, create with the parent,
+     * task and delegation metadata, assign the task, arm the parent's
+     * completion watch, start the child's turn. Not ported: batches
+     * ({@code tasks}), {@code waitMode: "after_all"} groups, placement.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> delegate(String ws, Map<String, Object> in, String parent) {
+        if ("cow".equals(in.get("isolation"))) {
+            throw RpcException.invalidParams("invalid params: isolation \"cow\" was removed; per-agent copy-on-write " + "sandboxes are retired and agents that are not placed on a remote machine work in the workspace " + "checkout");
+        }
+        if (in.containsKey("greedy")) {
+            throw RpcException.invalidParams("invalid params: agent.delegate: greedy was removed; delegate a held task " + "individually to force it past the conflict hold");
+        }
+        if (in.get("placement") != null) {
+            throw RpcException.unsupported("agent.delegate placement: remote machines are not available in this daemon");
+        }
+        if (in.get("tasks") != null) {
+            throw RpcException.unsupported("agent.delegate tasks (batch delegation) is not available in this daemon yet");
+        }
+        if ("after_all".equals(in.get("waitMode"))) {
+            throw RpcException.unsupported("agent.delegate waitMode \"after_all\" is not available in this daemon yet");
+        }
+        String taskNoteId = in.get("taskNoteId") instanceof String t
+                ? t
+                : in.get("noteId") instanceof String n ? n : null;
+        String taskTextMsg = firstNonEmpty(in.get("taskText"));
+        String message = firstNonEmpty(in.get("agentInstructions"));
+        if (message == null) {
+            message = taskTextMsg;
+        }
+        Map<String, Object> metadata;
+        if (parent != null) {
+            metadata = new LinkedHashMap<>();
+            metadata.put("type", "agent_message");
+            metadata.put("fromAgentId", parent);
+            var pn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", parent));
+            metadata.put("fromAgentName", pn.isEmpty() ? null : pn.getFirst().get("name"));
+        } else {
+            metadata = stampPrincipalAttribution(null);
+        }
+        NoteRow note = null;
+        if (taskNoteId != null) {
+            String nid = taskNoteId;
+            note = store.tx(db -> store.findNote(db, ws, nid)).orElseThrow(() -> RpcException.invalidParams("invalid params: agent.delegate: task note not found in this workspace: " + nid));
+        }
+        if (message == null && note != null) {
+            message = firstNonEmpty(note.content());
+            if (message == null) {
+                message = firstNonEmpty(note.title());
+            }
+        }
+        if (note != null) {
+            String title = firstNonEmpty(note.title());
+            message = delegationFirstMessage(message, title == null ? "" : title, taskNoteId);
+        }
+        String childName = taskTextMsg != null
+                ? taskTextMsg
+                : note != null ? firstNonEmpty(note.title()) : null;
+        if (childName != null) {
+            childName = truncateAgentName(childName);
+        }
+        Map<String, Object> parentRow = null;
+        if (parent != null) {
+            var rows = store.tx(db -> store.rows(db, "SELECT name, status, workspace_id, delegation_depth FROM agent_session WHERE id = ?", parent));
+            parentRow = rows.isEmpty() ? null : rows.getFirst();
+        }
+        long parentDepth = parentRow != null && parentRow.get("delegation_depth") instanceof Number d
+                ? d.longValue()
+                : 0;
+        if (parent != null && parentDepth >= MAX_DELEGATION_DEPTH) {
+            throw RpcException.invalidParams("invalid params: Cannot delegate task: maximum delegation depth (" + MAX_DELEGATION_DEPTH + ") reached. You are at depth " + parentDepth + ". Please complete this task directly instead of delegating further.");
+        }
+        boolean parentDeleted = parentRow != null && "deleted".equals(parentRow.get("status"));
+        if (parentRow != null && !parentDeleted) {
+            CompletionWatches.checkWatchScope((String) parentRow.get("workspace_id"), ws);
+        }
+        if (!Boolean.TRUE.equals(in.get("force")) && note != null) {
+            TaskMeta task = TaskMeta.parse(note.taskJson());
+            if (task != null && !task.status().equals("complete") && !task.status().equals("cancelled")) {
+                var live = store.tx(db -> TaskWriteService.liveAssignee(store, db, task.assignedAgentIds()));
+                if (live != null) {
+                    throw RpcException.invalidParams("invalid params: Task is already being worked by agent "
+                            + live.get("id")
+                            + " (\""
+                            + live.get("name")
+                            + "\"). Use agent.sendToTask or "
+                            + "agent.wakeOrCreate to reach the existing agent, or pass force: true to intentionally add a "
+                            + "second agent.");
+                }
+            }
+        }
+        String specialist = in.get("specialist") instanceof String sp ? sp : null;
+        String model = in.get("model") instanceof String mo ? mo : null;
+        String provider = in.get("provider") instanceof String pr ? pr : null;
+        if (provider == null && parent != null) {
+            boolean specialistProvider = false;
+            if (model == null && specialist != null && specialists != null) {
+                Path wp = workspacePath(ws);
+                String canonical = specialists.canonicalIdOrErr(specialist, wp);
+                specialistProvider = specialists.resolve(canonical, wp) instanceof Map<?, ?> def && def.get("codingAgent") instanceof String coding && !coding.isEmpty();
+            }
+            if (!specialistProvider) {
+                provider = inheritableParentProvider(parent);
+            }
+        }
+        var extra = new LinkedHashMap<String, Object>();
+        if (parent != null) {
+            extra.put("delegationDepth", parentDepth + 1);
+        }
+        if (message != null) {
+            extra.put("initialMessage", message);
+        }
+        extra.put("isBackground", true);
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", ws);
+        if (childName != null) {
+            p.put("name", childName);
+        }
+        p.put("nameExplicitlySet", false);
+        if (model != null) {
+            p.put("model", model);
+        }
+        if (specialist != null) {
+            p.put("specialistId", specialist);
+        }
+        if (provider != null) {
+            p.put("provider", provider);
+        }
+        if (in.get("reasoningEffort") instanceof String effort) {
+            p.put("reasoningEffort", effort);
+        }
+        p.put("metadata", extra);
+        Boolean skip = Boolean.TRUE.equals(in.get("skipAutoCommit")) ? Boolean.TRUE : null;
+        var created = create(p, parent, taskNoteId, skip);
+        var agent = (Map<String, Object>) created.get("agent");
+        String childId = (String) agent.get("id");
+        if (taskNoteId != null && runtime.router != null) {
+            var ap = new LinkedHashMap<String, Object>();
+            ap.put("workspaceId", ws);
+            ap.put("noteId", taskNoteId);
+            ap.put("agentId", childId);
+            ap.put("force", true);
+            try {
+                runtime.router.call("task.assignAgent", ap, null);
+            } catch (RuntimeException e) {
+                // intentd ignores the assignment result
+            }
+        }
+        if (parent != null && !parentDeleted && runtime.watches != null) {
+            String home = parentRow != null ? (String) parentRow.get("workspace_id") : ws;
+            String parentName = parentRow != null ? String.valueOf(parentRow.get("name")) : "";
+            runtime.watches.register(home, ws, parent, parentName, childId, false);
+            runtime.watches.publishSubscriptionsChanged(home, parent);
+        }
+        if (message != null) {
+            try {
+                deliverWake(ws, childId, message, metadata, null);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.delegate").log(Level.WARNING, "delegate: failed to start child turn for " + childId + ": " + e.getMessage());
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", childId);
+        out.put("name", agent.get("name"));
+        if (agent.get("provider") instanceof String prov) {
+            out.put("provider", prov);
+        }
+        return out;
+    }
+
+    // ---- agent.reportToParent (agent_ops.rs agent_report_to_parent_op) ------------------------
+
+    static final String REPORT_DEBOUNCE_HOLD_KIND = "report-debounce";
+
+    /** Harness v1 {@code report_to_parent_wake} (unchanged through 3.17). */
+    static String reportToParentWake(String name, String id, String report,
+            boolean watchConsumed) {
+        String text = "[WORKSPACE EVENTS] Child agent " + name + " (" + id + ") reported. Report: " + report;
+        if (watchConsumed) {
+            text += " NOTE: this report consumed your one-shot watch on this agent — it will NOT fire again on " + "completion (failure/deletion still deliver). Call ws.agent.watch(\"" + id + "\") again to be woken at its next completion.";
+        }
+        return text;
+    }
+
+    /**
+     * {@code agent_report_to_parent_op}: persist the completion report,
+     * {@code agent:updated}, move the linked task to {@code review_required},
+     * and wake the parent with the report — held for the debounce window
+     * ({@code agents.reportToParentDebounceSeconds}, default 30) so a child
+     * that settles inside it produces one combined wake.
+     */
+    Map<String, Object> reportToParent(String ws, Object report, String caller) {
+        if (caller == null) {
+            throw RpcException.internal("report_to_parent is only available to delegated agents");
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT name, workspace_id, parent_agent_id, task_note_id FROM agent_session WHERE id = ?", caller));
+        if (rows.isEmpty() || !ws.equals(rows.getFirst().get("workspace_id"))) {
+            throw RpcException.notFound("not found: agent session " + caller);
+        }
+        var row = rows.getFirst();
+        if (!(row.get("parent_agent_id") instanceof String parent)) {
+            throw RpcException.internal("report_to_parent is only available to delegated agents");
+        }
+        String name = String.valueOf(row.get("name"));
+        String reportText = report instanceof String str ? str : Json.write(report);
+        long reportLen = reportText.codePointCount(0, reportText.length());
+        String savedAt = Ids.now();
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET completion_report = ?, completion_report_timestamp = ?, " + "updated_at = ? WHERE id = ?",
+                reportText, savedAt, savedAt, caller));
+        var s = load(caller);
+        if (s != null) {
+            s.completionReport = reportText;
+            s.completionReportTimestamp = savedAt;
+            s.updatedAt = savedAt;
+        }
+        var updated = new LinkedHashMap<String, Object>();
+        updated.put("agentId", caller);
+        updated.put("completionReportLength", reportLen);
+        events.publishSession("agent:updated", ws, caller, updated);
+        if (row.get("task_note_id") instanceof String noteId && runtime.router != null) {
+            var note = store.tx(db -> store.findNote(db, ws, noteId));
+            TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+            if (task != null && !List.of("complete", "cancelled", "review_required").contains(task.status())) {
+                var p = new LinkedHashMap<String, Object>();
+                p.put("workspaceId", ws);
+                p.put("noteId", noteId);
+                p.put("status", "review_required");
+                try {
+                    CallerAgent.runAs(caller, () -> runtime.router.call("task.updateNoteStatus", p, null));
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.report").log(Level.WARNING, "failed to transition linked task status: " + e.getMessage());
+                }
+            }
+        }
+        boolean armed = runtime.watches != null && runtime.watches.forChild(caller)
+                .stream()
+                .anyMatch(w -> w.groupId() == null && w.parentAgentId().equals(parent));
+        String wake = reportToParentWake(name, caller, reportText, false);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", caller);
+        data.put("agentName", name);
+        data.put("completionReport", reportText);
+        data.put("report", reportText);
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", caller);
+        actor.put("name", name);
+        var ev = new LinkedHashMap<String, Object>();
+        ev.put("id", UUID.randomUUID().toString());
+        ev.put("type", "agent:reportToParent");
+        ev.put("timestamp", savedAt);
+        ev.put("data", data);
+        ev.put("actor", actor);
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("type", "event_notification");
+        metadata.put("eventCount", 1L);
+        metadata.put("eventTypes", new ArrayList<Object>(List.of("agent:reportToParent")));
+        metadata.put("events", new ArrayList<Object>(List.of(ev)));
+        if (armed) {
+            metadata.put("watchStillArmed", true);
+        }
+        long debounce = setting("agents.reportToParentDebounceSeconds") instanceof Number n ? n.longValue() : 30;
+        var parentRows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM agent_session WHERE id = ?", parent));
+        String parentWs = parentRows.isEmpty() ? ws : (String) parentRows.getFirst().get("workspace_id");
+        if (debounce > 0) {
+            String holdUntil = Ids.iso(Instant.now().plusMillis(debounce * 1000));
+            var held = queue.enqueueHeld(parent, wake, metadata, REPORT_DEBOUNCE_HOLD_KIND, holdUntil, caller);
+            queue.persistAndPublish(parent, parentWs);
+            armHoldRelease(parent, parentWs, held.entry().id, holdUntil);
+            if (runtime.watches != null) {
+                runtime.watches.stampDeliveredReport(parent, caller, savedAt);
+            }
+        } else {
+            try {
+                deliverWake(parentWs, parent, wake, metadata, null);
+                if (runtime.watches != null) {
+                    runtime.watches.stampDeliveredReport(parent, caller, savedAt);
+                }
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.report").log(Level.WARNING, "failed to deliver reportToParent progress wake to " + parent + ": " + e.getMessage());
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("parentAgentId", parent);
+        out.put("reportLength", reportLen);
+        out.put("savedAt", savedAt);
+        return out;
+    }
+
+    /**
+     * {@code arm_hold_release_timer} + {@code flush_expired_hold}: clear the
+     * hold when due, then drain.
+     */
+    void armHoldRelease(String agentId, String workspaceId, String messageId,
+                        String holdUntil) {
+        Thread.ofVirtual().start(() -> {
+            String until = holdUntil;
+            while (until != null && !until.isEmpty()) {
+                try {
+                    long wait = Duration.between(Instant.now(), Instant.parse(until)).toMillis();
+                    if (wait > 0) {
+                        Thread.sleep(wait);
+                    }
+                } catch (InterruptedException e) {
+                    return;
+                } catch (RuntimeException e) {
+                    // unparsable: flush now
+                }
+                until = queue.flushExpiredHold(agentId, messageId);
+            }
+            if (until != null) {
+                queue.persistAndPublish(agentId, workspaceId);
+                var s = load(agentId);
+                if (s != null && !runtime.isBusy(agentId)) {
+                    runtime.drain(s);
+                }
+            }
+        });
+    }
+
+    /**
+     * The settlement's report retracts ({@code retract_held_message} then
+     * {@code retract_flushed_report_messages}): the removed report wakes of
+     * {@code child} on {@code parent}'s queue, flushed ones first, the held
+     * one last.
+     */
+    List<QueuedMessage> retractReportWakes(String parent, String parentWorkspaceId, String child) {
+        var flushed = queue.retractFlushedReports(parent, child);
+        var held = queue.retractHeld(parent, child, REPORT_DEBOUNCE_HOLD_KIND);
+        var out = new ArrayList<QueuedMessage>(flushed);
+        if (held != null) {
+            out.add(held);
+        }
+        if (!out.isEmpty()) {
+            queue.persistAndPublish(parent, parentWorkspaceId);
+        }
+        return out;
+    }
+
+    // ---- agent.requestDiscussion / reportBlocker (agent_request_attention_op) -----------------
+
+    record DeferredAttention(String workspaceId, String metaKind, String reason,
+            String savedAt, Map<String, Object> data, boolean muted) {}
+
+    private final Map<String, DeferredAttention> deferredAttention = new ConcurrentHashMap<>();
+
+    static String attentionVerb(String kind) {
+        return kind.equals("blocker") ? "reports a blocker" : "requests a discussion";
+    }
+
+    /**
+     * {@code agent_request_attention_op}: store the request, surface it (or
+     * defer it to the end of a running turn), move the linked task to
+     * {@code discussion_needed} / {@code blocked}, wake the parent and every
+     * other non-ask watcher.
+     */
+    Map<String, Object> requestAttention(String ws, String kind, String reasonRaw,
+            String caller) {
+        if (caller == null) {
+            throw RpcException.internal("requestAttention is only available to agents");
+        }
+        String metaKind;
+        String taskTarget;
+        switch (kind) {
+            case "discussion" -> {
+                metaKind = "discussion-request";
+                taskTarget = "discussion_needed";
+            }
+            case "blocker" -> {
+                metaKind = "blocker-report";
+                taskTarget = "blocked";
+            }
+            default -> throw RpcException.invalidParams("invalid params: invalid attention kind: " + kind + " (must be \"discussion\" or \"blocker\")");
+        }
+        String reason = SkillService.rustTrim(reasonRaw);
+        if (reason.isEmpty()) {
+            throw RpcException.invalidParams("invalid params: reason is required");
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT name, workspace_id, parent_agent_id, task_note_id, " + "notifications_muted FROM agent_session WHERE id = ?", caller));
+        if (rows.isEmpty() || !ws.equals(rows.getFirst().get("workspace_id"))) {
+            throw RpcException.notFound("not found: agent session " + caller);
+        }
+        var row = rows.getFirst();
+        String name = String.valueOf(row.get("name"));
+        String parent = (String) row.get("parent_agent_id");
+        boolean muted = row.get("notifications_muted") instanceof Number n && n.longValue() != 0;
+        String savedAt = Ids.now();
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET attention_request_kind = ?, attention_request_reason = ?, " + "attention_request_timestamp = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                kind, reason, savedAt, savedAt, caller, ws));
+        var s = load(caller);
+        if (s != null) {
+            s.attentionRequestKind = kind;
+            s.attentionRequestReason = reason;
+            s.attentionRequestTimestamp = savedAt;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", ws);
+        data.put("agentId", caller);
+        data.put("agentName", name);
+        data.put("kind", kind);
+        data.put("reason", reason);
+        if (parent != null) {
+            data.put("parentAgentId", parent);
+        }
+        var raise = new DeferredAttention(ws, metaKind, reason, savedAt, data, muted);
+        if (runtime.isBusy(caller)) {
+            deferredAttention.put(caller, raise);
+        } else {
+            surfaceAttention(caller, raise);
+        }
+        if (row.get("task_note_id") instanceof String noteId && runtime.router != null) {
+            var note = store.tx(db -> store.findNote(db, ws, noteId));
+            TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+            if (task != null && !List.of("complete", "cancelled", taskTarget).contains(task.status())) {
+                var p = new LinkedHashMap<String, Object>();
+                p.put("workspaceId", ws);
+                p.put("noteId", noteId);
+                p.put("status", taskTarget);
+                try {
+                    CallerAgent.runAs(caller, () -> runtime.router.call("task.updateNoteStatus", p, null));
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.attention").log(Level.WARNING, "failed to transition linked task status: " + e.getMessage());
+                }
+            }
+        }
+        if (parent != null) {
+            var pr = store.tx(db -> store.rows(db, "SELECT workspace_id FROM agent_session WHERE id = ?", parent));
+            String parentWs = pr.isEmpty() ? ws : (String) pr.getFirst().get("workspace_id");
+            String wake = "[WORKSPACE EVENTS] Child agent "
+                    + name
+                    + " ("
+                    + caller
+                    + ") "
+                    + attentionVerb(kind)
+                    + ": "
+                    + reason;
+            try {
+                deliverWake(parentWs, parent, wake, attentionMetadata(caller, name, savedAt, data, false), null);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.attention").log(Level.WARNING, "failed to deliver attention-request wake to parent " + parent + ": " + e.getMessage());
+            }
+        }
+        if (runtime.watches != null) {
+            for (var w : runtime.watches.forChild(caller)) {
+                if (w.completionOnly() || w.parentAgentId().equals(parent)) {
+                    continue;
+                }
+                String promise = w.groupId() != null ? "you will be woken when its delegation group settles" : "you will still be woken at its completion";
+                String wake = "[WORKSPACE EVENTS] Watched agent "
+                        + name
+                        + " ("
+                        + caller
+                        + ") "
+                        + attentionVerb(kind)
+                        + ": "
+                        + reason
+                        + " (Your watch on this agent remains armed; "
+                        + promise
+                        + ".)";
+                try {
+                    deliverWake(w.parentWorkspaceId(), w.parentAgentId(), wake,
+                            attentionMetadata(caller, name, savedAt, data, true), null);
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.attention").log(Level.WARNING, "failed to deliver attention-request wake to watcher " + w.parentAgentId() + ": " + e.getMessage());
+                }
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("kind", kind);
+        out.put("reason", reason);
+        out.put("savedAt", savedAt);
+        return out;
+    }
+
+    private static Map<String, Object> attentionMetadata(String caller, String name, String savedAt,
+            Map<String, Object> data, boolean watchStillArmed) {
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", caller);
+        actor.put("name", name);
+        var ev = new LinkedHashMap<String, Object>();
+        ev.put("id", UUID.randomUUID().toString());
+        ev.put("type", "agent:attention-requested");
+        ev.put("timestamp", savedAt);
+        ev.put("data", data);
+        ev.put("actor", actor);
+        var md = new LinkedHashMap<String, Object>();
+        md.put("type", "event_notification");
+        md.put("eventCount", 1L);
+        md.put("eventTypes", new ArrayList<Object>(List.of("agent:attention-requested")));
+        if (watchStillArmed) {
+            md.put("watchStillArmed", true);
+        }
+        md.put("events", new ArrayList<Object>(List.of(ev)));
+        return md;
+    }
+
+    /**
+     * {@code surface_attention_request}: when the request is still current,
+     * {@code agent:updated}, the transcript system notice and {@code
+     * agent:attention-requested}.
+     */
+    void surfaceAttention(String caller, DeferredAttention raise) {
+        var cur = store.tx(db -> store.rows(db, "SELECT attention_request_timestamp FROM agent_session WHERE id = ?", caller));
+        if (cur.isEmpty() || !raise.savedAt().equals(cur.getFirst().get("attention_request_timestamp"))) {
+            return;
+        }
+        var upd = new LinkedHashMap<String, Object>();
+        upd.put("agentId", caller);
+        upd.put("attentionRequestKind", raise.data().get("kind"));
+        upd.put("attentionRequestTimestamp", raise.savedAt());
+        events.publishSession("agent:updated", raise.workspaceId(), caller, upd);
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", raise.reason());
+        block.put("meta", new LinkedHashMap<String, Object>(Map.of("kind", raise.metaKind())));
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        var message = runtime.appendMessage(caller, EventBus.uuidV7(), "system", blocks, null,
+                raise.savedAt());
+        runtime.publishMessageEvents(raise.workspaceId(), caller, message, null);
+        var data = new LinkedHashMap<String, Object>(raise.data());
+        if (raise.muted()) {
+            data.put("notificationsMuted", true);
+        }
+        events.publishSession("agent:attention-requested", raise.workspaceId(), caller, data);
+    }
+
+    /**
+     * {@code flush_deferred_attention}: surface a request raised while the turn
+     * ran.
+     */
+    void flushDeferredAttention(String agentId) {
+        var raise = deferredAttention.remove(agentId);
+        if (raise != null) {
+            surfaceAttention(agentId, raise);
+        }
+    }
+
+    // ---- ws.agent.send (agent_send_message from an agent) -------------------------------------
+
+    /**
+     * An agent's message to another agent: {@code attribute_turn_sender}
+     * for an agent sender, then {@code send_message} ({@code normal}: queue
+     * behind a busy turn) or {@code interrupt_send_message} ({@code
+     * interrupt}: preempt the busy turn, else park at the front). Steering is
+     * not ported: an explicit {@code steer} to a busy agent is refused like a
+     * provider without steering.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> sendFromAgent(
+            String ws,
+            String target,
+            String message,
+            String messageId,
+            String priority,
+            Object explicitMetadata,
+            String caller) {
+        rejectSelfTargetedSend("agent.sendMessage", target, caller);
+        var s = load(target);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + target);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: agent " + target + " is retired; restore it with agent.restore before interacting");
+        }
+        if (priority != null && !List.of("normal", "interrupt", "steer").contains(priority)) {
+            throw RpcException.invalidParams("invalid params: priority must be \"normal\", \"interrupt\" or \"steer\"");
+        }
+        if ("steer".equals(priority) && runtime.isBusy(target)) {
+            throw RpcException.invalidParams("invalid params: agent " + target + " cannot be steered: its provider does not support steering a running turn");
+        }
+        Map<String, Object> metadata = explicitMetadata instanceof Map<?, ?> em ? new LinkedHashMap<>((Map<String, Object>) em) : new LinkedHashMap<>(Map.of("type", "agent_message"));
+        metadata.remove("fromPrincipalId");
+        metadata.put("fromAgentId", caller);
+        var cn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", caller));
+        metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
+        message = annotateSender(message, metadata);
+        boolean interrupt = "interrupt".equals(priority);
+        if (interrupt && runtime.isBusy(target)) {
+            var by = new LinkedHashMap<String, Object>();
+            by.put("kind", "agent");
+            by.put("agentId", caller);
+            runtime.interrupt(target, "preempted_by_message", by);
+        }
+        queue.nextSubmissionOrder();
+        if (!runtime.tryBegin(target)) {
+            var queued = queue.enqueue(target, messageId, message, null, null, metadata,
+                    interrupt, false);
+            queue.persistAndPublish(target, s.workspaceId);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("queued", true);
+            out.put("queuedMessage", queued.entry().toValue(queued.position()));
+            out.put("turnId", queued.entry().turnId);
+            return out;
+        }
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", message);
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        String now = Ids.now();
+        String turnId = "user-msg-" + UUID.randomUUID();
+        var appended = runtime.appendMessage(target, messageId, "user", blocks, metadata, now);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, target));
+        runtime.publishMessageEvents(s.workspaceId, target, appended, turnId);
+        runtime.startTurn(s, message, turnId);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queued", false);
+        out.put("messageId", messageId);
+        out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        out.put("turnId", turnId);
+        return out;
+    }
+
+    /**
+     * {@code agent_remove_queued_message_owned}: remove the caller's own queued
+     * entry; false when gone.
+     */
+    boolean removeOwnedQueued(String target, String messageId, String caller) {
+        var s = load(target);
+        boolean owned = queue.snapshot(target)
+                             .stream()
+                             .anyMatch(e ->
+                                     messageId.equals(e.get("id")) && e.get("messageMetadata") instanceof Map<?, ?> md && caller.equals(md.get("fromAgentId")));
+        if (!owned || !queue.remove(target, messageId)) {
+            return false;
+        }
+        if (s != null) {
+            queue.persistAndPublish(target, s.workspaceId);
+        }
+        return true;
+    }
+
+    /** {@code reject_self_targeted_send}. */
+    static void rejectSelfTargetedSend(String method, String target, String caller) {
+        if (target.equals(caller)) {
+            throw RpcException.invalidParams("invalid params: " + method + ": an agent cannot message itself (target " + target + " is the caller). Use ws.agent.reportToParent to report progress to your parent, or " + "record the information in a note instead.");
+        }
+    }
+
+    /**
+     * {@code agent_send_to_task_op} from an agent: the task's first assigned
+     * agent gets the message ({@code {ok, agentId, result}}), or {@code
+     * {ok: false, delivered: false, error}} when nobody is assigned.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> sendToTask(
+            String ws,
+            String taskNoteId,
+            String message,
+            String messageId,
+            String priority,
+            Object explicitMetadata,
+            String caller) {
+        String target = firstAssignee(ws, taskNoteId);
+        if (target == null) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("ok", false);
+            out.put("delivered", false);
+            out.put("error", "No agent assigned to task");
+            return out;
+        }
+        rejectSelfTargetedSend("agent.sendToTask", target, caller);
+        var result = sendFromAgent(ws, target, message, messageId, priority, explicitMetadata,
+                caller);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", target);
+        out.put("result", result);
+        return out;
+    }
+
+    /**
+     * The first entry of {@code task.getMyTask}'s {@code assignedAgents}, or
+     * null.
+     */
+    @SuppressWarnings("unchecked")
+    String firstAssignee(String ws, String taskNoteId) {
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", ws);
+        p.put("taskNoteId", taskNoteId);
+        var task = (Map<String, Object>) runtime.router.call("task.getMyTask", p, null);
+        if (task.get("assignedAgents") instanceof List<?> l && !l.isEmpty()) {
+            Object first = l.getFirst();
+            if (first instanceof String id) {
+                return id;
+            }
+            if (first instanceof Map<?, ?> m && m.get("id") instanceof String id) {
+                return id;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code annotate_sender_attribution}: an agent-sent message (metadata
+     * {@code fromAgentId}) starts with the one-line A2A header; an already
+     * annotated text is left alone.
+     */
+    static String annotateSender(String content, Object metadata) {
+        if (!(metadata instanceof Map<?, ?> md) || !(md.get("fromAgentId") instanceof String from)) {
+            return content;
+        }
+        String name = md.get("fromAgentName") instanceof String n ? n : null;
+        String head = Harness.latest().a2aSenderNote(name, from) + "\n\n";
+        return content.startsWith(head) ? content : head + content;
+    }
+
+    // ---- agent.wakeOrCreate (agent_wake_or_create_op) -----------------------------------------
+
+    record AssignedScan(Map<String, Object> live, Map<String, Object> inheritance, List<String> cleanedUp,
+                        List<String> poisoned) {}
+
+    private boolean poisoned(Map<String, Object> row) {
+        return "error".equals(row.get("status")) && row.get("stop_reason") instanceof String reason && TaskWriteService.sessionFatal(reason);
+    }
+
+    /**
+     * {@code scan_assigned_agents}: newest live assignee, inheritance source,
+     * stale and poisoned ids.
+     */
+    AssignedScan scanAssigned(List<String> assigned) {
+        Map<String, Object> live = null;
+        Map<String, Object> inheritance = null;
+        var cleaned = new ArrayList<String>();
+        var poisonedIds = new ArrayList<String>();
+        for (int i = assigned.size() - 1; i >= 0; i--) {
+            String id = assigned.get(i);
+            var rows = store.tx(db -> store.rows(db, "SELECT id, name, status, retired_at, stop_reason, specialist, model, " + "workspace_id FROM agent_session WHERE id = ?", id));
+            if (live != null) {
+                if (!rows.isEmpty()
+                        && rows.getFirst().get("retired_at") == null
+                        && !"deleted".equals(rows.getFirst().get("status"))
+                        && poisoned(rows.getFirst())) {
+                    poisonedIds.add(id);
+                    cleaned.add(id);
+                }
+                continue;
+            }
+            if (rows.isEmpty()) {
+                cleaned.add(id);
+                continue;
+            }
+            var row = rows.getFirst();
+            if (row.get("retired_at") != null) {
+                if (inheritance == null) {
+                    inheritance = row;
+                }
+                cleaned.add(id);
+            } else if (!"deleted".equals(row.get("status")) && !poisoned(row)) {
+                if (inheritance == null) {
+                    inheritance = row;
+                }
+                live = row;
+            } else {
+                if (!"deleted".equals(row.get("status"))) {
+                    poisonedIds.add(id);
+                }
+                if (inheritance == null) {
+                    inheritance = row;
+                }
+                cleaned.add(id);
+            }
+        }
+        return new AssignedScan(live, inheritance, cleaned, poisonedIds);
+    }
+
+    /**
+     * {@code remove_agent_ids_from_workspace_tasks}: drop stale assignees from
+     * every task, {@code note:updated} each.
+     */
+    void removeAgentIdsFromTasks(String ws, List<String> stale) {
+        if (stale.isEmpty()) {
+            return;
+        }
+        var notes = store.tx(db -> store.listNotes(db, ws));
+        for (var n : notes) {
+            TaskMeta t = TaskMeta.parse(n.taskJson());
+            if (t == null || t.assignedAgentIds()
+                              .stream()
+                              .noneMatch(stale::contains)) {
+                continue;
+            }
+            var ids = new ArrayList<>(t.assignedAgentIds());
+            ids.removeAll(stale);
+            var next = new TaskMeta(
+                    t.status(),
+                    ids,
+                    t.acceptanceCriteria(),
+                    t.estimatedEffort(),
+                    t.actualEffort(),
+                    t.blockedReason(),
+                    t.startedAt(),
+                    t.completedAt(),
+                    t.peerOrder(),
+                    t.dependsOn(),
+                    t.conflictsWith(),
+                    t.unmetDependsOn());
+            String now = Ids.now();
+            var row = new NoteRow(
+                    n.id(),
+                    n.workspaceId(),
+                    n.title(),
+                    n.content(),
+                    n.contentType(),
+                    n.tags(),
+                    n.isPinned(),
+                    n.isArchived(),
+                    n.isDefault(),
+                    n.parentId(),
+                    n.visibility(),
+                    next.storedJson(),
+                    n.rev() + 1,
+                    n.createdAt(),
+                    now);
+            store.tx(db -> {
+                store.updateNoteMetadata(db, row);
+                return null;
+            });
+            var data = new LinkedHashMap<String, Object>();
+            data.put("noteId", n.id());
+            data.put("title", n.title());
+            data.put("action", "update");
+            events.publish("note:updated", ws, data);
+        }
+    }
+
+    static final List<String> WAKE_CREATE_OPTIONS = List.of(
+            "name",
+            "specialist",
+            "provider",
+            "agentType",
+            "model",
+            "reasoningEffort",
+            "contextReferences",
+            "metadata",
+            "skipAutoCommit",
+            "placement");
+
+    /**
+     * {@code agent_wake_or_create_op}: wake (or queue to) the task's newest
+     * live assignee, else create one (specialist / model inherited from the
+     * newest previous session, the {@code create} options, {@code Task:
+     * <title>} by default), deliver the context message, prune stale
+     * assignments; an agent caller gets a completion watch on the target.
+     * Not ported: moving a poisoned session's queue to the new agent.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> wakeOrCreate(
+            String ws,
+            String taskNoteId,
+            String contextMessage,
+            String model,
+            String effort,
+            Object explicitMetadata,
+            Map<String, Object> create,
+            String caller) {
+        if (model != null && model.contains(":")) {
+            throw RpcException.invalidParams("invalid params: model must be a bare model id without ':' (got \"" + model + "\"); pass the provider separately alongside the bare model");
+        }
+        Map<String, Object> callerRow = null;
+        Long parentDepth = null;
+        if (caller != null) {
+            var rows = store.tx(db -> store.rows(db, "SELECT id, name, status, workspace_id, metadata FROM agent_session " + "WHERE id = ?", caller));
+            if (!rows.isEmpty()) {
+                callerRow = rows.getFirst();
+                Object md = callerRow.get("metadata") instanceof String m ? Json.parse(m) : null;
+                parentDepth = md instanceof Map<?, ?> mm && mm.get("delegationDepth") instanceof Long d
+                        ? d
+                        : 0L;
+            }
+        }
+        if (parentDepth != null && parentDepth >= MAX_DELEGATION_DEPTH) {
+            throw RpcException.invalidParams("invalid params: agent.wakeOrCreate: delegation depth " + parentDepth + " exceeds MAX_DELEGATION_DEPTH (" + MAX_DELEGATION_DEPTH + ")");
+        }
+        boolean callerDeleted = callerRow != null && "deleted".equals(callerRow.get("status"));
+        if (callerRow != null && !callerDeleted) {
+            CompletionWatches.checkWatchScope((String) callerRow.get("workspace_id"), ws);
+        }
+        Map<String, Object> metadata = null;
+        if (caller != null) {
+            metadata = explicitMetadata instanceof Map<?, ?> em ? new LinkedHashMap<>((Map<String, Object>) em) : new LinkedHashMap<>(Map.of("type", "agent_message"));
+            metadata.remove("fromPrincipalId");
+            metadata.put("fromAgentId", caller);
+            metadata.put("fromAgentName", callerRow == null ? null : callerRow.get("name"));
+        } else if (explicitMetadata instanceof Map<?, ?> em) {
+            metadata = new LinkedHashMap<>((Map<String, Object>) em);
+        }
+        var tp = new LinkedHashMap<String, Object>();
+        tp.put("workspaceId", ws);
+        tp.put("taskNoteId", taskNoteId);
+        var task = (Map<String, Object>) runtime.router.call("task.getMyTask", tp, null);
+        String title = String.valueOf(task.get("title"));
+        var assigned = new ArrayList<String>();
+        if (task.get("assignedAgents") instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof String id) {
+                    assigned.add(id);
+                } else if (o instanceof Map<?, ?> mm && mm.get("id") instanceof String id) {
+                    assigned.add(id);
+                }
+            }
+        }
+        var scan = scanAssigned(assigned);
+        var cleaned = new ArrayList<>(scan.cleanedUp());
+        String callerHome = callerRow != null ? (String) callerRow.get("workspace_id") : ws;
+        String callerName = callerRow != null ? String.valueOf(callerRow.get("name")) : "";
+        if (scan.live() != null) {
+            String agentId = (String) scan.live().get("id");
+            String agentName = String.valueOf(scan.live().get("name"));
+            String status = String.valueOf(scan.live().get("status"));
+            var result = deliverWake(ws, agentId, contextMessage, metadata, null);
+            removeAgentIdsFromTasks(ws, cleaned);
+            boolean queued = Boolean.TRUE.equals(result.get("queued"));
+            var response = wakeResponse(agentId, agentName, false, queued ? "message_queued_to_active_agent" : "woke_existing",
+                    title, result, cleaned);
+            if (caller != null && !callerDeleted && runtime.watches != null) {
+                boolean existed = runtime.watches.forParent(caller)
+                        .stream()
+                        .anyMatch(w -> w.childAgentId().equals(agentId) && w.groupId() == null);
+                String sub = runtime.watches.register(callerHome, ws, caller, callerName, agentId, false);
+                if (!existed) {
+                    runtime.watches.publishSubscriptionsChanged(callerHome, caller);
+                }
+                response.put("subscriptionId", sub);
+                response.put("message", queued ? "Agent \""
+                        + agentId
+                        + "\" is already actively working on task \""
+                        + title
+                        + "\".\n"
+                        + "Context message has been queued and will be delivered when the agent finishes its "
+                        + "current response.\nYou will be notified when the agent responds."
+                        : "Woke existing agent \""
+                        + agentId
+                        + "\" for task \""
+                        + title
+                        + "\".\nAgent status: "
+                        + status
+                        + "\nContext message delivered.\nYou will be notified when the agent responds.");
+            }
+            return response;
+        }
+        var opts = create == null ? Map.<String, Object>of() : create;
+        String createModel = opts.get("model") instanceof String cm ? cm : null;
+        if (createModel != null && createModel.contains(":")) {
+            throw RpcException.invalidParams("invalid params: create.model must be a bare model id without ':' (got \"" + createModel + "\"); pass the provider separately alongside the bare model");
+        }
+        Path wp = workspacePath(ws);
+        String createSpecialist = opts.get("specialist") instanceof String cs ? cs : null;
+        if (createSpecialist != null && specialists != null) {
+            specialists.canonicalIdOrErr(createSpecialist, wp);
+        }
+        var stale = new ArrayList<String>(cleaned);
+        stale.removeAll(scan.poisoned());
+        removeAgentIdsFromTasks(ws, stale);
+        String inheritedSpecialist = scan.inheritance() != null
+                        && scan.inheritance().get("specialist") instanceof String sp
+                        && specialists != null
+                        && specialists.canonicalId(sp, wp) != null
+                ? sp
+                : null;
+        String specialist = inheritedSpecialist != null ? inheritedSpecialist : createSpecialist;
+        String inheritedModel = scan.inheritance() != null && scan.inheritance().get("model") instanceof String im
+                ? im
+                : null;
+        String useModel = model != null
+                ? model
+                : inheritedModel != null ? inheritedModel : createModel;
+        String useEffort = effort != null
+                ? effort
+                : opts.get("reasoningEffort") instanceof String ce ? ce : null;
+        String name = opts.get("name") instanceof String cn ? cn : "Task: " + title;
+        var md = opts.get("metadata") instanceof Map<?, ?> cmd ? new LinkedHashMap<String, Object>((Map<String, Object>) cmd) : new LinkedHashMap<String, Object>();
+        md.putIfAbsent("taskNoteId", taskNoteId);
+        md.putIfAbsent("source", "wake_or_create_task_agent");
+        md.putIfAbsent("isBackground", true);
+        md.putIfAbsent("delegationDepth", parentDepth == null ? 0L : parentDepth + 1);
+        if (caller != null) {
+            md.putIfAbsent("createdByAgentId", caller);
+        }
+        if (opts.get("contextReferences") != null) {
+            md.putIfAbsent("contextReferences", opts.get("contextReferences"));
+        }
+        if (opts.get("agentType") instanceof String at) {
+            md.putIfAbsent("agentType", at);
+        }
+        if (opts.get("skipAutoCommit") instanceof Boolean sk) {
+            md.putIfAbsent("skipAutoCommit", sk);
+        }
+        var p = new LinkedHashMap<String, Object>();
+        p.put("workspaceId", ws);
+        p.put("name", name);
+        if (useModel != null) {
+            p.put("model", useModel);
+        }
+        if (specialist != null) {
+            p.put("specialistId", specialist);
+        }
+        if (opts.get("provider") instanceof String pr) {
+            p.put("provider", pr);
+        }
+        if (useEffort != null) {
+            p.put("reasoningEffort", useEffort);
+        }
+        p.put("metadata", md);
+        Boolean skip = Boolean.TRUE.equals(opts.get("skipAutoCommit")) ? Boolean.TRUE : null;
+        String parentForChild = callerRow != null && !callerDeleted
+                ? caller
+                : null;
+        var created = create(p, parentForChild, taskNoteId, skip);
+        var agent = (Map<String, Object>) created.get("agent");
+        String agentId = (String) agent.get("id");
+        String agentName = String.valueOf(agent.get("name"));
+        var ap = new LinkedHashMap<String, Object>();
+        ap.put("workspaceId", ws);
+        ap.put("noteId", taskNoteId);
+        ap.put("agentId", agentId);
+        ap.put("force", true);
+        try {
+            runtime.router.call("task.assignAgent", ap, null);
+        } catch (RuntimeException e) {
+            // intentd ignores the assignment result
+        }
+        removeAgentIdsFromTasks(ws, scan.poisoned());
+        var result = deliverWake(ws, agentId, contextMessage, metadata, null);
+        var response = wakeResponse(agentId, agentName, true, "created_new", title, result,
+                cleaned);
+        if (caller != null && !callerDeleted && runtime.watches != null) {
+            String sub = runtime.watches.register(callerHome, ws, caller, callerName, agentId, false);
+            runtime.watches.publishSubscriptionsChanged(callerHome, caller);
+            response.put("subscriptionId", sub);
+            response.put("message", "Created new agent \"" + agentId + "\" for task \"" + title + "\".\nContext message delivered.\nYou will be notified when the agent responds.");
+        }
+        return response;
+    }
+
+    /** {@code build_wake_response}. */
+    static Map<String, Object> wakeResponse(
+            String agentId,
+            String agentName,
+            boolean created,
+            String action,
+            String title,
+            Object result,
+            List<String> cleaned) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", agentId);
+        out.put("agentName", agentName);
+        out.put("created", created);
+        out.put("action", action);
+        out.put("taskTitle", title);
+        out.put("result", result);
+        if (!cleaned.isEmpty()) {
+            out.put("cleanedUpAgentIds", new ArrayList<Object>(cleaned));
+        }
+        return out;
+    }
+
+    // ---- ws.agent.stop / delete (agent_ops/descendants.rs) -------------------------------------
+
+    static final int MAX_ANCESTRY_HOPS = 64;
+
+    private boolean isAncestor(String ancestor, Session s) {
+        String parent = s.parentAgentId;
+        for (int i = 0; i < MAX_ANCESTRY_HOPS; i++) {
+            if (parent == null) {
+                return false;
+            }
+            if (parent.equals(ancestor)) {
+                return true;
+            }
+            var p = load(parent);
+            parent = p == null ? null : p.parentAgentId;
+        }
+        return false;
+    }
+
+    /**
+     * {@code stop_one_descendant}: soft-retire one live sub-agent; true when it
+     * changed.
+     */
+    private boolean stopOneDescendant(String id, String reason) {
+        var fresh = load(id);
+        if (fresh == null || fresh.retiredAt != null) {
+            return false;
+        }
+        return retireOne(fresh, reason) != null;
+    }
+
+    /**
+     * {@code agent_end_descendant_op}: an agent stops (soft-retires) or
+     * deletes one of its sub-agents and that agent's whole subtree.
+     */
+    Map<String, Object> endDescendant(String caller, String target, boolean delete,
+            String reason) {
+        String verb = delete ? "delete" : "stop";
+        if (caller.equals(target)) {
+            throw RpcException.invalidParams("invalid params: cannot " + verb + " yourself: ws.agent." + verb + " acts on your sub-agents; use ws.agent.retire to retire yourself");
+        }
+        var s = load(target);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + target);
+        }
+        if (!isAncestor(caller, s)) {
+            throw RpcException.invalidParams("invalid params: cannot "
+                    + verb
+                    + " "
+                    + target
+                    + ": it is not one of your sub-agents. You can "
+                    + verb
+                    + " only agents you created (and their sub-agents).");
+        }
+        String why = reason != null ? reason : "stopped by parent agent " + caller;
+        var ended = new ArrayList<Object>();
+        var failed = new ArrayList<Object>();
+        try {
+            if (stopOneDescendant(target, why) && !delete) {
+                ended.add(target);
+            }
+        } catch (RuntimeException e) {
+            failed.add(new LinkedHashMap<String, Object>(Map.of("agentId", target, "error", String.valueOf(e.getMessage()))));
+            return endResult(delete, target, ended, failed);
+        }
+        var seen = new HashSet<String>();
+        while (true) {
+            var subtree = new ArrayList<>(descendants(target)
+                    .stream()
+                    .filter(m -> seen.add(m.id))
+                    .toList());
+            if (subtree.isEmpty()) {
+                break;
+            }
+            Collections.reverse(subtree);
+            for (var member : subtree) {
+                try {
+                    boolean done;
+                    if (delete) {
+                        deleteNow(member.id, member.workspaceId);
+                        done = true;
+                    } else {
+                        done = stopOneDescendant(member.id, why);
+                    }
+                    if (done) {
+                        ended.add(member.id);
+                    }
+                } catch (RuntimeException e) {
+                    failed.add(new LinkedHashMap<String, Object>(Map.of("agentId", member.id, "error", String.valueOf(e.getMessage()))));
+                }
+            }
+        }
+        if (delete) {
+            if (failed.isEmpty()) {
+                deleteNow(target, s.workspaceId);
+                ended.add(target);
+            } else {
+                failed.add(new LinkedHashMap<String, Object>(Map.of("agentId", target, "error", "kept (stopped) because a sub-agent of it could not be deleted; retry")));
+            }
+        }
+        return endResult(delete, target, ended, failed);
+    }
+
+    private static Map<String, Object> endResult(boolean delete, String target, List<Object> ended,
+            List<Object> failed) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", failed.isEmpty());
+        out.put("success", failed.isEmpty());
+        out.put("agentId", target);
+        out.put(delete ? "deleted" : "stopped", ended);
+        out.put("failed", failed);
+        return out;
+    }
+
+    /**
+     * {@code agent_remove_queued_message_owned_op}: the caller's own queued
+     * entry only.
+     */
+    Map<String, Object> removeOwnedQueuedOp(String target, String messageId, String caller) {
+        var entry = queue.snapshot(target)
+                         .stream()
+                         .filter(e -> messageId.equals(e.get("id")))
+                         .findFirst()
+                         .orElse(null);
+        if (entry == null) {
+            throw RpcException.notFound("not found: queued message " + messageId);
+        }
+        if (!(entry.get("messageMetadata") instanceof Map<?, ?> md) || !caller.equals(md.get("fromAgentId"))) {
+            throw RpcException.invalidParams("invalid params: queued message " + messageId + " belongs to another sender (or the user) and cannot be removed");
+        }
+        if (!removeOwnedQueued(target, messageId, caller)) {
+            throw RpcException.notFound("not found: queued message " + messageId);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("messageId", messageId);
+        return out;
+    }
+
     public void useSubscriptions(EventSubscriptions subscriptions) {
         runtime.subscriptions = subscriptions;
     }
@@ -94,6 +1383,7 @@ public final class AgentService {
         this.store = store;
         this.events = events;
         this.runtime = new AgentRuntime(store, events);
+        this.runtime.service = this;
         this.queue = new AgentQueue(store, events);
         this.runtime.queue = queue;
         this.runtime.setting = this::setting;
@@ -296,6 +1586,16 @@ public final class AgentService {
 
     @SuppressWarnings("unchecked")
     Map<String, Object> create(Map<String, Object> p) {
+        return create(p, null, null, null);
+    }
+
+    /**
+     * {@code agent_create_op} with the delegation fields the wire cannot set:
+     * the parent agent, the task note and a forced {@code skipAutoCommit}.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> create(Map<String, Object> p, String parentAgentId, String taskNoteId,
+            Boolean skipAutoCommitOverride) {
         if (p.get("agentId") != null) {
             throw RpcException.invalidParams("agentId: agent IDs are server-assigned and the field must be omitted");
         }
@@ -409,7 +1709,9 @@ public final class AgentService {
                 : effort;
         s.provider = effective;
         s.status = "Idle";
-        s.skipAutoCommit = skipAutoCommit;
+        s.skipAutoCommit = skipAutoCommitOverride != null ? skipAutoCommitOverride : skipAutoCommit;
+        s.parentAgentId = parentAgentId;
+        s.taskNoteId = taskNoteId;
         s.delegationDepth = depth;
         s.initialMessage = initialMessage;
         s.contextReferences = contextReferences;
@@ -2136,6 +3438,7 @@ public final class AgentService {
      */
     Map<String, Object> deliverWake(String workspaceId, String agentId, String content,
             Map<String, Object> metadata, String messageId) {
+        content = annotateSender(content, metadata);
         var s = load(agentId);
         if (s == null) {
             throw RpcException.notFound("not found: agent " + agentId);

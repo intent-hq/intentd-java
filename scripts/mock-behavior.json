@@ -2,6 +2,137 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-report-parent",
+   "response": "delegated",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "delegate",
+      "code": "let notDelegated; try { await ws.agent.reportToParent('x'); } catch (e) { notDelegated = e.message.split('\\n')[0]; }\nlet missing; try { await ws.agent.reportToParent(); } catch (e) { missing = e.message.split('\\n')[0]; }\nconst d = await ws.agent.delegate({ taskText: 'report-child do it' });\nreturn { notDelegated, missing, ok: d.ok, name: d.name };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "report-child",
+   "response": "child finished",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "report",
+      "code": "const r = await ws.agent.reportToParent('All good');\nreturn { ok: r.ok, len: r.reportLength, parentIsString: typeof r.parentAgentId === 'string', savedAt: typeof r.savedAt };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-attention-parent",
+   "response": "delegated",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "delegate",
+      "code": "let topLevel; try { await ws.agent.requestDiscussion('why'); } catch (e) { topLevel = e.message.split('\\n')[0]; }\nconst n = await ws.note.create('Blocked task', 'Needs credentials', []);\nawait ws.task.markAsTask(n.id, 'not_started');\nconst d = await ws.agent.delegate({ taskNoteId: n.id, agentInstructions: 'blocker-child go' });\nreturn { topLevelOk: typeof topLevel, ok: d.ok, note: n.id };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "blocker-child",
+   "response": "child blocked",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "blocker",
+      "code": "let blank; try { await ws.agent.reportBlocker('   '); } catch (e) { blank = e.message.split('\\n')[0]; }\nlet none; try { await ws.agent.reportBlocker(); } catch (e) { none = e.message.split('\\n')[0]; }\nconst r = await ws.agent.reportBlocker('  need creds  ');\nreturn { blank, none, ok: r.ok, kind: r.kind, reason: r.reason, savedAt: typeof r.savedAt };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-send-parent",
+   "response": "sent",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "send",
+      "code": "const d = await ws.agent.delegate({ taskText: 'slow-target child' });\nconst short = (e) => e.message.split('\\n')[0];\nlet unknown; try { await ws.agent.send('agent-00000000-0000-4000-8000-00000000000d', 'hi'); } catch (e) { unknown = short(e); }\nlet noMsg; try { await ws.agent.send(d.agentId); } catch (e) { noMsg = short(e); }\nconst q1 = await ws.agent.send(d.agentId, 'first note', 'queue');\nconst q2 = await ws.agent.send(d.agentId, 'second note', 'queue');\nconst q3 = await ws.agent.send(d.agentId, 'combined note', { priority: 'queue', replacePending: true });\nconst queue = await ws.agent.getQueue(d.agentId);\nreturn { unknown, noMsg, q1: { ok: q1.ok, delivery: q1.delivery, queued: q1.queued, watch: q1.subscriptionId === undefined ? 'none' : 'armed' }, q2: { ok: q2.ok, refused: q2.refused, same: q2.pendingMessageId === q1.queuedMessage.id, queueLength: q2.queueLength }, q3: { ok: q3.ok, replaced: q3.replaced, same: q3.replacedMessageId === q1.queuedMessage.id, delivery: q3.delivery }, queue: queue.queue.map(e => e.content + ' from ' + (e.fromAgentName || '?')) };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-wake-parent",
+   "response": "woke",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "wake",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst me = (await ws.agent.list()).find(a => a.name === 'Parent').id;\nlet self; try { await ws.agent.send(me, 'hi'); } catch (e) { self = short(e).replace(me, 'ME'); }\nconst empty = await ws.note.create('Unassigned', 'x', []);\nawait ws.task.markAsTask(empty.id, 'not_started');\nconst none = await ws.agent.sendToTask(empty.id, 'anyone?');\nconst n = await ws.note.create('Wake task', 'slow-target work', []);\nawait ws.task.markAsTask(n.id, 'not_started');\nlet badOpt; try { await ws.agent.wakeOrCreate(n.id, 'go', undefined, undefined, undefined, { bogus: 1 }); } catch (e) { badOpt = short(e); }\nlet badCreate; try { await ws.agent.wakeOrCreate(n.id, 'go', undefined, undefined, undefined, { create: { colour: 'x' } }); } catch (e) { badCreate = short(e).slice(0, 60); }\nlet noProvider; try { await ws.agent.wakeOrCreate(empty.id, 'x'); } catch (e) { noProvider = short(e).slice(0, 70); }\nconst c = await ws.agent.wakeOrCreate(n.id, 'slow-target start', undefined, undefined, undefined, { create: { provider: 'mock' } });\nconst w = await ws.agent.wakeOrCreate(n.id, 'more context');\nconst st = await ws.agent.sendToTask(n.id, 'ping', 'queue');\nlet missing; try { await ws.agent.sendToTask('nope', 'x'); } catch (e) { missing = short(e); }\nconst t = await ws.note.read(n.id);\nreturn { noProvider, self, none: { ok: none.ok, delivered: none.delivered, error: none.error }, badOpt, badCreate,\n  created: { ok: c.ok, created: c.created, action: c.action, name: c.agentName, title: c.taskTitle, watch: typeof c.subscriptionId, msg: c.message.replace(c.agentId, 'CHILD'), runsOn: c.runsOn },\n  woke: { created: w.created, action: w.action, same: w.agentId === c.agentId, queued: w.result.queued, msg: w.message.replace(w.agentId, 'CHILD') },\n  sendToTask: { ok: st.ok, toChild: st.agentId === c.agentId, delivery: st.delivery, refused: st.refused === true, pending: typeof st.pendingMessageId },\n  missing, status: t.taskStatus, assigned: t.taskMetadata.assignedAgentIds.length };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-end-parent",
+   "response": "ended",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "end",
+      "code": "const steps = [];\nconst specs = await ws.agent.listSpecialists();\nsteps.push('specs: ' + (specs.length > 0) + ' ' + JSON.stringify(Object.keys(specs[0] || {}).filter(k => ['id','name','description','modelOptions'].includes(k))));\nconst step = async (name, f) => { try { const v = await f(); steps.push(name + ': ' + JSON.stringify(v, (k, x) => (k === 'link' || k === 'markdownLink' || k === 'content' || k === 'queuedAt' || k === 'turnId' || k === 'submissionIds' || k === 'queuedMessage' || k === 'subscriptionId' || k === 'message' || k === 'author' || k === 'position') ? undefined : x)); return v; } catch (e) { steps.push(name + ' ERR: ' + e.message.split('\\n')[0]); return null; } };\nconst me = (await ws.agent.list()).find(a => a.name === 'Parent').id;\nconst a1 = await step('d1', () => ws.agent.delegate({ taskText: 'slow-target one' }));\nconst a2 = await step('d2', () => ws.agent.delegate({ taskText: 'slow-target two' }));\nconst q = await step('send', () => ws.agent.send(a1.agentId, 'later', 'queue'));\nawait step('rmNope', () => ws.agent.removeQueuedMessage(a1.agentId, 'user-msg-nope'));\nawait step('rm', () => ws.agent.removeQueuedMessage(a1.agentId, q.queuedMessage.id));\nawait step('stopSelf', () => ws.agent.stop(me));\nawait step('stop', () => ws.agent.stop(a1.agentId, { reason: 'enough' }));\nawait step('del', () => ws.agent.delete(a2.agentId));\nreturn steps;"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-delegate",
+   "response": "delegated",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "delegate",
+      "code": "const n = await ws.note.create('Child task', 'Do the child work', []);\nawait ws.task.markAsTask(n.id, 'not_started');\nconst short = (e) => e.message.split('\\n')[0].slice(0, 90);\nlet unknownOpt; try { await ws.agent.delegate({ taskNoteId: n.id, bogus: 1 }); } catch (e) { unknownOpt = short(e); }\nlet misplaced; try { await ws.agent.delegate({ taskNoteId: n.id, target: 'remote' }); } catch (e) { misplaced = short(e); }\nlet missing; try { await ws.agent.delegate({ taskNoteId: 'nope' }); } catch (e) { missing = short(e); }\nlet greedy; try { await ws.agent.delegate({ taskNoteId: n.id, greedy: true }); } catch (e) { greedy = short(e); }\nconst d = await ws.agent.delegate({ taskNoteId: n.id });\nlet busy; try { await ws.agent.delegate({ taskNoteId: n.id }); } catch (e) { busy = e.message.split('\\n')[0].replace(d.agentId, 'CHILD'); }\nconst t = await ws.note.read(n.id);\nreturn { unknownOpt, misplaced, missing, greedy, ok: d.ok, name: d.name, runsOn: d.runsOn, md: d.markdownLink.replace(d.agentId, 'CHILD').replace(/local\\/[^/]+\\//, 'local/WS/'), busy, status: t.taskStatus, assigned: t.taskMetadata.assignedAgentIds.includes(d.agentId) };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-watch",
+   "response": "watching",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "watch",
+      "code": "const l = await ws.agent.list();\nconst t = l.find(x => x.name === 'Target');\nconst idle = l.find(x => x.name === 'Idle');\nconst me = l.find(x => x.name === 'Watcher');\nlet self; try { await ws.agent.watch(me.id); } catch (e) { self = e.message.split('\\n')[0]; }\nlet nothing; try { await ws.agent.watch(idle.id); } catch (e) { nothing = e.message.split('\\n')[0].slice(0, 70); }\nlet unknown; try { await ws.agent.watch('agent-00000000-0000-4000-8000-00000000000e'); } catch (e) { unknown = e.message.split('\\n')[0]; }\nconst w = await ws.agent.watch(t.id);\nconst again = await ws.agent.watch(t.id);\nlet noArgs; try { await ws.agent.unwatch(); } catch (e) { noArgs = e.message.split('\\n')[0]; }\nconst none = await ws.agent.unwatch(idle.id);\nreturn { self, nothing, unknown, ok: w.ok, same: w.subscriptionId === again.subscriptionId, target: w.agentId === t.id, noArgs, none };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "slow-target",
+   "response": "target done",
+   "delayMs": 3000
+  },
+  {
    "ifPromptContains": "wsapi-subscribe",
    "response": "subscribed",
    "emitToolBlocks": true,

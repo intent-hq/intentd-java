@@ -727,6 +727,42 @@ public final class Store implements AutoCloseable {
         );
         CREATE INDEX IF NOT EXISTS idx_event_subscription_agent ON event_subscription(subscriber_agent_id);
         """,
+        // intent-store 0049 + 0072 + 0073 + 0105 (completion watches) and 0043 (delegation groups).
+        """
+        CREATE TABLE IF NOT EXISTS completion_watch (
+          id                  TEXT PRIMARY KEY,
+          parent_workspace_id TEXT NOT NULL,
+          child_workspace_id  TEXT NOT NULL,
+          parent_agent_id     TEXT NOT NULL,
+          parent_agent_name   TEXT NOT NULL DEFAULT '',
+          child_agent_id      TEXT NOT NULL,
+          group_id            TEXT,
+          report_delivered    INTEGER NOT NULL DEFAULT 0,
+          wake_on_attention   INTEGER NOT NULL DEFAULT 0,
+          created_at          TEXT NOT NULL,
+          completion_only     INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_completion_watch_parent ON completion_watch(parent_agent_id);
+        CREATE INDEX IF NOT EXISTS idx_completion_watch_child ON completion_watch(child_agent_id);
+        CREATE TABLE IF NOT EXISTS delegation_group (
+          group_id            TEXT PRIMARY KEY,
+          workspace_id        TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          parent_agent_id     TEXT NOT NULL,
+          await_mode          TEXT NOT NULL,
+          expected_agent_ids  TEXT NOT NULL,
+          completed_agent_ids TEXT NOT NULL DEFAULT '[]',
+          deleted_agent_ids   TEXT NOT NULL DEFAULT '[]',
+          sealed              INTEGER NOT NULL DEFAULT 0,
+          delivered           INTEGER NOT NULL DEFAULT 0,
+          event_summaries     TEXT NOT NULL DEFAULT '[]',
+          raw_events          TEXT NOT NULL DEFAULT '[]',
+          created_at          TEXT NOT NULL,
+          updated_at          TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_delegation_group_workspace ON delegation_group(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_delegation_group_parent ON delegation_group(parent_agent_id);
+        CREATE INDEX IF NOT EXISTS idx_delegation_group_delivered ON delegation_group(delivered);
+        """,
     };
 
     /**
