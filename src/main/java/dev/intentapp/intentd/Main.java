@@ -196,6 +196,7 @@ public final class Main {
             agents.useSettings(settings);
             agents.useGit(git);
             agents.register(router);
+            Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);
             mcp.useSettings(settings);
             mcp.register(router);
@@ -237,6 +238,7 @@ public final class Main {
             uds.close();
             // Before the store closes: supervisors persist their final state.
             mcp.shutdown();
+            agents.shutdown();
             scripts.stopAll();
             pty.killAll();
             System.err.println("intentd-java stopped");

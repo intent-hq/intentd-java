@@ -43,10 +43,17 @@ public final class AgentService {
     private final EventBus events;
     private volatile SettingsService settings;
     private volatile GitService git;
+    final AgentRuntime runtime;
 
     public AgentService(Store store, EventBus events) {
         this.store = store;
         this.events = events;
+        this.runtime = new AgentRuntime(store, events);
+    }
+
+    /** Stops every live agent process (daemon shutdown). */
+    public void shutdown() {
+        runtime.shutdown();
     }
 
     public void useSettings(SettingsService settings) {
@@ -61,6 +68,7 @@ public final class AgentService {
         router.register("agent.create", (p, c) -> create(p.raw()));
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));
+        router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
     }
 
     // ---- params ---------------------------------------------------------------------------------
@@ -431,6 +439,37 @@ public final class AgentService {
                 null,
                 (String) row.get("last_message_role"),
                 (String) row.get("last_message_id"));
+    }
+
+    // ---- sendMessage ----------------------------------------------------------------------------
+
+    Map<String, Object> sendMessage(Map<String, Object> p) {
+        String id = requireAgentId(p);
+        if (!(p.get("content") instanceof String content)) {
+            throw RpcException.invalidParams("Missing required parameter: content");
+        }
+        String ws = requireWorkspace(p);
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
+        }
+        String messageId = p.get("messageId") instanceof String m ? m : "user-msg-" + UUID.randomUUID();
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", content);
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        String now = Ids.now();
+        var message = runtime.appendMessage(id, messageId, "user", blocks, null, now);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
+        runtime.publishMessageEvents(s.workspaceId, id, message, List.of(content));
+        runtime.startTurn(s, content);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queued", false);
+        out.put("messageId", messageId);
+        out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        return out;
     }
 
     // ---- get / list -----------------------------------------------------------------------------

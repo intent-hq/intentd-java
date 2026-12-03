@@ -184,7 +184,7 @@ public final class EventBus {
     }
 
     /** An RFC 9562 version 7 UUID, the format of intentd event ids. */
-    static String uuidV7() {
+    public static String uuidV7() {
         byte[] b = new byte[16];
         RANDOM.nextBytes(b);
         long millis = System.currentTimeMillis();
