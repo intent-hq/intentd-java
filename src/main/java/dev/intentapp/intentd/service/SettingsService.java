@@ -578,6 +578,17 @@ public final class SettingsService {
         }
     }
 
+    /**
+     * A registry write from another service (intentd's {@code
+     * SettingsRegistry::apply}).
+     */
+    public void applyInternal(String path, Object value) {
+        var change = new LinkedHashMap<String, Object>();
+        change.put("path", path);
+        change.put("value", value);
+        update(new Params(Map.of("changes", List.of(change))), null);
+    }
+
     private Map<String, Object> update(Params p, Connection c) {
         if (!p.raw().containsKey("changes") || p.raw().get("changes") == null) {
             throw RpcException.invalidParams("Missing required parameter: changes");

@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -40,17 +41,36 @@ public final class PluginService {
     /** Test seam: fixed plugin paths. */
     volatile Paths override;
 
+    /**
+     * The MCP hub sync after a successful change ({@code sync_plugin_servers});
+     * the name to refresh on update.
+     */
+    private volatile Consumer<String> onChange = name -> {};
+
+    public void onChange(Consumer<String> hook) {
+        this.onChange = hook;
+    }
+
+    private <T> T synced(T result, String refresh) {
+        onChange.accept(refresh);
+        return result;
+    }
+
     public void register(Router router) {
         router.register("plugin.list", (p, c) -> list());
         router.register("plugin.install",
-                (p, c) -> install(requireStr(p.raw(), "source")));
+                (p, c) ->
+                        synced(install(requireStr(p.raw(), "source")), null));
         router.register("plugin.update",
-                (p, c) -> update(requireStr(p.raw(), "name")));
+                (p, c) -> {
+                    String name = requireStr(p.raw(), "name");
+                    return synced(update(name), name);
+                });
         router.register("plugin.uninstall",
                 (p, c) -> {
                     String name = requireStr(p.raw(), "name");
                     boolean keepData = Boolean.TRUE.equals(p.raw().get("keepData"));
-                    return uninstall(name, keepData);
+                    return synced(uninstall(name, keepData), null);
                 });
         router.register("plugin.toggle",
                 (p, c) -> {
@@ -58,7 +78,7 @@ public final class PluginService {
                     if (!(p.raw().get("enabled") instanceof Boolean enabled)) {
                         throw RpcException.invalidParams("enabled is required");
                     }
-                    return toggle(name, enabled);
+                    return synced(toggle(name, enabled), null);
                 });
     }
 

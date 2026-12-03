@@ -414,6 +414,20 @@ public final class Store implements AutoCloseable {
           UPDATE workspace SET scripts_initialized = 1 WHERE id = new.workspace_id AND scripts_initialized = 0;
         END;
         """,
+        // MCP OAuth token bags and the per-workspace MCP server disable (intent-store 0027 / 0111).
+        """
+        CREATE TABLE mcp_oauth_tokens (
+          server_id  TEXT PRIMARY KEY,
+          token_bag  TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE workspace_mcp_disabled_server (
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          server_id    TEXT NOT NULL,
+          created_at   TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, server_id)
+        );
+        """,
     };
 
     /**
@@ -1071,6 +1085,77 @@ public final class Store implements AutoCloseable {
                 id,
                 ws)
                 > 0;
+    }
+
+    // ---- MCP -----------------------------------------------------------------------------------
+
+    /** {@code get_mcp_oauth_token}: the raw JSON bag. */
+    public Optional<String> mcpOauthToken(Connection c, String serverId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT token_bag FROM mcp_oauth_tokens WHERE server_id = ?")) {
+            ps.setString(1, serverId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    public void setMcpOauthToken(Connection c, String serverId, String bag,
+            String updatedAt)
+            throws SQLException {
+        update(c, "INSERT INTO mcp_oauth_tokens (server_id, token_bag, updated_at) VALUES (?,?,?) " + "ON CONFLICT(server_id) DO UPDATE SET token_bag = excluded.token_bag, updated_at = excluded.updated_at",
+                serverId, bag, updatedAt);
+    }
+
+    public boolean deleteMcpOauthToken(Connection c, String serverId) throws SQLException {
+        return update(c, "DELETE FROM mcp_oauth_tokens WHERE server_id = ?", serverId) > 0;
+    }
+
+    /** Server ids with a stored bag, in byte order. */
+    public List<String> mcpOauthServerIds(Connection c) throws SQLException {
+        return strings(c, "SELECT server_id FROM mcp_oauth_tokens ORDER BY server_id");
+    }
+
+    /**
+     * {@code workspace_mcp_disabled_servers}: sorted; empty for an unknown
+     * workspace.
+     */
+    public List<String> workspaceMcpDisabled(Connection c, String ws) throws SQLException {
+        return strings(c, "SELECT server_id FROM workspace_mcp_disabled_server WHERE workspace_id = ? ORDER BY server_id", ws);
+    }
+
+    /**
+     * Sets or clears the per-workspace disable; false when the workspace does
+     * not exist.
+     */
+    public boolean setWorkspaceMcpDisabled(Connection c, String ws, String serverId,
+            boolean disabled, String now)
+            throws SQLException {
+        if (strings(c, "SELECT id FROM workspace WHERE id = ?", ws).isEmpty()) {
+            return false;
+        }
+        if (disabled) {
+            update(c, "INSERT INTO workspace_mcp_disabled_server (workspace_id, server_id, created_at) VALUES (?,?,?) " + "ON CONFLICT(workspace_id, server_id) DO NOTHING",
+                    ws, serverId, now);
+        } else {
+            update(c, "DELETE FROM workspace_mcp_disabled_server WHERE workspace_id = ? AND server_id = ?",
+                    ws, serverId);
+        }
+        return true;
+    }
+
+    private static List<String> strings(Connection c, String sql, Object... args) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(sql)) {
+            for (int i = 0; i < args.length; i++) {
+                ps.setObject(i + 1, args[i]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                var out = new ArrayList<String>();
+                while (rs.next()) {
+                    out.add(rs.getString(1));
+                }
+                return out;
+            }
+        }
     }
 
     /** {@code list_was_running_script_ids}: "ws\0id" keys. */

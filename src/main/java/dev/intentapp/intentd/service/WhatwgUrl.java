@@ -8,6 +8,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -20,8 +21,83 @@ import java.util.Set;
  * name}). Other schemes parse without a host check. Non-ASCII hosts go
  * through {@link java.net.IDN} (IDNA 2003), not UTS 46.
  */
-record WhatwgUrl(String scheme, String username, String password,
-                 String host, String fragment) {
+record WhatwgUrl(
+        String scheme,
+        String username,
+        String password,
+        String host,
+        String fragment,
+        int port,
+        String path) {
+    WhatwgUrl(String scheme, String username, String password,
+              String host, String fragment) {
+        this(scheme, username, password, host, fragment, -1,
+                "");
+    }
+
+    /** {@code port_or_known_default}; -1 when neither. */
+    int portOrDefault() {
+        return port >= 0 ? port : defaultPort(scheme);
+    }
+
+    static int defaultPort(String scheme) {
+        return switch (scheme) {
+            case "http", "ws" -> 80;
+            case "https", "wss" -> 443;
+            case "ftp" -> 21;
+            default -> -1;
+        };
+    }
+
+    /**
+     * {@code scrub_url}: the URL without user info, query and fragment, as the
+     * url crate serializes a special URL (lower-case host, default port
+     * dropped, an empty path as {@code /}).
+     */
+    static String scrub(String raw) {
+        try {
+            WhatwgUrl u = parse(raw);
+            if (u.host() == null) {
+                String noFrag = raw.strip();
+                int cut = noFrag.length();
+                for (char c : new char[] {'?', '#'}) {
+                    int at = noFrag.indexOf(c);
+                    if (at >= 0) {
+                        cut = Math.min(cut, at);
+                    }
+                }
+                return noFrag.substring(0, cut);
+            }
+            String path = u.path()
+                           .replace('\\', '/')
+                           .replace(" ", "%20");
+            if (path.isEmpty()) {
+                path = "/";
+            }
+            return u.scheme()
+                    + "://"
+                    + u.host()
+                    + (u.port() >= 0 ? ":" + u.port() : "")
+                    + path;
+        } catch (Error e) {
+            return "<configured url>";
+        }
+    }
+
+    /**
+     * {@code same_origin}: scheme, host and port (defaults normalized);
+     * unparseable never matches.
+     */
+    static boolean sameOrigin(String a, String b) {
+        try {
+            WhatwgUrl x = parse(a);
+            WhatwgUrl y = parse(b);
+            return x.scheme().equals(y.scheme()) && Objects.equals(x.host(), y.host()) && x.portOrDefault() == y.portOrDefault();
+        } catch (Error e) {
+            return false;
+        }
+    }
+
     static final class Error extends Exception {
         Error(String message) {
             super(message, null, false, false);
@@ -156,7 +232,22 @@ record WhatwgUrl(String scheme, String username, String password,
                 throw new Error("invalid port number");
             }
         }
-        return new WhatwgUrl(scheme, username, password, host, fragment);
+        int portNumber = port == null || port.isEmpty()
+                ? -1
+                : Integer.parseInt(port.replaceFirst("^0+(?=.)", ""));
+        if (portNumber == defaultPort(scheme)) {
+            portNumber = -1;
+        }
+        String tail = rest.substring(end);
+        int q = tail.length();
+        for (char c : new char[] {'?', '#'}) {
+            int i = tail.indexOf(c);
+            if (i >= 0) {
+                q = Math.min(q, i);
+            }
+        }
+        return new WhatwgUrl(scheme, username, password, host, fragment, portNumber,
+                tail.substring(0, q));
     }
 
     private static boolean isSlash(char c, boolean special) {

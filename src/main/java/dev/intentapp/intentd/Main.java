@@ -1,8 +1,10 @@
 package dev.intentapp.intentd;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -22,6 +24,7 @@ import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
+import dev.intentapp.intentd.service.McpService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PluginService;
 import dev.intentapp.intentd.service.PrimitiveService;
@@ -95,6 +98,7 @@ public final class Main {
             case "status" -> System.exit(call(socket, "system.status", "{}"));
             case "stop" -> System.exit(call(socket, "system.shutdown", "{}"));
             case "version" -> System.out.println("intentd-java " + Version.DAEMON + " (protocol " + Version.PROTOCOL + ")");
+            case "plugin-exec" -> System.exit(pluginExec(Arrays.copyOfRange(args, i + 1, args.length)));
             case "-h", "--help", "help" -> System.out.print(USAGE);
             default -> fail("unknown command: " + command + "\n\n" + USAGE);
         }
@@ -187,7 +191,13 @@ public final class Main {
             specialists.useSettings(settings);
             specialists.register(router);
             new SkillService(store, events).register(router);
-            new PluginService().register(router);
+            var mcp = new McpService(secrets, store, events);
+            mcp.useSettings(settings);
+            mcp.register(router);
+            var plugins = new PluginService();
+            plugins.onChange(mcp::syncPluginServers);
+            plugins.register(router);
+            Runtime.getRuntime().addShutdownHook(new Thread(mcp::shutdown));
             git.use(settings, events);
             scripts.useSettings(settings);
             scripts.restoreAtBoot();
@@ -206,6 +216,7 @@ public final class Main {
                 }
             }
             uds.start();
+            mcp.startBackground();
             Runtime.getRuntime().addShutdownHook(new Thread(stopped::countDown));
             System.err.println("intentd-java "
                     + Version.DAEMON
@@ -220,9 +231,54 @@ public final class Main {
             wss.stop();
             uds.close();
             // Before the store closes: supervisors persist their final state.
+            mcp.shutdown();
             scripts.stopAll();
             pty.killAll();
             System.err.println("intentd-java stopped");
+        }
+    }
+
+    /**
+     * {@code plugin-exec --cwd <dir> -- <command> <args…>}: start an Agent
+     * Plugins stdio MCP server in its working directory with inherited stdio
+     * and env (intentd execs it; Java runs it as a child and returns its code).
+     */
+    static int pluginExec(String[] rest) {
+        String cwd = null;
+        int k = 0;
+        while (k < rest.length && !rest[k].equals("--")) {
+            if (rest[k].equals("--cwd") && k + 1 < rest.length) {
+                cwd = rest[k + 1];
+                k += 2;
+            } else if (rest[k].startsWith("--cwd=")) {
+                cwd = rest[k].substring(6);
+                k++;
+            } else {
+                System.err.println("plugin-exec: unexpected argument " + rest[k]);
+                return 2;
+            }
+        }
+        if (cwd == null) {
+            System.err.println("plugin-exec: missing --cwd");
+            return 2;
+        }
+        if (k >= rest.length - 1) {
+            System.err.println("plugin-exec: missing command");
+            return 2;
+        }
+        var command = Arrays.asList(rest).subList(k + 1, rest.length);
+        try {
+            Process p = new ProcessBuilder(command)
+                    .directory(new File(cwd))
+                    .inheritIO()
+                    .start();
+            Runtime.getRuntime().addShutdownHook(new Thread(p::destroy));
+            return p.waitFor();
+        } catch (IOException e) {
+            System.err.println("plugin-exec: cannot start " + command.get(0) + ": " + e.getMessage());
+            return 127;
+        } catch (InterruptedException e) {
+            return 1;
         }
     }
 
