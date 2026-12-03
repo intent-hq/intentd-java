@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 import dev.intentapp.intentd.json.Json;
@@ -379,6 +380,38 @@ public final class Store implements AutoCloseable {
         CREATE INDEX idx_attachment_idempotency_keys_created ON attachment_idempotency_keys(created_at);
         CREATE INDEX idx_attachment_idempotency_keys_attachment ON attachment_idempotency_keys(attachment_id, workspace_id);
         """,
+        // Saved scripts (intent-store 0025 / 0079 / 0139 / 0140 / 0148 / 0181 in their final shape).
+        """
+        CREATE TABLE script (
+          id                 TEXT PRIMARY KEY,
+          workspace_id       TEXT NOT NULL,
+          name               TEXT NOT NULL,
+          command            TEXT NOT NULL,
+          cwd                TEXT,
+          env                TEXT,
+          mode               TEXT NOT NULL,
+          category           TEXT,
+          source             TEXT NOT NULL,
+          auto_start         INTEGER,
+          created_at         TEXT NOT NULL,
+          updated_at         TEXT,
+          was_running        INTEGER NOT NULL DEFAULT 0,
+          purpose            TEXT NOT NULL DEFAULT 'saved',
+          archived_at        TEXT,
+          last_run           TEXT,
+          pending_run_id     TEXT,
+          pending_started_at TEXT,
+          remote_author      TEXT,
+          latest_run_id      TEXT,
+          latest_run_result  TEXT
+        );
+        CREATE INDEX idx_script_workspace ON script(workspace_id);
+        ALTER TABLE workspace ADD COLUMN scripts_initialized INTEGER NOT NULL DEFAULT 0;
+        CREATE TRIGGER workspace_scripts_initialized_insert AFTER INSERT ON script
+        BEGIN
+          UPDATE workspace SET scripts_initialized = 1 WHERE id = new.workspace_id AND scripts_initialized = 0;
+        END;
+        """,
     };
 
     /**
@@ -739,6 +772,229 @@ public final class Store implements AutoCloseable {
             ps.setString(1, path);
             return ps.executeUpdate() > 0;
         }
+    }
+
+    /** A {@code script} row ({@code intent_core::Script}); JSON columns decoded. */
+    public record ScriptDef(
+            String purpose,
+            String archivedAt,
+            Map<String, Object> lastRun,
+            String id,
+            String workspaceId,
+            String name,
+            String command,
+            String cwd,
+            Map<String, String> env,
+            String mode,
+            String category,
+            String source,
+            Boolean autoStart,
+            String createdAt,
+            String updatedAt,
+            Map<String, Object> remoteAuthor) {
+        /** The wire / serde shape, in field order, absent options omitted. */
+        public Map<String, Object> toWire() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("purpose", purpose);
+            if (archivedAt != null) {
+                m.put("archivedAt", archivedAt);
+            }
+            if (lastRun != null) {
+                m.put("lastRun", lastRun);
+            }
+            m.put("id", id);
+            m.put("workspaceId", workspaceId);
+            m.put("name", name);
+            m.put("command", command);
+            if (cwd != null) {
+                m.put("cwd", cwd);
+            }
+            if (env != null) {
+                m.put("env", env);
+            }
+            m.put("mode", mode);
+            if (category != null) {
+                m.put("category", category);
+            }
+            m.put("source", source);
+            if (autoStart != null) {
+                m.put("autoStart", autoStart);
+            }
+            m.put("createdAt", createdAt);
+            if (updatedAt != null) {
+                m.put("updatedAt", updatedAt);
+            }
+            if (remoteAuthor != null) {
+                m.put("remoteAuthor", remoteAuthor);
+            }
+            return m;
+        }
+    }
+
+    private static final String SCRIPT_COLUMNS = "id, workspace_id, name, command, cwd, env, mode, category, source, auto_start, created_at, updated_at, purpose, archived_at, last_run, remote_author";
+
+    @SuppressWarnings("unchecked")
+    private static ScriptDef scriptDef(ResultSet rs) throws SQLException {
+        String env = rs.getString("env");
+        String lastRun = rs.getString("last_run");
+        String author = rs.getString("remote_author");
+        Object autoStart = rs.getObject("auto_start");
+        Map<String, String> envMap = null;
+        if (env != null) {
+            envMap = new TreeMap<>();
+            for (var e : ((Map<String, Object>) Json.parse(env)).entrySet()) {
+                envMap.put(e.getKey(), (String) e.getValue());
+            }
+            envMap = new LinkedHashMap<>(envMap);
+        }
+        return new ScriptDef(
+                rs.getString("purpose"),
+                rs.getString("archived_at"),
+                lastRun == null ? null : (Map<String, Object>) Json.parse(lastRun),
+                rs.getString("id"),
+                rs.getString("workspace_id"),
+                rs.getString("name"),
+                rs.getString("command"),
+                rs.getString("cwd"),
+                envMap,
+                rs.getString("mode"),
+                rs.getString("category"),
+                rs.getString("source"),
+                autoStart == null ? null : ((Number) autoStart).longValue() != 0,
+                rs.getString("created_at"),
+                rs.getString("updated_at"),
+                author == null ? null : (Map<String, Object>) Json.parse(author));
+    }
+
+    private static void bindScript(PreparedStatement ps, ScriptDef d) throws SQLException {
+        ps.setString(1, d.id());
+        ps.setString(2, d.workspaceId());
+        ps.setString(3, d.name());
+        ps.setString(4, d.command());
+        ps.setString(5, d.cwd());
+        ps.setString(6, d.env() == null ? null : Json.write(d.env()));
+        ps.setString(7, d.mode());
+        ps.setString(8, d.category());
+        ps.setString(9, d.source());
+        if (d.autoStart() == null) {
+            ps.setNull(10, Types.INTEGER);
+        } else {
+            ps.setLong(10, d.autoStart() ? 1 : 0);
+        }
+        ps.setString(11, d.createdAt());
+        ps.setString(12, d.updatedAt());
+        ps.setString(13, d.purpose());
+        ps.setString(14, d.archivedAt());
+        ps.setString(15, d.lastRun() == null ? null : Json.write(d.lastRun()));
+        ps.setString(16, d.remoteAuthor() == null ? null : Json.write(d.remoteAuthor()));
+    }
+
+    /**
+     * {@code upsert_script}: insert or replace; with {@code scoped}, refuse
+     * (false) an id already owned by another workspace.
+     */
+    public boolean upsertScript(Connection c, ScriptDef d, boolean scoped) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT OR REPLACE INTO script (" + SCRIPT_COLUMNS + ") SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM script WHERE id = ? AND workspace_id != ?)")) {
+            bindScript(ps, d);
+            ps.setLong(17, scoped ? 1 : 0);
+            ps.setString(18, d.id());
+            ps.setString(19, d.workspaceId());
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    public Optional<String> scriptWorkspace(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT workspace_id FROM script WHERE id = ?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * {@code get_active_script} (unarchived) or {@code get_script_in_workspace}
+     * (any).
+     */
+    public Optional<ScriptDef> findScript(Connection c, String workspaceId, String id,
+            boolean activeOnly)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + SCRIPT_COLUMNS + " FROM script WHERE workspace_id = ? AND id = ?" + (activeOnly ? " AND archived_at IS NULL" : ""))) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(scriptDef(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    /**
+     * A workspace's scripts by (created_at, id); {@code archived}: null = all,
+     * true / false.
+     */
+    public List<ScriptDef> listScripts(Connection c, String workspaceId, Boolean archived) throws SQLException {
+        String filter = archived == null ? "" : archived ? " AND archived_at IS NOT NULL" : " AND archived_at IS NULL";
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + SCRIPT_COLUMNS + " FROM script WHERE workspace_id = ?" + filter + " ORDER BY created_at, id")) {
+            ps.setString(1, workspaceId);
+            var out = new ArrayList<ScriptDef>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(scriptDef(rs));
+                }
+            }
+            return out;
+        }
+    }
+
+    public boolean removeScript(Connection c, String workspaceId, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM script WHERE id = ? AND workspace_id = ?")) {
+            ps.setString(1, id);
+            ps.setString(2, workspaceId);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    public boolean setScriptArchivedAt(Connection c, String workspaceId, String id,
+            String archivedAt)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE script SET archived_at = ? WHERE workspace_id = ? AND id = ?")) {
+            ps.setString(1, archivedAt);
+            ps.setString(2, workspaceId);
+            ps.setString(3, id);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    public boolean scriptsInitialized(Connection c, String workspaceId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT scripts_initialized FROM workspace WHERE id = ?")) {
+            ps.setString(1, workspaceId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getLong(1) != 0;
+            }
+        }
+    }
+
+    /**
+     * {@code bootstrap_scripts}: claim the workspace's one-time initialization,
+     * then insert; false when already claimed.
+     */
+    public boolean bootstrapScripts(Connection c, String workspaceId, List<ScriptDef> scripts) throws SQLException {
+        if (scripts.isEmpty()) {
+            return false;
+        }
+        try (PreparedStatement ps = c.prepareStatement("UPDATE workspace SET scripts_initialized = 1 WHERE id = ? AND scripts_initialized = 0")) {
+            ps.setString(1, workspaceId);
+            if (ps.executeUpdate() == 0) {
+                return false;
+            }
+        }
+        for (ScriptDef d : scripts) {
+            try (PreparedStatement ps = c.prepareStatement("INSERT OR REPLACE INTO script (" + SCRIPT_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                bindScript(ps, d);
+                ps.executeUpdate();
+            }
+        }
+        return true;
     }
 
     /** An {@code attachments} row. */

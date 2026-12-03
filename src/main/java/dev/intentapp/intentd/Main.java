@@ -26,6 +26,7 @@ import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.RepoConfigService;
 import dev.intentapp.intentd.service.RulesService;
+import dev.intentapp.intentd.service.ScriptService;
 import dev.intentapp.intentd.service.SearchService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SettingsService;
@@ -142,6 +143,7 @@ public final class Main {
             terminals.register(router);
             workspaces.onRetire(terminals::killWorkspace);
             workspaces.onDelete(terminals::killWorkspace);
+            new ScriptService(store, events, files).register(router);
             new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
