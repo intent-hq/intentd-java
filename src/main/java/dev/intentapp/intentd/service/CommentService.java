@@ -427,6 +427,26 @@ public final class CommentService {
 
     // ---- methods -----------------------------------------------------------------------------
 
+    /**
+     * intentd's {@code WorkspaceApi::comment_list} for the agent bindings:
+     * every thread in first-comment order, unpaged.
+     */
+    Map<String, Object> fullList(String workspaceId, String noteId, String since,
+            String authorType, String status, boolean includeComments) {
+        List<Thread> threads = listThreads(workspaceId, noteId, since, authorType, status, includeComments);
+        var result = new LinkedHashMap<String, Object>();
+        result.put("threads",
+                new ArrayList<Object>(threads.stream()
+                        .map(Thread::row)
+                        .toList()));
+        result.put("totalThreads", (long) threads.size());
+        result.put("totalComments",
+                threads.stream()
+                       .mapToLong(Thread::count)
+                       .sum());
+        return result;
+    }
+
     private Map<String, Object> list(Params p) {
         String workspaceId = requireWorkspace(p);
         String noteId = requireStr(p, "noteId");

@@ -24,6 +24,7 @@ import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
+import dev.intentapp.intentd.service.EventSubscriptions;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.HostService;
@@ -152,7 +153,8 @@ public final class Main {
             new AssetService(dataDir.resolve("assets")).register(router);
             new TaskService(store, events).register(router);
             new TaskWriteService(store, events, notes).register(router);
-            new CommentService(store, events, notes).register(router);
+            var comments = new CommentService(store, events, notes);
+            comments.register(router);
             new PrimitiveService(notes).register(router);
             new SearchService(store, events, workspaces).register(router);
             var git = new GitService(store);
@@ -208,6 +210,7 @@ public final class Main {
             var agents = new AgentService(store, events);
             agents.useSettings(settings);
             agents.useNotes(notes);
+            agents.useComments(comments);
             agents.useGit(git);
             agents.useSpecialists(specialists);
             new HostService(settings).register(router);
@@ -217,6 +220,10 @@ public final class Main {
             agents.usePty(pty);
             agents.useSetup(setup);
             agents.register(router);
+            var eventSubs = new EventSubscriptions(store, events, agents);
+            eventSubs.register(router);
+            agents.useSubscriptions(eventSubs);
+            eventSubs.healOnStartup();
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
             var mcp = new McpService(secrets, store, events);
             agents.useMcp(mcp);

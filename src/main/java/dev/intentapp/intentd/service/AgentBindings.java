@@ -2,12 +2,14 @@ package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
+import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -36,6 +38,14 @@ final class AgentBindings implements Bindings {
         return switch (ns) {
             case "note" -> note(rest, a);
             case "task" -> task(rest, a);
+            case "comment" -> comment(rest, a);
+            case "event" -> agentVisible(event(rest, a));
+            case "agent" -> {
+                Object out = agent(rest, a);
+                Object copy = out == null ? null : Json.parse(Json.write(out));
+                stripAgentHiddenFields(copy);
+                yield copy;
+            }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
     }
@@ -659,6 +669,541 @@ final class AgentBindings implements Bindings {
     private static void putList(Map<String, Object> p, String key, List<String> value) {
         if (value != null) {
             p.put(key, new ArrayList<Object>(value));
+        }
+    }
+
+    // ---- ws.comment.* (bindings/comment.rs) ------------------------------------------------------
+
+    private static String nonBlank(Map<?, ?> a, String key,
+            String message) {
+        String v = reqStr(a, key, message);
+        if (SkillService.rustTrim(v).isEmpty()) {
+            throw new HostError(message);
+        }
+        return v;
+    }
+
+    private Object comment(String method, Map<?, ?> a) {
+        var p = wsParams();
+        switch (method) {
+            case "add" -> {
+                p.put("noteId", reqStr(a, "noteId", "Note ID is required"));
+                String text = nonBlank(a, "comment", "Comment text is required and must be non-empty");
+                String context = nonBlank(a, "searchContext", "searchContext is required and must be non-empty");
+                String target = nonBlank(a, "commentTarget", "commentTarget is required and must be non-empty");
+                p.put("searchContext", context);
+                p.put("commentTarget", target);
+                p.put("comment", text);
+                putOpt(p, "type", optStr(a, "type"));
+                putOpt(p, "author", optStr(a, "author"));
+                putOpt(p, "authorType", optStr(a, "authorType"));
+                String key = optStr(a, "idempotencyKey");
+                p.put("idempotencyKey",
+                        key != null && !SkillService.rustTrim(key).isEmpty()
+                                ? key
+                                : UUID.randomUUID().toString());
+                return rpc("comment.add", p);
+            }
+            case "list" -> {
+                String noteId = reqStr(a, "noteId", "Note ID is required");
+                String since = optStr(a, "since");
+                String authorType = optStr(a, "authorType");
+                String status = optStr(a, "status");
+                boolean include = a.get("includeComments") instanceof Boolean b && b;
+                if (authorType != null && !authorType.equals("user") && !authorType.equals("agent")) {
+                    throw new HostError("Invalid 'authorType': " + authorType + ". Must be 'user' or 'agent'.");
+                }
+                if (status != null && !List.of("open", "resolved", "pending").contains(status)) {
+                    throw new HostError("Invalid 'status': " + status + ". Must be 'open', 'resolved', or 'pending'.");
+                }
+                try {
+                    return CallerAgent.runAs(session.id, () -> runtime.comments.fullList(session.workspaceId, noteId, since, authorType, status, include));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+            }
+            case "getThread" -> {
+                p.put("noteId", reqStr(a, "noteId", "Note ID is required"));
+                String thread = optStr(a, "threadId");
+                String commentId = optStr(a, "commentId");
+                if (thread == null && commentId == null) {
+                    throw new HostError("Either threadId or commentId must be provided");
+                }
+                putOpt(p, "threadId", thread);
+                putOpt(p, "commentId", commentId);
+                return rpc("comment.getThread", p);
+            }
+            case "respond" -> {
+                p.put("noteId", reqStr(a, "noteId", "Note ID is required"));
+                String thread = optStr(a, "threadId");
+                String commentId = optStr(a, "commentId");
+                if (thread == null && commentId == null) {
+                    throw new HostError("Either threadId or commentId must be provided");
+                }
+                String text = nonBlank(a, "comment", "Comment text is required and must be non-empty");
+                String kind = optStr(a, "type");
+                String original = optStr(a, "suggestionOriginal");
+                String proposed = optStr(a, "suggestionProposed");
+                if ("suggestion".equals(kind) && (original == null || proposed == null)) {
+                    throw new HostError("For type='suggestion', both suggestionOriginal and suggestionProposed are required");
+                }
+                putOpt(p, "threadId", thread);
+                putOpt(p, "commentId", commentId);
+                p.put("comment", text);
+                putOpt(p, "type", kind);
+                putOpt(p, "author", optStr(a, "author"));
+                putOpt(p, "authorType", optStr(a, "authorType"));
+                putOpt(p, "suggestionOriginal", original);
+                putOpt(p, "suggestionProposed", proposed);
+                return rpc("comment.respond", p);
+            }
+            case "delete" -> {
+                p.put("noteId", reqStr(a, "noteId", "Note ID is required"));
+                p.put("commentId", reqStr(a, "commentId", "Comment ID is required"));
+                return rpc("comment.delete", p);
+            }
+            default -> throw new HostError("host: unknown method `comment." + method + "`");
+        }
+    }
+
+    // ---- ws.event.* (bindings/event.rs) ----------------------------------------------------------
+
+    static final List<String> AGENT_HIDDEN_FIELDS = List.of("notificationsMuted");
+
+    /**
+     * What an agent may see of a result: intent_core's {@code
+     * redact_self_queue_events} for the caller, then {@code
+     * strip_agent_hidden_fields}. Works on a deep copy.
+     */
+    Object agentVisible(Object result) {
+        Object copy = result == null ? null : Json.parse(Json.write(result));
+        redactSelfQueueEvents(copy, session.id);
+        stripAgentHiddenFields(copy);
+        return copy;
+    }
+
+    @SuppressWarnings("unchecked")
+    static void redactSelfQueueEvents(Object value, String agentId) {
+        if (value instanceof List<?> rows) {
+            for (Object row : rows) {
+                redactSelfQueueEvents(row, agentId);
+            }
+            return;
+        }
+        if (!(value instanceof Map<?, ?> m)) {
+            return;
+        }
+        var obj = (Map<String, Object>) m;
+        Object type = obj.get("type") != null ? obj.get("type") : obj.get("eventType");
+        boolean queueEvent = type instanceof String t && t.startsWith("agent:queue:");
+        Object target = null;
+        if (obj.get("data") instanceof Map<?, ?> d && d.get("agentId") instanceof String id) {
+            target = id;
+        } else if (obj.get("sessionId") instanceof String sid) {
+            target = sid;
+        } else if (obj.get("actor") instanceof Map<?, ?> actor && actor.get("id") instanceof String aid) {
+            target = aid;
+        }
+        if (queueEvent && agentId.equals(target)) {
+            Long count = null;
+            if (obj.get("data") instanceof Map<?, ?> d) {
+                if (d.get("queueLength") instanceof Long n && n >= 0) {
+                    count = n;
+                } else {
+                    Object q = d.get("queue") != null ? d.get("queue") : d.get("queuedMessages");
+                    if (q instanceof List<?> list) {
+                        count = (long) list.size();
+                    }
+                }
+            }
+            var projected = new LinkedHashMap<String, Object>();
+            projected.put("agentId", agentId);
+            if (count != null) {
+                projected.put("queueLength", count);
+            }
+            obj.put("data", projected);
+            obj.remove("metadata");
+            return;
+        }
+        for (Object child : obj.values()) {
+            redactSelfQueueEvents(child, agentId);
+        }
+    }
+
+    static void stripAgentHiddenFields(Object value) {
+        if (value instanceof Map<?, ?> m) {
+            for (String key : AGENT_HIDDEN_FIELDS) {
+                m.remove(key);
+            }
+            for (Object child : m.values()) {
+                stripAgentHiddenFields(child);
+            }
+        } else if (value instanceof List<?> l) {
+            for (Object child : l) {
+                stripAgentHiddenFields(child);
+            }
+        }
+    }
+
+    private Object event(String method, Map<?, ?> a) {
+        var p = wsParams();
+        Long minutes = a.get("minutesAgo") instanceof Long m ? m : null;
+        switch (method) {
+            case "agentActivity" -> {
+                String agentId = optStr(a, "agentId");
+                if (agentId != null) {
+                    p.put("actorType", "agent");
+                    p.put("actorId", agentId);
+                    p.put("minutesAgo",
+                            minutes == null || minutes == 0
+                                    ? 30L
+                                    : minutes);
+                    return rpc("event.query", p);
+                }
+                if (minutes != null) {
+                    p.put("minutesAgo", minutes);
+                }
+                return rpc("event.agentActivity", p);
+            }
+            case "workspaceSummary" -> {
+                if (minutes != null) {
+                    p.put("minutesAgo", minutes);
+                }
+                return rpc("event.workspaceSummary", p);
+            }
+            case "query" -> {
+                putOpt(p, "eventType", optStr(a, "eventType"));
+                putOpt(p, "actorType", optStr(a, "actorType"));
+                putOpt(p, "actorId", optStr(a, "actorId"));
+                putOpt(p, "path", optStr(a, "path"));
+                if (minutes != null) {
+                    p.put("minutesAgo", minutes);
+                }
+                if (a.get("limit") instanceof Long l) {
+                    p.put("limit", l);
+                }
+                if (a.get("paginate") instanceof Boolean b) {
+                    p.put("paginate", b);
+                }
+                putOpt(p, "nextToken", optStr(a, "pageToken"));
+                return rpc("event.query", p);
+            }
+            case "subscribe" -> {
+                List<String> types = optVecStr(a, "eventTypes");
+                if (types == null || types.isEmpty()) {
+                    throw new HostError("eventTypes is required. Specify category wildcards like \"file:*\", \"task:*\" " + "or specific types like \"file:changed\". Agent events are not subscribable — use " + "ws.agent.watch(agentId) instead.");
+                }
+                Boolean excludeSelf = a.get("excludeSelf") instanceof Boolean b ? b : null;
+                Long window = a.get("batchWindow") instanceof Long l ? l : null;
+                try {
+                    return runtime.subscriptions.subscribe(session.workspaceId, session.id, types, excludeSelf, window);
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+            }
+            case "unsubscribe" -> {
+                String id = reqStr(a, "subscriptionId", "subscriptionId is required");
+                if (id.isEmpty()) {
+                    throw new HostError("internal error: subscriptionId is required");
+                }
+                if (!runtime.subscriptions.unsubscribe(id)) {
+                    throw new HostError("internal error: Subscription not found");
+                }
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("subscriptionId", id);
+                return out;
+            }
+            default -> throw new HostError("host: unknown method `event." + method + "`");
+        }
+    }
+
+    // ---- ws.agent.* (bindings/agent.rs) ----------------------------------------------------------
+
+    static final String SELF_QUEUE_DELIVERY_MESSAGE = "Your queued messages will be delivered after the current turn. " + "Their contents cannot be read early; queueLength reports the pending count.";
+    static final int STATUS_QUEUE_PREVIEW_MAX_CHARS = 200;
+
+    /**
+     * An agent RPC: a not-found agent is the store's "not found: agent session
+     * {id}".
+     */
+    private Object agentRpc(String method, Map<String, Object> params, String agentId) {
+        try {
+            return CallerAgent.runAs(session.id, () -> runtime.router.call(method, params, null));
+        } catch (RpcException e) {
+            if (e.toError().get("data") instanceof Map<?, ?> d && "not-found".equals(d.get("code"))) {
+                throw new HostError("not found: agent session " + agentId);
+            }
+            throw new HostError(errorText(e));
+        }
+    }
+
+    /** {@code agent_links}. */
+    static String[] agentLinks(String ws, String agentId, String name) {
+        String link = "intent://local/" + ws + "/agent/" + agentId;
+        String label = SkillService.rustTrim(name).isEmpty() ? "Agent" : name;
+        return new String[] {link, markdownLink(label, link)};
+    }
+
+    /** {@code insert_agent_links}. */
+    @SuppressWarnings("unchecked")
+    static void insertAgentLinks(String ws, Object row) {
+        if (!(row instanceof Map<?, ?> m)) {
+            return;
+        }
+        var obj = (Map<String, Object>) m;
+        Map<?, ?> nested = obj.get("agent") instanceof Map<?, ?> n ? n : null;
+        Object id = obj.get("agentId") != null
+                ? obj.get("agentId")
+                : obj.get("id") != null
+                        ? obj.get("id")
+                        : nested != null ? nested.get("id") : null;
+        if (!(id instanceof String agentId) || SkillService.rustTrim(agentId).isEmpty()) {
+            return;
+        }
+        Object name = obj.get("agentName") != null
+                ? obj.get("agentName")
+                : obj.get("name") != null
+                        ? obj.get("name")
+                        : nested != null ? nested.get("name") : null;
+        String[] links = agentLinks(ws, agentId, name instanceof String s ? s : "");
+        obj.put("link", links[0]);
+        obj.put("markdownLink", links[1]);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> requireActiveTarget(String agentId) {
+        var p = wsParams();
+        p.put("agentId", agentId);
+        var r = (Map<String, Object>) agentRpc("agent.get", p, agentId);
+        var agent = (Map<String, Object>) Json.parse(Json.write(r.get("agent")));
+        if (agent.get("retiredAt") != null) {
+            throw new HostError("agent " + agentId + " is retired");
+        }
+        return agent;
+    }
+
+    /**
+     * {@code present_queue}: delivery order, compact entries, renumbered
+     * positions.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Object> presentQueue(List<Object> raw) {
+        var entries = new ArrayList<Map<String, Object>>();
+        for (Object o : raw) {
+            entries.add((Map<String, Object>) o);
+        }
+        entries.sort(Comparator.comparingInt(e -> {
+            boolean editing = Boolean.TRUE.equals(e.get("editing"));
+            boolean interrupt = Boolean.TRUE.equals(e.get("interruptPriority"));
+            return editing ? 2 : interrupt ? 0 : 1;
+        }));
+        var out = new ArrayList<Object>();
+        for (int i = 0; i < entries.size(); i++) {
+            var e = entries.get(i);
+            var row = new LinkedHashMap<String, Object>();
+            for (String k : List.of("id", "content", "queuedAt", "turnId", "author")) {
+                if (e.containsKey(k)) {
+                    row.put(k, e.get(k));
+                }
+            }
+            row.put("position", (long) i);
+            for (String k : List.of("interruptPriority", "editing", "requeuedAfterFailure")) {
+                if (Boolean.TRUE.equals(e.get(k))) {
+                    row.put(k, true);
+                }
+            }
+            if (e.get("messageMetadata") instanceof Map<?, ?> md && md.get("fromAgentId") instanceof String from) {
+                row.put("fromAgentId", from);
+                if (md.get("fromAgentName") instanceof String name) {
+                    row.put("fromAgentName", name);
+                }
+            }
+            out.add(row);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object[] fetchQueueWithCount(String agentId) {
+        var p = wsParams();
+        p.put("agentId", agentId);
+        var v = (Map<String, Object>) agentRpc("agent.getQueue", p, agentId);
+        List<Object> raw = v.get("queue") instanceof List<?> l ? new ArrayList<>((List<Object>) l) : new ArrayList<>();
+        long count = v.get("queueLength") instanceof Long n && n >= 0
+                ? n
+                : raw.size();
+        return new Object[] {presentQueue((List<Object>) Json.parse(Json.write(raw))), count};
+    }
+
+    static Object truncateEntryContent(Object entry) {
+        if (entry instanceof Map<?, ?> m && m.get("content") instanceof String c && c.codePointCount(0, c.length()) > STATUS_QUEUE_PREVIEW_MAX_CHARS) {
+            @SuppressWarnings("unchecked")
+            var obj = (Map<String, Object>) m;
+            obj.put("content", c.substring(0, c.offsetByCodePoints(0, STATUS_QUEUE_PREVIEW_MAX_CHARS)) + "…");
+        }
+        return entry;
+    }
+
+    private static String optStrStrict(Map<?, ?> a, String key) {
+        Object v = a.get(key);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s) {
+            return s;
+        }
+        throw new HostError(key + " must be a string, got: " + Json.write(v));
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object agent(String method, Map<?, ?> a) {
+        switch (method) {
+            case "list" -> {
+                String scope = optStrStrict(a, "scope");
+                if (scope != null && !scope.equals("top-level") && !scope.equals("subagents")) {
+                    throw new HostError("invalid scope \"" + scope + "\": valid values are \"top-level\" (agents with no " + "parent) and \"subagents\" (agents with a parent)");
+                }
+                String parent = optStrStrict(a, "parentAgentId");
+                if ("top-level".equals(scope) && parent != null) {
+                    throw new HostError("parentAgentId cannot be combined with scope \"top-level\": top-level agents have " + "no parent. Drop one of the two filters (parentAgentId alone already returns only that " + "agent's sub-agents).");
+                }
+                boolean includeCompleted = a.get("includeCompleted") instanceof Boolean b && b;
+                var r = (Map<String, Object>) rpc("agent.list", wsParams());
+                var out = new ArrayList<Object>();
+                for (Object o : (List<Object>) r.get("agents")) {
+                    var row = (Map<String, Object>) o;
+                    String status = String.valueOf(row.get("status"));
+                    Object rowParent = row.get("parentAgentId");
+                    boolean terminal = status.equals("completed") || status.equals("error") || status.equals("deleted");
+                    if (terminal && !includeCompleted) {
+                        continue;
+                    }
+                    if ("top-level".equals(scope) && rowParent != null) {
+                        continue;
+                    }
+                    if ("subagents".equals(scope) && rowParent == null) {
+                        continue;
+                    }
+                    if (parent != null && !parent.equals(rowParent)) {
+                        continue;
+                    }
+                    var copy = (Map<String, Object>) Json.parse(Json.write(row));
+                    insertAgentLinks(session.workspaceId, copy);
+                    out.add(copy);
+                }
+                return out;
+            }
+            case "status" -> {
+                String id = reqStr(a, "agentId", "agentId is required");
+                var out = requireActiveTarget(id);
+                Object[] q = fetchQueueWithCount(id);
+                boolean self = id.equals(session.id);
+                var queue = new ArrayList<Object>();
+                if (!self) {
+                    for (Object e : (List<Object>) q[0]) {
+                        queue.add(truncateEntryContent(e));
+                    }
+                }
+                out.put("queueLength", q[1]);
+                out.put("queue", queue);
+                if (self) {
+                    out.put("queueNotice", SELF_QUEUE_DELIVERY_MESSAGE);
+                }
+                insertAgentLinks(session.workspaceId, out);
+                return out;
+            }
+            case "getQueue" -> {
+                String id = reqStr(a, "agentId", "agentId is required");
+                requireActiveTarget(id);
+                Object[] q = fetchQueueWithCount(id);
+                var out = new LinkedHashMap<String, Object>();
+                if (id.equals(session.id)) {
+                    out.put("ok", false);
+                    out.put("refused", true);
+                    out.put("agentId", id);
+                    out.put("error", SELF_QUEUE_DELIVERY_MESSAGE);
+                    out.put("queueLength", q[1]);
+                    out.put("queue", new ArrayList<>());
+                    return out;
+                }
+                var queue = (List<Object>) q[0];
+                out.put("ok", true);
+                out.put("agentId", id);
+                out.put("queueLength", (long) queue.size());
+                out.put("queue", queue);
+                return out;
+            }
+            case "summary" -> {
+                String id = reqStr(a, "agentId", "agentId is required");
+                requireActiveTarget(id);
+                var p = wsParams();
+                p.put("agentId", id);
+                return agentRpc("agent.summary", p, id);
+            }
+            case "readConversation" -> {
+                String id = reqStr(a, "agentId", "agentId is required");
+                requireActiveTarget(id);
+                var p = wsParams();
+                p.put("agentId", id);
+                if (a.get("lastN") instanceof Long n) {
+                    p.put("limit", n);
+                }
+                putOpt(p, "nextToken", optStr(a, "pageToken"));
+                p.put("projection", "slim");
+                p.put("includeInProgress", true);
+                return agentRpc("agent.getConversation", p, id);
+            }
+            case "getMessageBlock" -> {
+                String id = reqStr(a, "agentId", "agentId is required");
+                requireActiveTarget(id);
+                var p = wsParams();
+                p.put("agentId", id);
+                p.put("messageId", reqStr(a, "messageId", "messageId is required"));
+                p.put("blockId", reqStr(a, "blockId", "blockId is required"));
+                Object off = a.get("offset");
+                if (off != null) {
+                    if (!(off instanceof Long n) || n < 0) {
+                        throw new HostError("offset must be a non-negative integer");
+                    }
+                    p.put("offset", n);
+                }
+                Object mb = a.get("maxBytes");
+                if (mb != null) {
+                    if (!(mb instanceof Long n) || n < 1) {
+                        throw new HostError("maxBytes must be a positive integer");
+                    }
+                    p.put("maxBytes", n);
+                }
+                return agentRpc("agent.getMessageBlock", p, id);
+            }
+            case "subscribe" -> {
+                List<String> types = optVecStr(a, "eventTypes");
+                if (types == null || types.isEmpty()) {
+                    throw new HostError("eventTypes is required. Specify category wildcards like \"file:*\", \"task:*\" " + "or specific types like \"file:changed\". Agent events are not subscribable — use " + "ws.agent.watch(agentId) instead.");
+                }
+                Boolean excludeSelf = a.get("excludeSelf") instanceof Boolean b ? b : null;
+                Long window = a.get("batchWindow") instanceof Long l ? l : null;
+                Map<String, Object> v;
+                try {
+                    v = runtime.subscriptions.subscribe(session.workspaceId, session.id, types, excludeSelf, window);
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                v.putIfAbsent("ok", true);
+                return v;
+            }
+            case "unsubscribe" -> {
+                String id = reqStr(a, "subscriptionId", "subscriptionId is required");
+                if (!runtime.subscriptions.unsubscribe(id)) {
+                    throw new HostError("internal error: Subscription not found");
+                }
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("subscriptionId", id);
+                return out;
+            }
+            default -> throw new HostError("host: unknown method `agent." + method + "`");
         }
     }
 

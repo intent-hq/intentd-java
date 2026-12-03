@@ -714,6 +714,19 @@ public final class Store implements AutoCloseable {
           WHERE p.id = COALESCE(NEW.owner_principal_id, (SELECT id FROM principal WHERE is_primary = 1));
         END;
         """,
+        // intent-store 0061: persisted agent-owned event subscriptions (event.subscribe / agent.subscribe).
+        """
+        CREATE TABLE IF NOT EXISTS event_subscription (
+          id                  TEXT PRIMARY KEY,
+          workspace_id        TEXT NOT NULL,
+          subscriber_agent_id TEXT NOT NULL,
+          event_types         TEXT NOT NULL,
+          exclude_self        INTEGER NOT NULL DEFAULT 1,
+          batch_window_ms     INTEGER NOT NULL DEFAULT 500,
+          created_at          TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_subscription_agent ON event_subscription(subscriber_agent_id);
+        """,
     };
 
     /**

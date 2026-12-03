@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-subscribe",
+   "response": "subscribed",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "subscribe",
+      "code": "let bad; try { await ws.event.subscribe(['agent:*']); } catch (e) { bad = e.message.split('\\n')[0].slice(0, 60); }\nlet empty; try { await ws.event.subscribe([]); } catch (e) { empty = e.message.split('\\n')[0].slice(0, 40); }\nlet gone; try { await ws.event.unsubscribe('nope'); } catch (e) { gone = e.message.split('\\n')[0]; }\nconst s = await ws.event.subscribe(['note:*', '*'], { batchWindow: 300 });\nreturn { bad, empty, gone, types: s.eventTypes, hasId: typeof s.subscriptionId === 'string' };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-test",
    "response": "wsapi ok",
    "emitToolBlocks": true,
@@ -53,6 +67,13 @@
      "arguments": {
       "summary": "tasks",
       "code": "const n = await ws.note.create('Task host', 'body', []);\nawait ws.task.markAsTask(n.id, 'not_started', { acceptanceCriteria: ['a'], effort: 'S' });\nlet bad; try { await ws.task.assignAgent(n.id, 'nope'); } catch (e) { bad = e.message.slice(0, 40); }\nconst a1 = await ws.task.assignAgent(n.id, 'agent-00000000-0000-4000-8000-000000000001');\nconst r1 = await ws.note.read(n.id);\nconst s = await ws.task.updateNoteStatus(n.id, 'review_required');\nlet badStatus; try { await ws.task.updateNoteStatus(n.id, 'x'); } catch (e) { badStatus = e.message.split('\\n')[0]; }\nconst pre = await ws.task.createPrerequisite(n.id, 'Pre [1]');\nreturn { bad, assigned: a1.ok, read: r1.content, status: s.status, badStatus, pre: pre.markdownLink.split(pre.prerequisiteNoteId).join('ID').replace(/local\\/[^/]+\\//, 'local/WS/') };"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "comments",
+      "code": "const n = await ws.note.create('Commented', 'alpha beta gamma', []);\nlet bad; try { await ws.comment.add(n.id, { comment: ' ', searchContext: 'alpha', commentTarget: 'beta' }); } catch (e) { bad = e.message.split('\\n')[0]; }\nconst c = await ws.comment.add(n.id, { comment: 'Look here', searchContext: 'alpha beta', commentTarget: 'beta', author: 'Probe', authorType: 'agent' });\nconst r = await ws.comment.respond(n.id, { commentId: c.commentId ?? c.comment?.id ?? c.id, comment: 'Reply' });\nconst l = await ws.comment.list(n.id, { includeComments: true });\nlet badStatus; try { await ws.comment.list(n.id, { status: 'x' }); } catch (e) { badStatus = e.message.split('\\n')[0]; }\nconst q = await ws.event.query({ eventType: 'note:*', limit: 3 });\nconst s = await ws.event.workspaceSummary(60);\nconst act = await ws.event.agentActivity();\nreturn { bad, addKeys: Object.keys(c), respondKeys: Object.keys(r), listKeys: Object.keys(l), threads: l.totalThreads, comments: l.totalComments, firstThreadKeys: Object.keys(l.threads[0]), badStatus, queryLen: q.length, queryType: q[0] && q[0].type, summaryKeys: Object.keys(s), activityIsArray: Array.isArray(act) };"
      }
     },
     {

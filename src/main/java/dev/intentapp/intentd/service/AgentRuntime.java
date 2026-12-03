@@ -88,6 +88,8 @@ final class AgentRuntime {
     volatile Router router;
 
     volatile NoteService notes;
+    volatile CommentService comments;
+    volatile EventSubscriptions subscriptions;
 
     /**
      * The MCP service (Intent's configured servers for the skills block), when

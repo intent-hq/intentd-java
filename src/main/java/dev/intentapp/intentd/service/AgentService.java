@@ -75,6 +75,19 @@ public final class AgentService {
         runtime.notes = notes;
     }
 
+    /**
+     * The event-subscription registry ({@code ws.event.subscribe}, the delete /
+     * retire teardown).
+     */
+    public void useSubscriptions(EventSubscriptions subscriptions) {
+        runtime.subscriptions = subscriptions;
+    }
+
+    /** The comment service the agent's {@code ws.comment.list} reads through. */
+    public void useComments(CommentService comments) {
+        runtime.comments = comments;
+    }
+
     private final AgentQueue queue;
 
     public AgentService(Store store, EventBus events) {
@@ -1372,6 +1385,9 @@ public final class AgentService {
         if (reason != null) {
             data.put("reason", reason);
         }
+        if (runtime.subscriptions != null) {
+            runtime.subscriptions.removeForAgent(s.id);
+        }
         events.publishSession("agent:retired", s.workspaceId, s.id, data);
         return now;
     }
@@ -1525,6 +1541,9 @@ public final class AgentService {
         data.put("agentName", s.name);
         if (s.parentAgentId != null) {
             data.put("parentAgentId", s.parentAgentId);
+        }
+        if (runtime.subscriptions != null) {
+            runtime.subscriptions.removeForAgent(id);
         }
         events.publishSession("agent:deleted", s.workspaceId, id, data);
     }
@@ -2105,6 +2124,49 @@ public final class AgentService {
         out.put("queued", false);
         out.put("messageId", messageId);
         out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        out.put("turnId", turnId);
+        return out;
+    }
+
+    /**
+     * intentd's {@code deliver_parent_wake}: an internal message (event
+     * subscription, watch, hook) delivered through the normal send path with
+     * its metadata and no principal stamp. A busy agent gets it queued
+     * (non-user origin) and drained at turn end; an idle one runs a turn.
+     */
+    Map<String, Object> deliverWake(String workspaceId, String agentId, String content,
+            Map<String, Object> metadata, String messageId) {
+        var s = load(agentId);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent " + agentId);
+        }
+        String id = messageId != null ? messageId : "user-msg-" + UUID.randomUUID();
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", content);
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        queue.nextSubmissionOrder();
+        if (!runtime.tryBegin(agentId)) {
+            var queued = queue.enqueue(agentId, id, content, null, null, metadata,
+                    false, false);
+            queue.persistAndPublish(agentId, s.workspaceId);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", true);
+            out.put("queued", true);
+            out.put("turnId", queued.entry().turnId);
+            return out;
+        }
+        String now = Ids.now();
+        String turnId = "user-msg-" + UUID.randomUUID();
+        var message = runtime.appendMessage(agentId, id, "user", blocks, metadata, now);
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, agentId));
+        runtime.publishMessageEvents(s.workspaceId, agentId, message, turnId);
+        runtime.startTurn(s, content, turnId);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queued", false);
+        out.put("messageId", id);
         out.put("turnId", turnId);
         return out;
     }

@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -173,6 +174,25 @@ public final class EventBus {
         for (Subscriber subscriber : subscribers.values()) {
             subscriber.offer(event);
         }
+        for (var listener : listeners) {
+            try {
+                listener.accept(event);
+            } catch (RuntimeException e) {
+                // a listener must not break publishing
+            }
+        }
+    }
+
+    private final List<Consumer<Map<String, Object>>> listeners = new CopyOnWriteArrayList<>();
+
+    /**
+     * An in-process listener for every published event (the daemon's own bus
+     * subscriptions: event-subscription delivery). It runs on the publishing
+     * thread, so it must hand work off. Returns the remover.
+     */
+    public Runnable listen(Consumer<Map<String, Object>> listener) {
+        listeners.add(listener);
+        return () -> listeners.remove(listener);
     }
 
     /**
