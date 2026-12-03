@@ -158,6 +158,14 @@ public final class AgentService {
                 (p, c) ->
                         Map.of("session", getSession(requireAgentId(p.raw()))));
         router.register("agent.rename", (p, c) -> rename(p.raw()));
+        router.register("agent.setModel", (p, c) -> setModel(p.raw()));
+        router.register("agent.getModels",
+                (p, c) -> {
+                    // Auggie's CLI catalog (skipped for now): an unavailable CLI is an empty list.
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("models", new ArrayList<>());
+                    return out;
+                });
         router.register("agent.getCreationPreferences", (p, c) -> creationPreferences(p.raw()));
         router.register("agent.appendMessage", (p, c) -> appendMessage(p.raw()));
         router.register("agent.replaceMessages", (p, c) -> replaceMessages(p.raw()));
@@ -683,6 +691,194 @@ public final class AgentService {
         data.put("nameExplicitlySet", true);
         events.publishSession("agent:renamed", s.workspaceId, id, data);
         out.put("name", name);
+        return out;
+    }
+
+    private ModelCatalog models;
+
+    public void useModels(ModelCatalog models) {
+        this.models = models;
+    }
+
+    /**
+     * {@code ensure_bare_model_matches_provider}: reject a bare model id that
+     * another provider's cached catalog claims while the requested provider's
+     * own cached catalog lacks it (probe-free; no evidence passes).
+     */
+    void ensureBareModelMatchesProvider(String method, String providerId, String modelId) {
+        if (modelId.equals("default") || models == null) {
+            return;
+        }
+        var cfg = provider(providerId);
+        String effective = cfg == null ? providerId : (String) cfg.get("id");
+        Boolean requested = models.cachedCatalogClaims(effective, modelId);
+        if (Boolean.TRUE.equals(requested)) {
+            return;
+        }
+        var owners = new ArrayList<String>();
+        for (var src : ModelCatalog.SOURCES) {
+            if (Boolean.TRUE.equals(models.cachedCatalogClaims(src.id(), modelId))) {
+                owners.add(src.id());
+            }
+        }
+        if (!owners.isEmpty() && Boolean.FALSE.equals(requested)) {
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": model "
+                    + modelId
+                    + " does not belong to provider "
+                    + effective
+                    + " (providers with this model: "
+                    + String.join(", ", owners)
+                    + "); pass providerId to select the intended provider");
+        }
+    }
+
+    /**
+     * {@code ensure_provider_available}: enabled, then runnable (installed, or
+     * an npx fallback with npx present). Sign-in verdicts are not cached yet.
+     */
+    void ensureProviderAvailable(String method, String providerId) {
+        var cfg = provider(providerId);
+        String display = cfg == null ? providerId : (String) cfg.get("displayName");
+        if (setting("providers.enabled") instanceof Map<?, ?> enabled && Boolean.FALSE.equals(enabled.get(providerId))) {
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": provider \""
+                    + providerId
+                    + "\" ("
+                    + display
+                    + ") is not enabled — enable it in Settings > Providers, or choose an enabled provider or model.");
+        }
+        if (cfg == null) {
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": provider \""
+                    + providerId
+                    + "\" ("
+                    + display
+                    + ") is not available — it is not a registered provider.");
+        }
+        var paths = new LinkedHashMap<String, String>();
+        if (setting("providers.paths") instanceof Map<?, ?> m) {
+            m.forEach((k, v) -> {
+                if (k instanceof String key && v instanceof String val) {
+                    paths.put(key, val);
+                }
+            });
+        }
+        var a = ProviderDiscovery.availability(cfg, paths);
+        if (a.gatedOff() != null) {
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": provider \""
+                    + providerId
+                    + "\" ("
+                    + display
+                    + ") is not available — "
+                    + a.gatedOff()
+                    + ".");
+        }
+        boolean npxFallback = cfg.get("fallbackNpxPackage") instanceof String || cfg.get("npxOnlyPackage") instanceof String;
+        if (!(a.installed() || (npxFallback && ProviderDiscovery.findNpx() != null))) {
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": provider \""
+                    + providerId
+                    + "\" ("
+                    + display
+                    + ") is not available — it is not installed. Choose an available provider in Settings > Agents, or install "
+                    + display
+                    + ".");
+        }
+    }
+
+    /** {@code agent.setModel}: emits {@code agent:updated}. */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> setModel(Map<String, Object> p) {
+        String method = "agent.setModel";
+        String id = requireAgentId(p);
+        if (!(p.get("modelId") instanceof String modelId)) {
+            throw RpcException.invalidParams("Missing required parameter: modelId");
+        }
+        Object rawProvider = p.get("providerId");
+        if (rawProvider != null && !(rawProvider instanceof String)) {
+            throw RpcException.invalidParams("agent.setModel: providerId must be a string");
+        }
+        String providerId = rawProvider instanceof String ps && !SkillService.rustTrim(ps).isEmpty()
+                ? SkillService.rustTrim(ps)
+                : null;
+        if (!(p.get("workspaceId") instanceof String w) || w.isEmpty()) {
+            throw RpcException.invalidParams("workspaceId is required");
+        }
+        var s = load(id);
+        if (s == null) {
+            throw RpcException.internal("Agent \"" + id + "\" not found");
+        }
+        String target;
+        if (providerId != null) {
+            if (!providerId.contains("@") && provider(providerId) == null) {
+                var ids = new ArrayList<String>();
+                for (var x : ProviderService.PROVIDERS) {
+                    ids.add((String) x.get("id"));
+                }
+                throw RpcException.invalidParams("invalid params: "
+                        + method
+                        + ": unknown provider: "
+                        + providerId
+                        + " (known providers: "
+                        + String.join(", ", ids)
+                        + ")");
+            }
+            ensureBareModelMatchesProvider(method, providerId, modelId);
+            String current = s.provider != null && !s.provider.isEmpty()
+                    ? s.provider
+                    : derivedDefaultProvider();
+            if (!providerId.equals(current)) {
+                ensureProviderAvailable(method, providerId);
+            }
+            target = providerId;
+        } else {
+            target = s.provider != null && !s.provider.isEmpty()
+                    ? s.provider
+                    : derivedDefaultProvider();
+            if (target == null) {
+                throw RpcException.invalidParams("invalid params: " + method + ": no default provider/model is configured — no explicit provider or model was given and model.defaultProvider is not set. Choose a provider in Settings > Agents, or pass an explicit provider/model.");
+            }
+            ensureBareModelMatchesProvider(method, target, modelId);
+        }
+        String choice = EventBus.uuidV7();
+        String now = Ids.now();
+        store.tx(
+                db -> {
+                    var rows = store.rows(db, "SELECT metadata FROM agent_session WHERE id = ? AND workspace_id = ?", id, s.workspaceId);
+                    if (rows.isEmpty()) {
+                        throw RpcException.internal("Agent \"" + id + "\" not found");
+                    }
+                    Map<String, Object> doc = rows.getFirst().get("metadata") instanceof String text && Json.parse(text) instanceof Map<?, ?> m
+                            ? new LinkedHashMap<>((Map<String, Object>) m)
+                            : new LinkedHashMap<>();
+                    doc.put("manualChoice", choice);
+                    store.exec(
+                            db,
+                            "UPDATE agent_session SET " + "reasoning_effort = CASE WHEN reasoning_effort_auto = 1 AND model IS NOT ? THEN NULL ELSE reasoning_effort END, " + "reasoning_effort_auto = CASE WHEN reasoning_effort_auto = 1 AND model IS NOT ? THEN 0 ELSE reasoning_effort_auto END, " + "model = ?, provider = ?, updated_at = ?, metadata = ?, resolved_model = NULL WHERE id = ? AND workspace_id = ?",
+                            modelId,
+                            modelId,
+                            modelId,
+                            target,
+                            now,
+                            Json.write(doc),
+                            id,
+                            s.workspaceId);
+                    return null;
+                });
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", id);
+        data.put("modelId", modelId);
+        events.publishSession("agent:updated", s.workspaceId, id, data);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("modelId", modelId);
         return out;
     }
 

@@ -45,6 +45,9 @@ final class AcpConnection {
         final String kind;
         final Long rpcCode;
 
+        /** The JSON-RPC error's own message (rpc failures). */
+        String rpcMessage;
+
         Failure(String kind, String message, Long rpcCode) {
             super(message, null, false, false);
             this.kind = kind;
@@ -52,7 +55,9 @@ final class AcpConnection {
         }
 
         static Failure rpc(long code, String message, Object data) {
-            return new Failure("rpc", McpConnection.rpcErrorText(code, message, data), code);
+            var f = new Failure("rpc", McpConnection.rpcErrorText(code, message, data), code);
+            f.rpcMessage = message;
+            return f;
         }
 
         static Failure timeout(String method) {

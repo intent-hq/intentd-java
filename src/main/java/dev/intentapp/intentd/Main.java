@@ -27,6 +27,7 @@ import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.HostService;
 import dev.intentapp.intentd.service.McpService;
+import dev.intentapp.intentd.service.ModelCatalog;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PluginService;
 import dev.intentapp.intentd.service.PrimitiveService;
@@ -199,6 +200,9 @@ public final class Main {
             agents.useGit(git);
             agents.useSpecialists(specialists);
             new HostService(settings).register(router);
+            var models = new ModelCatalog(dataDir.resolve(ModelCatalog.CACHE_FILE), settings);
+            models.register(router);
+            agents.useModels(models);
             agents.usePty(pty);
             agents.useSetup(setup);
             agents.register(router);
