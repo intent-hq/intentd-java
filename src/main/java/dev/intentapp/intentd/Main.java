@@ -24,6 +24,7 @@ import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
+import dev.intentapp.intentd.service.CrossWorkspace;
 import dev.intentapp.intentd.service.EventSubscriptions;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
@@ -228,6 +229,7 @@ public final class Main {
             agents.useSubscriptions(eventSubs);
             eventSubs.healOnStartup();
             agents.startWatches();
+            new CrossWorkspace(store).register(router);
             var hostExec = new HostExec(store);
             hostExec.register(router);
             agents.useHostExec(hostExec);

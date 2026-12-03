@@ -33,6 +33,10 @@ public final class PrimitiveService {
         router.register("primitive.addReference", (p, c) -> addReference(p));
         router.register("primitive.addCli", (p, c) -> addCli(p));
         router.register("primitive.addPatch", (p, c) -> addPatch(p));
+        router.register(
+                "primitive.addAgentAction",
+                (p, c) -> addAgentAction(requireWorkspace(p), requireStr(p, "noteId"), requireStr(p, "agentId"),
+                        requireStr(p, "goal"), requireStr(p, "description")));
     }
 
     private static String requireWorkspace(Params p) {

@@ -982,10 +982,11 @@ public final class AgentService {
      * {@code remove_agent_ids_from_workspace_tasks}: drop stale assignees from
      * every task, {@code note:updated} each.
      */
-    void removeAgentIdsFromTasks(String ws, List<String> stale) {
+    int removeAgentIdsFromTasks(String ws, List<String> stale) {
         if (stale.isEmpty()) {
-            return;
+            return 0;
         }
+        int updated = 0;
         var notes = store.tx(db -> store.listNotes(db, ws));
         for (var n : notes) {
             TaskMeta t = TaskMeta.parse(n.taskJson());
@@ -1035,7 +1036,9 @@ public final class AgentService {
             data.put("title", n.title());
             data.put("action", "update");
             events.publish("note:updated", ws, data);
+            updated++;
         }
+        return updated;
     }
 
     static final List<String> WAKE_CREATE_OPTIONS = List.of(
@@ -1527,6 +1530,31 @@ public final class AgentService {
         router.register("agent.listActive", (p, c) -> listActive());
         router.register("agent.getSessionStats", (p, c) -> sessionStats(p.raw()));
         router.register("agent.summary", (p, c) -> summary(p.raw()));
+        router.register("agent.delegate", (p, c) -> wireDelegate(p.raw()));
+        router.register(
+                "task.removeAgentFromAllTasks",
+                (p, c) -> {
+                    String ws = requireWorkspace(p.raw());
+                    String agent = requireStrParam(p.raw(), "agentId");
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("ok", true);
+                    out.put("updatedCount", (long) removeAgentIdsFromTasks(ws, List.of(agent)));
+                    return out;
+                });
+        router.register("task.linkAgent", (p, c) -> taskLink(p.raw()));
+        router.register("task.unlinkAgent", (p, c) -> taskUnlink(p.raw()));
+        router.register("task.listAgentLinks", (p, c) -> taskLinks(p.raw()));
+        router.register("agent.reportToParent",
+                (p, c) -> {
+                    String ws = requireWorkspace(p.raw());
+                    if (p.raw().get("report") == null) {
+                        throw RpcException.invalidParams("Missing required parameter: report");
+                    }
+                    return reportToParent(ws, p.raw().get("report"),
+                            null);
+                });
+        router.register("agent.sendToTask", (p, c) -> wireSendToTask(p.raw()));
+        router.register("agent.wakeOrCreate", (p, c) -> wireWakeOrCreate(p.raw()));
         router.register("agent.delete", (p, c) -> delete(p.raw()));
         router.register("agent.cancelDelete", (p, c) -> cancelDelete(p.raw()));
         router.register("agent.retire", (p, c) -> retire(p.raw()));
@@ -1587,6 +1615,216 @@ public final class AgentService {
             return b;
         }
         throw RpcException.invalidParams(k + " must be a boolean");
+    }
+
+    // ---- task ↔ agent links (task.linkAgent / unlinkAgent / listAgentLinks) ------------------
+
+    private static String linkWorkspace(Map<String, Object> p) {
+        if (p.get("workspaceId") instanceof String s && !s.isEmpty()) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: workspaceId");
+    }
+
+    private static String nonEmpty(Map<String, Object> p, String name) {
+        if (p.get(name) instanceof String s && !SkillService.rustTrim(s).isEmpty()) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    private void requireWorkspaceRow(String ws) {
+        if (store.tx(db -> store.findWorkspace(db, ws)).isEmpty()) {
+            throw RpcException.notFound("Workspace not found");
+        }
+    }
+
+    private static Map<String, Object> linkRow(Map<String, Object> r) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("workspaceId", r.get("workspace_id"));
+        m.put("noteId", r.get("note_id"));
+        m.put("taskKey", r.get("task_key"));
+        m.put("taskText", r.get("task_text"));
+        m.put("agentId", r.get("agent_id"));
+        m.put("createdAt", r.get("created_at"));
+        return m;
+    }
+
+    private Map<String, Object> taskLink(Map<String, Object> p) {
+        String ws = linkWorkspace(p);
+        String note = requireStrParam(p, "noteId");
+        String text = nonEmpty(p, "taskText");
+        String agent = nonEmpty(p, "agentId");
+        String key = p.get("taskKey") instanceof String k && !k.isEmpty()
+                ? k
+                : text;
+        requireWorkspaceRow(ws);
+        long created = System.currentTimeMillis();
+        store.tx(db -> store.exec(db, "INSERT OR REPLACE INTO task_agent_link (workspace_id, note_id, task_key, task_text, agent_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ws, note, key, text, agent, created));
+        var link = new LinkedHashMap<String, Object>();
+        link.put("workspaceId", ws);
+        link.put("noteId", note);
+        link.put("taskKey", key);
+        link.put("taskText", text);
+        link.put("agentId", agent);
+        link.put("createdAt", created);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", ws);
+        data.put("noteId", note);
+        data.put("taskKey", key);
+        data.put("link", link);
+        events.publish("task:agent-linked", ws, data);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("link", link);
+        return out;
+    }
+
+    private Map<String, Object> taskUnlink(Map<String, Object> p) {
+        String ws = linkWorkspace(p);
+        String note = requireStrParam(p, "noteId");
+        String key = nonEmpty(p, "taskKey");
+        requireWorkspaceRow(ws);
+        int removed = store.tx(db -> store.exec(db, "DELETE FROM task_agent_link WHERE workspace_id = ? AND note_id = ? AND task_key = ?",
+                ws, note, key));
+        if (removed > 0) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", ws);
+            data.put("noteId", note);
+            data.put("taskKey", key);
+            events.publish("task:agent-unlinked", ws, data);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("removed", removed > 0);
+        return out;
+    }
+
+    private Map<String, Object> taskLinks(Map<String, Object> p) {
+        String ws = linkWorkspace(p);
+        requireWorkspaceRow(ws);
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM task_agent_link WHERE workspace_id = ? ORDER BY created_at, note_id, task_key", ws));
+        var links = new ArrayList<Object>();
+        var byNote = new LinkedHashMap<String, Object>();
+        for (var r : rows) {
+            var link = linkRow(r);
+            links.add(link);
+            @SuppressWarnings("unchecked")
+            var inner = (Map<String, Object>) byNote.computeIfAbsent((String) r.get("note_id"), k -> new LinkedHashMap<String, Object>());
+            inner.put((String) r.get("task_key"), link);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("links", links);
+        out.put("linksByNoteId", byNote);
+        return out;
+    }
+
+    /**
+     * The router's {@code strip_sender_attribution}: user-origin sends carry no
+     * agent sender.
+     */
+    static Object stripSenderAttribution(Object metadata) {
+        if (metadata instanceof Map<?, ?> m) {
+            var copy = new LinkedHashMap<Object, Object>(m);
+            copy.remove("fromAgentId");
+            copy.remove("fromAgentName");
+            if ("script_monitor_wake".equals(copy.get("type"))) {
+                copy.remove("remoteAgentId");
+                copy.remove("nodeId");
+            }
+            return copy;
+        }
+        return metadata;
+    }
+
+    private static String requireStrParam(Map<String, Object> p, String name) {
+        if (p.get(name) instanceof String s) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** Wire {@code agent.delegate}: the FE front door (no parent). */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> wireDelegate(Map<String, Object> p) {
+        String misplaced = AgentBindings.misplacedMember(p);
+        if (misplaced == null && p.get("tasks") instanceof List<?> entries) {
+            for (Object e : entries) {
+                if (e instanceof Map<?, ?> m && (misplaced = AgentBindings.misplacedMember(m)) != null) {
+                    break;
+                }
+            }
+        }
+        if (misplaced != null) {
+            throw RpcException.invalidParams(misplaced);
+        }
+        String ws = requireWorkspace(p);
+        var rest = new LinkedHashMap<String, Object>(p);
+        rest.remove("workspaceId");
+        return delegate(ws, rest, null);
+    }
+
+    /** Wire {@code agent.sendToTask}: a user-origin message to the task's agent. */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> wireSendToTask(Map<String, Object> p) {
+        String ws = requireWorkspace(p);
+        String task = requireStrParam(p, "taskNoteId");
+        String message = requireStrParam(p, "message");
+        String target = firstAssignee(ws, task);
+        if (target == null) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("ok", false);
+            out.put("delivered", false);
+            out.put("error", "No agent assigned to task");
+            return out;
+        }
+        var send = new LinkedHashMap<String, Object>();
+        send.put("workspaceId", ws);
+        send.put("agentId", target);
+        send.put("content", message);
+        if (p.get("priority") instanceof String pr) {
+            send.put("priority", pr);
+        }
+        Object md = stripSenderAttribution(p.get("messageMetadata"));
+        if (md != null) {
+            send.put("messageMetadata", md);
+        }
+        var result = runtime.router.call("agent.sendMessage", send, null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("agentId", target);
+        out.put("result", result);
+        return out;
+    }
+
+    /** Wire {@code agent.wakeOrCreate}. */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> wireWakeOrCreate(Map<String, Object> p) {
+        String misplaced = AgentBindings.misplacedMember(p);
+        if (misplaced == null && p.get("create") instanceof Map<?, ?> cm) {
+            misplaced = AgentBindings.misplacedMember(cm);
+        }
+        if (misplaced != null) {
+            throw RpcException.invalidParams(misplaced);
+        }
+        String ws = requireWorkspace(p);
+        String task = requireStrParam(p, "taskNoteId");
+        String context = requireStrParam(p, "contextMessage");
+        Map<String, Object> create = null;
+        Object rawCreate = p.get("create");
+        if (rawCreate instanceof Map<?, ?> cm) {
+            create = (Map<String, Object>) Json.parse(Json.write(cm));
+        } else if (rawCreate != null) {
+            throw RpcException.invalidParams("agent.wakeOrCreate: invalid `create` payload: invalid type: " + Json.write(rawCreate) + ", expected struct AgentWakeCreateOptions");
+        }
+        String model = p.get("model") instanceof String m && !m.isEmpty()
+                ? m
+                : null;
+        String effort = p.get("reasoningEffort") instanceof String e ? e : null;
+        String caller = p.get("callerAgentId") instanceof String ca && !ca.isEmpty()
+                ? ca
+                : null;
+        return wakeOrCreate(ws, task, context, model, effort,
+                stripSenderAttribution(p.get("messageMetadata")), create, caller);
     }
 
     static String requireWorkspace(Map<String, Object> p) {
