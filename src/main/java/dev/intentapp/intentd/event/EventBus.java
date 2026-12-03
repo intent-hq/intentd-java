@@ -88,14 +88,25 @@ public final class EventBus {
         publish(type, workspaceId, null, data, transientOnly);
     }
 
+    /** An event attributed to {@code actor} (an agent's own side effects). */
+    public void publishAs(String type, String workspaceId, Map<String, Object> actor,
+                          String sessionId, Map<String, Object> data) {
+        publish(type, workspaceId, actor, sessionId, data, false);
+    }
+
     private void publish(String type, String workspaceId, String sessionId,
                          Map<String, Object> data, boolean transientOnly) {
+        publish(type, workspaceId, SYSTEM_ACTOR, sessionId, data, transientOnly);
+    }
+
+    private void publish(String type, String workspaceId, Map<String, Object> actor,
+                         String sessionId, Map<String, Object> data, boolean transientOnly) {
         var event = new LinkedHashMap<String, Object>();
         event.put("type", type);
         event.put("workspaceId", workspaceId);
         event.put("id", uuidV7());
         event.put("timestamp", Ids.now());
-        event.put("actor", SYSTEM_ACTOR);
+        event.put("actor", actor);
         if (sessionId != null) {
             event.put("sessionId", sessionId);
         }
@@ -108,7 +119,7 @@ public final class EventBus {
                         workspaceId,
                         (String) event.get("timestamp"),
                         type,
-                        SYSTEM_ACTOR,
+                        actor,
                         sessionId,
                         data);
                 return null;

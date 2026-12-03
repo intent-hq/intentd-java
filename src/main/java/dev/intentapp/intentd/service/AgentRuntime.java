@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -55,6 +56,8 @@ final class AgentRuntime {
         final ReentrantLock turn = new ReentrantLock();
         volatile Transcript transcript;
         final Activity activity = new Activity();
+        Path root;
+        Session session;
     }
 
     static final class Failure extends RuntimeException {
@@ -102,6 +105,8 @@ final class AgentRuntime {
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 List.of());
         l.conn.onNotification(n -> onNotification(s, l, n));
+        l.root = cwd;
+        l.session = s;
         l.conn.onRequest(r -> onRequest(l, r));
         try {
             initialize(l.conn);
@@ -146,6 +151,10 @@ final class AgentRuntime {
     @SuppressWarnings("unchecked")
     private void onRequest(Live l, Incoming r) {
         try {
+            if (r.method().equals("fs/read_text_file") || r.method().equals("fs/write_text_file")) {
+                fileRequest(l, r);
+                return;
+            }
             if (r.method().equals("session/request_permission") && r.params() instanceof Map<?, ?> p && p.get("options") instanceof List<?> options) {
                 String chosen = null;
                 for (Object o : options) {
@@ -171,6 +180,123 @@ final class AgentRuntime {
         } catch (AcpConnection.Failure ignored) {
             // the agent went away
         }
+    }
+
+    // ---- fs/* (intent_acp::fs + handler) ----------------------------------------------------------
+
+    /** {@code normalize_lexical}: drop {@code .}, fold {@code ..}. */
+    static Path normalizeLexical(Path path) {
+        Path out = path.getRoot() == null ? Path.of("") : path.getRoot();
+        for (Path part : path) {
+            String name = part.toString();
+            if (name.equals(".")) {
+                continue;
+            }
+            if (name.equals("..")) {
+                Path parent = out.getParent();
+                if (parent != null || (out.getRoot() == null && !out.toString().isEmpty())) {
+                    out = parent == null ? Path.of("") : parent;
+                } else if (out.getRoot() == null) {
+                    out = out.resolve("..");
+                }
+                continue;
+            }
+            out = out.resolve(name);
+        }
+        return out;
+    }
+
+    /**
+     * {@code FileService::resolve}: inside the workspace lexically. Bug fix
+     * vs intentd (bugs note #34): the nearest existing ancestor's real path
+     * must also stay inside the real workspace, so a symlink cannot lead
+     * the agent's file requests outside it.
+     */
+    static Path resolveInside(Path root, String requested) throws AcpConnection.Failure {
+        Path base = normalizeLexical(root);
+        Path req = Path.of(requested);
+        Path resolved = normalizeLexical(req.isAbsolute() ? req : base.resolve(req));
+        if (!resolved.startsWith(base)) {
+            throw new AcpConnection.Failure("fs", "filesystem error: path is outside workspace scope: " + requested, null);
+        }
+        try {
+            Path realBase = base.toRealPath();
+            Path probe = resolved;
+            while (probe != null && !Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
+                probe = probe.getParent();
+            }
+            if (probe != null && !probe.toRealPath().startsWith(realBase)) {
+                throw new AcpConnection.Failure("fs", "filesystem error: path is outside workspace scope: " + requested, null);
+            }
+        } catch (IOException e) {
+            // an unreadable ancestor: the read / write below reports it
+        }
+        return resolved;
+    }
+
+    private static String missingField(Map<?, ?> p, String... fields) {
+        for (String f : fields) {
+            if (!(p.get(f) instanceof String)) {
+                return f;
+            }
+        }
+        return null;
+    }
+
+    private void fileRequest(Live l, Incoming r) throws AcpConnection.Failure {
+        boolean write = r.method().equals("fs/write_text_file");
+        if (!(r.params() instanceof Map<?, ?> p)) {
+            l.conn.respondError(r.id(), -32602, "invalid params: invalid type: null, expected struct", null);
+            return;
+        }
+        String missing = write ? missingField(p, "sessionId", "path", "content") : missingField(p, "sessionId", "path");
+        if (missing != null) {
+            l.conn.respondError(r.id(), -32602, "invalid params: missing field `" + missing + "`", null);
+            return;
+        }
+        Path path;
+        try {
+            path = resolveInside(l.root, (String) p.get("path"));
+        } catch (AcpConnection.Failure f) {
+            l.conn.respondError(r.id(), -32603, f.getMessage(), null);
+            return;
+        }
+        if (!write) {
+            try {
+                String content = Plugins.readUtf8(path);
+                l.conn.respondResult(r.id(), Map.of("content", content));
+            } catch (IOException e) {
+                l.conn.respondError(r.id(), -32603, "filesystem error: read " + path + ": " + FileService.ioText(e), null);
+            }
+            return;
+        }
+        boolean existed = Files.exists(path);
+        try {
+            if (path.getParent() != null) {
+                try {
+                    Files.createDirectories(path.getParent());
+                } catch (IOException e) {
+                    l.conn.respondError(r.id(), -32603, "filesystem error: create_dir_all " + path.getParent() + ": " + FileService.ioText(e), null);
+                    return;
+                }
+            }
+            Files.writeString(path, (String) p.get("content"));
+        } catch (IOException e) {
+            l.conn.respondError(r.id(), -32603, "filesystem error: write " + path + ": " + FileService.ioText(e), null);
+            return;
+        }
+        Path rootNorm = normalizeLexical(l.root);
+        String rel = path.startsWith(rootNorm) ? rootNorm.relativize(path).toString() : path.toString();
+        var data = new LinkedHashMap<String, Object>();
+        data.put("path", rel);
+        data.put("relativePath", rel);
+        data.put("action", existed ? "modify" : "create");
+        var actor = new LinkedHashMap<String, Object>();
+        actor.put("type", "agent");
+        actor.put("id", l.session.id);
+        actor.put("name", l.session.name);
+        events.publishAs("file:changed", l.session.workspaceId, actor, l.session.id, data);
+        l.conn.respondResult(r.id(), new LinkedHashMap<String, Object>());
     }
 
     // ---- transcript -----------------------------------------------------------------------------

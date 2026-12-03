@@ -17,7 +17,7 @@ def main():
     sock = sys.argv[1]
     c = Conn(sock)
     sub = Conn(sock)
-    sub.call("events.subscribe", {"eventTypes": ["agent:*", "chat:*"]})
+    sub.call("events.subscribe", {"eventTypes": ["agent:*", "chat:*", "file:changed"]})
     err = lambda r: [r["error"]["code"], r["error"]["message"], r["error"].get("data")] if "error" in r else r["result"]
     call = lambda m, **p: err(c.call(m, p))
     ws = call("workspace.create", title="Turns")["workspace"]["id"]
@@ -47,6 +47,31 @@ def main():
             ids["reply"] = e["data"]["messageId"]
     out["events"] = hide([[e["type"], e.get("sessionId") == agent, e["data"]] for e in got])
     out["agent"] = hide(call("agent.get", agentId=agent)["agent"])
+
+    # fs/* client requests: the "fs-test" rule of MOCK_AGENT_BEHAVIOR writes, reads, and expects refusals.
+    import subprocess
+    repo = os.path.join(sys.argv[2], "fsrepo")
+    os.makedirs(repo)
+    subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.name=p", "-c", "user.email=p@x", "commit", "-q", "--allow-empty", "-m", "root"], check=True)
+    w2 = call("workspace.create", repositoryPath=repo, branch="fs", skipBaseRefresh=True)["workspace"]
+    os.symlink("/etc", os.path.join(w2["worktreePath"], "etc-link"))
+    a2 = call("agent.create", workspaceId=w2["id"], provider="mock", name="Files")["agent"]["id"]
+    sub.events(0.3)
+    call("agent.sendMessage", agentId=a2, workspaceId=w2["id"], content="please run fs-test")
+    got = []
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        batch = [e["event"] for e in sub.events(0.5)]
+        got += batch
+        if any(e["type"] in ("agent:idle", "agent:failed") for e in batch):
+            break
+    out["fs"] = {
+        "idle": [e["data"].get("finishReason") for e in got if e["type"] == "agent:idle"],
+        "fileChanged": [[e["actor"], e.get("sessionId") == a2, e["data"]] for e in got if e["type"] == "file:changed"],
+        "onDisk": open(os.path.join(w2["worktreePath"], "notes", "a.txt")).read(),
+    }
+    out["fs"] = json.loads(json.dumps(out["fs"]).replace(a2, "<a2>"))
     print(json.dumps(out))
 
 
