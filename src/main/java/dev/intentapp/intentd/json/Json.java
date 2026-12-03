@@ -53,6 +53,7 @@ public final class Json {
     private static void writePretty(Object value, StringBuilder out, int depth) {
         String pad = "  ".repeat(depth + 1);
         switch (value) {
+            case null -> out.append("null");
             case Map<?, ?> map when !map.isEmpty() -> {
                 out.append("{\n");
                 boolean first = true;

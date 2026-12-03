@@ -958,6 +958,12 @@ public final class Store implements AutoCloseable {
             payload      TEXT NOT NULL
         );
         """,
+        // intent-store 0033: the virtual Assistant workspace row, so agent_session's
+        // foreign key holds for Assistant agents (the wire shape is synthesized on read).
+        """
+        INSERT OR IGNORE INTO workspace (id, title, branch, status, attention, skip_worktree, is_remote, archived, tags, created_at, updated_at)
+        VALUES ('__chief__', 'Chief of Staff', '', 'Active', 'none', 0, 0, 0, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """,
     };
 
     /**

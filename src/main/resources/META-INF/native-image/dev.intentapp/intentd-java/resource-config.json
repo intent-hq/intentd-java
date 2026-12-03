@@ -30,6 +30,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/mcp/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/app/.*"
       }
     ]
   }

@@ -54,7 +54,7 @@ final class AgentBindings implements Bindings {
             case "script" -> script(rest, a);
             case "crossWorkspace" -> crossWorkspace(rest, a);
             case "primitive" -> primitive(rest, a);
-            case "app" -> app(rest, a);
+            case "app" -> app(rest, args);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -67,12 +67,9 @@ final class AgentBindings implements Bindings {
 
     // ---- app (bindings/app) ---------------------------------------------------------------------
 
-    @SuppressWarnings("unchecked")
-    private Object app(String method, Map<?, ?> a) {
-        return switch (method) {
-            case "question.ask" -> runtime.pending.ask(session.id, (Map<String, Object>) a);
-            default -> throw new HostError("host: unknown method `app." + method + "`");
-        };
+    private Object app(String method, Object raw) {
+        return new AppBindings(runtime, session.workspaceId, session.id, (m, p) -> CallerAgent.runAs(session.id, () -> runtime.router.call(m, p, null)))
+                .dispatch(method, raw);
     }
 
     // ---- crossWorkspace (bindings/cross_workspace.rs) --------------------------------------------

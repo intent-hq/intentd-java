@@ -2,6 +2,27 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-app",
+   "response": "app done",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "app",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst tryit = async (f) => { try { return await f(); } catch (e) { return 'ERR ' + short(e); } };\nconst out = {};\nconst app = (m, args) => host({ method: 'app.' + m, args: args === undefined ? {} : args });\nout.gate = await tryit(() => ws.app.ui.targets());\nout.unknownNs = await tryit(() => host({ method: 'app.nope.x', args: {} }));\nif (typeof out.gate === 'string') return out;\nout.targets = [Array.isArray(out.gate), out.gate.length, out.gate[0].id];\ndelete out.gate;\nconst nav = await ws.app.ui.navigate(' /settings#mcp-servers ', { durationMs: 500 });\nout.nav = [nav.route, nav.highlightId, nav.durationMs, nav.ok];\nout.navBad = [await tryit(() => ws.app.ui.navigate('  ')), await tryit(() => ws.app.ui.navigate('/x', { durationMs: 40000 })), await tryit(() => ws.app.ui.navigate())];\nout.hl = (await ws.app.ui.highlight('send-button')).ok;\nout.showBad = [await tryit(() => ws.app.proposal.show({ kind: 'rpc-call', preview: { title: 't' }, payload: {} })), (await tryit(() => ws.app.proposal.show({ kind: 'nope' }))).slice(0, 40)];\nconst sl = await app('settings.list', { category: 'agents', includeValues: false });\nout.sList = [sl.length > 0, sl.every((s) => !('value' in s)), [...new Set(sl.map((s) => s.category))].join()];\nconst sg = await app('settings.get', { path: 'agentFeatures.structuredQuestions' });\nout.sGet = [sg.path, sg.valueRedacted, 'value' in sg];\nout.sGetBad = await tryit(() => app('settings.get', { path: 'nope.path' }));\nout.proposeBad = [await tryit(() => ws.app.settings.propose([])), await tryit(() => ws.app.settings.propose({})), await tryit(() => ws.app.settings.propose([{ path: 'agentFeatures.structuredQuestions' }])), await tryit(() => ws.app.settings.propose([{ path: 'nope.path', value: 1 }])), await tryit(() => ws.app.settings.propose([{ path: 'agentFeatures.structuredQuestions', value: 'yes' }]))];\nconst sp = (await ws.app.settings.propose([{ path: 'agentFeatures.structuredQuestions', value: false, reason: 'quiet' }])).proposal;\nout.propose = JSON.stringify([sp.kind, sp.preview.title, sp.preview.summary, sp.preview.fields, sp.payload.changes]);\nconst specs = await app('specialists.list');\nout.specs = [specs.length > 0, specs.some((s) => 'bundled' in s), (await app('specialists.get', { id: 'developer' })).id];\nout.specBad = [await tryit(() => app('specialists.get', { id: 'nope-spec' })), await tryit(() => ws.app.specialists.propose({})), await tryit(() => ws.app.specialists.propose({ action: 'edit', id: 'nope-spec' })), await tryit(() => ws.app.specialists.propose({ action: 'create', id: 'x' }))];\nconst cr = (await ws.app.specialists.propose({ create: { id: 'helper', name: 'Helper', prompt: 'Help.' } })).proposal;\nout.specCreate = JSON.stringify([cr.preview.title, cr.preview.fields.map((f) => Object.keys(f).length), cr.payload.description, cr.preview.warnings]);\nconst del = (await ws.app.specialists.propose({ action: 'delete', id: 'developer' })).proposal;\nout.specDelete = JSON.stringify([del.preview.title, del.preview.fields.map((f) => ('before' in f) + ':' + f.editable), del.preview.warnings[0].slice(0, 40), del.applyToolCallId.startsWith('specialist-edit-')]);\nreturn out;"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "card",
+      "code": "if (ws.workspace === undefined) return null;\ntry { return await ws.app.proposal.show({ kind: 'bulk-op', preview: { title: 'Archive 2 workspaces' }, payload: { ids: ['a', 'b'] } }); } catch (e) { return e.message.split('\\n')[0]; }"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-question",
    "response": "asked",
    "emitToolBlocks": true,

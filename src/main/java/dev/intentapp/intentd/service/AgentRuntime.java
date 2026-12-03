@@ -72,7 +72,7 @@ final class AgentRuntime {
     static final Duration INITIALIZE_TIMEOUT = AcpSession.envMillis("INTENTD_ACP_INITIALIZE_TIMEOUT_MS", Duration.ofSeconds(30));
 
     final Store store;
-    private final EventBus events;
+    final EventBus events;
     private final Map<String, Live> live = new ConcurrentHashMap<>();
 
     /** The in-flight turn slots ({@code slots}): agents with a turn admitted. */
