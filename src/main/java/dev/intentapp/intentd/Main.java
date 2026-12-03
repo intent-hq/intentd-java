@@ -25,6 +25,7 @@ import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.GitService;
+import dev.intentapp.intentd.service.HostService;
 import dev.intentapp.intentd.service.McpService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PluginService;
@@ -197,6 +198,7 @@ public final class Main {
             agents.useSettings(settings);
             agents.useGit(git);
             agents.useSpecialists(specialists);
+            new HostService(settings).register(router);
             agents.usePty(pty);
             agents.useSetup(setup);
             agents.register(router);

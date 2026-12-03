@@ -1526,7 +1526,7 @@ public final class AgentService {
         }
         try {
             var proc = new ProcessBuilder(bin.toString(), "session", "stats", acpSessionId, "--json")
-                    .redirectInput(Redirect.DISCARD)
+                    .redirectInput(Redirect.from(new File("/dev/null")))
                     .start();
             var outF = CompletableFuture.supplyAsync(() -> readAll(proc.getInputStream()), Thread::startVirtualThread);
             var errF = CompletableFuture.supplyAsync(() -> readAll(proc.getErrorStream()), Thread::startVirtualThread);
