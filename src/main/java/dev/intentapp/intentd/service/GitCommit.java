@@ -99,7 +99,7 @@ final class GitCommit {
      * libgit2's {@code repo.signature()}: the configured identity, else its
      * "not found" error.
      */
-    private static String[] signature(Path repo) {
+    static String[] signature(Path repo) {
         Result name = GitCli.run(repo, "config", "--get", "user.name");
         Result email = GitCli.run(repo, "config", "--get", "user.email");
         if (!name.ok()) {
@@ -111,7 +111,7 @@ final class GitCommit {
         return new String[] {name.out().strip(), email.out().strip()};
     }
 
-    private static Map<String, String> identityEnv(String[] sig) {
+    static Map<String, String> identityEnv(String[] sig) {
         return Map.of("GIT_AUTHOR_NAME", sig[0], "GIT_AUTHOR_EMAIL", sig[1], "GIT_COMMITTER_NAME", sig[0],
                 "GIT_COMMITTER_EMAIL", sig[1]);
     }

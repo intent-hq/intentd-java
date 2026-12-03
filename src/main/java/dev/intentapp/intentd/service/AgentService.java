@@ -1565,6 +1565,11 @@ public final class AgentService {
         stats.startReaper();
     }
 
+    /** accept-changes.* (§5.18). */
+    public void useAcceptChanges(Router router) {
+        new AcceptChanges(store, events, this).register(router);
+    }
+
     UsageStats usageStats() {
         return runtime.usageStats;
     }
