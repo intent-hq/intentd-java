@@ -39,6 +39,9 @@ final class AgentBindings implements Bindings {
             case "note" -> note(rest, a);
             case "task" -> task(rest, a);
             case "comment" -> comment(rest, a);
+            case "workspace" -> workspace(rest, a);
+            case "git" -> git(rest, a);
+            case "file" -> file(rest, a);
             case "event" -> agentVisible(event(rest, a));
             case "agent" -> {
                 Object out = agent(rest, a);
@@ -201,6 +204,8 @@ final class AgentBindings implements Bindings {
             case "edit" -> boundMutationEcho(noteEdit(a));
             case "editLines" -> boundMutationEcho(noteEditLines(a));
             case "updateMetadata" -> noteUpdateMetadata(a);
+            case "saveAsset" -> saveAsset(a);
+            case "readAsset" -> readAsset(a);
             case "delete" -> {
                 var p = wsParams();
                 p.put("noteId", reqStr(a, "id", "Note ID is required"));
@@ -1704,6 +1709,478 @@ final class AgentBindings implements Bindings {
                 return v;
             }
             default -> throw new HostError("host: unknown method `agent." + method + "`");
+        }
+    }
+
+    // ---- ws.workspace.* (bindings/workspace.rs) --------------------------------------------------
+
+    static final int WORKSPACE_STATUS_MESSAGE_MAX_LENGTH = 500;
+
+    private Map<String, Object> workspaceRow(String id) {
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT id, title, status, status_message, " + "status_image_asset_id, branch, repository_name, tags, plain_folder, parent_workspace_id, path, " + "worktree_path, repository_path, created_at FROM workspace WHERE id = ?",
+                id));
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    private static Map<String, Object> relativeRow(Map<String, Object> w) {
+        String title = SkillService.rustTrim(String.valueOf(w.get("title") == null ? "" : w.get("title")));
+        var row = new LinkedHashMap<String, Object>();
+        row.put("id", w.get("id"));
+        row.put("title", title.isEmpty() ? "Untitled" : title);
+        row.put("status", w.get("status"));
+        String[] links = workspaceLinks((String) w.get("id"), (String) row.get("title"));
+        row.put("link", links[0]);
+        row.put("markdownLink", links[1]);
+        return row;
+    }
+
+    static String[] workspaceLinks(String id, String title) {
+        String link = "intent://local/workspace/" + id;
+        String label = SkillService.rustTrim(title).isEmpty() ? "Untitled" : title;
+        return new String[] {link, markdownLink(label, link)};
+    }
+
+    private List<Object> visibleChildren(String parentId) {
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT id, title, status FROM workspace WHERE " + "parent_workspace_id = ? AND status != 'Deleted' ORDER BY created_at, id", parentId));
+        var out = new ArrayList<Object>();
+        for (var r : rows) {
+            out.add(relativeRow(r));
+        }
+        return out;
+    }
+
+    /**
+     * {@code workspace_setup_status_resolved}: the live state, else the latest
+     * setup events.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> setupStatus(String ws) {
+        Map<String, Object> live = runtime.setupState == null ? null : runtime.setupState.apply(ws);
+        if (live != null && !"unknown".equals(live.get("state"))) {
+            return new LinkedHashMap<>(live);
+        }
+        var started = runtime.store.tx(db -> runtime.store.rows(db, "SELECT timestamp, data_json FROM event WHERE " + "workspace_id = ? AND event_type = 'workspace:setup:started' ORDER BY timestamp DESC LIMIT 1", ws));
+        var completed = runtime.store.tx(db -> runtime.store.rows(db, "SELECT timestamp, data_json FROM event WHERE " + "workspace_id = ? AND event_type = 'workspace:setup:completed' ORDER BY timestamp DESC LIMIT 1",
+                ws));
+        Map<String, Object> s0 = started.isEmpty() ? null : started.getFirst();
+        Map<String, Object> c0 = completed.isEmpty() ? null : completed.getFirst();
+        if (s0 != null && c0 != null && String.valueOf(s0.get("timestamp")).compareTo(String.valueOf(c0.get("timestamp"))) > 0) {
+            c0 = null;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        if (s0 == null && c0 == null) {
+            out.put("state", "unknown");
+            return out;
+        }
+        if (c0 == null) {
+            out.put("state", "failed");
+        } else if (s0 == null) {
+            out.put("state", "skipped");
+        } else {
+            Map<String, Object> data = c0.get("data_json") instanceof String dj && Json.parse(dj) instanceof Map<?, ?> m
+                    ? (Map<String, Object>) m
+                    : Map.of();
+            Long code = data.get("exitCode") instanceof Long l && l >= 0
+                    ? l
+                    : null;
+            out.put("state",
+                    Boolean.TRUE.equals(data.get("ranScript")) && Long.valueOf(0).equals(code)
+                            ? "completed"
+                            : "failed");
+            if (code != null) {
+                out.put("exitCode", code);
+            }
+        }
+        if (s0 != null) {
+            out.put("startedAt", s0.get("timestamp"));
+        }
+        if (c0 != null) {
+            out.put("finishedAt", c0.get("timestamp"));
+        }
+        return out;
+    }
+
+    private void chiefGuard(String method) {
+        if (WorkspaceService.CHIEF_ID.equals(session.workspaceId)) {
+            throw new HostError("ws.workspace." + method + " is not available in the Assistant workspace");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object workspace(String method, Map<?, ?> a) {
+        String ws = session.workspaceId;
+        switch (method) {
+            case "info" -> {
+                var w = workspaceRow(ws);
+                if (w == null && !WorkspaceService.CHIEF_ID.equals(ws)) {
+                    throw new HostError("not found: workspace " + ws);
+                }
+                var out = new LinkedHashMap<String, Object>();
+                out.put("id", ws);
+                out.put("path", workspacePath());
+                return out;
+            }
+            case "details" -> {
+                var w = workspaceRow(ws);
+                var out = new LinkedHashMap<String, Object>();
+                if (w == null) {
+                    out.put("id", ws);
+                    out.put("title", "(untitled)");
+                    out.put("hasTitle", false);
+                    out.put("status", "Active");
+                    out.put("statusMessage", null);
+                    out.put("statusImageAssetId", null);
+                    out.put("branch", null);
+                    out.put("repositoryName", null);
+                    out.put("tags", new ArrayList<>());
+                    out.put("setupStatus", setupStatus(ws));
+                    return out;
+                }
+                String title = SkillService.rustTrim(w.get("title") == null ? "" : String.valueOf(w.get("title")));
+                String statusMessage = w.get("status_message") instanceof String sm ? SkillService.rustTrim(sm) : "";
+                out.put("id", w.get("id"));
+                out.put("title", title.isEmpty() ? "(untitled)" : title);
+                out.put("hasTitle", !title.isEmpty() && !title.equals(ws));
+                out.put("status", w.get("status"));
+                out.put("statusMessage", statusMessage.isEmpty() ? null : statusMessage);
+                out.put("statusImageAssetId", w.get("status_image_asset_id"));
+                if (!(w.get("plain_folder") instanceof Number pf && pf.longValue() != 0)) {
+                    out.put("branch", w.get("branch"));
+                }
+                out.put("repositoryName", w.get("repository_name"));
+                out.put("tags",
+                        w.get("tags") instanceof String t && Json.parse(t) instanceof List<?> l
+                                ? l
+                                : new ArrayList<>());
+                out.put("setupStatus", setupStatus(ws));
+                Map<String, Object> parent = null;
+                if (w.get("parent_workspace_id") instanceof String pid) {
+                    var pr = workspaceRow(pid);
+                    if (pr != null && !"Deleted".equals(pr.get("status"))) {
+                        parent = relativeRow(pr);
+                    }
+                }
+                out.put("parent", parent);
+                out.put("children", visibleChildren(ws));
+                var siblings = new ArrayList<Object>();
+                if (parent != null) {
+                    for (Object o : visibleChildren((String) parent.get("id"))) {
+                        if (!ws.equals(((Map<String, Object>) o).get("id"))) {
+                            siblings.add(o);
+                        }
+                    }
+                }
+                out.put("siblings", siblings);
+                return out;
+            }
+            case "setTitle" -> {
+                String title = reqStr(a, "title", "title is required");
+                String trimmed = SkillService.rustTrim(title);
+                if (trimmed.isEmpty()) {
+                    throw new HostError("title is required");
+                }
+                for (Object k : a.keySet()) {
+                    if (!"title".equals(k) && !"userRequested".equals(k)) {
+                        throw new HostError("unknown setTitle option `" + k + "`; the only option is userRequested");
+                    }
+                }
+                Object ur = a.get("userRequested");
+                if (ur != null && !(ur instanceof Boolean)) {
+                    throw new HostError("invalid params: `userRequested` must be a boolean");
+                }
+                boolean userRequested = Boolean.TRUE.equals(ur);
+                var w = workspaceRow(ws);
+                if (w == null) {
+                    throw new HostError("not found: workspace " + ws);
+                }
+                String existing = SkillService.rustTrim(w.get("title") == null ? "" : String.valueOf(w.get("title")));
+                var out = new LinkedHashMap<String, Object>();
+                if (!userRequested && !existing.isEmpty() && !existing.equals(ws)) {
+                    out.put("ok", true);
+                    out.put("skipped", true);
+                    out.put("title", existing);
+                    out.put("branch", w.get("branch"));
+                    out.put("hint", "The workspace already has a title. Only if the user explicitly asked to rename it, " + "call setTitle(title, { userRequested: true }).");
+                    return out;
+                }
+                var p = wsParams();
+                p.put("title", trimmed);
+                var r = (Map<String, Object>) rpc("workspace.update", p);
+                var updated = r.get("workspace") instanceof Map<?, ?> uw ? (Map<String, Object>) uw : r;
+                out.put("ok", true);
+                out.put("title", updated.get("title"));
+                out.put("branch", updated.get("branch"));
+                return out;
+            }
+            case "setStatusMessage" -> {
+                Object raw = a.get("statusMessage");
+                if (raw != null && !(raw instanceof String)) {
+                    throw new HostError("statusMessage must be a string or null");
+                }
+                String trimmed = SkillService.rustTrim(raw == null ? "" : (String) raw);
+                if (trimmed.codePointCount(0, trimmed.length()) > WORKSPACE_STATUS_MESSAGE_MAX_LENGTH) {
+                    throw new HostError("statusMessage must be " + WORKSPACE_STATUS_MESSAGE_MAX_LENGTH + " characters or fewer");
+                }
+                Object dn = a.get("done");
+                if (dn != null && !(dn instanceof Boolean)) {
+                    throw new HostError("invalid params: `done` must be a boolean");
+                }
+                boolean done = Boolean.TRUE.equals(dn);
+                var p = wsParams();
+                p.put("statusMessage", trimmed);
+                p.put("workDone", done && !trimmed.isEmpty());
+                var r = (Map<String, Object>) rpc("workspace.update", p);
+                var updated = r.get("workspace") instanceof Map<?, ?> uw ? (Map<String, Object>) uw : r;
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("statusMessage", updated.get("statusMessage"));
+                out.put("workDone", Boolean.TRUE.equals(updated.get("workDone")));
+                return out;
+            }
+            case "setAgentName" -> {
+                String name = reqStr(a, "name", "name is required");
+                var p = wsParams();
+                p.put("agentId", session.id);
+                p.put("name", name);
+                p.put("skipIfExplicitlySet", true);
+                return agentRpc("agent.rename", p, session.id);
+            }
+            case "archive" -> {
+                chiefGuard("archive");
+                var r = (Map<String, Object>) rpc("agent.list", wsParams());
+                var blocking = new ArrayList<String>();
+                for (Object o : (List<Object>) r.get("agents")) {
+                    var ag = (Map<String, Object>) o;
+                    if (session.id.equals(ag.get("id"))) {
+                        continue;
+                    }
+                    boolean running = Boolean.TRUE.equals(ag.get("isResponding")) || List.of("pending", "active", "Processing", "Waiting").contains(ag.get("status"));
+                    if (running) {
+                        blocking.add(ag.get("name") + " (" + ag.get("id") + ")");
+                    }
+                }
+                if (!blocking.isEmpty()) {
+                    throw new HostError("Cannot archive: "
+                            + blocking.size()
+                            + " other agent(s) running or queued in this "
+                            + "workspace: "
+                            + String.join(", ", blocking)
+                            + ". Wait for them to finish or stop them first.");
+                }
+                var ar = (Map<String, Object>) rpc("workspace.archive", wsParams());
+                var updated = ar.get("workspace") instanceof Map<?, ?> uw ? (Map<String, Object>) uw : ar;
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("status", updated.get("status"));
+                out.put("archivedAt", updated.get("archivedAt"));
+                return out;
+            }
+            case "unarchive" -> {
+                chiefGuard("unarchive");
+                var ur2 = (Map<String, Object>) rpc("workspace.unarchive", wsParams());
+                var updated = ur2.get("workspace") instanceof Map<?, ?> uw ? (Map<String, Object>) uw : ur2;
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("status", updated.get("status"));
+                return out;
+            }
+            case "setStatusImage" -> {
+                chiefGuard("setStatusImage");
+                if (!a.containsKey("image")) {
+                    throw new HostError("image is required: pass { data, mimeType, originalName? } to set or null to clear");
+                }
+                Object image = a.get("image");
+                var out = new LinkedHashMap<String, Object>();
+                if (image == null) {
+                    var p = wsParams();
+                    p.put("statusImageAssetId", null);
+                    rpc("workspace.update", p);
+                    out.put("ok", true);
+                    out.put("statusImageAssetId", null);
+                    return out;
+                }
+                if (!(image instanceof Map<?, ?> img)) {
+                    throw new HostError("image must be an object { data, mimeType, originalName? } or null");
+                }
+                if (!(img.get("data") instanceof String data) || SkillService.rustTrim(data).isEmpty()) {
+                    throw new HostError("image.data (base64) is required");
+                }
+                if (!(img.get("mimeType") instanceof String mime) || SkillService.rustTrim(mime).isEmpty()) {
+                    throw new HostError("image.mimeType is required");
+                }
+                if (!mime.startsWith("image/")) {
+                    throw new HostError("image.mimeType must be an image/* type, got `" + mime + "`");
+                }
+                var sp = wsParams();
+                sp.put("data", data);
+                sp.put("mimeType", mime);
+                putOpt(sp, "originalName", img.get("originalName") instanceof String on ? on : null);
+                var saved = (Map<String, Object>) rpc("note.saveAsset", sp);
+                var up = wsParams();
+                up.put("statusImageAssetId", saved.get("assetId"));
+                rpc("workspace.update", up);
+                out.put("ok", true);
+                out.put("statusImageAssetId", saved.get("assetId"));
+                out.put("url", saved.get("url"));
+                return out;
+            }
+            case "context" -> throw new HostError("ws.workspace.context is not yet available in this daemon port");
+            case "timeline" -> throw new HostError("ws.workspace.timeline is not yet available in this daemon port");
+            case "referenceDocs" -> throw new HostError("ws.workspace.referenceDocs is not yet available in this daemon port");
+            case "emitNotification" -> throw new HostError("ws.workspace.emitNotification is not yet available in this daemon port");
+            default -> throw new HostError("host: unknown method `workspace." + method + "`");
+        }
+    }
+
+    // ---- assets (bindings/note.rs read_asset / save_asset) -----------------------------------------
+
+    static final List<String> SUPPORTED_ASSET_MIME_TYPES = List.of(
+            "image/png",
+            "image/jpeg",
+            "image/jpg",
+            "image/gif",
+            "image/webp",
+            "image/svg+xml",
+            "image/bmp",
+            "image/tiff",
+            "video/mp4",
+            "video/webm");
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> saveAsset(Map<?, ?> a) {
+        String data = reqStr(a, "data", null);
+        String mimeType = reqStr(a, "mimeType", null);
+        if (!SUPPORTED_ASSET_MIME_TYPES.contains(mimeType)) {
+            throw new HostError("mimeType must be one of: " + String.join(", ", SUPPORTED_ASSET_MIME_TYPES));
+        }
+        var p = wsParams();
+        p.put("data", data);
+        p.put("mimeType", mimeType);
+        putOpt(p, "originalName", optStr(a, "originalName"));
+        return (Map<String, Object>) rpc("note.saveAsset", p);
+    }
+
+    /**
+     * {@code read_asset}: raster images also become a native MCP image block
+     * ({@code __mcpContentItems}).
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> readAsset(Map<?, ?> a) {
+        String asset = reqStr(a, "asset", "Asset ID or URL is required");
+        var p = wsParams();
+        p.put("asset", asset);
+        var r = new LinkedHashMap<String, Object>((Map<String, Object>) rpc("note.readAsset", p));
+        String mime = switch (String.valueOf(r.get("mimeType"))) {
+            case "image/png" -> "image/png";
+            case "image/jpeg", "image/jpg" -> "image/jpeg";
+            case "image/gif" -> "image/gif";
+            case "image/webp" -> "image/webp";
+            default -> null;
+        };
+        if (mime != null) {
+            var meta = new LinkedHashMap<String, Object>();
+            meta.put("assetId", r.get("assetId"));
+            meta.put("mimeType", mime);
+            meta.put("sizeKb", r.get("sizeKb"));
+            var text = new LinkedHashMap<String, Object>();
+            text.put("type", "text");
+            text.put("text", Json.write(meta));
+            var image = new LinkedHashMap<String, Object>();
+            image.put("type", "image");
+            image.put("mimeType", mime);
+            image.put("data", r.get("data"));
+            r.put("__mcpContentItems", new ArrayList<Object>(List.of(text, image)));
+        }
+        return r;
+    }
+
+    // ---- ws.git.* (bindings/git.rs) --------------------------------------------------------------
+
+    /**
+     * {@code ws.git.commit} and {@code listRoots}. Not ported: committing the
+     * agent's own attributed paths without a {@code files} list (intentd's
+     * auto-commit attribution), {@code registerRoot} / {@code unregisterRoot}.
+     */
+    @SuppressWarnings("unchecked")
+    private Object git(String method, Map<?, ?> a) {
+        switch (method) {
+            case "commit" -> {
+                String message = reqStr(a, "message", "message is required");
+                var p = wsParams();
+                p.put("message", message);
+                List<String> files = optVecStr(a, "files");
+                if (files != null) {
+                    p.put("files", new ArrayList<Object>(files));
+                }
+                if (a.get("userRequested") instanceof Boolean b) {
+                    p.put("userRequested", b);
+                }
+                String root = optStr(a, "gitRootId");
+                if (root != null && !SkillService.rustTrim(root).isEmpty()) {
+                    p.put("gitRootId", root);
+                }
+                var r = (Map<String, Object>) rpc("git.agentCommit", p);
+                var out = new LinkedHashMap<String, Object>();
+                out.put("ok", true);
+                out.put("hash", r.get("hash"));
+                out.put("files", r.get("files"));
+                out.put("fileCount", r.get("fileCount"));
+                if (r.get("pushed") != null) {
+                    out.put("pushed", r.get("pushed"));
+                }
+                return out;
+            }
+            case "listRoots" -> {
+                var r = (Map<String, Object>) rpc("gitRoot.list", wsParams());
+                return r.get("gitRoots") != null ? r.get("gitRoots") : new ArrayList<>();
+            }
+            default -> throw new HostError("host: unknown method `git." + method + "`");
+        }
+    }
+
+    // ---- ws.file.* (bindings/file.rs) ------------------------------------------------------------
+
+    /**
+     * {@code ws.file.*} over the file RPCs (whole-file reads, like the
+     * binding). Not ported: {@code getAttachment} (copying an attachment into
+     * the agent's working directory) and {@code pull} (remote agents).
+     */
+    private Object file(String method, Map<?, ?> a) {
+        var p = wsParams();
+        switch (method) {
+            case "read" -> {
+                p.put("path", reqStr(a, "path", "path is required"));
+                return rpc("file.read", p);
+            }
+            case "write" -> {
+                p.put("path", reqStr(a, "path", "path and content are required"));
+                p.put("content", reqStr(a, "content", "path and content are required"));
+                return rpc("file.write", p);
+            }
+            case "list" -> {
+                String path = optStr(a, "path");
+                p.put("path", path == null ? "." : path);
+                return rpc("file.list", p);
+            }
+            case "delete", "mkdir" -> {
+                p.put("path", reqStr(a, "path", "path is required"));
+                return rpc("file." + method, p);
+            }
+            case "rename" -> {
+                p.put("oldPath", reqStr(a, "oldPath", "Both oldPath and newPath are required"));
+                p.put("newPath", reqStr(a, "newPath", "Both oldPath and newPath are required"));
+                return rpc("file.rename", p);
+            }
+            case "getAttachment" -> {
+                reqStr(a, "attachmentId", "attachmentId is required");
+                throw new HostError("unsupported: ws.file.getAttachment is not available in this daemon yet");
+            }
+            case "pull" -> {
+                reqStr(a, "fromAgentId", "fromAgentId and path are required");
+                reqStr(a, "path", "fromAgentId and path are required");
+                throw new HostError("unsupported: ws.file.pull needs remote agents, which this daemon does not run");
+            }
+            default -> throw new HostError("host: unknown method `file." + method + "`");
         }
     }
 

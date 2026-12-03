@@ -343,6 +343,31 @@ public final class EventSubscriptions {
     }
 
     /**
+     * {@code event_subscription_wire} for each of the agent's subscriptions,
+     * oldest first.
+     */
+    List<Map<String, Object>> wireForAgent(String agentId) {
+        var out = new ArrayList<Map<String, Object>>();
+        registry.values()
+                .stream()
+                .filter(s -> agentId.equals(s.subscriber))
+                .sorted(Comparator.comparing((Sub s) -> s.createdAt))
+                .forEach(
+                        s -> {
+                            var m = new LinkedHashMap<String, Object>();
+                            m.put("id", s.id);
+                            m.put("workspaceId", s.workspaceId);
+                            m.put("subscriberAgentId", s.subscriber);
+                            m.put("eventTypes", new ArrayList<Object>(s.eventTypes));
+                            m.put("excludeSelf", s.excludeSelf);
+                            m.put("batchWindow", s.batchWindowMs);
+                            m.put("createdAt", s.createdAt);
+                            out.add(m);
+                        });
+        return out;
+    }
+
+    /**
      * {@code heal_event_subscriptions_on_startup}: rehydrate rows whose
      * subscriber is live and not retired and whose workspace exists; prune the
      * rest.

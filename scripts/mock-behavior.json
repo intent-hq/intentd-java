@@ -100,6 +100,34 @@
    ]
   },
   {
+   "ifPromptContains": "wsapi-workspace",
+   "response": "workspace",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "workspace",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';\nconst info = await ws.workspace.info();\nconst d1 = await ws.workspace.details();\nconst t1 = await ws.workspace.setTitle('Probe title');\nconst t3 = await ws.workspace.setTitle('Renamed', { userRequested: true });\nlet badOpt; try { await ws.workspace.setTitle('x', { force: true }); } catch (e) { badOpt = short(e); }\nconst sm = await ws.workspace.setStatusMessage('Porting the thing.', { done: true });\nlet tooLong; try { await ws.workspace.setStatusMessage('x'.repeat(501)); } catch (e) { tooLong = short(e); }\nconst an = await ws.workspace.setAgentName('Prober');\nlet ctx; try { await ws.workspace.context(); } catch (e) { ctx = short(e); }\nlet badMime; try { await ws.note.saveAsset({ data: png, mimeType: 'text/plain' }); } catch (e) { badMime = short(e); }\nconst saved = await ws.note.saveAsset({ data: png, mimeType: 'image/png', originalName: 'dot.png' });\nconst read = await ws.note.readAsset(saved.assetId);\nlet noImg; try { await ws.workspace.setStatusImage(); } catch (e) { noImg = short(e); }\nlet notImage; try { await ws.workspace.setStatusImage({ data: png, mimeType: 'video/mp4' }); } catch (e) { notImage = short(e); }\nconst img = await ws.workspace.setStatusImage({ data: png, mimeType: 'image/png' });\nconst d2 = await ws.workspace.details();\nconst cleared = await ws.workspace.setStatusImage(null);\nreturn { infoKeys: Object.keys(info), hasPath: typeof info.path, d1: { title: d1.title, hasTitle: d1.hasTitle, status: d1.status, setup: d1.setupStatus, keys: Object.keys(d1) }, t1: { skipped: t1.skipped, hint: t1.hint }, t3: { ok: t3.ok, title: t3.title }, badOpt, sm, tooLong, an: { success: an.success, skipped: an.skipped }, ctx, badMime: badMime.slice(0, 40), saved: Object.keys(saved), read: { same: read.assetId === saved.assetId, mime: read.mimeType, data: read.data === png }, noImg, notImage, img: { ok: img.ok, set: d2.statusImageAssetId === img.statusImageAssetId }, d2: { title: d2.title, statusMessage: d2.statusMessage }, cleared };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-file",
+   "response": "files",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "file",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nlet noPath; try { await ws.file.read(); } catch (e) { noPath = short(e); }\nlet noContent; try { await ws.file.write('a.txt'); } catch (e) { noContent = short(e); }\nconst w = await ws.file.write('dir1/a.txt', 'hello');\nconst r = await ws.file.read('dir1/a.txt');\nconst m = await ws.file.mkdir('dir2');\nconst rn = await ws.file.rename('dir1/a.txt', 'dir2/b.txt');\nconst l = await ws.file.list('dir2');\nconst del = await ws.file.delete('dir2/b.txt');\nlet gone; try { await ws.file.read('dir2/b.txt'); } catch (e) { gone = short(e); }\nlet pull; try { await ws.file.pull({ fromAgentId: 'agent-x', path: 'a' }); } catch (e) { pull = short(e); }\nreturn { noPath, noContent, w, r, m, rn, l, del, gone, pull };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-delegate",
    "response": "delegated",
    "emitToolBlocks": true,

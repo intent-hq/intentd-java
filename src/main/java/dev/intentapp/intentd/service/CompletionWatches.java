@@ -419,6 +419,113 @@ public final class CompletionWatches {
         return out;
     }
 
+    // ---- agent.getSubscriptions / cancelSubscriptions ----------------------------------------------
+
+    static String statusWire(Object status) {
+        return switch (String.valueOf(status)) {
+            case "pending", "Waiting" -> "waiting";
+            case "active", "Processing" -> "responding";
+            case "idle", "Idle" -> "idle";
+            case "completed" -> "completed";
+            case "error" -> "failed";
+            default -> null;
+        };
+    }
+
+    /**
+     * {@code agent_get_subscriptions_op} (no delegation groups yet: always
+     * empty).
+     */
+    Map<String, Object> getSubscriptions(String agentId) {
+        var mine = forParent(agentId);
+        var eventTypes = List.<Object>of("agent:idle", "agent:failed", "agent:deleted");
+        var participants = new ArrayList<String>();
+        for (Watch w : mine) {
+            if (!participants.contains(w.childAgentId)) {
+                participants.add(w.childAgentId);
+            }
+        }
+        var present = new ArrayList<>(participants);
+        if (!present.contains(agentId)) {
+            present.add(agentId);
+        }
+        var subs = new ArrayList<Object>();
+        for (Watch w : mine) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("id", w.id);
+            m.put("agentId", w.parentAgentId);
+            m.put("agentName", w.parentAgentName);
+            m.put("workspaceId", w.parentWorkspaceId);
+            m.put("createdAt", w.createdAt);
+            m.put("actorIds", new ArrayList<Object>(List.of(w.childAgentId)));
+            m.put("eventTypes", new ArrayList<Object>(eventTypes));
+            m.put("delegationGroup", null);
+            m.put("description", w.parentAgentName + ": " + eventTypes.size() + " event types, from " + w.childAgentId);
+            subs.add(m);
+        }
+        var statuses = new LinkedHashMap<String, Object>();
+        var agentsOut = new ArrayList<Object>();
+        for (String id : present) {
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM agent_session WHERE id = ?", id));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            String word = statusWire(rows.getFirst().get("status"));
+            if (word != null) {
+                statuses.put(id, word);
+            }
+            if (participants.contains(id)) {
+                var lite = agents.liteOf(rows.getFirst());
+                for (String k : List.of("harnessFeatures", "effortLevels", "contextReferences", "fileBlocks", "stats")) {
+                    lite.remove(k);
+                }
+                agentsOut.add(lite);
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("subscriptions", subs);
+        out.put("delegationGroups", new ArrayList<>());
+        out.put("agentStatuses", statuses);
+        out.put("agents", agentsOut);
+        out.put("eventSubscriptions",
+                runtime.subscriptions == null ? new ArrayList<>() : new ArrayList<Object>(runtime.subscriptions.wireForAgent(agentId)));
+        return out;
+    }
+
+    /**
+     * {@code agent_cancel_subscriptions_op}: everything, or one watch (groups
+     * are not ported yet).
+     */
+    Map<String, Object> cancelSubscriptions(String agentId, String subscriptionId, String groupId) {
+        if (subscriptionId == null && groupId == null) {
+            var anchors = new ArrayList<String>();
+            for (Watch w : forParent(agentId)) {
+                if (!anchors.contains(w.parentWorkspaceId)) {
+                    anchors.add(w.parentWorkspaceId);
+                }
+            }
+            removeAllForParent(agentId);
+            if (runtime.subscriptions != null) {
+                runtime.subscriptions.removeForAgent(agentId);
+            }
+            return Map.of("success", true);
+        }
+        Watch target = null;
+        if (subscriptionId != null) {
+            target = forParent(agentId)
+                    .stream()
+                    .filter(w -> w.id.equals(subscriptionId))
+                    .findFirst()
+                    .orElseThrow(() -> RpcException.invalidParams("invalid params: unknown subscription id: " + subscriptionId));
+        }
+        if (groupId != null) {
+            throw RpcException.invalidParams("invalid params: unknown delegation group id: " + groupId);
+        }
+        remove(target.id);
+        publishSubscriptionsChanged(target.parentWorkspaceId, agentId);
+        return Map.of("success", true);
+    }
+
     /**
      * The port of {@code agent_waiting_reasons} it can answer: a busy turn,
      * queued messages, live event subscriptions, outgoing completion watches.

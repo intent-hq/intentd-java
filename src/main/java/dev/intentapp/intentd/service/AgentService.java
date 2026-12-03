@@ -1494,6 +1494,27 @@ public final class AgentService {
         router.register("agent.update", (p, c) -> update(p.raw()));
         router.register("agent.queueMessage", (p, c) -> queueMessage(p.raw()));
         router.register("agent.removeQueuedMessage", (p, c) -> removeQueuedMessage(p.raw()));
+        router.register("agent.getSubscriptions",
+                (p, c) -> {
+                    requireWorkspace(p.raw());
+                    String id = requireAgentId(p.raw());
+                    return runtime.watches.getSubscriptions(id);
+                });
+        router.register(
+                "agent.cancelSubscriptions",
+                (p, c) -> {
+                    requireWorkspace(p.raw());
+                    String id = requireAgentId(p.raw());
+                    Object sid = p.raw().get("subscriptionId");
+                    Object gid = p.raw().get("groupId");
+                    if (sid != null && !(sid instanceof String)) {
+                        throw RpcException.invalidParams("subscriptionId must be a string");
+                    }
+                    if (gid != null && !(gid instanceof String)) {
+                        throw RpcException.invalidParams("groupId must be a string");
+                    }
+                    return runtime.watches.cancelSubscriptions(id, (String) sid, (String) gid);
+                });
         router.register("agent.editQueuedMessage", (p, c) -> editQueuedMessage(p.raw()));
         router.register("agent.sendQueuedMessageNow", (p, c) -> sendQueuedMessageNow(p.raw()));
         router.register("agent.stop",
@@ -3317,7 +3338,7 @@ public final class AgentService {
         return rows.isEmpty() ? null : fromRow(rows.getFirst());
     }
 
-    private Map<String, Object> liteOf(Map<String, Object> row) {
+    Map<String, Object> liteOf(Map<String, Object> row) {
         var s = fromRow(row);
         s.pendingDeleteAt = pendingDeleteAt(s.id);
         long count = row.get("message_count") instanceof Long l ? l : 0;
