@@ -1,18 +1,23 @@
 package dev.intentapp.intentd.service;
 
-import dev.intentapp.intentd.Version;
-import dev.intentapp.intentd.rpc.Params;
-import dev.intentapp.intentd.rpc.Router;
-import dev.intentapp.intentd.rpc.RpcException;
-import dev.intentapp.intentd.store.Store;
-import dev.intentapp.intentd.tls.SelfSignedCert;
-import dev.intentapp.intentd.transport.WssController;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntSupplier;
 
-/** {@code client.hello} (§5.17), {@code system.status} and {@code system.shutdown}. */
+import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.tls.SelfSignedCert;
+import dev.intentapp.intentd.transport.WssController;
+
+/**
+ * {@code client.hello} (§5.17), {@code system.status} and {@code
+ * system.shutdown}.
+ */
 public final class SystemService {
     private final Store store;
     private final IntSupplier clientCount;
@@ -21,7 +26,8 @@ public final class SystemService {
     private final SelfSignedCert cert;
     private final long startedAtMillis = System.currentTimeMillis();
 
-    public SystemService(Store store, IntSupplier clientCount, Runnable shutdown, WssController wss, SelfSignedCert cert) {
+    public SystemService(Store store, IntSupplier clientCount, Runnable shutdown,
+                         WssController wss, SelfSignedCert cert) {
         this.store = store;
         this.clientCount = clientCount;
         this.shutdown = shutdown;
@@ -32,16 +38,21 @@ public final class SystemService {
     public void register(Router router) {
         router.register("client.hello", this::hello);
         router.register("system.status", (p, c) -> status());
-        router.register("system.shutdown", (p, c) -> {
-            if (!c.isLocal()) throw new RpcException(RpcException.UNAUTHORIZED, "system.shutdown is UDS-only", null);
-            Thread.ofVirtual().start(shutdown);
-            return Map.of("ok", true);
-        });
+        router.register("system.shutdown",
+                (p, c) -> {
+                    if (!c.isLocal()) {
+                        throw new RpcException(RpcException.UNAUTHORIZED, "system.shutdown is UDS-only", null);
+                    }
+                    Thread.ofVirtual().start(shutdown);
+                    return Map.of("ok", true);
+                });
     }
 
-    private Map<String, Object> hello(Params p, Router.Connection connection) {
+    private Map<String, Object> hello(Params p, Connection connection) {
         String clientId = p.optString("clientId");
-        if (clientId == null) clientId = connection.clientId() != null ? connection.clientId() : Ids.random("cli-", 6);
+        if (clientId == null) {
+            clientId = connection.clientId() != null ? connection.clientId() : Ids.random("cli-", 6);
+        }
         String name = p.optString("name");
         String id = clientId;
         store.tx(db -> {
@@ -93,11 +104,18 @@ public final class SystemService {
 
     private static String osArch() {
         String os = System.getProperty("os.name", "unknown").toLowerCase();
-        if (os.startsWith("mac")) os = "darwin";
-        else if (os.startsWith("windows")) os = "win32";
+        if (os.startsWith("mac")) {
+            os = "darwin";
+        } else if (os.startsWith("windows")) {
+            os = "win32";
+        }
         String arch = System.getProperty("os.arch", "unknown");
-        if (arch.equals("amd64")) arch = "x86_64";
-        if (arch.equals("aarch64") && os.equals("darwin")) arch = "arm64";
+        if (arch.equals("amd64")) {
+            arch = "x86_64";
+        }
+        if (arch.equals("aarch64") && os.equals("darwin")) {
+            arch = "arm64";
+        }
         return os + "/" + arch;
     }
 }

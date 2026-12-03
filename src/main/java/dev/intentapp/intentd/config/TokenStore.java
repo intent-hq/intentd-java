@@ -1,6 +1,5 @@
 package dev.intentapp.intentd.config;
 
-import dev.intentapp.intentd.json.Json;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -13,9 +12,12 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import dev.intentapp.intentd.json.Json;
+
 /**
- * The legacy owner bearer token (protocol §2.1, §2.3): 32 random bytes, hex-encoded, stored under
- * {@code server.auth.token} in a {@code 0600} file. {@code INTENTD_AUTH_TOKEN} pins it.
+ * The legacy owner bearer token (protocol §2.1, §2.3): 32 random bytes,
+ * hex-encoded, stored under {@code server.auth.token} in a {@code 0600} file.
+ * {@code INTENTD_AUTH_TOKEN} pins it.
  */
 public final class TokenStore {
     private static final String KEY = "server.auth.token";
@@ -29,8 +31,10 @@ public final class TokenStore {
         pinned = env != null && !env.isBlank();
         if (pinned) {
             token = env.strip();
-        } else if (Files.exists(file) && Json.parse(Files.readString(file)) instanceof Map<?, ?> map
-                && map.get(KEY) instanceof String saved && !saved.isEmpty()) {
+        } else if (Files.exists(file)
+                && Json.parse(Files.readString(file)) instanceof Map<?, ?> map
+                && map.get(KEY) instanceof String saved
+                && !saved.isEmpty()) {
             token = saved;
         } else {
             token = generate();
@@ -48,12 +52,16 @@ public final class TokenStore {
 
     /** Constant-time comparison against the stored token. */
     public boolean matches(String candidate) {
-        if (candidate == null) return false;
+        if (candidate == null) {
+            return false;
+        }
         return MessageDigest.isEqual(candidate.getBytes(StandardCharsets.UTF_8), token.getBytes(StandardCharsets.UTF_8));
     }
 
     public synchronized String rotate() throws IOException {
-        if (pinned) throw new IllegalStateException("cannot rotate token: INTENTD_AUTH_TOKEN is set (token is fixed by env)");
+        if (pinned) {
+            throw new IllegalStateException("cannot rotate token: INTENTD_AUTH_TOKEN is set (token is fixed by env)");
+        }
         String previous = token;
         token = generate();
         try {

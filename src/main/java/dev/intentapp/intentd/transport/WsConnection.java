@@ -1,6 +1,5 @@
 package dev.intentapp.intentd.transport;
 
-import dev.intentapp.intentd.rpc.Router;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -15,12 +14,15 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
+
 /**
- * One RFC 6455 server connection carrying JSON-RPC text messages (protocol §1, §4). Enforces the
- * 40 MiB message cap with close 1009, answers pings, and reaps the peer when no pong arrives
- * within the heartbeat timeout.
+ * One RFC 6455 server connection carrying JSON-RPC text messages (protocol §1,
+ * §4). Enforces the 40 MiB message cap with close 1009, answers pings, and
+ * reaps the peer when no pong arrives within the heartbeat timeout.
  */
-final class WsConnection implements Router.Connection {
+final class WsConnection implements Connection {
     static final int NORMAL = 1000;
     static final int GOING_AWAY = 1001;
     static final int PROTOCOL_ERROR = 1002;
@@ -47,8 +49,8 @@ final class WsConnection implements Router.Connection {
     private volatile boolean closed;
     private volatile String clientId;
 
-    WsConnection(Socket socket, InputStream in, OutputStream out, Router router,
-                 Duration heartbeatInterval, Duration heartbeatTimeout) {
+    WsConnection(Socket socket, InputStream in, OutputStream out,
+                 Router router, Duration heartbeatInterval, Duration heartbeatTimeout) {
         this.socket = socket;
         this.in = in;
         this.out = out;
@@ -74,13 +76,17 @@ final class WsConnection implements Router.Connection {
 
     /** Runs the read loop until the connection ends. */
     void run() {
-        Thread heartbeat = Thread.ofVirtual().name("ws-heartbeat").start(this::heartbeat);
+        Thread heartbeat = Thread.ofVirtual()
+                .name("ws-heartbeat")
+                .start(this::heartbeat);
         try {
             readLoop();
         } catch (EOFException e) {
             // Peer went away.
         } catch (IOException e) {
-            if (!closed) LOG.log(Level.DEBUG, "ws connection ended: " + e.getMessage());
+            if (!closed) {
+                LOG.log(Level.DEBUG, "ws connection ended: " + e.getMessage());
+            }
         } finally {
             heartbeat.interrupt();
             terminate();
@@ -108,7 +114,9 @@ final class WsConnection implements Router.Connection {
                 length = (readByte() << 8) | readByte();
             } else if (length == 127) {
                 length = 0;
-                for (int i = 0; i < 8; i++) length = (length << 8) | readByte();
+                for (int i = 0; i < 8; i++) {
+                    length = (length << 8) | readByte();
+                }
                 if (length < 0) {
                     close(PROTOCOL_ERROR, "invalid frame length");
                     return;
@@ -124,10 +132,16 @@ final class WsConnection implements Router.Connection {
                 return;
             }
             byte[] mask = in.readNBytes(4);
-            if (mask.length < 4) throw new EOFException();
+            if (mask.length < 4) {
+                throw new EOFException();
+            }
             byte[] payload = in.readNBytes((int) length);
-            if (payload.length < length) throw new EOFException();
-            for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+            if (payload.length < length) {
+                throw new EOFException();
+            }
+            for (int i = 0; i < payload.length; i++) {
+                payload[i] ^= mask[i & 3];
+            }
 
             switch (opcode) {
                 case OP_TEXT, OP_CONTINUATION -> {
@@ -143,17 +157,21 @@ final class WsConnection implements Router.Connection {
                         inMessage = false;
                         String text;
                         try {
-                            text = StandardCharsets.UTF_8.newDecoder()
+                            text = StandardCharsets.UTF_8
+                                    .newDecoder()
                                     .onMalformedInput(CodingErrorAction.REPORT)
                                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                                    .decode(ByteBuffer.wrap(bytes)).toString();
+                                    .decode(ByteBuffer.wrap(bytes))
+                                    .toString();
                         } catch (CharacterCodingException e) {
                             close(INVALID_PAYLOAD, "invalid UTF-8");
                             return;
                         }
                         Thread.ofVirtual().start(() -> {
                             String response = router.handle(text, this);
-                            if (response != null) sendText(response);
+                            if (response != null) {
+                                sendText(response);
+                            }
                         });
                     }
                 }
@@ -178,7 +196,9 @@ final class WsConnection implements Router.Connection {
 
     private int readByte() throws IOException {
         int b = in.read();
-        if (b < 0) throw new EOFException();
+        if (b < 0) {
+            throw new EOFException();
+        }
         return b;
     }
 
@@ -186,7 +206,9 @@ final class WsConnection implements Router.Connection {
         try {
             while (!closed) {
                 Thread.sleep(heartbeatInterval);
-                if (closed) return;
+                if (closed) {
+                    return;
+                }
                 if (System.nanoTime() - lastPongNanos > heartbeatTimeout.toNanos()) {
                     LOG.log(Level.INFO, "ws heartbeat timeout; terminating connection");
                     terminate();
@@ -205,7 +227,9 @@ final class WsConnection implements Router.Connection {
 
     /** Sends a close frame (best effort) and ends the connection. */
     void close(int code, String reason) {
-        if (closed) return;
+        if (closed) {
+            return;
+        }
         byte[] r = reason.getBytes(StandardCharsets.UTF_8);
         byte[] payload = new byte[2 + Math.min(r.length, 123)];
         payload[0] = (byte) (code >> 8);
@@ -236,10 +260,14 @@ final class WsConnection implements Router.Connection {
             header.write(len);
         } else {
             header.write(127);
-            for (int i = 7; i >= 0; i--) header.write((int) ((long) len >>> (8 * i)));
+            for (int i = 7; i >= 0; i--) {
+                header.write((int) ((long) len >>> (8 * i)));
+            }
         }
         synchronized (writeLock) {
-            if (socket.isClosed()) return;
+            if (socket.isClosed()) {
+                return;
+            }
             try {
                 out.write(header.toByteArray());
                 out.write(payload);

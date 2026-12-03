@@ -6,8 +6,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Reflection-free JSON codec. Objects decode to {@code LinkedHashMap<String, Object>}, arrays to
- * {@code ArrayList<Object>}, integral numbers to {@code Long}, other numbers to {@code Double}.
+ * Reflection-free JSON codec. Objects decode to {@code LinkedHashMap<String,
+ * Object>}, arrays to {@code ArrayList<Object>}, integral numbers to {@code
+ * Long}, other numbers to {@code Double}.
  */
 public final class Json {
     private Json() {}
@@ -23,7 +24,9 @@ public final class Json {
         parser.skipWhitespace();
         Object value = parser.readValue();
         parser.skipWhitespace();
-        if (parser.pos != text.length()) throw parser.error("trailing characters");
+        if (parser.pos != text.length()) {
+            throw parser.error("trailing characters");
+        }
         return value;
     }
 
@@ -46,7 +49,9 @@ public final class Json {
                 out.append('{');
                 boolean first = true;
                 for (var entry : ((Map<String, Object>) map).entrySet()) {
-                    if (!first) out.append(',');
+                    if (!first) {
+                        out.append(',');
+                    }
                     first = false;
                     writeString(entry.getKey(), out);
                     out.append(':');
@@ -58,7 +63,9 @@ public final class Json {
                 out.append('[');
                 boolean first = true;
                 for (Object item : list) {
-                    if (!first) out.append(',');
+                    if (!first) {
+                        out.append(',');
+                    }
                     first = false;
                     write(item, out);
                 }
@@ -109,13 +116,20 @@ public final class Json {
         void skipWhitespace() {
             while (pos < text.length()) {
                 char c = text.charAt(pos);
-                if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+                if (c != ' '
+                        && c != '\t'
+                        && c != '\n'
+                        && c != '\r') {
+                    break;
+                }
                 pos++;
             }
         }
 
         Object readValue() {
-            if (pos >= text.length()) throw error("unexpected end of input");
+            if (pos >= text.length()) {
+                throw error("unexpected end of input");
+            }
             char c = text.charAt(pos);
             return switch (c) {
                 case '{' -> readObject();
@@ -125,14 +139,18 @@ public final class Json {
                 case 'f' -> literal("false", Boolean.FALSE);
                 case 'n' -> literal("null", null);
                 default -> {
-                    if (c == '-' || (c >= '0' && c <= '9')) yield readNumber();
+                    if (c == '-' || (c >= '0' && c <= '9')) {
+                        yield readNumber();
+                    }
                     throw error("unexpected character '" + c + "'");
                 }
             };
         }
 
         Object literal(String word, Object value) {
-            if (!text.startsWith(word, pos)) throw error("invalid literal");
+            if (!text.startsWith(word, pos)) {
+                throw error("invalid literal");
+            }
             pos += word.length();
             return value;
         }
@@ -149,7 +167,9 @@ public final class Json {
             }
             while (true) {
                 skipWhitespace();
-                if (peek() != '"') throw error("expected object key");
+                if (peek() != '"') {
+                    throw error("expected object key");
+                }
                 String key = readString();
                 skipWhitespace();
                 expect(':');
@@ -157,8 +177,12 @@ public final class Json {
                 map.put(key, readValue());
                 skipWhitespace();
                 char c = next();
-                if (c == '}') break;
-                if (c != ',') throw error("expected ',' or '}'");
+                if (c == '}') {
+                    break;
+                }
+                if (c != ',') {
+                    throw error("expected ',' or '}'");
+                }
             }
             depth--;
             return map;
@@ -179,8 +203,12 @@ public final class Json {
                 list.add(readValue());
                 skipWhitespace();
                 char c = next();
-                if (c == ']') break;
-                if (c != ',') throw error("expected ',' or ']'");
+                if (c == ']') {
+                    break;
+                }
+                if (c != ',') {
+                    throw error("expected ',' or ']'");
+                }
             }
             depth--;
             return list;
@@ -190,10 +218,16 @@ public final class Json {
             pos++;
             var sb = new StringBuilder();
             while (true) {
-                if (pos >= text.length()) throw error("unterminated string");
+                if (pos >= text.length()) {
+                    throw error("unterminated string");
+                }
                 char c = text.charAt(pos++);
-                if (c == '"') return sb.toString();
-                if (c < 0x20) throw error("control character in string");
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c < 0x20) {
+                    throw error("control character in string");
+                }
                 if (c != '\\') {
                     sb.append(c);
                     continue;
@@ -207,7 +241,9 @@ public final class Json {
                     case 'b' -> sb.append('\b');
                     case 'f' -> sb.append('\f');
                     case 'u' -> {
-                        if (pos + 4 > text.length()) throw error("bad unicode escape");
+                        if (pos + 4 > text.length()) {
+                            throw error("bad unicode escape");
+                        }
                         try {
                             sb.append((char) Integer.parseInt(text.substring(pos, pos + 4), 16));
                         } catch (NumberFormatException ex) {
@@ -222,13 +258,19 @@ public final class Json {
 
         Number readNumber() {
             int start = pos;
-            if (peek() == '-') pos++;
+            if (peek() == '-') {
+                pos++;
+            }
             boolean integral = true;
             while (pos < text.length()) {
                 char c = text.charAt(pos);
                 if (c >= '0' && c <= '9') {
                     pos++;
-                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+                } else if (c == '.'
+                        || c == 'e'
+                        || c == 'E'
+                        || c == '+'
+                        || c == '-') {
                     integral = false;
                     pos++;
                 } else {
@@ -251,11 +293,15 @@ public final class Json {
         }
 
         void enter() {
-            if (++depth > MAX_DEPTH) throw error("nesting too deep");
+            if (++depth > MAX_DEPTH) {
+                throw error("nesting too deep");
+            }
         }
 
         char peek() {
-            if (pos >= text.length()) throw error("unexpected end of input");
+            if (pos >= text.length()) {
+                throw error("unexpected end of input");
+            }
             return text.charAt(pos);
         }
 
@@ -266,7 +312,9 @@ public final class Json {
         }
 
         void expect(char c) {
-            if (next() != c) throw error("expected '" + c + "'");
+            if (next() != c) {
+                throw error("expected '" + c + "'");
+            }
         }
     }
 }

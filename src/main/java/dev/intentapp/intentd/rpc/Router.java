@@ -1,6 +1,5 @@
 package dev.intentapp.intentd.rpc;
 
-import dev.intentapp.intentd.json.Json;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
@@ -9,7 +8,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Transport-agnostic JSON-RPC 2.0 dispatcher implementing the envelope rules of protocol §3. */
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.json.Json.ParseException;
+
+/**
+ * Transport-agnostic JSON-RPC 2.0 dispatcher implementing the envelope rules of
+ * protocol §3.
+ */
 public final class Router {
     public static final int MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
     public static final int RESPONSE_TOO_LARGE = -32010;
@@ -41,7 +46,7 @@ public final class Router {
         Object parsed;
         try {
             parsed = Json.parse(message);
-        } catch (Json.ParseException e) {
+        } catch (ParseException e) {
             return error(null, new RpcException(-32700, "Parse error: " + e.getMessage(), null));
         }
         if (!(parsed instanceof Map<?, ?> rawEnvelope)) {
@@ -78,7 +83,9 @@ public final class Router {
         }
         try {
             Map<String, Object> result = handler.handle(new Params(params), connection);
-            if (isNotification) return null;
+            if (isNotification) {
+                return null;
+            }
             var response = new LinkedHashMap<String, Object>();
             response.put("jsonrpc", "2.0");
             response.put("id", id);

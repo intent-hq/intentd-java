@@ -1,21 +1,23 @@
 package dev.intentapp.intentd.service;
 
-import dev.intentapp.intentd.json.Json;
-import dev.intentapp.intentd.rpc.Params;
-import dev.intentapp.intentd.rpc.Router;
-import dev.intentapp.intentd.rpc.RpcException;
-import dev.intentapp.intentd.store.Store;
-import dev.intentapp.intentd.store.Store.NoteRow;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.NoteRow;
+
 /**
- * {@code note.list / get / create / update / delete} (protocol §5.2). Wire shapes follow intentd's
- * {@code intent_core::model::Note}. Not ported: version history, three-way merge, {@code @@@task}
- * conversion, truncated and paged reads, events.
+ * {@code note.list / get / create / update / delete} (protocol §5.2). Wire
+ * shapes follow intentd's {@code intent_core::model::Note}. Not ported: version
+ * history, three-way merge, {@code @@@task} conversion, truncated and paged
+ * reads, events.
  */
 public final class NoteService {
     private static final int PREVIEW_CHARS = 500;
@@ -31,7 +33,8 @@ public final class NoteService {
 
     public void register(Router router) {
         router.register("note.list", (p, c) -> list(p));
-        router.register("note.get", (p, c) -> Map.of("note", toWire(require(p))));
+        router.register("note.get",
+                (p, c) -> Map.of("note", toWire(require(p))));
         router.register("note.create", (p, c) -> create(p));
         router.register("note.update", (p, c) -> update(p));
         router.register("note.delete", (p, c) -> delete(p));
@@ -46,7 +49,9 @@ public final class NoteService {
         }
         boolean slim = "slim".equals(projection);
         var notes = new ArrayList<Object>();
-        for (NoteRow n : store.tx(db -> store.listNotes(db, workspaceId))) notes.add(slim ? toSlimWire(n) : toWire(n));
+        for (NoteRow n : store.tx(db -> store.listNotes(db, workspaceId))) {
+            notes.add(slim ? toSlimWire(n) : toWire(n));
+        }
         var result = new LinkedHashMap<String, Object>();
         result.put("notes", notes);
         result.put("nextToken", null);
@@ -56,8 +61,7 @@ public final class NoteService {
     private NoteRow require(Params p) {
         String workspaceId = p.requireString("workspaceId");
         String noteId = p.requireString("noteId");
-        return store.tx(db -> store.findNote(db, workspaceId, noteId))
-                .orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+        return store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
     }
 
     private Map<String, Object> create(Params p) {
@@ -65,13 +69,29 @@ public final class NoteService {
         workspaces.require(workspaceId);
         String title = p.requireString("title");
         String content = p.optString("content");
-        if (content == null) content = "";
+        if (content == null) {
+            content = "";
+        }
         rejectLineNumbered(content, "content");
         List<String> tags = p.optStringList("tags");
         String parentId = p.optString("parentId");
         String now = Ids.now();
-        var row = new NoteRow(Ids.random("note-", 8), workspaceId, title, content, "markdown",
-                tags == null ? List.of() : tags, false, false, false, parentId, "workspace", null, 0, now, now);
+        var row = new NoteRow(
+                Ids.random("note-", 8),
+                workspaceId,
+                title,
+                content,
+                "markdown",
+                tags == null ? List.of() : tags,
+                false,
+                false,
+                false,
+                parentId,
+                "workspace",
+                null,
+                0,
+                now,
+                now);
         store.tx(db -> {
             if (parentId != null && store.findNote(db, workspaceId, parentId).isEmpty()) {
                 throw RpcException.notFound("Parent note not found: " + parentId);
@@ -98,20 +118,38 @@ public final class NoteService {
         if (content == null && title == null && tags == null) {
             throw RpcException.invalidParams("note.update needs content, title, or tags");
         }
-        if (content != null) rejectLineNumbered(content, "content");
-        NoteRow updated = store.tx(db -> {
-            NoteRow cur = store.findNote(db, workspaceId, noteId)
-                    .orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
-            if (expected != null && expected != cur.rev()) throw RpcException.conflict(toWire(cur));
-            var next = new NoteRow(cur.id(), cur.workspaceId(),
-                    content == null && title != null ? title : cur.title(),
-                    content != null ? content : cur.content(), cur.contentType(),
-                    content == null && tags != null ? tags : cur.tags(),
-                    cur.isPinned(), cur.isArchived(), cur.isDefault(), cur.parentId(), cur.visibility(),
-                    cur.taskJson(), cur.rev() + 1, cur.createdAt(), Ids.now());
-            store.updateNote(db, next);
-            return next;
-        });
+        if (content != null) {
+            rejectLineNumbered(content, "content");
+        }
+        NoteRow updated = store.tx(
+                db -> {
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+                    if (expected != null && expected != cur.rev()) {
+                        throw RpcException.conflict(toWire(cur));
+                    }
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            content == null && title != null
+                                    ? title
+                                    : cur.title(),
+                            content != null ? content : cur.content(),
+                            cur.contentType(),
+                            content == null && tags != null
+                                    ? tags
+                                    : cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            cur.parentId(),
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    return next;
+                });
         return Map.of("note", toWire(updated));
     }
 
@@ -120,10 +158,13 @@ public final class NoteService {
         String noteId = p.requireString("noteId");
         Long expected = p.optLong("expectedVersion");
         String deletedId = store.tx(db -> {
-            NoteRow cur = store.findNote(db, workspaceId, noteId)
-                    .orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
-            if (cur.isDefault()) throw RpcException.invalidParams("The spec note cannot be deleted");
-            if (expected != null && expected != cur.rev()) throw RpcException.conflict(toWire(cur));
+            NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
+            if (cur.isDefault()) {
+                throw RpcException.invalidParams("The spec note cannot be deleted");
+            }
+            if (expected != null && expected != cur.rev()) {
+                throw RpcException.conflict(toWire(cur));
+            }
             store.deleteNote(db, workspaceId, cur.id());
             return cur.id();
         });
@@ -136,23 +177,32 @@ public final class NoteService {
 
     private static void rejectLineNumbered(String content, String param) {
         if (looksLineNumbered(content)) {
-            throw RpcException.invalidParams(param + " looks like the line-numbered note.read display; "
-                    + "send rawContent instead");
+            throw RpcException.invalidParams(param + " looks like the line-numbered note.read display; " + "send rawContent instead");
         }
     }
 
-    /** The leading two lines use the {@code note.read} display shape with consecutive numbers. */
+    /**
+     * The leading two lines use the {@code note.read} display shape with
+     * consecutive numbers.
+     */
     private static boolean looksLineNumbered(String content) {
         String[] lines = content.split("\n", 3);
-        if (lines.length < 2) return false;
+        if (lines.length < 2) {
+            return false;
+        }
         long first = displayNumber(lines[0]);
         return first >= 0 && displayNumber(lines[1]) == first + 1;
     }
 
-    /** The number of a {@code note.read} display line, or -1. Its column is exactly 4 wide until it outgrows it. */
+    /**
+     * The number of a {@code note.read} display line, or -1. Its column is
+     * exactly 4 wide until it outgrows it.
+     */
     private static long displayNumber(String line) {
         var m = NUMBER_COLUMN.matcher(line);
-        if (!m.matches()) return -1;
+        if (!m.matches()) {
+            return -1;
+        }
         int column = line.indexOf(" |");
         String digits = m.group(1);
         boolean fits = column == 4 || (digits.length() > 4 && column == digits.length());
@@ -172,7 +222,9 @@ public final class NoteService {
         m.put("isDefault", n.isDefault());
         m.put("parentId", n.parentId());
         m.put("visibility", n.visibility());
-        if (n.taskJson() != null) m.put("metadata", Map.of("task", Json.parse(n.taskJson())));
+        if (n.taskJson() != null) {
+            m.put("metadata", Map.of("task", Json.parse(n.taskJson())));
+        }
         m.put("createdAt", n.createdAt());
         m.put("rev", n.rev());
         m.put("updatedAt", n.updatedAt());

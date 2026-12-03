@@ -1,6 +1,5 @@
 package dev.intentapp.intentd.transport;
 
-import dev.intentapp.intentd.json.Json;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -14,7 +13,12 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** One-shot JSON-RPC client over the daemon socket, used by {@code intentd-java call}. */
+import dev.intentapp.intentd.json.Json;
+
+/**
+ * One-shot JSON-RPC client over the daemon socket, used by {@code intentd-java
+ * call}.
+ */
 public final class UdsClient {
     private UdsClient() {}
 
@@ -32,7 +36,9 @@ public final class UdsClient {
             out.write((Json.write(request) + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
             String line = reader.readLine();
-            if (line == null) throw new IOException("daemon closed the connection without a response");
+            if (line == null) {
+                throw new IOException("daemon closed the connection without a response");
+            }
             return (Map<String, Object>) Json.parse(line);
         }
     }

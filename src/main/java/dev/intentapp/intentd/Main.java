@@ -1,8 +1,15 @@
 package dev.intentapp.intentd;
 
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.TokenStore;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.ServerService;
@@ -14,15 +21,12 @@ import dev.intentapp.intentd.transport.HostAddresses;
 import dev.intentapp.intentd.transport.UdsClient;
 import dev.intentapp.intentd.transport.UdsServer;
 import dev.intentapp.intentd.transport.WsServer;
+import dev.intentapp.intentd.transport.WsServer.Options;
 import dev.intentapp.intentd.transport.WssController;
-import java.io.IOException;
-import java.nio.file.Path;
-import java.time.Duration;
-import java.util.Map;
-import java.util.concurrent.CountDownLatch;
 
 public final class Main {
-    private static final String USAGE = """
+    private static final String USAGE =
+            """
             usage: intentd-java [--data-dir <dir>] <command>
 
             commands:
@@ -56,7 +60,9 @@ public final class Main {
             case "serve" -> serve(dataDir, socket, i + 1 < args.length && args[i + 1].equals("--insecure"));
             case "pair" -> System.exit(call(socket, "pairing.getInfo", "{}"));
             case "call" -> {
-                if (i + 1 >= args.length) fail("call needs a method");
+                if (i + 1 >= args.length) {
+                    fail("call needs a method");
+                }
                 String params = i + 2 < args.length ? args[i + 2] : "{}";
                 System.exit(call(socket, args[i + 1], params));
             }
@@ -70,7 +76,9 @@ public final class Main {
 
     private static Path defaultDataDir() {
         String env = System.getenv("INTENTD_JAVA_DATA_DIR");
-        if (env != null && !env.isBlank()) return Path.of(env);
+        if (env != null && !env.isBlank()) {
+            return Path.of(env);
+        }
         return Path.of(System.getProperty("user.home"), ".local", "share", "intentd-java");
     }
 
@@ -82,8 +90,7 @@ public final class Main {
             var config = new Config(dataDir.resolve("config.json"));
             var tokens = new TokenStore(dataDir.resolve("secrets.json"));
             var cert = SelfSignedCert.loadOrCreate(dataDir, HostAddresses.availableIpv4());
-            var wsOptions = new WsServer.Options(insecure,
-                    Duration.ofMillis(envLong("INTENTD_HEARTBEAT_INTERVAL_MS", 30_000)),
+            var wsOptions = new Options(insecure, Duration.ofMillis(envLong("INTENTD_HEARTBEAT_INTERVAL_MS", 30_000)),
                     Duration.ofMillis(envLong("INTENTD_HEARTBEAT_TIMEOUT_MS", 60_000)));
             var wss = new WssController(new WsServer(cert, tokens, router, wsOptions), config, portOverride());
 
@@ -91,10 +98,13 @@ public final class Main {
             var workspaces = new WorkspaceService(store);
             workspaces.register(router);
             new NoteService(store, workspaces).register(router);
-            new SystemService(store, uds::clientCount, stopped::countDown, wss, cert).register(router);
+            new SystemService(store, uds::clientCount, stopped::countDown, wss,
+                    cert).register(router);
             new ServerService(config, tokens, cert, wss).register(router);
 
-            if (insecure) System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
+            if (insecure) {
+                System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
+            }
             if (config.wsEnabled()) {
                 try {
                     wss.start();
@@ -105,8 +115,15 @@ public final class Main {
             }
             uds.start();
             Runtime.getRuntime().addShutdownHook(new Thread(stopped::countDown));
-            System.err.println("intentd-java " + Version.DAEMON + " listening on " + socket
-                    + (wss.isRunning() ? " and " + (insecure ? "ws" : "wss") + " port " + wss.server().port() : ""));
+            System.err.println("intentd-java "
+                    + Version.DAEMON
+                    + " listening on "
+                    + socket
+                    + (wss.isRunning() ? " and "
+                            + (insecure ? "ws" : "wss")
+                            + " port "
+                            + wss.server().port()
+                            : ""));
             stopped.await();
             wss.stop();
             uds.close();
@@ -116,10 +133,14 @@ public final class Main {
 
     private static Integer portOverride() {
         String raw = System.getenv("INTENTD_TCP_PORT");
-        if (raw == null || raw.isBlank()) return null;
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
         try {
             int port = Integer.parseInt(raw.strip());
-            if (port < 0 || port > 65535) throw new NumberFormatException();
+            if (port < 0 || port > 65535) {
+                throw new NumberFormatException();
+            }
             return port;
         } catch (NumberFormatException e) {
             fail("INTENTD_TCP_PORT must be a port number: " + raw);
@@ -129,7 +150,9 @@ public final class Main {
 
     private static long envLong(String name, long fallback) {
         String raw = System.getenv(name);
-        if (raw == null || raw.isBlank()) return fallback;
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
         return Long.parseLong(raw.strip());
     }
 
@@ -138,11 +161,13 @@ public final class Main {
         Object params;
         try {
             params = Json.parse(paramsJson);
-        } catch (Json.ParseException e) {
+        } catch (ParseException e) {
             fail("params is not valid JSON: " + e.getMessage());
             return 2;
         }
-        if (!(params instanceof Map<?, ?>)) fail("params must be a JSON object");
+        if (!(params instanceof Map<?, ?>)) {
+            fail("params must be a JSON object");
+        }
         try {
             Map<String, Object> response = UdsClient.call(socket, method, (Map<String, Object>) params);
             if (response.containsKey("error")) {

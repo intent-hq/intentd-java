@@ -1,6 +1,6 @@
 package dev.intentapp.intentd.store;
 
-import dev.intentapp.intentd.json.Json;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
+
+import dev.intentapp.intentd.json.Json;
 
 /**
  * SQLite store. Table and column names follow intentd's {@code intent-store/migrations/0001_init.sql}
@@ -64,7 +66,7 @@ public final class Store implements AutoCloseable {
     public Store(Path file) throws SQLException {
         try {
             Files.createDirectories(file.toAbsolutePath().getParent());
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             throw new SQLException("cannot create data directory: " + e.getMessage(), e);
         }
         db = DriverManager.getConnection("jdbc:sqlite:" + file.toAbsolutePath());
@@ -81,13 +83,17 @@ public final class Store implements AutoCloseable {
             st.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)");
             int current = 0;
             try (ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")) {
-                if (rs.next()) current = rs.getInt(1);
+                if (rs.next()) {
+                    current = rs.getInt(1);
+                }
             }
             for (int v = current; v < MIGRATIONS.length; v++) {
                 db.setAutoCommit(false);
                 try {
                     for (String sql : MIGRATIONS[v].split(";")) {
-                        if (!sql.isBlank()) st.execute(sql);
+                        if (!sql.isBlank()) {
+                            st.execute(sql);
+                        }
                     }
                     st.execute("INSERT INTO schema_migrations(version) VALUES (" + (v + 1) + ")");
                     db.commit();
@@ -136,12 +142,19 @@ public final class Store implements AutoCloseable {
 
     // ---- workspaces ----
 
-    public record WorkspaceRow(String id, String title, String branch, String status, String statusMessage,
-                               boolean archived, List<String> tags, String createdAt, String updatedAt) {}
+    public record WorkspaceRow(
+            String id,
+            String title,
+            String branch,
+            String status,
+            String statusMessage,
+            boolean archived,
+            List<String> tags,
+            String createdAt,
+            String updatedAt) {}
 
     public void insertWorkspace(Connection c, WorkspaceRow w) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "INSERT INTO workspace(id,title,branch,status,status_message,archived,tags,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")) {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO workspace(id,title,branch,status,status_message,archived,tags,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, w.id());
             ps.setString(2, w.title());
             ps.setString(3, w.branch());
@@ -166,29 +179,50 @@ public final class Store implements AutoCloseable {
 
     public List<WorkspaceRow> listWorkspaces(Connection c, boolean includeArchived) throws SQLException {
         String sql = "SELECT * FROM workspace" + (includeArchived ? "" : " WHERE archived = 0") + " ORDER BY created_at, id";
-        try (PreparedStatement ps = c.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+        try (PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
             var out = new ArrayList<WorkspaceRow>();
-            while (rs.next()) out.add(workspace(rs));
+            while (rs.next()) {
+                out.add(workspace(rs));
+            }
             return out;
         }
     }
 
     private static WorkspaceRow workspace(ResultSet rs) throws SQLException {
-        return new WorkspaceRow(rs.getString("id"), rs.getString("title"), rs.getString("branch"),
-                rs.getString("status"), rs.getString("status_message"), rs.getInt("archived") != 0,
-                stringList(rs.getString("tags")), rs.getString("created_at"), rs.getString("updated_at"));
+        return new WorkspaceRow(
+                rs.getString("id"),
+                rs.getString("title"),
+                rs.getString("branch"),
+                rs.getString("status"),
+                rs.getString("status_message"),
+                rs.getInt("archived") != 0,
+                stringList(rs.getString("tags")),
+                rs.getString("created_at"),
+                rs.getString("updated_at"));
     }
 
     // ---- notes ----
 
-    public record NoteRow(String id, String workspaceId, String title, String content, String contentType,
-                          List<String> tags, boolean isPinned, boolean isArchived, boolean isDefault,
-                          String parentId, String visibility, String taskJson, long rev,
-                          String createdAt, String updatedAt) {}
+    public record NoteRow(
+            String id,
+            String workspaceId,
+            String title,
+            String content,
+            String contentType,
+            List<String> tags,
+            boolean isPinned,
+            boolean isArchived,
+            boolean isDefault,
+            String parentId,
+            String visibility,
+            String taskJson,
+            long rev,
+            String createdAt,
+            String updatedAt) {}
 
     public void insertNote(Connection c, NoteRow n) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "INSERT INTO note(id,workspace_id,title,content,content_type,tags,is_pinned,is_archived,is_default,parent_id,visibility,task_json,rev,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note(id,workspace_id,title,content,content_type,tags,is_pinned,is_archived,is_default,parent_id,visibility,task_json,rev,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             ps.setString(1, n.id());
             ps.setString(2, n.workspaceId());
             ps.setString(3, n.title());
@@ -209,8 +243,7 @@ public final class Store implements AutoCloseable {
     }
 
     public void updateNote(Connection c, NoteRow n) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "UPDATE note SET title=?, content=?, tags=?, rev=?, updated_at=? WHERE workspace_id=? AND id=?")) {
+        try (PreparedStatement ps = c.prepareStatement("UPDATE note SET title=?, content=?, tags=?, rev=?, updated_at=? WHERE workspace_id=? AND id=?")) {
             ps.setString(1, n.title());
             ps.setString(2, n.content());
             ps.setString(3, Json.write(n.tags()));
@@ -230,11 +263,12 @@ public final class Store implements AutoCloseable {
         }
     }
 
-    /** Finds a note by id; the well-known id {@code "spec"} addresses the workspace's default note. */
+    /**
+     * Finds a note by id; the well-known id {@code "spec"} addresses the
+     * workspace's default note.
+     */
     public Optional<NoteRow> findNote(Connection c, String workspaceId, String id) throws SQLException {
-        String sql = "spec".equals(id)
-                ? "SELECT * FROM note WHERE workspace_id=? AND (id=? OR is_default=1) ORDER BY is_default DESC LIMIT 1"
-                : "SELECT * FROM note WHERE workspace_id=? AND id=?";
+        String sql = "spec".equals(id) ? "SELECT * FROM note WHERE workspace_id=? AND (id=? OR is_default=1) ORDER BY is_default DESC LIMIT 1" : "SELECT * FROM note WHERE workspace_id=? AND id=?";
         try (PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setString(1, workspaceId);
             ps.setString(2, id);
@@ -245,31 +279,43 @@ public final class Store implements AutoCloseable {
     }
 
     public List<NoteRow> listNotes(Connection c, String workspaceId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT * FROM note WHERE workspace_id=? ORDER BY is_default DESC, created_at, id")) {
+        try (PreparedStatement ps = c.prepareStatement("SELECT * FROM note WHERE workspace_id=? ORDER BY is_default DESC, created_at, id")) {
             ps.setString(1, workspaceId);
             try (ResultSet rs = ps.executeQuery()) {
                 var out = new ArrayList<NoteRow>();
-                while (rs.next()) out.add(note(rs));
+                while (rs.next()) {
+                    out.add(note(rs));
+                }
                 return out;
             }
         }
     }
 
     private static NoteRow note(ResultSet rs) throws SQLException {
-        return new NoteRow(rs.getString("id"), rs.getString("workspace_id"), rs.getString("title"),
-                rs.getString("content"), rs.getString("content_type"), stringList(rs.getString("tags")),
-                rs.getInt("is_pinned") != 0, rs.getInt("is_archived") != 0, rs.getInt("is_default") != 0,
-                rs.getString("parent_id"), rs.getString("visibility"), rs.getString("task_json"),
-                rs.getLong("rev"), rs.getString("created_at"), rs.getString("updated_at"));
+        return new NoteRow(
+                rs.getString("id"),
+                rs.getString("workspace_id"),
+                rs.getString("title"),
+                rs.getString("content"),
+                rs.getString("content_type"),
+                stringList(rs.getString("tags")),
+                rs.getInt("is_pinned") != 0,
+                rs.getInt("is_archived") != 0,
+                rs.getInt("is_default") != 0,
+                rs.getString("parent_id"),
+                rs.getString("visibility"),
+                rs.getString("task_json"),
+                rs.getLong("rev"),
+                rs.getString("created_at"),
+                rs.getString("updated_at"));
     }
 
     // ---- client identity ----
 
-    public void touchClient(Connection c, String clientId, String name, String now) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "INSERT INTO client_identity(client_id,name,first_seen,last_seen) VALUES (?,?,?,?) "
-                        + "ON CONFLICT(client_id) DO UPDATE SET name=COALESCE(excluded.name, client_identity.name), last_seen=excluded.last_seen")) {
+    public void touchClient(Connection c, String clientId, String name,
+                            String now)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO client_identity(client_id,name,first_seen,last_seen) VALUES (?,?,?,?) " + "ON CONFLICT(client_id) DO UPDATE SET name=COALESCE(excluded.name, client_identity.name), last_seen=excluded.last_seen")) {
             ps.setString(1, clientId);
             ps.setString(2, name);
             ps.setString(3, now);
@@ -281,7 +327,11 @@ public final class Store implements AutoCloseable {
     private static List<String> stringList(String json) {
         var out = new ArrayList<String>();
         if (json != null && Json.parse(json) instanceof List<?> list) {
-            for (Object item : list) if (item instanceof String s) out.add(s);
+            for (Object item : list) {
+                if (item instanceof String s) {
+                    out.add(s);
+                }
+            }
         }
         return out;
     }

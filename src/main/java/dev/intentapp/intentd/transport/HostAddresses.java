@@ -11,10 +11,12 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 
-/** Address enumeration for SANs and pairing host sets (protocol §5 {@code pairing.getInfo}). */
+/**
+ * Address enumeration for SANs and pairing host sets (protocol §5 {@code
+ * pairing.getInfo}).
+ */
 public final class HostAddresses {
-    private static final List<String> VIRTUAL_PREFIXES =
-            List.of("docker", "veth", "br-", "bridge", "vboxnet", "vmnet");
+    private static final List<String> VIRTUAL_PREFIXES = List.of("docker", "veth", "br-", "bridge", "vboxnet", "vmnet");
 
     private HostAddresses() {}
 
@@ -23,9 +25,13 @@ public final class HostAddresses {
         var out = new LinkedHashSet<InetAddress>();
         try {
             for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!nic.isUp() || nic.isLoopback() || isVirtual(nic.getName())) continue;
+                if (!nic.isUp() || nic.isLoopback() || isVirtual(nic.getName())) {
+                    continue;
+                }
                 for (InetAddress a : Collections.list(nic.getInetAddresses())) {
-                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) out.add(a);
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        out.add(a);
+                    }
                 }
             }
         } catch (SocketException e) {
@@ -39,7 +45,9 @@ public final class HostAddresses {
         var out = new LinkedHashSet<String>();
         for (String bind : bindAddresses) {
             InetAddress a = parse(bind);
-            if (a == null) continue;
+            if (a == null) {
+                continue;
+            }
             if (a.isAnyLocalAddress()) {
                 availableIpv4().forEach(ip -> out.add(ip.getHostAddress()));
             } else if (!a.isLoopbackAddress()) {
@@ -49,11 +57,16 @@ public final class HostAddresses {
         return new ArrayList<>(out);
     }
 
-    /** The effective bind set: the configured set plus IPv4 loopback unless already covered. */
+    /**
+     * The effective bind set: the configured set plus IPv4 loopback unless
+     * already covered.
+     */
     public static List<String> effectiveBinds(List<String> configured) {
         var out = new ArrayList<>(new LinkedHashSet<>(configured));
         boolean covered = out.stream().anyMatch(b -> b.equals("127.0.0.1") || b.equals("0.0.0.0") || b.equals("::"));
-        if (!covered) out.add("127.0.0.1");
+        if (!covered) {
+            out.add("127.0.0.1");
+        }
         return out;
     }
 

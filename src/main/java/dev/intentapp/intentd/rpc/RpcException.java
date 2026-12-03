@@ -44,7 +44,9 @@ public final class RpcException extends RuntimeException {
         var error = new LinkedHashMap<String, Object>();
         error.put("code", code);
         error.put("message", getMessage());
-        if (data != null) error.put("data", data);
+        if (data != null) {
+            error.put("data", data);
+        }
         return error;
     }
 }

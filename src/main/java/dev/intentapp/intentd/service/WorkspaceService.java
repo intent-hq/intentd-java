@@ -1,17 +1,21 @@
 package dev.intentapp.intentd.service;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 
-/** {@code workspace.create / get / list}: the minimum needed to scope notes. No worktree or git. */
+/**
+ * {@code workspace.create / get / list}: the minimum needed to scope notes. No
+ * worktree or git.
+ */
 public final class WorkspaceService {
     private final Store store;
 
@@ -21,42 +25,74 @@ public final class WorkspaceService {
 
     public void register(Router router) {
         router.register("workspace.create", (p, c) -> create(p));
-        router.register("workspace.get", (p, c) -> Map.of("workspace", toWire(require(p.requireString("workspaceId")))));
+        router.register("workspace.get",
+                (p, c) ->
+                        Map.of("workspace", toWire(require(p.requireString("workspaceId")))));
         router.register("workspace.list", (p, c) -> list(p));
     }
 
     private Map<String, Object> create(Params p) {
         String title = p.requireString("title").strip();
-        if (title.isEmpty()) throw RpcException.invalidParams("title must not be empty");
+        if (title.isEmpty()) {
+            throw RpcException.invalidParams("title must not be empty");
+        }
         List<String> tags = p.optStringList("tags");
         String now = Ids.now();
-        WorkspaceRow row = store.tx(db -> {
-            String base = p.has("id") ? p.requireString("id") : Ids.slug(title);
-            String id = base;
-            for (int n = 2; store.findWorkspace(db, id).isPresent(); n++) {
-                if (p.has("id")) throw RpcException.invalidParams("workspace id already exists: " + base);
-                id = base + "-" + n;
-            }
-            var w = new WorkspaceRow(id, title, p.has("branch") ? p.requireString("branch") : id, "active", null,
-                    false, tags == null ? List.of() : tags, now, now);
-            store.insertWorkspace(db, w);
-            store.insertNote(db, new NoteRow(Ids.random("note-", 8), id, "Spec", "", "markdown", List.of("spec"),
-                    false, false, true, null, "workspace", null, 0, now, now));
-            return w;
-        });
+        WorkspaceRow row = store.tx(
+                db -> {
+                    String base = p.has("id") ? p.requireString("id") : Ids.slug(title);
+                    String id = base;
+                    for (int n = 2; store.findWorkspace(db, id).isPresent(); n++) {
+                        if (p.has("id")) {
+                            throw RpcException.invalidParams("workspace id already exists: " + base);
+                        }
+                        id = base + "-" + n;
+                    }
+                    var w = new WorkspaceRow(
+                            id,
+                            title,
+                            p.has("branch") ? p.requireString("branch") : id,
+                            "active",
+                            null,
+                            false,
+                            tags == null ? List.of() : tags,
+                            now,
+                            now);
+                    store.insertWorkspace(db, w);
+                    store.insertNote(
+                            db,
+                            new NoteRow(
+                                    Ids.random("note-", 8),
+                                    id,
+                                    "Spec",
+                                    "",
+                                    "markdown",
+                                    List.of("spec"),
+                                    false,
+                                    false,
+                                    true,
+                                    null,
+                                    "workspace",
+                                    null,
+                                    0,
+                                    now,
+                                    now));
+                    return w;
+                });
         return Map.of("workspace", toWire(row));
     }
 
     private Map<String, Object> list(Params p) {
         boolean includeArchived = Boolean.TRUE.equals(p.raw().get("includeArchived"));
         var out = new ArrayList<Object>();
-        for (WorkspaceRow w : store.tx(db -> store.listWorkspaces(db, includeArchived))) out.add(toWire(w));
+        for (WorkspaceRow w : store.tx(db -> store.listWorkspaces(db, includeArchived))) {
+            out.add(toWire(w));
+        }
         return Map.of("workspaces", out);
     }
 
     WorkspaceRow require(String id) {
-        return store.tx(db -> store.findWorkspace(db, id))
-                .orElseThrow(() -> RpcException.notFound("Workspace not found: " + id));
+        return store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found: " + id));
     }
 
     static Map<String, Object> toWire(WorkspaceRow w) {

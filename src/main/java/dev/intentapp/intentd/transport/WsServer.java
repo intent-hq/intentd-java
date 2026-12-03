@@ -1,8 +1,5 @@
 package dev.intentapp.intentd.transport;
 
-import dev.intentapp.intentd.config.TokenStore;
-import dev.intentapp.intentd.rpc.Router;
-import dev.intentapp.intentd.tls.SelfSignedCert;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -32,13 +29,17 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSocket;
 
+import dev.intentapp.intentd.config.TokenStore;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.tls.SelfSignedCert;
+
 /**
- * The WSS listener (protocol §1.1, §2): one TLS listener per bind address on a shared port, serving
- * {@code GET /health} and the bearer-authenticated JSON-RPC WebSocket at {@code /ws}. Every other
- * path, including the unported {@code /tunnel}, {@code /invite} and {@code /node/*}, is 404.
+ * The WSS listener (protocol §1.1, §2): one TLS listener per bind address on a
+ * shared port, serving {@code GET /health} and the bearer-authenticated
+ * JSON-RPC WebSocket at {@code /ws}. Every other path, including the unported
+ * {@code /tunnel}, {@code /invite} and {@code /node/*}, is 404.
  */
 public final class WsServer {
     public static final int FIRST_AUTO_PORT = 5181;
@@ -59,7 +60,8 @@ public final class WsServer {
     private volatile int port = -1;
     private volatile List<String> binds = List.of();
 
-    public WsServer(SelfSignedCert cert, TokenStore tokens, Router router, Options options) {
+    public WsServer(SelfSignedCert cert, TokenStore tokens, Router router,
+                    Options options) {
         this.cert = cert;
         this.tokens = tokens;
         this.router = router;
@@ -83,17 +85,22 @@ public final class WsServer {
     }
 
     /**
-     * Binds every address in {@code bindSet}. With {@code fixedPort} it binds exactly that port
-     * ({@code 0} = ephemeral). Without it, it tries 5181, 5182, … advancing only on address-in-use.
-     * A partial bind is released before the next candidate or failure.
+     * Binds every address in {@code bindSet}. With {@code fixedPort} it binds
+     * exactly that port ({@code 0} = ephemeral). Without it, it tries 5181,
+     * 5182, … advancing only on address-in-use. A partial bind is released
+     * before the next candidate or failure.
      */
     public synchronized int start(List<String> bindSet, Integer fixedPort) throws IOException {
-        if (isRunning()) throw new IllegalStateException("WSS listener already running");
+        if (isRunning()) {
+            throw new IllegalStateException("WSS listener already running");
+        }
         if (fixedPort != null) {
             bindAll(bindSet, fixedPort);
         } else {
             for (int candidate = FIRST_AUTO_PORT; ; candidate++) {
-                if (candidate > 65535) throw new BindException("no free port in " + FIRST_AUTO_PORT + "-65535");
+                if (candidate > 65535) {
+                    throw new BindException("no free port in " + FIRST_AUTO_PORT + "-65535");
+                }
                 try {
                     bindAll(bindSet, candidate);
                     break;
@@ -104,9 +111,15 @@ public final class WsServer {
         }
         binds = List.copyOf(bindSet);
         for (ServerSocket listener : listeners) {
-            Thread.ofVirtual().name("wss-accept").start(() -> acceptLoop(listener));
+            Thread.ofVirtual()
+                    .name("wss-accept")
+                    .start(() -> acceptLoop(listener));
         }
-        LOG.log(Level.INFO, (options.insecure() ? "ws" : "wss") + " listening on " + bindSet + " port " + port);
+        LOG.log(Level.INFO, (options.insecure() ? "ws" : "wss")
+                + " listening on "
+                + bindSet
+                + " port "
+                + port);
         return port;
     }
 
@@ -115,7 +128,9 @@ public final class WsServer {
         try {
             for (String address : bindSet) {
                 var inet = HostAddresses.parse(address);
-                if (inet == null) throw new IOException("invalid bind address: " + address);
+                if (inet == null) {
+                    throw new IOException("invalid bind address: " + address);
+                }
                 ServerSocket ss = newServerSocket();
                 listeners.add(ss);
                 ss.bind(new InetSocketAddress(inet, boundPort), 128);
@@ -129,8 +144,12 @@ public final class WsServer {
     }
 
     private ServerSocket newServerSocket() throws IOException {
-        if (options.insecure()) return new ServerSocket();
-        return sslContext().getServerSocketFactory().createServerSocket();
+        if (options.insecure()) {
+            return new ServerSocket();
+        }
+        return sslContext()
+                .getServerSocketFactory()
+                .createServerSocket();
     }
 
     private SSLContext sslContext() throws IOException {
@@ -138,7 +157,8 @@ public final class WsServer {
             KeyStore ks = KeyStore.getInstance("PKCS12");
             ks.load(null, null);
             char[] pw = new char[0];
-            ks.setKeyEntry("intentd", cert.privateKey(), pw, new Certificate[] {cert.certificate()});
+            ks.setKeyEntry("intentd", cert.privateKey(), pw,
+                    new Certificate[] {cert.certificate()});
             var kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(ks, pw);
             SSLContext ctx = SSLContext.getInstance("TLS");
@@ -152,7 +172,9 @@ public final class WsServer {
     /** Closes listeners, then every connection with {@code code}. */
     public synchronized void stop(int code, String reason) {
         closeListeners();
-        for (WsConnection c : connections) c.close(code, reason);
+        for (WsConnection c : connections) {
+            c.close(code, reason);
+        }
         connections.clear();
         port = -1;
     }
@@ -176,14 +198,19 @@ public final class WsServer {
         while (!listener.isClosed()) {
             try {
                 Socket socket = listener.accept();
-                Thread.ofVirtual().name("wss-conn").start(() -> serve(socket));
+                Thread.ofVirtual()
+                        .name("wss-conn")
+                        .start(() -> serve(socket));
             } catch (IOException e) {
-                if (!listener.isClosed()) LOG.log(Level.WARNING, "accept failed: " + e.getMessage());
+                if (!listener.isClosed()) {
+                    LOG.log(Level.WARNING, "accept failed: " + e.getMessage());
+                }
             }
         }
     }
 
-    private record Request(String method, String path, Map<String, String> query, Map<String, String> headers) {
+    private record Request(String method, String path, Map<String, String> query,
+                           Map<String, String> headers) {
         String header(String name) {
             return headers.get(name);
         }
@@ -193,7 +220,9 @@ public final class WsServer {
         try {
             socket.setSoTimeout((int) HEAD_TIMEOUT.toMillis());
             socket.setTcpNoDelay(true);
-            if (socket instanceof SSLSocket ssl) ssl.startHandshake();
+            if (socket instanceof SSLSocket ssl) {
+                ssl.startHandshake();
+            }
             InputStream in = new BufferedInputStream(socket.getInputStream(), 64 * 1024);
             OutputStream out = socket.getOutputStream();
             Request request = readHead(in);
@@ -224,7 +253,9 @@ public final class WsServer {
         }
     }
 
-    private void upgrade(Socket socket, InputStream in, OutputStream out, Request request) throws IOException {
+    private void upgrade(Socket socket, InputStream in, OutputStream out,
+                         Request request)
+            throws IOException {
         if (!originAllowed(request.header("origin"))) {
             respond(out, 403, "Forbidden", "text/plain", "origin not allowed");
             socket.close();
@@ -239,9 +270,12 @@ public final class WsServer {
         boolean isUpgrade = "GET".equals(request.method())
                 && "websocket".equalsIgnoreCase(request.header("upgrade"))
                 && request.header("connection") != null
-                && request.header("connection").toLowerCase(Locale.ROOT).contains("upgrade")
+                && request.header("connection")
+                          .toLowerCase(Locale.ROOT)
+                          .contains("upgrade")
                 && "13".equals(request.header("sec-websocket-version"))
-                && key != null && !key.isBlank();
+                && key != null
+                && !key.isBlank();
         if (!isUpgrade) {
             respond(out, 400, "Bad Request", "text/plain", "expected a WebSocket upgrade");
             socket.close();
@@ -254,12 +288,12 @@ public final class WsServer {
         } catch (GeneralSecurityException e) {
             throw new IOException(e);
         }
-        out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
         out.flush();
         socket.setSoTimeout(0);
 
-        var connection = new WsConnection(socket, in, out, router, options.heartbeatInterval(), options.heartbeatTimeout());
+        var connection = new WsConnection(socket, in, out, router, options.heartbeatInterval(),
+                options.heartbeatTimeout());
         synchronized (this) {
             if (!isRunning()) {
                 connection.close(WsConnection.GOING_AWAY, "Server shutting down");
@@ -276,15 +310,26 @@ public final class WsServer {
 
     private String bearer(Request request) {
         String auth = request.header("authorization");
-        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) return auth.substring(7).strip();
+        if (auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return auth.substring(7).strip();
+        }
         return request.query().get("token");
     }
 
-    /** Protocol §2.2: native clients, file://, loopback, and this host's own name pass. */
+    /**
+     * Protocol §2.2: native clients, file://, loopback, and this host's own
+     * name pass.
+     */
     boolean originAllowed(String origin) {
-        if (origin == null || origin.isBlank()) return true;
-        if (origin.equals("null")) return false;
-        if (origin.strip().regionMatches(true, 0, "file://", 0, 7)) return true;
+        if (origin == null || origin.isBlank()) {
+            return true;
+        }
+        if (origin.equals("null")) {
+            return false;
+        }
+        if (origin.strip().regionMatches(true, 0, "file://", 0, 7)) {
+            return true;
+        }
         URI uri;
         try {
             uri = URI.create(origin.strip());
@@ -292,11 +337,18 @@ public final class WsServer {
             return false;
         }
         String host = uri.getHost();
-        if (host == null) return false;
+        if (host == null) {
+            return false;
+        }
         host = host.toLowerCase(Locale.ROOT);
-        if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
-        return host.equals("localhost") || host.equals("127.0.0.1") || host.equals("::1")
-                || host.equals(hostname) || host.equals(hostname + ".local")
+        if (host.startsWith("[") && host.endsWith("]")) {
+            host = host.substring(1, host.length() - 1);
+        }
+        return host.equals("localhost")
+                || host.equals("127.0.0.1")
+                || host.equals("::1")
+                || host.equals(hostname)
+                || host.equals(hostname + ".local")
                 || (hostname.endsWith(".local") && host.equals(hostname.substring(0, hostname.length() - 6)));
     }
 
@@ -305,17 +357,29 @@ public final class WsServer {
         int matched = 0;
         while (matched < 4) {
             int b = in.read();
-            if (b < 0 || buf.size() >= MAX_HEAD_BYTES) return null;
+            if (b < 0 || buf.size() >= MAX_HEAD_BYTES) {
+                return null;
+            }
             buf.write(b);
-            matched = (b == (matched % 2 == 0 ? '\r' : '\n')) ? matched + 1 : (b == '\r' ? 1 : 0);
+            matched = (b == (matched % 2 == 0 ? '\r' : '\n'))
+                    ? matched + 1
+                    : (b == '\r' ? 1 : 0);
         }
         String[] lines = buf.toString(StandardCharsets.ISO_8859_1).split("\r\n");
         String[] requestLine = lines[0].split(" ");
-        if (requestLine.length != 3 || !requestLine[2].startsWith("HTTP/1.")) return null;
+        if (requestLine.length != 3 || !requestLine[2].startsWith("HTTP/1.")) {
+            return null;
+        }
         var headers = new HashMap<String, String>();
         for (int i = 1; i < lines.length; i++) {
             int colon = lines[i].indexOf(':');
-            if (colon > 0) headers.put(lines[i].substring(0, colon).strip().toLowerCase(Locale.ROOT), lines[i].substring(colon + 1).strip());
+            if (colon > 0) {
+                headers.put(
+                        lines[i].substring(0, colon)
+                                .strip()
+                                .toLowerCase(Locale.ROOT),
+                        lines[i].substring(colon + 1).strip());
+            }
         }
         String target = requestLine[1];
         int q = target.indexOf('?');
@@ -324,10 +388,11 @@ public final class WsServer {
         if (q >= 0) {
             for (String pair : target.substring(q + 1).split("&")) {
                 int eq = pair.indexOf('=');
-                if (eq <= 0) continue;
+                if (eq <= 0) {
+                    continue;
+                }
                 try {
-                    query.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
-                            URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+                    query.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8), URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
                 } catch (IllegalArgumentException ignored) {
                     // Malformed escape: ignore the pair.
                 }
@@ -336,10 +401,19 @@ public final class WsServer {
         return new Request(requestLine[0], path, query, headers);
     }
 
-    private static void respond(OutputStream out, int status, String reason, String contentType, String body) throws IOException {
+    private static void respond(OutputStream out, int status, String reason,
+            String contentType, String body)
+            throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        out.write(("HTTP/1.1 " + status + " " + reason + "\r\nContent-Type: " + contentType
-                + "\r\nContent-Length: " + bytes.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        out.write(("HTTP/1.1 "
+                + status
+                + " "
+                + reason
+                + "\r\nContent-Type: "
+                + contentType
+                + "\r\nContent-Length: "
+                + bytes.length
+                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
         out.write(bytes);
         out.flush();
     }

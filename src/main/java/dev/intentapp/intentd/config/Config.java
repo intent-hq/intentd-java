@@ -1,6 +1,5 @@
 package dev.intentapp.intentd.config;
 
-import dev.intentapp.intentd.json.Json;
 import java.io.IOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -10,9 +9,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import dev.intentapp.intentd.json.Json;
+
 /**
- * Per-user daemon config, persisted as flat dotted keys in {@code <data-dir>/config.json}.
- * intentd uses {@code config.toml}; this slice keeps the same key paths with a JSON file.
+ * Per-user daemon config, persisted as flat dotted keys in {@code
+ * <data-dir>/config.json}. intentd uses {@code config.toml}; this slice keeps
+ * the same key paths with a JSON file.
  */
 public final class Config {
     public static final String WS_ENABLED = "server.wsApi.enabled";
@@ -43,11 +45,20 @@ public final class Config {
         return values.get(WS_PORT) instanceof Long l ? l.intValue() : null;
     }
 
-    /** The configured bind set; a single string or an array of IPs. Defaults to loopback. */
+    /**
+     * The configured bind set; a single string or an array of IPs. Defaults to
+     * loopback.
+     */
     public synchronized List<String> bindAddresses() {
         Object v = values.get(BIND_ADDRESS);
-        if (v instanceof String s) return List.of(s);
-        if (v instanceof List<?> list && !list.isEmpty()) return list.stream().map(String::valueOf).toList();
+        if (v instanceof String s) {
+            return List.of(s);
+        }
+        if (v instanceof List<?> list && !list.isEmpty()) {
+            return list.stream()
+                       .map(String::valueOf)
+                       .toList();
+        }
         return List.of("127.0.0.1");
     }
 
@@ -63,12 +74,18 @@ public final class Config {
         return revision;
     }
 
-    /** Applies {@code changes} and saves atomically; on a write failure nothing changes in memory. */
+    /**
+     * Applies {@code changes} and saves atomically; on a write failure nothing
+     * changes in memory.
+     */
     public synchronized void putAll(Map<String, Object> changes) throws IOException {
         var next = new LinkedHashMap<>(values);
         changes.forEach((k, v) -> {
-            if (v == null) next.remove(k);
-            else next.put(k, v);
+            if (v == null) {
+                next.remove(k);
+            } else {
+                next.put(k, v);
+            }
         });
         save(next);
         values.clear();

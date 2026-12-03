@@ -1,7 +1,5 @@
 package dev.intentapp.intentd.transport;
 
-import dev.intentapp.intentd.rpc.Router;
-import dev.intentapp.intentd.rpc.RpcException;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -21,10 +19,15 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.rpc.RpcException;
+
 /**
- * Unix-domain socket transport with newline-delimited JSON-RPC framing (protocol §1.1). Each
- * connection gets a virtual thread; requests on one connection are pipelined on further virtual
- * threads and responses are written whole under a per-connection lock.
+ * Unix-domain socket transport with newline-delimited JSON-RPC framing
+ * (protocol §1.1). Each connection gets a virtual thread; requests on one
+ * connection are pipelined on further virtual threads and responses are written
+ * whole under a per-connection lock.
  */
 public final class UdsServer implements AutoCloseable {
     private static final Logger LOG = System.getLogger("intentd.uds");
@@ -45,9 +48,12 @@ public final class UdsServer implements AutoCloseable {
     }
 
     public void start() throws IOException {
-        Files.createDirectories(socketPath.toAbsolutePath().getParent());
+        Files.createDirectories(socketPath.toAbsolutePath()
+                .getParent());
         if (Files.exists(socketPath)) {
-            if (isLive(socketPath)) throw new IOException("another daemon is listening on " + socketPath);
+            if (isLive(socketPath)) {
+                throw new IOException("another daemon is listening on " + socketPath);
+            }
             Files.delete(socketPath);
         }
         server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
@@ -57,7 +63,9 @@ public final class UdsServer implements AutoCloseable {
         } catch (UnsupportedOperationException ignored) {
             // Non-POSIX filesystem: rely on the data directory's permissions.
         }
-        Thread.ofVirtual().name("uds-accept").start(this::acceptLoop);
+        Thread.ofVirtual()
+                .name("uds-accept")
+                .start(this::acceptLoop);
     }
 
     private static boolean isLive(Path path) {
@@ -73,9 +81,13 @@ public final class UdsServer implements AutoCloseable {
             try {
                 SocketChannel channel = server.accept();
                 clients.add(channel);
-                Thread.ofVirtual().name("uds-conn").start(() -> serve(channel));
+                Thread.ofVirtual()
+                        .name("uds-conn")
+                        .start(() -> serve(channel));
             } catch (IOException e) {
-                if (!closed) LOG.log(Level.WARNING, "accept failed: " + e.getMessage());
+                if (!closed) {
+                    LOG.log(Level.WARNING, "accept failed: " + e.getMessage());
+                }
             }
         }
     }
@@ -91,20 +103,27 @@ public final class UdsServer implements AutoCloseable {
                 try {
                     line = readLine(in);
                 } catch (MessageTooLargeException e) {
-                    String error = Router.error(null, new RpcException(RpcException.INVALID_REQUEST,
-                            "Invalid Request: message exceeds " + Router.MAX_MESSAGE_BYTES + " bytes", null));
+                    String error = Router.error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: message exceeds " + Router.MAX_MESSAGE_BYTES + " bytes", null));
                     write(out, writeLock, error);
                     return;
                 }
-                if (line == null) return;
-                if (line.isBlank()) continue;
+                if (line == null) {
+                    return;
+                }
+                if (line.isBlank()) {
+                    continue;
+                }
                 Thread.ofVirtual().start(() -> {
                     String response = router.handle(line, connection);
-                    if (response != null) write(out, writeLock, response);
+                    if (response != null) {
+                        write(out, writeLock, response);
+                    }
                 });
             }
         } catch (IOException e) {
-            if (!closed) LOG.log(Level.DEBUG, "connection ended: " + e.getMessage());
+            if (!closed) {
+                LOG.log(Level.DEBUG, "connection ended: " + e.getMessage());
+            }
         } finally {
             clients.remove(channel);
         }
@@ -129,14 +148,18 @@ public final class UdsServer implements AutoCloseable {
         var buf = new ByteArrayOutputStream();
         int b;
         while ((b = in.read()) != -1) {
-            if (b == '\n') return buf.toString(StandardCharsets.UTF_8);
-            if (buf.size() >= Router.MAX_MESSAGE_BYTES) throw new MessageTooLargeException();
+            if (b == '\n') {
+                return buf.toString(StandardCharsets.UTF_8);
+            }
+            if (buf.size() >= Router.MAX_MESSAGE_BYTES) {
+                throw new MessageTooLargeException();
+            }
             buf.write(b);
         }
         return buf.size() == 0 ? null : buf.toString(StandardCharsets.UTF_8);
     }
 
-    private static final class LocalConnection implements Router.Connection {
+    private static final class LocalConnection implements Connection {
         private volatile String clientId;
 
         @Override
@@ -158,7 +181,9 @@ public final class UdsServer implements AutoCloseable {
     @Override
     public void close() throws IOException {
         closed = true;
-        if (server != null) server.close();
+        if (server != null) {
+            server.close();
+        }
         for (SocketChannel c : clients) {
             try {
                 c.close();

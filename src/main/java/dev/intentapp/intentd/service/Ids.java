@@ -9,8 +9,7 @@ import java.util.Locale;
 
 final class Ids {
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final DateTimeFormatter TIMESTAMP =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+    private static final DateTimeFormatter TIMESTAMP = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
 
     private Ids() {}
 
@@ -25,8 +24,12 @@ final class Ids {
     }
 
     static String slug(String title) {
-        String slug = title.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-").replaceAll("^-+|-+$", "");
-        if (slug.length() > 40) slug = slug.substring(0, 40).replaceAll("-+$", "");
+        String slug = title.toLowerCase(Locale.ROOT)
+                           .replaceAll("[^a-z0-9]+", "-")
+                           .replaceAll("^-+|-+$", "");
+        if (slug.length() > 40) {
+            slug = slug.substring(0, 40).replaceAll("-+$", "");
+        }
         return slug.isEmpty() ? "workspace" : slug;
     }
 }

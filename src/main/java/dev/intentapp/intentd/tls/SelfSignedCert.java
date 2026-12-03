@@ -30,22 +30,20 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * The daemon's self-signed EC P-256 certificate (protocol §1.2), persisted as {@code ws-cert.pem}
- * / {@code ws-key.pem} and reused across restarts. Built with a small DER encoder because the JDK
- * has no public certificate-building API.
+ * The daemon's self-signed EC P-256 certificate (protocol §1.2), persisted as
+ * {@code ws-cert.pem} / {@code ws-key.pem} and reused across restarts. Built
+ * with a small DER encoder because the JDK has no public certificate-building
+ * API.
  */
 public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey) {
     private static final int VALIDITY_YEARS = 10;
 
-    public static SelfSignedCert loadOrCreate(Path dataDir, List<InetAddress> extraAddresses)
-            throws IOException, GeneralSecurityException {
+    public static SelfSignedCert loadOrCreate(Path dataDir, List<InetAddress> extraAddresses) throws IOException, GeneralSecurityException {
         Path certFile = dataDir.resolve("ws-cert.pem");
         Path keyFile = dataDir.resolve("ws-key.pem");
         if (Files.exists(certFile) && Files.exists(keyFile)) {
-            var cert = (X509Certificate) CertificateFactory.getInstance("X.509")
-                    .generateCertificate(new ByteArrayInputStream(pem(Files.readString(certFile), "CERTIFICATE")));
-            PrivateKey key = KeyFactory.getInstance("EC")
-                    .generatePrivate(new PKCS8EncodedKeySpec(pem(Files.readString(keyFile), "PRIVATE KEY")));
+            var cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(pem(Files.readString(certFile), "CERTIFICATE")));
+            PrivateKey key = KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(pem(Files.readString(keyFile), "PRIVATE KEY")));
             return new SelfSignedCert(cert, key);
         }
         SelfSignedCert created = generate(extraAddresses);
@@ -59,7 +57,9 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
     public String fingerprint() {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
-            return HexFormat.ofDelimiter(":").withUpperCase().formatHex(digest);
+            return HexFormat.ofDelimiter(":")
+                    .withUpperCase()
+                    .formatHex(digest);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
@@ -81,12 +81,15 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
         san.write(Der.tlv(0x82, "localhost".getBytes(StandardCharsets.US_ASCII)));
         san.write(Der.tlv(0x87, InetAddress.getByName("127.0.0.1").getAddress()));
         san.write(Der.tlv(0x87, InetAddress.getByName("::1").getAddress()));
-        for (InetAddress address : extraAddresses) san.write(Der.tlv(0x87, address.getAddress()));
+        for (InetAddress address : extraAddresses) {
+            san.write(Der.tlv(0x87, address.getAddress()));
+        }
 
         byte[] extensions = Der.seq(
                 Der.seq(Der.oid("2.5.29.17"), Der.octets(Der.tlv(0x30, san.toByteArray()))),
                 Der.seq(Der.oid("2.5.29.19"), Der.bool(true), Der.octets(Der.seq())),
-                Der.seq(Der.oid("2.5.29.15"), Der.bool(true), Der.octets(new byte[] {0x03, 0x02, 0x07, (byte) 0x80})),
+                Der.seq(Der.oid("2.5.29.15"), Der.bool(true),
+                        Der.octets(new byte[] {0x03, 0x02, 0x07, (byte) 0x80})),
                 Der.seq(Der.oid("2.5.29.37"), Der.octets(Der.seq(Der.oid("1.3.6.1.5.5.7.3.1")))));
 
         byte[] tbs = Der.seq(
@@ -104,8 +107,7 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
         signer.update(tbs);
         byte[] der = Der.seq(tbs, ecdsaWithSha256, Der.bitString(signer.sign()));
 
-        var cert = (X509Certificate) CertificateFactory.getInstance("X.509")
-                .generateCertificate(new ByteArrayInputStream(der));
+        var cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(der));
         cert.verify(pair.getPublic());
         return new SelfSignedCert(cert, pair.getPrivate());
     }
@@ -123,7 +125,13 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
 
     private static String toPem(String label, byte[] der) {
         String body = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII)).encodeToString(der);
-        return "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n";
+        return "-----BEGIN "
+                + label
+                + "-----\n"
+                + body
+                + "\n-----END "
+                + label
+                + "-----\n";
     }
 
     private static byte[] pem(String text, String label) throws IOException {
@@ -131,7 +139,9 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
         String end = "-----END " + label + "-----";
         int from = text.indexOf(begin);
         int to = text.indexOf(end);
-        if (from < 0 || to < from) throw new IOException("missing PEM block " + label);
+        if (from < 0 || to < from) {
+            throw new IOException("missing PEM block " + label);
+        }
         return Base64.getMimeDecoder().decode(text.substring(from + begin.length(), to));
     }
 
@@ -209,7 +219,9 @@ public record SelfSignedCert(X509Certificate certificate, PrivateKey privateKey)
 
         private static byte[] concat(byte[]... parts) {
             var out = new ByteArrayOutputStream();
-            for (byte[] p : parts) out.writeBytes(p);
+            for (byte[] p : parts) {
+                out.writeBytes(p);
+            }
             return out.toByteArray();
         }
     }
