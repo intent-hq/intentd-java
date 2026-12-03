@@ -346,6 +346,39 @@ public final class Store implements AutoCloseable {
         CREATE INDEX idx_workspace_git_root_workspace ON workspace_git_root(workspace_id);
         CREATE UNIQUE INDEX idx_workspace_git_root_identity ON workspace_git_root(workspace_id, path);
         """,
+        // Known repositories for the create-workspace picker; they outlive their workspaces.
+        """
+        CREATE TABLE known_repo (
+          path         TEXT PRIMARY KEY,
+          name         TEXT NOT NULL,
+          owner        TEXT,
+          added_at     TEXT NOT NULL,
+          last_used_at TEXT NOT NULL
+        );
+        """,
+        // Attachment registry and idempotency-key bindings (file.placeAttachment, chunked uploads).
+        """
+        CREATE TABLE attachments (
+          id           TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          file_name    TEXT NOT NULL,
+          mime_type    TEXT,
+          size         INTEGER NOT NULL,
+          uploaded_at  TEXT NOT NULL,
+          stored_path  TEXT NOT NULL
+        );
+        CREATE INDEX idx_attachments_workspace ON attachments(workspace_id);
+        CREATE TABLE attachment_idempotency_keys (
+          workspace_id  TEXT NOT NULL,
+          key           TEXT NOT NULL,
+          attachment_id TEXT NOT NULL REFERENCES attachments(id),
+          fingerprint   TEXT NOT NULL,
+          created_at    TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, key)
+        );
+        CREATE INDEX idx_attachment_idempotency_keys_created ON attachment_idempotency_keys(created_at);
+        CREATE INDEX idx_attachment_idempotency_keys_attachment ON attachment_idempotency_keys(attachment_id, workspace_id);
+        """,
     };
 
     /**
@@ -640,6 +673,162 @@ public final class Store implements AutoCloseable {
      * The per-workspace {@code git.autoCommit} override seeded at create
      * (store-only).
      */
+    /** A {@code known_repo} row in wire shape ({@code KnownRepo}). */
+    public List<Map<String, Object>> listKnownRepos(Connection c) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT path, name, owner, added_at, last_used_at FROM known_repo ORDER BY last_used_at DESC");
+             ResultSet rs = ps.executeQuery()) {
+            var out = new ArrayList<Map<String, Object>>();
+            while (rs.next()) {
+                var m = new LinkedHashMap<String, Object>();
+                m.put("path", rs.getString(1));
+                m.put("name", rs.getString(2));
+                if (rs.getString(3) != null) {
+                    m.put("owner", rs.getString(3));
+                }
+                m.put("addedAt", rs.getString(4));
+                m.put("lastUsedAt", rs.getString(5));
+                out.add(m);
+            }
+            return out;
+        }
+    }
+
+    /** {@code upsert_known_repo}: a blank name or null owner keeps the stored one. */
+    public void upsertKnownRepo(Connection c, String path, String name,
+            String owner, String now)
+            throws SQLException {
+        try (PreparedStatement ps = c
+                .prepareStatement("""
+                INSERT INTO known_repo (path, name, owner, added_at, last_used_at) VALUES (?,?,?,?,?)
+                ON CONFLICT(path) DO UPDATE SET
+                  name = CASE WHEN excluded.name != '' THEN excluded.name ELSE known_repo.name END,
+                  owner = COALESCE(excluded.owner, known_repo.owner),
+                  last_used_at = excluded.last_used_at""")) {
+            ps.setString(1, path);
+            ps.setString(2, name);
+            ps.setString(3, owner);
+            ps.setString(4, now);
+            ps.setString(5, now);
+            ps.executeUpdate();
+        }
+    }
+
+    public boolean removeKnownRepo(Connection c, String path) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM known_repo WHERE path = ?")) {
+            ps.setString(1, path);
+            return ps.executeUpdate() > 0;
+        }
+    }
+
+    /** An {@code attachments} row. */
+    public record Attachment(
+            String id,
+            String workspaceId,
+            String fileName,
+            String mimeType,
+            long size,
+            String uploadedAt,
+            String storedPath) {}
+
+    private static Attachment attachment(ResultSet rs, String prefix) throws SQLException {
+        return new Attachment(
+                rs.getString(prefix + "id"),
+                rs.getString(prefix + "workspace_id"),
+                rs.getString(prefix + "file_name"),
+                rs.getString(prefix + "mime_type"),
+                rs.getLong(prefix + "size"),
+                rs.getString(prefix + "uploaded_at"),
+                rs.getString(prefix + "stored_path"));
+    }
+
+    private static void insertAttachmentRow(Connection c, Attachment a) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO attachments (id, workspace_id, file_name, mime_type, size, uploaded_at, stored_path) VALUES (?,?,?,?,?,?,?)")) {
+            ps.setString(1, a.id());
+            ps.setString(2, a.workspaceId());
+            ps.setString(3, a.fileName());
+            ps.setString(4, a.mimeType());
+            ps.setLong(5, a.size());
+            ps.setString(6, a.uploadedAt());
+            ps.setString(7, a.storedPath());
+            ps.executeUpdate();
+        }
+    }
+
+    public void insertAttachment(Connection c, Attachment a) throws SQLException {
+        insertAttachmentRow(c, a);
+    }
+
+    /**
+     * The row plus its key binding in one transaction, replacing a binding of
+     * the same key created at or before {@code expiredBefore}; false when the
+     * key is already bound (nothing inserted).
+     */
+    public boolean insertAttachmentWithKey(Connection c, Attachment a, String key,
+            String fingerprint, String expiredBefore)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM attachment_idempotency_keys WHERE workspace_id = ? AND key = ? AND created_at <= ?")) {
+            ps.setString(1, a.workspaceId());
+            ps.setString(2, key);
+            ps.setString(3, expiredBefore);
+            ps.executeUpdate();
+        }
+        try (PreparedStatement ps = c.prepareStatement("SELECT 1 FROM attachment_idempotency_keys WHERE workspace_id = ? AND key = ?")) {
+            ps.setString(1, a.workspaceId());
+            ps.setString(2, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return false;
+                }
+            }
+        }
+        insertAttachmentRow(c, a);
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO attachment_idempotency_keys (workspace_id, key, attachment_id, fingerprint, created_at) VALUES (?,?,?,?,?)")) {
+            ps.setString(1, a.workspaceId());
+            ps.setString(2, key);
+            ps.setString(3, a.id());
+            ps.setString(4, fingerprint);
+            ps.setString(5, a.uploadedAt());
+            ps.executeUpdate();
+        }
+        return true;
+    }
+
+    public Optional<Attachment> findAttachment(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT * FROM attachments WHERE id = ?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(attachment(rs, "")) : Optional.empty();
+            }
+        }
+    }
+
+    /** A live key binding: its fingerprint and the attachment. */
+    public record KeyBinding(String fingerprint, Attachment attachment) {}
+
+    public Optional<KeyBinding> findAttachmentByKey(Connection c, String workspaceId, String key,
+            String expiredBefore)
+            throws SQLException {
+        try (PreparedStatement ps = c
+                .prepareStatement("""
+                SELECT k.fingerprint AS k_fingerprint, a.* FROM attachment_idempotency_keys k
+                JOIN attachments a ON a.id = k.attachment_id
+                WHERE k.workspace_id = ? AND k.key = ? AND k.created_at > ?""")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, key);
+            ps.setString(3, expiredBefore);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(new KeyBinding(rs.getString("k_fingerprint"), attachment(rs, ""))) : Optional.empty();
+            }
+        }
+    }
+
+    public int sweepExpiredAttachmentKeys(Connection c, String expiredBefore) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("DELETE FROM attachment_idempotency_keys WHERE created_at <= ?")) {
+            ps.setString(1, expiredBefore);
+            return ps.executeUpdate();
+        }
+    }
+
     /** A {@code workspace_git_root} row as column → value. */
     public record GitRootRow(Map<String, Object> cols) {
         public String str(String col) {

@@ -58,6 +58,19 @@ def main():
         "badRoot": f("file.read", path="a", gitRootId="wgr-nope"),
     }
     out["errors"]["chunkDir"] = [out["errors"]["chunkDir"][0], out["errors"]["chunkDir"][1], out["errors"]["chunkDir"][2]]
+    with open(os.path.join(wt, "blob.txt"), "w") as h:
+        h.write("hello")
+    subprocess.run(["git", "-C", wt, "add", "blob.txt"], check=True)
+    subprocess.run(["git", "-C", wt, "-c", "user.name=p", "-c", "user.email=p@x", "commit", "-q", "-m", "blob"], check=True)
+    out["showFileChunk"] = {
+        "window": f("git.showFileChunk", filePath="blob.txt", ref="HEAD", offset=1, length=3),
+        "past": f("git.showFileChunk", filePath="blob.txt", ref="HEAD", offset=9, length=3),
+        "missingPath": f("git.showFileChunk", filePath="nope.txt", ref="HEAD", offset=0, length=3),
+        "unknownWs": err(c.call("git.showFileChunk", {"workspaceId": "ghost", "filePath": "a", "ref": "HEAD", "offset": 0, "length": 1})),
+        "zero": err(c.call("git.showFileChunk", {"workspaceId": "ghost", "filePath": "a", "ref": "HEAD", "offset": 0, "length": 0})),
+        "noRef": f("git.showFileChunk", filePath="blob.txt", offset=0, length=1),
+        "negative": f("git.showFileChunk", filePath="blob.txt", ref="HEAD", offset=-1, length=1),
+    }
     chief = lambda m, **p: err(c.call(m, {"workspaceId": "__chief__", **p}))
     out["chief"] = [chief("file.write", path="notes.md", content="hi"), chief("file.read", path="notes.md")]
     print(json.dumps(out))

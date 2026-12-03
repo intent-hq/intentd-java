@@ -45,6 +45,11 @@ public final class RpcException extends RuntimeException {
         return new RpcException(INVALID_PARAMS, message, Map.of("code", "invalid-params"));
     }
 
+    /** intentd's {@code Error::Unsupported}: "unsupported: …" with no data. */
+    public static RpcException unsupported(String detail) {
+        return new RpcException(INTERNAL, "unsupported: " + detail, null);
+    }
+
     public static RpcException notFound(String message) {
         return new RpcException(INVALID_PARAMS, message, Map.of("code", "not-found"));
     }

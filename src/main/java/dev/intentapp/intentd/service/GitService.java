@@ -58,6 +58,7 @@ public final class GitService {
         router.register("git.commits", (p, c) -> commits(p));
         router.register("git.commitDetails", (p, c) -> commitDetails(p));
         router.register("git.showFile", (p, c) -> showFile(p));
+        router.register("git.showFileChunk", (p, c) -> showFileChunk(p));
         router.register("git.numstat", (p, c) -> numstat(p));
         router.register("git.diffs", (p, c) -> diffs(p));
         router.register("git.branchDiff", (p, c) -> branchDiff(p));
@@ -554,6 +555,22 @@ public final class GitService {
         Optional<Path> repo = readRepo(p);
         String content = repo.isEmpty() ? "" : Utf8.lossy(showFileBytes(repo.get(), ref, filePath));
         return boundText(content, max);
+    }
+
+    /**
+     * {@code git.showFileChunk}: one base64 window of the blob {@code
+     * git.showFile} reads (same fallbacks, as an empty blob).
+     */
+    private Map<String, Object> showFileChunk(Params p) {
+        requireWorkspace(p);
+        String filePath = requireStr(p, "filePath");
+        String ref = requireStr(p, "ref");
+        long offset = FileService.requireU64(p, "offset");
+        long length = FileService.requireU64(p, "length");
+        FileService.validateChunkLength(length);
+        Optional<Path> repo = readRepo(p);
+        return FileService.window(repo.isEmpty() ? new byte[0] : showFileBytes(repo.get(), ref, filePath),
+                offset, length);
     }
 
     // ---- numstat -----------------------------------------------------------------------------

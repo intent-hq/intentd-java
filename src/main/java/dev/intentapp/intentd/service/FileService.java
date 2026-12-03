@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -119,7 +120,7 @@ public final class FileService {
         return reason == null ? e.toString() : reason;
     }
 
-    private static RpcException io(IOException e) {
+    static RpcException io(IOException e) {
         return RpcException.internal(ioText(e));
     }
 
@@ -257,7 +258,7 @@ public final class FileService {
         return full;
     }
 
-    private void refuseIfRetired(String id) {
+    void refuseIfRetired(String id) {
         store.tx(db -> store.findWorkspace(db, id))
              .filter(w -> "Retired".equals(w.str("status")))
              .ifPresent(w -> {
@@ -292,11 +293,36 @@ public final class FileService {
     }
 
     /** {@code require_u64}. */
-    private static long requireU64(Params p, String name) {
+    static long requireU64(Params p, String name) {
         if (p.raw().get(name) instanceof Long l && l >= 0) {
             return l;
         }
         throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** {@code validate_chunk_length}: 1 byte to 16 MiB. */
+    static void validateChunkLength(long length) {
+        if (length == 0) {
+            throw RpcException.invalidParams("invalid params: length must be positive");
+        }
+        if (length > READ_CHUNK_MAX_BYTES) {
+            throw RpcException.invalidParams("invalid params: length of " + length + " bytes exceeds the " + READ_CHUNK_MAX_BYTES + " byte cap");
+        }
+    }
+
+    /**
+     * {@code window_bytes}: one offset window of in-memory bytes as {@code {
+     * content (base64), bytesRead, size }}.
+     */
+    static Map<String, Object> window(byte[] bytes, long offset, long length) {
+        validateChunkLength(length);
+        int start = (int) Math.min(offset, bytes.length);
+        int len = (int) Math.min(length, bytes.length - start);
+        var m = new LinkedHashMap<String, Object>();
+        m.put("content", Base64.getEncoder().encodeToString(Arrays.copyOfRange(bytes, start, start + len)));
+        m.put("bytesRead", (long) len);
+        m.put("size", (long) bytes.length);
+        return m;
     }
 
     private Map<String, Object> readChunk(Params p) {
@@ -308,12 +334,7 @@ public final class FileService {
         if (root.isEmpty()) {
             throw RpcException.internal(ACCESS_DENIED);
         }
-        if (length == 0) {
-            throw RpcException.invalidParams("invalid params: length must be positive");
-        }
-        if (length > READ_CHUNK_MAX_BYTES) {
-            throw RpcException.invalidParams("invalid params: length of " + length + " bytes exceeds the " + READ_CHUNK_MAX_BYTES + " byte cap");
-        }
+        validateChunkLength(length);
         Path full = resolveWithin(root, path);
         try {
             if (Files.isDirectory(full)) {

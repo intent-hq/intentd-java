@@ -9,16 +9,20 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
@@ -75,6 +79,8 @@ public final class WorkspaceService {
         router.register("workspace.dismissAttention",
                 (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
         router.register("workspace.delete", (p, c) -> delete(p));
+        router.register("repo.list", (p, c) -> listKnownRepos());
+        router.register("repo.remove", (p, c) -> removeKnownRepo(GitService.requireStr(p, "path")));
         router.register("workspace.retire",
                 (p, c) -> Map.of("workspace", retire(requireWorkspaceId(p))));
         router.register("workspace.restore",
@@ -549,6 +555,146 @@ public final class WorkspaceService {
         return path;
     }
 
+    // ---- known repositories --------------------------------------------------------------------
+
+    /**
+     * {@code configured_worktrees_location}: the absolute, unpinned setting, or
+     * null.
+     */
+    private Path configuredWorktreesLocation() {
+        if (rootPinned) {
+            return null;
+        }
+        String location = setting("workspace.worktreesLocation") instanceof String s ? SetContentRules.trimUnicode(s) : "";
+        if (location.isEmpty()) {
+            return null;
+        }
+        Path dir = Path.of(expandTilde(location));
+        return dir.isAbsolute() ? dir : null;
+    }
+
+    /**
+     * {@code known_repo_name}: the explicit name, else the last path segment,
+     * else "Unknown".
+     */
+    static String knownRepoName(String explicit, String path) {
+        if (explicit != null && !explicit.isEmpty()) {
+            return explicit;
+        }
+        String base = path.substring(path.lastIndexOf('/') + 1);
+        return base.isEmpty() ? "Unknown" : base;
+    }
+
+    /**
+     * {@code is_workspace_owned_checkout}: a daemon-provisioned checkout
+     * ({@code <parent>/<id>/<slug>} that is also the worktree) or a path
+     * under a workspaces root.
+     */
+    static boolean isWorkspaceOwnedCheckout(String id, String repoPath, String worktreePath,
+            List<Path> roots) {
+        if (worktreePath != null
+                && !worktreePath.isEmpty()
+                && worktreePath.equals(repoPath)
+                && parentIsWorkspaceDir(repoPath, id)) {
+            return true;
+        }
+        Path path = Path.of(repoPath);
+        return roots.stream().anyMatch(path::startsWith);
+    }
+
+    /**
+     * At create: register the repository (never a plain folder or a
+     * workspace-owned checkout).
+     */
+    private void registerKnownRepo(WorkspaceRow ws, Path createParent) {
+        var roots = new ArrayList<Path>(List.of(createParent));
+        if (!roots.contains(bootRoot)) {
+            roots.add(bootRoot);
+        }
+        if (ws.flag("plain_folder")) {
+            return;
+        }
+        String repo = ws.str("repository_path");
+        if (repo == null || repo.isEmpty()) {
+            repo = ws.str("path");
+        }
+        if (repo == null || repo.isEmpty() || isWorkspaceOwnedCheckout(ws.id(), repo, ws.str("worktree_path"), roots)) {
+            return;
+        }
+        String path = repo;
+        try {
+            store.tx(db -> {
+                store.upsertKnownRepo(db, path, knownRepoName(ws.str("repository_name"), path), ws.str("repository_owner"),
+                        Ids.now());
+                return null;
+            });
+        } catch (RuntimeException e) {
+            System.err.println("failed to register repo in registry: " + e.getMessage());
+        }
+    }
+
+    private final AtomicBoolean repoRegistrySynced = new AtomicBoolean();
+
+    /**
+     * {@code repo.list}: the registry; the first call per process also syncs
+     * it from existing workspaces in the background.
+     */
+    Map<String, Object> listKnownRepos() {
+        var repos = store.tx(store::listKnownRepos);
+        if (repoRegistrySynced.compareAndSet(false, true)) {
+            var roots = new ArrayList<Path>(List.of(bootRoot));
+            Path location = configuredWorktreesLocation();
+            if (location != null && !roots.contains(location)) {
+                roots.add(location);
+            }
+            Thread.ofVirtual().start(() -> {
+                try {
+                    syncKnownRepos(roots);
+                } catch (RuntimeException e) {
+                    System.err.println("failed to sync workspace repos to registry: " + e.getMessage());
+                }
+            });
+        }
+        return Map.of("repos", repos);
+    }
+
+    /**
+     * {@code sync_repos_from_workspaces}: register every workspace's
+     * repository (all statuses), then drop rows that are workspace-owned
+     * checkouts.
+     */
+    void syncKnownRepos(List<Path> roots) {
+        List<WorkspaceRow> all = store.tx(db -> store.listWorkspaces(db, true));
+        var standalone = new HashSet<String>();
+        for (WorkspaceRow ws : all) {
+            String repo = ws.str("repository_path");
+            if (repo == null || repo.isEmpty()) {
+                continue;
+            }
+            if (repo.equals(ws.str("worktree_path")) && parentIsWorkspaceDir(repo, ws.id())) {
+                standalone.add(repo);
+            }
+            if (isWorkspaceOwnedCheckout(ws.id(), repo, ws.str("worktree_path"), roots)) {
+                continue;
+            }
+            store.tx(db -> {
+                store.upsertKnownRepo(db, repo, knownRepoName(ws.str("repository_name"), repo), ws.str("repository_owner"),
+                        Ids.now());
+                return null;
+            });
+        }
+        for (var row : store.tx(store::listKnownRepos)) {
+            String path = (String) row.get("path");
+            if (standalone.contains(path) || roots.stream().anyMatch(Path.of(path)::startsWith)) {
+                store.tx(db -> store.removeKnownRepo(db, path));
+            }
+        }
+    }
+
+    Map<String, Object> removeKnownRepo(String path) {
+        return Map.of("removed", store.tx(db -> store.removeKnownRepo(db, path)));
+    }
+
     /** {@code resolve_workspaces_parent}. */
     Path workspacesParent() {
         String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
@@ -816,6 +962,7 @@ public final class WorkspaceService {
                 });
         Map<String, Object> workspace = toWire(inserted, null, false);
         writeMetadataFile(root, id, workspace);
+        registerKnownRepo(inserted, root);
         var data = new LinkedHashMap<String, Object>();
         data.put("workspaceId", id);
         data.put("workspace", workspace);
@@ -965,6 +1112,21 @@ public final class WorkspaceService {
      * {@code workspace.retire}: archive, flip to Retired, then remove the
      * checkout (the branch stays).
      */
+    private final List<Consumer<String>> retireHooks = new CopyOnWriteArrayList<>();
+
+    /**
+     * Late wiring: called with the workspace id once a retire has flipped the
+     * row.
+     */
+    public void onRetire(Consumer<String> hook) {
+        retireHooks.add(hook);
+    }
+
+    /** The boot workspaces root ({@code workspaces_root}). */
+    Path bootRoot() {
+        return bootRoot;
+    }
+
     Map<String, Object> retire(String id) {
         if (CHIEF_ID.equals(id)) {
             throw RpcException.invalidParams("invalid params: cannot retire the chief workspace");
@@ -1003,6 +1165,7 @@ public final class WorkspaceService {
         changes.put("archivedAt", next.str("archived_at"));
         changes.put("statusMessage", PURGED_STATUS);
         publishUpdated(id, changes);
+        retireHooks.forEach(h -> h.accept(id));
         // Remove the checkout: detach the worktree (keeping the branch), then the workspace folders.
         Path root = workspacesParent();
         var repo = Path.of(next.str("repository_path"));
@@ -1441,13 +1604,10 @@ public final class WorkspaceService {
     private static RpcException invalidField(String key, String expected, Object got) {
         String unexpected = switch (got) {
             case null -> "null";
-            case String str -> "string " + Json.write(str);
+            case String str -> "string " + Toml.rustDebug(str);
             case Boolean b -> "boolean `" + b + "`";
             case Long l -> "integer `" + l + "`";
-            case Double d -> "floating point `"
-                    + Toml.rustDisplay(d)
-                    + (d == Math.rint(d) ? ".0" : "")
-                    + "`";
+            case Double d -> "floating point `" + Json.writeDouble(d) + "`";
             case List<?> l -> "sequence";
             case Map<?, ?> m -> "map";
             default -> String.valueOf(got);
