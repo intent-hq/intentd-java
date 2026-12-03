@@ -2,6 +2,34 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-trackauto",
+   "response": "wrote",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "write",
+      "code": "await ws.file.write('auto.txt', 'auto change\\n');\nreturn 'written';"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-trackcommit",
+   "response": "committed",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "commit",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nlet r; try { r = await ws.git.commit('agent work'); } catch (e) { return short(e); }\nreturn { files: r.files, fileCount: r.fileCount, hash: typeof r.hash };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-agentcreate",
    "response": "created",
    "emitToolBlocks": true,

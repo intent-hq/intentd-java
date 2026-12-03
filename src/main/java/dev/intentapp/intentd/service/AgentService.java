@@ -70,7 +70,7 @@ public final class AgentService {
     private final Store store;
     private final EventBus events;
     private volatile SettingsService settings;
-    private volatile GitService git;
+    volatile GitService git;
     final AgentRuntime runtime;
 
     /** The note service the agent's {@code ws.note.*} bindings read through. */
@@ -1552,6 +1552,13 @@ public final class AgentService {
             }
         }
         return null;
+    }
+
+    /** Late wiring: agent change attribution and its reads. */
+    public void useFileTracking(FileTracking tracking, Router router) {
+        tracking.register(router);
+        runtime.fileTracking = tracking;
+        tracking.startAutoCommit(router);
     }
 
     public void useGit(GitService git) {

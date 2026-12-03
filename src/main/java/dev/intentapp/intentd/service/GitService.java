@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -859,6 +860,12 @@ public final class GitService {
 
     // ---- agentCommit -------------------------------------------------------------------------
 
+    /**
+     * The task note an idle auto-commit links (the {@code Linked-Note-Id}
+     * trailer).
+     */
+    static final ScopedValue<String> LINKED_NOTE = ScopedValue.newInstance();
+
     static final String AUTO_COMMIT_DISABLED_MSG = "Auto-commit is disabled for this workspace: the user has turned off agent commits here and does not want agents committing. Do not work around this gate — do not commit via raw `git commit` or any other means. Retry `ws.git.commit` with `userRequested: true` only if the user has explicitly asked you to commit.";
 
     private SettingsService settings;
@@ -916,6 +923,8 @@ public final class GitService {
         }
         List<String> toCommit;
         boolean needsStage;
+        boolean attributionFiltered = false;
+        String agentId = CallerAgent.id();
         if (files != null && !files.isEmpty()) {
             GitStage.rejectSubmoduleInternal(GitStage.workdir(worktree), GitStage.submodulePaths(worktree, GitStage.index(worktree)), GitStage.ignoresCase(worktree),
                     files);
@@ -926,14 +935,42 @@ public final class GitService {
             needsStage = false;
         } else if (rootId != null) {
             throw RpcException.internal("Agent-initiated commit on a registered git root requires an explicit `files` list");
-        } else {
+        } else if (agentId == null) {
             throw RpcException.internal("Agent-initiated commit without an agentId cannot be attributed: pass an explicit `files` list");
+        } else {
+            // monorepo#939: only the paths the attribution pipeline credits to this agent, still changed.
+            var attributed = new HashSet<String>();
+            for (var r : store.tx(db -> store.rows(db, "SELECT path FROM tracked_changes WHERE workspace_id = ? AND stage IN ('unstaged', 'staged') AND agent_id = ?",
+                    id, agentId))) {
+                attributed.add(FileTracking.normalizePath((String) r.get("path")));
+            }
+            var filtered = new ArrayList<String>();
+            for (String path : changedPaths(worktree)) {
+                if (attributed.contains(FileTracking.normalizePath(path))) {
+                    filtered.add(path);
+                }
+            }
+            var subs = GitStage.submodulePaths(worktree, GitStage.index(worktree));
+            filtered.removeIf(path -> subs.stream().anyMatch(sm -> path.startsWith(sm + "/")));
+            toCommit = filtered;
+            needsStage = true;
+            attributionFiltered = true;
         }
         if (toCommit.isEmpty() && !(userRequested && !needsStage && GitCommit.hasPendingMerge(worktree))) {
             throw RpcException.internal(userRequested ? "No staged changes found to commit" : "No uncommitted changes found for this agent");
         }
-        String body = GitCommit.buildMessage(message, null, null);
+        String linkedNote = LINKED_NOTE.isBound() && !LINKED_NOTE.get().isEmpty()
+                ? LINKED_NOTE.get()
+                : null;
+        String body = GitCommit.buildMessage(message, agentId, linkedNote);
         Outcome out = needsStage ? GitCommit.commitPaths(worktree, body, toCommit) : GitCommit.commitIndex(worktree, body);
+        if (attributionFiltered) {
+            for (String path : out.files()) {
+                String key = FileTracking.normalizePath(path);
+                store.tx(db -> store.exec(db, "UPDATE tracked_changes SET stage = 'committed', commit_hash = ?, updated_at = ? WHERE workspace_id = ? AND path = ? AND stage IN ('staged', 'unstaged')",
+                        out.hash(), Ids.now(), id, key));
+            }
+        }
         if (events != null) {
             var data = new LinkedHashMap<String, Object>();
             data.put("workspaceId", w.id());
@@ -965,6 +1002,27 @@ public final class GitService {
         m.put("files", out.files());
         m.put("fileCount", (long) out.files().size());
         return m;
+    }
+
+    /** {@code all_changed_paths}: every staged, unstaged or untracked path. */
+    static List<String> changedPaths(Path worktree) {
+        var out = new ArrayList<String>();
+        Result st = GitCli.run(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all");
+        if (!st.ok()) {
+            return out;
+        }
+        String[] parts = st.out().split("\0", -1);
+        for (int i = 0; i < parts.length; i++) {
+            String e = parts[i];
+            if (e.length() < 4) {
+                continue;
+            }
+            out.add(e.substring(3));
+            if (e.charAt(0) == 'R' || e.charAt(0) == 'C') {
+                i++;
+            }
+        }
+        return out;
     }
 
     // ---- branch writes -----------------------------------------------------------------------

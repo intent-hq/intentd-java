@@ -977,6 +977,50 @@ public final class Store implements AutoCloseable {
         );
         CREATE INDEX IF NOT EXISTS idx_draft_client ON draft(client_id);
         """,
+        // intent-store 0006 + 0062: agent change attribution, working-tree diffs, line metrics.
+        """
+        CREATE TABLE IF NOT EXISTS tracked_changes (
+          id            TEXT PRIMARY KEY,
+          workspace_id  TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          path          TEXT NOT NULL,
+          stage         TEXT NOT NULL,
+          status        TEXT NOT NULL,
+          agent_id      TEXT,
+          session_id    TEXT,
+          turn          INTEGER,
+          commit_hash   TEXT,
+          old_blob_sha  TEXT,
+          new_blob_sha  TEXT,
+          additions     INTEGER NOT NULL DEFAULT 0,
+          deletions     INTEGER NOT NULL DEFAULT 0,
+          created_at    TEXT NOT NULL,
+          updated_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tracked_changes_ws ON tracked_changes(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_tracked_changes_commit ON tracked_changes(commit_hash);
+        CREATE INDEX IF NOT EXISTS idx_tracked_changes_agent ON tracked_changes(agent_id);
+        CREATE INDEX IF NOT EXISTS idx_tracked_changes_ws_path_stage_agent ON tracked_changes(workspace_id, path, stage, agent_id);
+        CREATE TABLE IF NOT EXISTS diffs (
+          id            TEXT PRIMARY KEY,
+          workspace_id  TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          file_path     TEXT NOT NULL,
+          staged        INTEGER NOT NULL DEFAULT 0,
+          old_content   TEXT,
+          new_content   TEXT,
+          hunks_json    TEXT NOT NULL DEFAULT '[]',
+          created_at    TEXT NOT NULL,
+          updated_at    TEXT NOT NULL,
+          UNIQUE(workspace_id, file_path, staged)
+        );
+        CREATE INDEX IF NOT EXISTS idx_diffs_ws ON diffs(workspace_id);
+        CREATE TABLE IF NOT EXISTS workspace_metrics (
+          workspace_id  TEXT PRIMARY KEY REFERENCES workspace(id) ON DELETE CASCADE,
+          additions     INTEGER NOT NULL DEFAULT 0,
+          deletions     INTEGER NOT NULL DEFAULT 0,
+          files_changed INTEGER NOT NULL DEFAULT 0,
+          updated_at    TEXT NOT NULL
+        );
+        """,
     };
 
     /**

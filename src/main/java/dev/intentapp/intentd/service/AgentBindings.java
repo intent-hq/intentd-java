@@ -1,6 +1,9 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -141,6 +144,36 @@ final class AgentBindings implements Bindings {
             };
         } catch (RpcException e) {
             throw new HostError(errorText(e));
+        }
+    }
+
+    // ---- file attribution (record_agent_file_mutation, monorepo#939) --------------------------------
+
+    private Path workspaceRoot() {
+        var w = runtime.store.tx(db -> runtime.store.findWorkspace(db, session.workspaceId)).orElse(null);
+        return w == null ? null : GitService.worktreePath(w);
+    }
+
+    /**
+     * An agent's workspace-api file mutation lands on tracked_changes like an
+     * ACP write.
+     */
+    private void trackMutation(String path, String action) {
+        var tracking = runtime.fileTracking;
+        Path root = workspaceRoot();
+        if (tracking == null || root == null || path == null) {
+            return;
+        }
+        Path p = Path.of(path);
+        Path abs = (p.isAbsolute() ? p : root.resolve(p)).normalize();
+        if (!abs.startsWith(root) || abs.equals(root)) {
+            return;
+        }
+        try {
+            tracking.record(session.workspaceId, session.id, null,
+                    root.relativize(abs).toString(), action);
+        } catch (RuntimeException e) {
+            // best-effort attribution
         }
     }
 
@@ -3536,7 +3569,9 @@ final class AgentBindings implements Bindings {
             case "write" -> {
                 p.put("path", reqStr(a, "path", "path and content are required"));
                 p.put("content", reqStr(a, "content", "path and content are required"));
-                return rpc("file.write", p);
+                Object out = rpc("file.write", p);
+                trackMutation((String) p.get("path"), "modify");
+                return out;
             }
             case "list" -> {
                 String path = optStr(a, "path");
@@ -3545,12 +3580,36 @@ final class AgentBindings implements Bindings {
             }
             case "delete", "mkdir" -> {
                 p.put("path", reqStr(a, "path", "path is required"));
-                return rpc("file." + method, p);
+                Object out = rpc("file." + method, p);
+                if (method.equals("delete")) {
+                    trackMutation((String) p.get("path"), "delete");
+                }
+                return out;
             }
             case "rename" -> {
                 p.put("oldPath", reqStr(a, "oldPath", "Both oldPath and newPath are required"));
                 p.put("newPath", reqStr(a, "newPath", "Both oldPath and newPath are required"));
-                return rpc("file.rename", p);
+                Object out = rpc("file.rename", p);
+                String oldPath = (String) p.get("oldPath");
+                String newPath = (String) p.get("newPath");
+                Path root = workspaceRoot();
+                if (root != null && Files.isDirectory(root.resolve(newPath))) {
+                    try (var walk = Files.walk(root.resolve(newPath))) {
+                        for (var f : walk.filter(Files::isRegularFile).toList()) {
+                            String rel = root.resolve(newPath)
+                                             .relativize(f)
+                                             .toString();
+                            trackMutation(oldPath + "/" + rel, "delete");
+                            trackMutation(newPath + "/" + rel, "create");
+                        }
+                    } catch (IOException | RuntimeException e) {
+                        // best-effort attribution
+                    }
+                } else {
+                    trackMutation(oldPath, "delete");
+                    trackMutation(newPath, "create");
+                }
+                return out;
             }
             case "getAttachment" -> {
                 reqStr(a, "attachmentId", "attachmentId is required");

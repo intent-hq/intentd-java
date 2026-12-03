@@ -28,6 +28,7 @@ import dev.intentapp.intentd.service.CrossWorkspace;
 import dev.intentapp.intentd.service.DraftService;
 import dev.intentapp.intentd.service.EventSubscriptions;
 import dev.intentapp.intentd.service.FileService;
+import dev.intentapp.intentd.service.FileTracking;
 import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.HostExec;
 import dev.intentapp.intentd.service.HostService;
@@ -247,6 +248,7 @@ public final class Main {
             Runtime.getRuntime().addShutdownHook(new Thread(scriptMonitors::close));
             new DraftService(store, events).register(router);
             new PrincipalService(store).register(router);
+            agents.useFileTracking(new FileTracking(store, events, agents), router);
             var hooks = agents.startHooks();
             hooks.register(router);
             workspaces.onArchive(hooks::cancelWorkspaceHooks);

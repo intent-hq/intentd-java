@@ -1192,6 +1192,10 @@ final class AgentRuntime {
         actor.put("id", l.session.id);
         actor.put("name", l.session.name);
         events.publishAs("file:changed", l.session.workspaceId, actor, l.session.id, data);
+        if (fileTracking != null) {
+            fileTracking.recordAsync(l.session.workspaceId, l.session.id, l.session.id, rel,
+                    existed ? "modify" : "create");
+        }
         l.conn.respondResult(r.id(), new LinkedHashMap<String, Object>());
     }
 
@@ -2373,6 +2377,9 @@ final class AgentRuntime {
      */
     /** Questions and proposals ({@code ws.app.question.ask}, pending markers). */
     PendingInput pending;
+
+    /** Agent change attribution (file-tracking.*), fed by agent file writes. */
+    volatile FileTracking fileTracking;
 
     volatile boolean shuttingDown;
 
