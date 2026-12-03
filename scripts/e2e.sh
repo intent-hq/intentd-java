@@ -167,6 +167,44 @@ check "a matching baseContentBytes writes" '"newContent":"quoted wordz",' "$(sc 
 check "a negative baseContentBytes is invalid-params" 'baseContentBytes must be a non-negative integer' "$(sc "$long" '"content":"x","baseContentBytes":-1')"
 check "a missing note is -32603 Note not found" '"code":-32603,"message":"Note not found: nope"' "$(sc nope '"content":"x"')"
 
+# ---- note.add / note.edit / note.editLines (§5.2) ----
+op() { call "$1" "{\"workspaceId\":\"java-port\",\"noteId\":\"$2\"${3:+,$3}}"; }
+s="$(newnote Surgical '# Title\nbody')"
+check "note.add appends after a blank line" '"ok":true,"noteId":"'"$s"'","addedLength":4,"totalLength":18,"position":"at end","oldContent":"# Title\nbody","newContent":"# Title\nbody\n\nmore",' \
+  "$(op note.add "$s" '"content":"more"')"
+check "note.add at start with a heading" '"position":"at start","oldContent":"# Title\nbody\n\nmore","newContent":"## H\n\nfirst\n\n# Title\nbody\n\nmore",' \
+  "$(op note.add "$s" '"content":"first","heading":"## H","position":"start"')"
+check "surgical results carry the conversion fields" '"convertedCount":0,"createdTaskNoteIds":[],"createdTasks":[],"warnings":[]}' \
+  "$(op note.add "$s" '"content":"tail"')"
+sec="$(newnote Sections '# A\na text\n## B\nb text')"
+check "note.add after:HEADING inserts before the next heading" '"position":"after \"# A\"","oldContent":"# A\na text\n## B\nb text","newContent":"# A\na text\n\nx\n## B\nb text",' \
+  "$(op note.add "$sec" '"content":"x","position":"after: # A"')"
+check "note.add after a missing heading is -32603" '"code":-32603,"message":"Heading not found: \"# Z\". Use position=\"end\" or specify an existing heading."' \
+  "$(op note.add "$sec" '"content":"x","position":"after:# Z"')"
+check "note.add with an unknown position is -32603" 'Invalid position: \"middle\". Use \"end\", \"start\", or \"after:HEADING\".' "$(op note.add "$sec" '"content":"x","position":"middle"')"
+empty="$(newnote Empty '')"
+check "note.add to an empty note trims the leading blank lines" '"newContent":"x",' "$(op note.add "$empty" '"content":"x"')"
+check "note.add refuses numbered note.read text" 'Content looks like the line-numbered display' "$(op note.add "$sec" '"content":"   1 | a\n   2 | b"')"
+ed="$(newnote Edit 'say 😀 hello hello')"
+check "note.edit replaces the first match and counts code points" '"oldTextLength":5,"newTextLength":3,"matchPosition":6,"oldContent":"say 😀 hello hello","newContent":"say 😀 bye hello",' \
+  "$(op note.edit "$ed" '"old":"hello","new":"bye"')"
+check "note.edit with no match is -32603 and names the search" 'Text not found in note. Make sure old matches exactly (including whitespace and line breaks).\n\nNote content length: 15 chars.\n\nSearched for:\nnope' \
+  "$(op note.edit "$ed" '"old":"nope","new":"x"')"
+check "note.edit with an empty old is -32603" '"code":-32603,"message":"old is required and cannot be empty"' "$(op note.edit "$ed" '"old":"","new":"x"')"
+check "note.edit on an empty note writes new" '"oldTextLength":0,"newTextLength":4,"matchPosition":-1,' "$(op note.edit "$(newnote Blank '')" '"old":"zzz","new":"init"')"
+check "note.edit without new is invalid-params" 'Missing required parameter: new' "$(op note.edit "$ed" '"old":"bye"')"
+ln="$(newnote Lines 'one\ntwo\nthree\nfour')"
+check "note.editLines replaces lines 2-3" '"startLine":2,"endLine":3,"totalLinesBefore":4,"totalLinesAfter":3,"oldContent":"one\ntwo\nthree\nfour","newContent":"one\nTWO+THREE\nfour",' \
+  "$(op note.editLines "$ln" '"start":2,"end":3,"content":"TWO+THREE"')"
+check "note.editLines with empty content deletes the lines" '"newContent":"one\nfour",' "$(op note.editLines "$ln" '"start":"2abc","end":2.9,"content":""')"
+check "note.editLines past the end is -32603" '"message":"end (9) exceeds total lines in note (2)"' "$(op note.editLines "$ln" '"start":1,"end":9,"content":"x"')"
+check "note.editLines start > end is -32603" 'start cannot be greater than end' "$(op note.editLines "$ln" '"start":2,"end":1,"content":"x"')"
+check "note.editLines non-numeric start is a positive-integer error" 'start must be a positive integer' "$(op note.editLines "$ln" '"start":"x","end":1,"content":"x"')"
+check "note.editLines without start is invalid-params" 'Missing required parameter: start' "$(op note.editLines "$ln" '"end":1,"content":"x"')"
+check "a surgical write to a missing note is -32603" '"code":-32603,"message":"Note not found: nope"' "$(op note.edit nope '"old":"a","new":"b"')"
+check "each successful surgical write adds a version (failed ones add none)" '"v":3,"date":"' "$(call note.listVersions "$(nv "$ln")")"
+check "note methods require workspaceId" '"message":"workspaceId is required"' "$(call note.add '{"noteId":"spec","content":"x"}')"
+
 # ---- Truncated note reads and bounded reads (§5.2) ----
 notes() { python3 -I "$root/scripts/noteprobe.py" "$sock" "$@" 2>&1 || true; }
 check "client.hello advertises noteTruncatedRead and boundedReads" '"capabilities":{"noteTruncatedRead":1,"boundedReads":1}' "$(call client.hello '{}')"

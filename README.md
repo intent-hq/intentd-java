@@ -18,6 +18,7 @@ fast-starting native binary.
 | `system.status`, `system.shutdown` | Partial | Core fields plus `nativeImage`; shutdown is UDS-only |
 | `workspace.create/get/list` | Minimal | Metadata only; no git worktree, repository, or agents |
 | `note.list/get/create/update/delete` (§5.2) | Partial | Wire shape of `intent_core::model::Note`, `spec` alias, `rev` + `expectedVersion` → `-32005`, slim projection, line-numbered-content guard |
+| `note.add/edit/editLines` (§5.2) | Partial | intentd's `apply_add` (`end`, `start`, `after:HEADING`, optional heading), `apply_edit` (first exact match) and `apply_edit_lines` (1-based inclusive, loose integers), with their results and messages; edge-trimmed, user-authored version, `note:updated`. Not ported: matching `old` across comment-anchor markers (comments are not ported) |
 | Note version history (§5.2) | Ported | `note.listVersions` (bare array) / `getVersion` / `restoreVersion`: one full snapshot per content write (create, content update, restore, the spec at workspace creation) in `note_version` with the note's `rev`, newest 50 kept, system author, cascade on delete. Notes from before this schema start their history at the next content write |
 | Truncated and bounded note reads (§5.2) | Partial | `noteTruncatedRead: 1` and `boundedReads: 1` in `client.hello`. `note.get` takes `maxContentBytes` (the protocol cut rule) and is cut to the 480,000-byte read budget, with `contentTruncated` / `contentBytes` / `contentOffset` / `nextContentOffset`; `contentOffset` reads on. `note.list` is paged (`limit` 200 / max 500, `nextToken` keyset cursor, byte budget, a cut first row). `baseContentBytes` on `note.setContent` and `note.update`, and `content-base-required` for whole-content writes to a note whose default read is cut. `boundedReads` covers the ported reads only; `note.subscribe` is not ported |
 | `note.setContent` (§5.2) | Partial | A stale `expectedVersion` three-way-merges the write onto the current text from the snapshot at that rev (conflicts keep current then incoming text; broken checkbox markers are repaired); no snapshot → the write lands as sent; a future rev → `-32005`. Reduction guard with `confirmReplacement`, quote and `"key": value` unwrapping, truncated/blank refusal, `baseContentBytes` check. The `merge` package ports intentd's `note_merge.rs` and the Myers diff of `similar` 3.2.1 (preflight, heuristics, compaction); a one-time differential test proved them identical to Rust on 60,000 random cases, with mutations to show every part was reached (evidence in the commit message that added it). Not ported: `@@@task` conversion, comment re-anchoring, the `baseContentBytes` requirement for notes over the read budget |
@@ -26,7 +27,7 @@ fast-starting native binary.
 
 Not ported (the other ~95%): `/tunnel`, `/invite` and `/node/*` endpoints, principals and multiplayer credentials, the Tailcat tunnel, event persistence and the other event types,
 agents and providers (ACP), PTY/terminals, git and source control, scripts and hooks,
-`note.add/edit/editLines`, `@@@task` conversion, tasks, comments, search,
+`note.updateMetadata`, `note.listTasks`, `@@@task` conversion, tasks, comments, search,
 MCP, voice, nodes and remote execution, the embedded JS runtime, and the sitter.
 
 `protocolVersion` reports `18.1` (the envelope version this follows) with an empty

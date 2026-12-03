@@ -46,6 +46,25 @@ final class SetContentRules {
                 || c == 0x3000;
     }
 
+    /** Rust's {@code str::trim_start} (Unicode White_Space). */
+    static String trimUnicodeStart(String s) {
+        int i = 0;
+        while (i < s.length() && isUnicodeWhiteSpace(s.codePointAt(i))) {
+            i += Character.charCount(s.codePointAt(i));
+        }
+        return s.substring(i);
+    }
+
+    /** Rust's {@code str::trim} (Unicode White_Space). */
+    static String trimUnicode(String s) {
+        String t = trimUnicodeStart(s);
+        int end = t.length();
+        while (end > 0 && isUnicodeWhiteSpace(t.codePointBefore(end))) {
+            end -= Character.charCount(t.codePointBefore(end));
+        }
+        return t.substring(0, end);
+    }
+
     private static String removeFirstCodePoint(String s) {
         return s.isEmpty() ? s : s.substring(s.offsetByCodePoints(0, 1));
     }

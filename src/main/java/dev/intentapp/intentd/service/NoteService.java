@@ -6,6 +6,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -50,6 +51,9 @@ public final class NoteService {
         router.register("note.getVersion", (p, c) -> getVersion(p));
         router.register("note.restoreVersion", (p, c) -> restoreVersion(p));
         router.register("note.setContent", (p, c) -> setContent(p));
+        router.register("note.add", (p, c) -> add(p));
+        router.register("note.edit", (p, c) -> edit(p));
+        router.register("note.editLines", (p, c) -> editLines(p));
     }
 
     /**
@@ -105,7 +109,7 @@ public final class NoteService {
      * {@code nextContentOffset}.
      */
     private Map<String, Object> get(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         Long maxContentBytes = NoteReadBounds.optPositive(p.raw().get("maxContentBytes"), "maxContentBytes");
         Long offset = NoteReadBounds.optPositive(p.raw().get("contentOffset"), "contentOffset");
@@ -140,13 +144,13 @@ public final class NoteService {
     }
 
     private NoteRow require(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         return store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> RpcException.notFound("Note not found: " + noteId));
     }
 
     private Map<String, Object> create(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         workspaces.require(workspaceId);
         String title = p.requireString("title");
         String content = p.optString("content");
@@ -194,7 +198,7 @@ public final class NoteService {
     }
 
     private Map<String, Object> update(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         String content = p.optString("content");
         String title = p.optString("title");
@@ -249,7 +253,7 @@ public final class NoteService {
     }
 
     private Map<String, Object> delete(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         Long expected = p.optLong("expectedVersion");
         NoteRow deleted = store.tx(db -> {
@@ -296,7 +300,7 @@ public final class NoteService {
      * appends a new version.
      */
     private Map<String, Object> restoreVersion(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         long v = requireInt(p, "v");
         long[] newV = new long[1];
@@ -347,7 +351,7 @@ public final class NoteService {
      * comment re-anchoring.
      */
     private Map<String, Object> setContent(Params p) {
-        String workspaceId = p.requireString("workspaceId");
+        String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
         if (!(p.raw().get("content") instanceof String content)) {
             throw RpcException.invalidParams("Missing required parameter: content");
@@ -486,6 +490,303 @@ public final class NoteService {
             return l;
         }
         throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** intentd's {@code require_ws_note}: a non-empty string. */
+    private static String requireWorkspace(Params p) {
+        if (p.raw().get("workspaceId") instanceof String ws && !ws.isEmpty()) {
+            return ws;
+        }
+        throw RpcException.invalidParams("workspaceId is required");
+    }
+
+    /**
+     * intentd's {@code require_str_param}: a string, else "Missing required
+     * parameter".
+     */
+    private static String requireStr(Params p, String name) {
+        if (p.raw().get(name) instanceof String s) {
+            return s;
+        }
+        throw RpcException.invalidParams("Missing required parameter: " + name);
+    }
+
+    /** intentd's {@code opt_str}: a string, else absent. */
+    private static String optStr(Params p, String name) {
+        return p.raw().get(name) instanceof String s ? s : null;
+    }
+
+    /** A surgical transform's new text plus what the result reports about it. */
+    private record Applied<T>(String text, T info) {}
+
+    /** The stored row before and after a surgical write, and the transform's info. */
+    private record Written<T>(NoteRow before, NoteRow after, T info) {}
+
+    /**
+     * The write of {@code note.add / edit / editLines} (intentd's {@code
+     * persist_merged_content} with the surgical policy): the transform runs on
+     * the stored text, the result is edge-trimmed and stored with a
+     * user-authored version, and {@code note:updated} follows. Read and write
+     * share one transaction, so the merge loop intentd runs against concurrent
+     * writes is not needed.
+     */
+    private <T> Written<T> surgicalWrite(String workspaceId, String noteId,
+            Function<String, Applied<T>> transform) {
+        Written<T> written = store.tx(
+                db -> {
+                    NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    Applied<T> applied = transform.apply(cur.content());
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            cur.title(),
+                            SetContentRules.trimNoteEdges(applied.text()),
+                            cur.contentType(),
+                            cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            cur.parentId(),
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    return new Written<>(cur, next, applied.info());
+                });
+        publishChange("note:updated", written.after(), "update");
+        return written;
+    }
+
+    /**
+     * The {@code oldContent} ... {@code warnings} tail every surgical result
+     * shares.
+     */
+    private static void putContentTail(Map<String, Object> result, Written<?> w) {
+        result.put("oldContent", w.before().content());
+        result.put("newContent", w.after().content());
+        result.put("convertedCount", 0);
+        result.put("createdTaskNoteIds", List.of());
+        result.put("createdTasks", List.of());
+        result.put("warnings", List.of());
+    }
+
+    private static int codePoints(String s) {
+        return s.codePointCount(0, s.length());
+    }
+
+    /**
+     * {@code note.add} (intentd's {@code apply_add}): append, prepend, or
+     * insert after a heading's section.
+     */
+    private Map<String, Object> add(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        String content = requireStr(p, "content");
+        String heading = optStr(p, "heading");
+        String position = optStr(p, "position");
+        rejectLineNumbered(content, "content");
+        Written<String> w = surgicalWrite(workspaceId, noteId, old -> applyAdd(old, content, heading, position));
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", w.after().id());
+        result.put("addedLength", codePoints(content));
+        result.put("totalLength", codePoints(w.after().content()));
+        result.put("position", w.info());
+        putContentTail(result, w);
+        return result;
+    }
+
+    static Applied<String> applyAdd(String old, String content, String heading,
+            String position) {
+        String section = heading != null ? heading + "\n\n" + content : content;
+        String pos = position == null ? "" : position;
+        if (pos.isEmpty() || pos.equals("end")) {
+            return new Applied<>(old + "\n\n" + section, "at end");
+        }
+        if (pos.equals("start")) {
+            return new Applied<>(section + "\n\n" + old, "at start");
+        }
+        if (pos.startsWith("after:")) {
+            String afterHeading = SetContentRules.trimUnicode(pos.substring("after:".length()));
+            int headingIndex = old.indexOf(afterHeading);
+            if (headingIndex < 0) {
+                throw SetContentRules.internal("Heading not found: \"" + afterHeading + "\". Use position=\"end\" or specify an existing heading.");
+            }
+            int lineEnd = old.indexOf('\n', headingIndex);
+            int insertPoint = lineEnd < 0 ? old.length() : lineEnd;
+            int next = findNextHeading(old, insertPoint);
+            int insertAt = next < 0 ? old.length() : next;
+            return new Applied<>(old.substring(0, insertAt) + "\n\n" + section + old.substring(insertAt), "after \"" + afterHeading + "\"");
+        }
+        throw SetContentRules.internal("Invalid position: \"" + pos + "\". Use \"end\", \"start\", or \"after:HEADING\".");
+    }
+
+    /**
+     * {@code find_next_heading} from {@code from}: the index of a line feed
+     * that starts a 1-6 {@code #} heading line.
+     */
+    private static int findNextHeading(String s, int from) {
+        for (int i = from; i < s.length(); i++) {
+            if (s.charAt(i) != '\n') {
+                continue;
+            }
+            int j = i + 1;
+            int hashes = 0;
+            while (j < s.length() && s.charAt(j) == '#' && hashes < 6) {
+                hashes++;
+                j++;
+            }
+            if (hashes >= 1 && j < s.length() && " \t\n\r\u000b\f".indexOf(s.charAt(j)) >= 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * {@code note.edit} (intentd's {@code apply_edit}): replaces the first
+     * exact match of {@code old}. Not ported: intentd's fallback that matches
+     * across comment-anchor markers (comments are not ported), so such an edit
+     * is "Text not found" here.
+     */
+    private Map<String, Object> edit(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        String oldText = requireStr(p, "old");
+        String newText = requireStr(p, "new");
+        if (oldText.isEmpty()) {
+            throw SetContentRules.internal("old is required and cannot be empty");
+        }
+        rejectLineNumbered(newText, "new");
+        Written<long[]> w = surgicalWrite(workspaceId, noteId,
+                old -> {
+                    if (old.isEmpty()) {
+                        return new Applied<>(newText, new long[] {-1, 1});
+                    }
+                    int idx = old.indexOf(oldText);
+                    if (idx < 0) {
+                        String searched = oldText.substring(0, oldText.offsetByCodePoints(0, Math.min(200, codePoints(oldText))));
+                        throw SetContentRules.internal("Text not found in note. Make sure old matches exactly (including whitespace and line breaks).\n\nNote content length: "
+                                + codePoints(old)
+                                + " chars.\n\nSearched for:\n"
+                                + searched
+                                + (codePoints(oldText) > 200 ? "..." : ""));
+                    }
+                    return new Applied<>(old.substring(0, idx) + newText + old.substring(idx + oldText.length()),
+                            new long[] {old.codePointCount(0, idx), 0});
+                });
+        boolean wasEmpty = w.info()[1] == 1;
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", w.after().id());
+        result.put("oldTextLength", wasEmpty ? 0 : codePoints(oldText));
+        result.put("newTextLength", codePoints(newText));
+        result.put("matchPosition", w.info()[0]);
+        putContentTail(result, w);
+        return result;
+    }
+
+    /**
+     * {@code note.editLines} (intentd's {@code apply_edit_lines}): replaces
+     * lines {@code start..end} (1-based, inclusive).
+     */
+    private Map<String, Object> editLines(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        for (String name : new String[] {"start", "end"}) {
+            if (p.raw().get(name) == null) {
+                throw RpcException.invalidParams("Missing required parameter: " + name);
+            }
+        }
+        String content = requireStr(p, "content");
+        // Non-numeric values become 0 so the "must be a positive integer" message follows, as in intentd.
+        long start = intLoose(p.raw().get("start"));
+        long end = intLoose(p.raw().get("end"));
+        rejectLineNumbered(content, "content");
+        Written<Void> w = surgicalWrite(workspaceId, noteId, old -> new Applied<>(applyEditLines(old, start, end, content), null));
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", w.after().id());
+        result.put("startLine", start);
+        result.put("endLine", end);
+        result.put("totalLinesBefore",
+                w.before()
+                 .content()
+                 .split("\n", -1)
+                 .length);
+        result.put("totalLinesAfter",
+                w.after()
+                 .content()
+                 .split("\n", -1)
+                 .length);
+        putContentTail(result, w);
+        return result;
+    }
+
+    static String applyEditLines(String old, long start, long end,
+            String content) {
+        if (start < 1) {
+            throw SetContentRules.internal("start must be a positive integer");
+        }
+        if (end < 1) {
+            throw SetContentRules.internal("end must be a positive integer");
+        }
+        if (start > end) {
+            throw SetContentRules.internal("start cannot be greater than end");
+        }
+        if (old.isEmpty()) {
+            return content;
+        }
+        String[] lines = old.split("\n", -1);
+        long total = lines.length;
+        if (start > total) {
+            throw SetContentRules.internal("start (" + start + ") exceeds total lines in note (" + total + ")");
+        }
+        if (end > total) {
+            throw SetContentRules.internal("end (" + end + ") exceeds total lines in note (" + total + ")");
+        }
+        var out = new ArrayList<String>(List.of(lines).subList(0, (int) start - 1));
+        if (!content.isEmpty()) {
+            out.addAll(List.of(content.split("\n", -1)));
+        }
+        out.addAll(List.of(lines).subList((int) end, lines.length));
+        return String.join("\n", out);
+    }
+
+    /**
+     * intentd's {@code parse_int_loose}: an integer, a float truncated, a
+     * string's leading integer, else 0.
+     */
+    private static long intLoose(Object value) {
+        if (value instanceof Long l) {
+            return l;
+        }
+        if (value instanceof Double d) {
+            return (long) (double) d;
+        }
+        if (value instanceof String s) {
+            String t = SetContentRules.trimUnicodeStart(s);
+            int i = 0;
+            if (i < t.length() && (t.charAt(i) == '+' || t.charAt(i) == '-')) {
+                i++;
+            }
+            int digits = i;
+            while (i < t.length() && t.charAt(i) >= '0' && t.charAt(i) <= '9') {
+                i++;
+            }
+            if (i == digits) {
+                return 0;
+            }
+            try {
+                return Long.parseLong(t.substring(0, i));
+            } catch (NumberFormatException e) {
+                return 0;
+            }
+        }
+        return 0;
     }
 
     /** The intentd {@code note_change_event} payload. */
