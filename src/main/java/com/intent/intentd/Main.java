@@ -1,15 +1,23 @@
 package com.intent.intentd;
 
+import com.intent.intentd.config.Config;
+import com.intent.intentd.config.TokenStore;
 import com.intent.intentd.json.Json;
 import com.intent.intentd.rpc.Router;
 import com.intent.intentd.service.NoteService;
+import com.intent.intentd.service.ServerService;
 import com.intent.intentd.service.SystemService;
 import com.intent.intentd.service.WorkspaceService;
 import com.intent.intentd.store.Store;
+import com.intent.intentd.tls.SelfSignedCert;
+import com.intent.intentd.transport.HostAddresses;
 import com.intent.intentd.transport.UdsClient;
 import com.intent.intentd.transport.UdsServer;
+import com.intent.intentd.transport.WsServer;
+import com.intent.intentd.transport.WssController;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 
@@ -18,9 +26,11 @@ public final class Main {
             usage: intentd-java [--data-dir <dir>] <command>
 
             commands:
-              serve                      run the daemon on <data-dir>/intentd.sock
+              serve [--insecure]         run the daemon on <data-dir>/intentd.sock, plus WSS when
+                                         server.wsApi.enabled is true (--insecure: plain ws, no auth)
               call <method> [<params>]   send one JSON-RPC request; params is a JSON object
               status                     same as: call system.status
+              pair                       same as: call pairing.getInfo
               stop                       same as: call system.shutdown
               version                    print versions
 
@@ -43,7 +53,8 @@ public final class Main {
         Path socket = dataDir.resolve("intentd.sock");
         String command = args[i];
         switch (command) {
-            case "serve" -> serve(dataDir, socket);
+            case "serve" -> serve(dataDir, socket, i + 1 < args.length && args[i + 1].equals("--insecure"));
+            case "pair" -> System.exit(call(socket, "pairing.getInfo", "{}"));
             case "call" -> {
                 if (i + 1 >= args.length) fail("call needs a method");
                 String params = i + 2 < args.length ? args[i + 2] : "{}";
@@ -63,23 +74,63 @@ public final class Main {
         return Path.of(System.getProperty("user.home"), ".local", "share", "intentd-java");
     }
 
-    private static void serve(Path dataDir, Path socket) throws Exception {
+    private static void serve(Path dataDir, Path socket, boolean insecureFlag) throws Exception {
+        boolean insecure = insecureFlag || "1".equals(System.getenv("INTENTD_INSECURE"));
         var stopped = new CountDownLatch(1);
         var router = new Router();
         try (var store = new Store(dataDir.resolve("intentd.db"))) {
-            var server = new UdsServer(socket, router);
+            var config = new Config(dataDir.resolve("config.json"));
+            var tokens = new TokenStore(dataDir.resolve("secrets.json"));
+            var cert = SelfSignedCert.loadOrCreate(dataDir, HostAddresses.availableIpv4());
+            var wsOptions = new WsServer.Options(insecure,
+                    Duration.ofMillis(envLong("INTENTD_HEARTBEAT_INTERVAL_MS", 30_000)),
+                    Duration.ofMillis(envLong("INTENTD_HEARTBEAT_TIMEOUT_MS", 60_000)));
+            var wss = new WssController(new WsServer(cert, tokens, router, wsOptions), config, portOverride());
+
+            var uds = new UdsServer(socket, router);
             var workspaces = new WorkspaceService(store);
             workspaces.register(router);
             new NoteService(store, workspaces).register(router);
-            new SystemService(store, server::clientCount, stopped::countDown).register(router);
+            new SystemService(store, uds::clientCount, stopped::countDown, wss, cert).register(router);
+            new ServerService(config, tokens, cert, wss).register(router);
 
-            server.start();
+            if (insecure) System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
+            if (config.wsEnabled()) {
+                try {
+                    wss.start();
+                } catch (IOException e) {
+                    System.err.println("cannot start the WSS listener: " + e.getMessage());
+                    System.exit(1);
+                }
+            }
+            uds.start();
             Runtime.getRuntime().addShutdownHook(new Thread(stopped::countDown));
-            System.err.println("intentd-java " + Version.DAEMON + " listening on " + socket);
+            System.err.println("intentd-java " + Version.DAEMON + " listening on " + socket
+                    + (wss.isRunning() ? " and " + (insecure ? "ws" : "wss") + " port " + wss.server().port() : ""));
             stopped.await();
-            server.close();
+            wss.stop();
+            uds.close();
             System.err.println("intentd-java stopped");
         }
+    }
+
+    private static Integer portOverride() {
+        String raw = System.getenv("INTENTD_TCP_PORT");
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            int port = Integer.parseInt(raw.strip());
+            if (port < 0 || port > 65535) throw new NumberFormatException();
+            return port;
+        } catch (NumberFormatException e) {
+            fail("INTENTD_TCP_PORT must be a port number: " + raw);
+            return null;
+        }
+    }
+
+    private static long envLong(String name, long fallback) {
+        String raw = System.getenv(name);
+        if (raw == null || raw.isBlank()) return fallback;
+        return Long.parseLong(raw.strip());
     }
 
     @SuppressWarnings("unchecked")

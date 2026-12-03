@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of the native binary over its Unix socket.
+# End-to-end check of the native binary over its Unix socket and WSS listener.
 # Writes a transcript to target/e2e-report.md and exits nonzero on the first failed check.
 set -euo pipefail
 
@@ -9,6 +9,7 @@ report="$root/target/e2e-report.md"
 data="$(mktemp -d)"
 sock="$data/intentd.sock"
 pass=0
+export INTENTD_HEARTBEAT_INTERVAL_MS=300 INTENTD_HEARTBEAT_TIMEOUT_MS=1000
 
 [[ -x "$bin" ]] || { echo "missing native binary: $bin (run: mvn -Pnative package)" >&2; exit 2; }
 
@@ -107,6 +108,92 @@ wait "$daemon" || true
 daemon=$!
 for _ in $(seq 1 100); do [[ -S "$sock" ]] && break; sleep 0.02; done
 check "data survives a restart (read)" '"java-port-2"' "$(call workspace.list)"
+
+# ---- WSS listener (§1.1, §1.2, §2, §4) ----
+field() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+probe() { python3 -I "$root/scripts/wsprobe.py" "$@" 2>&1 || true; }
+restart_daemon() {
+  "$bin" --data-dir "$data" stop >/dev/null 2>&1 || true
+  wait "$daemon" || true
+  "$bin" --data-dir "$data" serve 2>>"$data/daemon.log" &
+  daemon=$!
+  for _ in $(seq 1 100); do [[ -S "$sock" ]] && break; sleep 0.02; done
+}
+
+check "WSS is off by default" '"listenMode":"uds"' "$(call system.status)"
+check "pairing.getInfo with the listener down is listener-down" '"code":"listener-down"' "$(call pairing.getInfo)"
+check "settings.update enables WSS live" '"path":"server.wsApi.enabled","value":true' \
+  "$(call settings.update '{"changes":[{"path":"server.wsApi.enabled","value":true}]}')"
+check "system.status reports both transports" '"transports":["uds","wss"]' "$(call system.status)"
+info="$(call server.pairingInfo)"
+port="$(printf '%s' "$info" | field port)"
+token="$(printf '%s' "$info" | field token)"
+fp="$(printf '%s' "$info" | field certFingerprint)"
+check "first start selects a port from 5181 up (got $port)" 'ok' "$( ((port >= 5181)) && echo ok)"
+check "selected port is persisted" "\"server.wsApi.port\":$port" "$(cat "$data/config.json")"
+check "token is 64 hex chars" 'ok' "$([[ "$token" =~ ^[0-9a-f]{64}$ ]] && echo ok)"
+check "secret and key files are 0600" '600 600' "$(stat -c %a "$data/secrets.json" "$data/ws-key.pem" | tr '\n' ' ')"
+check "pairing.getInfo on a loopback bind names the fix" 'bound to loopback only' "$(call pairing.getInfo)"
+check "GET /health over TLS" '{"status":"ok","clients":' "$(curl -sk "https://127.0.0.1:$port/health")"
+check "plain HTTP to the TLS port fails" 'no-http' "$(curl -s --max-time 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1 || echo no-http)"
+
+p=(--port "$port" --token "$token" --fp "$fp")
+check "TLS fingerprint matches certFingerprint (pinning)" 'pinned' "$(probe "${p[@]}" fingerprint)"
+check "a wrong pinned fingerprint is rejected" 'fingerprint mismatch' "$(probe --port "$port" --token "$token" --fp "AA:BB" fingerprint)"
+check "upgrade with Authorization: Bearer is 101" '101' "$(probe "${p[@]}" status header)"
+check "upgrade with ?token= is 101" '101' "$(probe "${p[@]}" status query)"
+check "upgrade without a token is 401" '401' "$(probe "${p[@]}" status none)"
+check "upgrade with a wrong token is 401" '401' "$(probe "${p[@]}" status bad)"
+check "cross-origin upgrade is 403" '403' "$(probe "${p[@]}" status header https://evil.example)"
+check "Origin: null is 403" '403' "$(probe "${p[@]}" status header null)"
+check "loopback origin is allowed" '101' "$(probe "${p[@]}" status header http://localhost:5173)"
+check "file:// origin is allowed" '101' "$(probe "${p[@]}" status header file://)"
+check "/tunnel (not ported) is 404" '404' "$(probe "${p[@]}" status header - /tunnel)"
+
+check "JSON-RPC over WSS" '"transports":["uds","wss"]' "$(probe "${p[@]}" call system.status)"
+check "notes are shared across transports" '"java-port"' "$(probe "${p[@]}" call workspace.list)"
+check "system.shutdown over WSS is -32001" '"code":-32001' "$(probe "${p[@]}" call system.shutdown)"
+check "server.pairingInfo over WSS is -32001" '"code":-32001' "$(probe "${p[@]}" call server.pairingInfo)"
+check "disabling WSS from WSS is refused" 'use UDS' \
+  "$(probe "${p[@]}" call settings.update '{"changes":[{"path":"server.wsApi.enabled","value":false}]}')"
+check "fragmented message with an interleaved ping" 'pong+' "$(probe "${p[@]}" fragmented)"
+check "binary frame closes with 1003" 'closed 1003' "$(probe "${p[@]}" binary)"
+check "unmasked client frame closes with 1002" 'closed 1002' "$(probe "${p[@]}" unmasked)"
+check "41 MiB message closes with 1009" 'closed 1009' "$(probe "${p[@]}" oversize 41943041)"
+check "a peer that never pongs is reaped" 'dropped after' "$(probe "${p[@]}" idle 10)"
+
+check "server.rotateToken returns a new token" '"token":"' "$(call server.rotateToken)"
+new_token="$(call server.pairingInfo | field token)"
+check "the old token is now 401" '401' "$(probe "${p[@]}" status header)"
+check "the new token is 101" '101' "$(probe --port "$port" --token "$new_token" --fp "$fp" status header)"
+p=(--port "$port" --token "$new_token" --fp "$fp")
+
+probe "${p[@]}" await-close >"$data/await.out" &
+waiter=$!
+for _ in $(seq 1 100); do grep -q ready "$data/await.out" 2>/dev/null && break; sleep 0.05; done
+call settings.update '{"changes":[{"path":"server.wsApi.enabled","value":false}]}' >/dev/null
+wait "$waiter" || true
+check "disabling WSS closes clients with 1001" 'closed 1001' "$(cat "$data/await.out")"
+check "listener is down after disable" 'down' "$(curl -sk --max-time 2 "https://127.0.0.1:$port/health" >/dev/null 2>&1 || echo down)"
+
+call settings.update '{"changes":[{"path":"server.wsApi.enabled","value":true}]}' >/dev/null
+restart_daemon
+check "WSS starts at boot on the saved port" "\"port\":$port" "$(call system.status)"
+check "the certificate is reused across restarts" "\"certFingerprint\":\"$fp\"" "$(call server.pairingInfo)"
+check "boot WSS still serves JSON-RPC" '"running":true' "$(probe "${p[@]}" call system.status)"
+
+idata="$(mktemp -d)"
+printf '{"server.wsApi.enabled":true}\n' >"$idata/config.json"
+INTENTD_TCP_PORT=0 "$bin" --data-dir "$idata" serve --insecure 2>"$idata/daemon.log" &
+insecure_daemon=$!
+for _ in $(seq 1 100); do [[ -S "$idata/intentd.sock" ]] && break; sleep 0.02; done
+iport="$("$bin" --data-dir "$idata" call system.status | field port)"
+check "insecure mode serves plain ws without a token (port $iport)" '"running":true' \
+  "$(python3 -I "$root/scripts/wsprobe.py" --port "$iport" --insecure call system.status 2>&1)"
+check "insecure mode logs a warning" 'WARNING: insecure mode' "$(cat "$idata/daemon.log")"
+"$bin" --data-dir "$idata" stop >/dev/null 2>&1 || true
+wait "$insecure_daemon" || true
+rm -rf "$idata"
 
 rss_kb="$(ps -o rss= -p "$daemon" | tr -d ' ')"
 {

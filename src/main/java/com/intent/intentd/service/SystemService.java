@@ -5,6 +5,8 @@ import com.intent.intentd.rpc.Params;
 import com.intent.intentd.rpc.Router;
 import com.intent.intentd.rpc.RpcException;
 import com.intent.intentd.store.Store;
+import com.intent.intentd.tls.SelfSignedCert;
+import com.intent.intentd.transport.WssController;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,12 +17,16 @@ public final class SystemService {
     private final Store store;
     private final IntSupplier clientCount;
     private final Runnable shutdown;
+    private final WssController wss;
+    private final SelfSignedCert cert;
     private final long startedAtMillis = System.currentTimeMillis();
 
-    public SystemService(Store store, IntSupplier clientCount, Runnable shutdown) {
+    public SystemService(Store store, IntSupplier clientCount, Runnable shutdown, WssController wss, SelfSignedCert cert) {
         this.store = store;
         this.clientCount = clientCount;
         this.shutdown = shutdown;
+        this.wss = wss;
+        this.cert = cert;
     }
 
     public void register(Router router) {
@@ -67,10 +73,13 @@ public final class SystemService {
         var runtime = Runtime.getRuntime();
         var m = new LinkedHashMap<String, Object>();
         m.put("running", true);
-        m.put("listenMode", "uds");
-        m.put("transports", List.of("uds"));
-        m.put("port", null);
-        m.put("clients", clientCount.getAsInt());
+        boolean wssUp = wss.isRunning();
+        m.put("listenMode", wssUp ? "both" : "uds");
+        m.put("transports", wssUp ? List.of("uds", "wss") : List.of("uds"));
+        m.put("port", wssUp ? wss.server().port() : null);
+        m.put("clients", clientCount.getAsInt() + wss.server().clientCount());
+        m.put("fingerprint", cert.fingerprint());
+        m.put("localIps", wssUp ? wss.server().binds() : List.of());
         m.put("agents", 0);
         m.put("version", Version.DAEMON);
         m.put("implementation", "intentd-java");
