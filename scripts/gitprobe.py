@@ -18,6 +18,7 @@ def git(cwd, *args):
 
 def main():
     sock, root, scratch = sys.argv[1], sys.argv[2], sys.argv[3]
+    data_dir = sys.argv[4] if len(sys.argv) > 4 else None
     origin, repo, other = (os.path.join(scratch, n) for n in ("origin.git", "My Repo", "other"))
     git(scratch, "init", "-q", "--bare", "-b", "main", origin)
     git(scratch, "clone", "-q", origin, repo)
@@ -249,6 +250,93 @@ def main():
     bwrites["renameMissing"] = bw("git.renameBranch", oldBranchName="ghost", newBranchName="x")
     bwrites["renameSame"] = bw("git.renameBranch", oldBranchName="x", newBranchName="x")
     bwrites["noTarget"] = bw("git.checkMergeConflicts")
+    # git.push / git.fetch / git.pull against the bare origin.
+    pp = os.path.join(scratch, "pp")
+    git(scratch, "clone", "-q", origin, pp)
+    nw = create(repositoryPath=pp, branch="pushme", skipBaseRefresh=True)["result"]["workspace"]
+    nwt = nw["worktreePath"]
+    for d in (nwt, other):
+        git(d, "config", "user.name", "Probe")
+        git(d, "config", "user.email", "probe@example.com")
+    def commit_file(d, name, text, msg):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+        git(d, "add", name)
+        git(d, "commit", "-qm", msg)
+    commit_file(nwt, "p1.txt", "one\n", "p1")
+    net = lambda m, **p: err(c.call(m, {"workspaceId": nw["id"], **p}))
+    pushed = net("git.push")
+    network = {"push": {**pushed, "pushedSha": pushed.get("pushedSha") == git(nwt, "rev-parse", "HEAD")},
+               "remoteHas": git(origin, "rev-parse", "refs/heads/pushme") == git(nwt, "rev-parse", "HEAD")}
+    git(other, "fetch", "-q", "origin")
+    git(other, "checkout", "-q", "-b", "pushme", "origin/pushme")
+    commit_file(other, "p2.txt", "two\n", "p2")
+    git(other, "push", "-q", "origin", "pushme")
+    commit_file(nwt, "p3.txt", "three\n", "p3")
+    network["rejected"] = net("git.push")
+    network["fetch"] = net("git.fetch")
+    network["tracking"] = git(nwt, "rev-parse", "origin/pushme") == git(other, "rev-parse", "HEAD")
+    with open(os.path.join(nwt, "dirty.txt"), "w") as f:
+        f.write("local\n")
+    pull = lambda **p: err(c.call("git.pull", {"repoPath": nwt, **p}))
+    network["pull"] = pull(branchName="pushme")
+    network["afterPull"] = {"log": git(nwt, "log", "--format=%s", "-3").split("\n"), "dirtyKept": os.path.exists(os.path.join(nwt, "dirty.txt")),
+                            "stashes": git(nwt, "stash", "list")}
+    # The same change already upstream (intentd bug #21): git skips it.
+    commit_file(other, "dup.txt", "dup\n", "dup upstream")
+    git(other, "push", "-q", "origin", "pushme")
+    commit_file(nwt, "dup.txt", "dup\n", "dup local")
+    network["alreadyUpstream"] = pull(branchName="pushme")
+    network["afterDup"] = git(nwt, "log", "--format=%s", "-2").split("\n")
+    network["otherBranch"] = pull(branchName="main")
+    network["missingRemote"] = pull(branchName="nope")
+    network["blank"] = pull(branchName=" ")
+    network["missingWs"] = err(c.call("git.push", {"workspaceId": "ghost"}))
+    # git.clone: an immediate ack, then git:clone:progress frames and one git:clone:done.
+    sub = Conn(sock)
+    sub.call("events.subscribe", {"eventTypes": ["git:clone:*"]})
+    clones = os.path.join(scratch, "clones")
+    ack = c.call("git.clone", {"url": origin, "parentDir": clones, "requestId": "clone-1"})["result"]
+    frames = []
+    for _ in range(40):
+        frames += [e["event"] for e in sub.events(0.5)]
+        if any(f["type"] == "git:clone:done" for f in frames):
+            break
+    ok_frames = [f for f in frames if f["data"]["requestId"] == "clone-1"]
+    bad = c.call("git.clone", {"url": os.path.join(scratch, "missing.git"), "parentDir": clones, "targetName": "bad", "requestId": "clone-2"})["result"]
+    for _ in range(40):
+        more = [e["event"] for e in sub.events(0.5)]
+        frames += more
+        if any(f["type"] == "git:clone:done" and f["data"]["requestId"] == "clone-2" for f in frames):
+            break
+    bad_done = [f["data"] for f in frames if f["type"] == "git:clone:done" and f["data"]["requestId"] == "clone-2"]
+    clone = {
+        "ack": {**ack, "targetPath": ack["targetPath"].replace(scratch, "<scratch>")},
+        "phases": [f["data"]["phase"] for f in ok_frames if f["type"] == "git:clone:progress"][:1] + [f["data"]["phase"] for f in ok_frames if f["type"] == "git:clone:progress"][-1:],
+        "progressKeys": sorted(next(f["data"] for f in ok_frames if f["type"] == "git:clone:progress")),
+        "done": [f["data"] for f in ok_frames if f["type"] == "git:clone:done"],
+        "cloned": os.path.isdir(os.path.join(clones, "origin", ".git")),
+        "failed": [{k: (v.replace(scratch, "<scratch>") if isinstance(v, str) else v) for k, v in d.items()} for d in bad_done],
+        "badAck": bad["requestId"],
+        "errors": [err(c.call("git.clone", {"url": origin, "parentDir": clones})), err(c.call("git.clone", {"url": " ", "parentDir": clones})),
+                   err(c.call("git.clone", {"url": origin, "parentDir": clones, "targetName": "a/b"})), err(c.call("git.clone", {"url": origin}))],
+    }
+    clone["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2].replace(scratch, "<scratch>") if isinstance(e[2], str) else e[2]] for e in clone["errors"]]
+    # gitRoot.list and gitRootId-scoped reads (registration is MCP-only: seed one row directly).
+    roots = {"empty": c.call("gitRoot.list", {"workspaceId": w1["id"]})["result"]}
+    if data_dir:
+        import sqlite3
+        db = sqlite3.connect(os.path.join(data_dir, "intentd.db"))
+        db.execute("INSERT INTO workspace_git_root (id, workspace_id, path, source, repo_name, registered_by_agent_ids, created_at, updated_at) "
+                   "VALUES ('wgr-seeded', ?, ?, 'agent', 'pp', '[\"agent-1\"]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')", (w1["id"], pp))
+        db.commit()
+        db.close()
+        listed = c.call("gitRoot.list", {"workspaceId": w1["id"]})["result"]["gitRoots"]
+        roots["listed"] = [{**r, "path": r["path"].replace(scratch, "<scratch>")} for r in listed]
+        roots["scopedStatus"] = c.call("git.status", {"workspaceId": w1["id"], "gitRootId": "wgr-seeded"})["result"]["branch"]
+        roots["scopedCommits"] = [i["message"] for i in c.call("git.commits", {"workspaceId": w1["id"], "gitRootId": "wgr-seeded", "limit": 1})["result"]["items"]]
+        roots["foreign"] = err(c.call("git.status", {"workspaceId": w4["id"], "gitRootId": "wgr-seeded"}))
+    roots["missingWs"] = err(c.call("gitRoot.list", {"workspaceId": "ghost"}))
     missing = os.path.join(scratch, "nope")
     branches = {
         "local": c.call("git.getBranches", {"repoPath": repo})["result"],
@@ -264,7 +352,7 @@ def main():
                    err(c.call("git.branchStatus", {"workspaceId": "ghost", "gitRootId": "wgr-1", "branchName": "x"}))],
     }
     branches["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2]] for e in branches["errors"]]
-    print(json.dumps({"branchWrites": bwrites, "agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
+    print(json.dumps({"gitRoots": roots, "clone": clone, "network": network, "branchWrites": bwrites, "agentCommit": agent_commit, "diffs": diffs, "numstat": numstat, "showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
                       "checkedOut": checked_out, "noLeftover": leftover, "refresh": refresh, "skipped": skipped,
                       "plain": plain, "cleaned": cleaned, "errors": errors}))
 

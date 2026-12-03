@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -12,7 +13,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -25,8 +31,10 @@ import dev.intentapp.intentd.service.GitCli.Result;
 import dev.intentapp.intentd.service.GitCommit.Outcome;
 import dev.intentapp.intentd.service.GitDiff.Budget;
 import dev.intentapp.intentd.service.GitHistory.Commit;
+import dev.intentapp.intentd.service.GitRemoteOps.PushOutcome;
 import dev.intentapp.intentd.service.GitStatus.FileStatus;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.GitRootRow;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
@@ -59,6 +67,11 @@ public final class GitService {
         router.register("git.renameBranch", (p, c) -> branchWrite(p, "rename"));
         router.register("git.removeLockFile", (p, c) -> removeLockFile(p));
         router.register("git.checkMergeConflicts", (p, c) -> checkMergeConflicts(p));
+        router.register("git.push", (p, c) -> push(p));
+        router.register("git.fetch", (p, c) -> fetch(p));
+        router.register("git.pull", (p, c) -> pull(p));
+        router.register("git.clone", (p, c) -> cloneRepo(p));
+        router.register("gitRoot.list", (p, c) -> gitRootList(p));
         router.register("git.getBranches", (p, c) -> getBranches(p));
         router.register("git.branchStatus", (p, c) -> branchStatus(p));
         router.register("git.getRemoteUrl", (p, c) -> remoteUrl(p));
@@ -95,8 +108,11 @@ public final class GitService {
         if (gitRootId == null) {
             return worktreePath(w);
         }
-        // Secondary git roots come with gitRoot.*; until then every id is unknown.
-        throw RpcException.invalidParams("invalid params: Unknown git root: " + gitRootId);
+        // An unknown id and another workspace's root fail identically.
+        GitRootRow root = store.tx(db -> store.findGitRoot(db, gitRootId))
+                               .filter(r -> w.id().equals(r.str("workspace_id")))
+                               .orElseThrow(() -> RpcException.invalidParams("invalid params: Unknown git root: " + gitRootId));
+        return Path.of(root.str("path"));
     }
 
     /**
@@ -1111,5 +1127,225 @@ public final class GitService {
         m.put("targetBranch", target);
         m.put("currentBranch", current);
         return m;
+    }
+
+    // ---- network -----------------------------------------------------------------------------
+
+    static final Duration PULL_TIMEOUT = Duration.ofSeconds(120);
+
+    private Map<String, Object> push(Params p) {
+        String id = requireWorkspace(p);
+        Object fv = p.raw().get("force");
+        boolean force = Boolean.TRUE.equals(fv) || "true".equals(fv);
+        WorkspaceRow w = writeWorkspace(id, "Failed to push");
+        Path wt = writeWorktree(w, id, "Failed to push");
+        PushOutcome out;
+        Map<String, Object> st;
+        synchronized (lockFor(wt)) {
+            String branch = GitStatus.currentBranch(wt);
+            if (branch.isEmpty()) {
+                throw RpcException.internal("Failed to push: no branch checked out (detached HEAD?)");
+            }
+            out = GitRemoteOps.push(wt, "origin", branch, force);
+        }
+        if (events != null) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", w.id());
+            data.put("operation", "push");
+            data.put("branch", out.branch());
+            data.put("commit", out.sha());
+            data.put("force", force);
+            events.publish("git:push", w.id(), data);
+        }
+        publishStatus(w.id(), wt);
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", true);
+        m.put("branch", out.branch());
+        m.put("pushedSha", out.sha());
+        return m;
+    }
+
+    private Map<String, Object> fetch(Params p) {
+        String id = requireWorkspace(p);
+        WorkspaceRow w = writeWorkspace(id, "Failed to fetch");
+        Path wt = writeWorktree(w, id, "Failed to fetch");
+        synchronized (lockFor(wt)) {
+            String branch = GitStatus.currentBranch(wt);
+            if (branch.isEmpty()) {
+                throw RpcException.internal("Failed to fetch: no branch checked out (detached HEAD?)");
+            }
+            GitRemoteOps.fetch(wt, "origin", branch);
+        }
+        publishStatus(w.id(), wt);
+        return Map.of("ok", true);
+    }
+
+    /**
+     * {@code find_workspace_by_worktree_path}: the workspace whose worktree is
+     * this path.
+     */
+    private Optional<WorkspaceRow> workspaceByWorktree(Path repo) {
+        Path target;
+        try {
+            target = repo.toRealPath();
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+        List<WorkspaceRow> all = store.tx(db -> store.listWorkspacesPage(db, true, true, null, null, Integer.MAX_VALUE));
+        return all.stream()
+                  .filter(w -> {
+                      String wt = w.str("worktree_path");
+                      if (wt == null) {
+                          return false;
+                      }
+                      try {
+                          return Path.of(wt)
+                                  .toRealPath()
+                                  .equals(target);
+                      } catch (IOException e) {
+                          return false;
+                      }
+                  })
+                  .findFirst();
+    }
+
+    /**
+     * {@code git.pull}: path-based; ordinary failures are {@code { ok: false,
+     * error }}.
+     */
+    private Map<String, Object> pull(Params p) {
+        String repoPath = requireStr(p, "repoPath");
+        String branch = requireStr(p, "branchName");
+        Path repo = validateRepoPath(repoPath);
+        if (branch.isBlank()) {
+            throw RpcException.invalidParams("branchName is required");
+        }
+        Map<String, Object> out;
+        var task = Executors.newVirtualThreadPerTaskExecutor();
+        try {
+            var future = task.submit(() -> GitRemoteOps.pull(repo, branch));
+            out = future.get(PULL_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            out = new LinkedHashMap<>();
+            out.put("ok", false);
+            out.put("error", "git.pull timed out after " + PULL_TIMEOUT.toSeconds() + "s");
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RpcException rpc) {
+                throw rpc;
+            }
+            throw RpcException.internal("git.pull task failed: " + e.getCause());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw RpcException.internal("git.pull task failed: interrupted");
+        } finally {
+            task.shutdown();
+        }
+        if (Boolean.TRUE.equals(out.get("ok"))) {
+            Optional<WorkspaceRow> w = workspaceByWorktree(repo);
+            if (w.isPresent() && events != null) {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("workspaceId", w.get().id());
+                data.put("operation", "pull");
+                data.put("branch", branch);
+                events.publish("git:pull", w.get().id(),
+                        data);
+                publishStatus(w.get().id(), repo);
+            }
+        }
+        return out;
+    }
+
+    // ---- clone -------------------------------------------------------------------------------
+
+    /**
+     * {@code git.clone}: acknowledge at once; the clone streams {@code
+     * git:clone:*} events.
+     */
+    private Map<String, Object> cloneRepo(Params p) {
+        String url = requireStr(p, "url");
+        String parentDir = requireStr(p, "parentDir");
+        String targetName = p.raw().get("targetName") instanceof String s ? s : null;
+        String requestId = p.raw().get("requestId") instanceof String s && !s.isBlank()
+                ? s
+                : null;
+        if (url.isBlank()) {
+            throw RpcException.invalidParams("invalid params: url is required");
+        }
+        Path target = GitClone.resolveTarget(parentDir, url, targetName);
+        if (Files.exists(target)) {
+            throw RpcException.internal("target already exists: " + target);
+        }
+        if (events == null) {
+            throw RpcException.internal("event bus not wired; git.clone requires streaming");
+        }
+        String id = requestId != null ? requestId : UUID.randomUUID().toString();
+        Thread.ofVirtual()
+                .name("git-clone-" + id)
+                .start(() -> GitClone.run(events, id, url, target));
+        var m = new LinkedHashMap<String, Object>();
+        m.put("requestId", id);
+        m.put("targetPath", target.toString());
+        return m;
+    }
+
+    // ---- gitRoot.list ------------------------------------------------------------------------
+
+    /** The wire {@code WorkspaceGitRoot}, plus the live {@code branch}. */
+    static Map<String, Object> gitRootWire(GitRootRow r) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", r.str("id"));
+        m.put("workspaceId", r.str("workspace_id"));
+        m.put("path", r.str("path"));
+        m.put("source", r.str("source"));
+        if (r.str("repo_owner") != null) {
+            m.put("repoOwner", r.str("repo_owner"));
+        }
+        if (r.str("repo_name") != null) {
+            m.put("repoName", r.str("repo_name"));
+        }
+        try {
+            Object agents = Json.parse(r.str("registered_by_agent_ids"));
+            if (agents instanceof List<?> l && !l.isEmpty()) {
+                m.put("registeredByAgentIds", l);
+            }
+        } catch (ParseException ignored) {
+            // A malformed column reads as empty.
+        }
+        if (r.str("registered_commit_sha") != null) {
+            m.put("registeredCommitSha", r.str("registered_commit_sha"));
+        }
+        if (r.cols().get("pr_number") != null) {
+            m.put("prNumber", r.cols().get("pr_number"));
+        }
+        if (r.str("pr_url") != null) {
+            m.put("prUrl", r.str("pr_url"));
+        }
+        if (r.str("pr_status") != null) {
+            m.put("prStatus", r.str("pr_status"));
+        }
+        if (r.str("pull_requests") != null) {
+            try {
+                m.put("pullRequests", Json.parse(r.str("pull_requests")));
+            } catch (ParseException ignored) {
+                // Omitted when unreadable.
+            }
+        }
+        m.put("createdAt", r.str("created_at"));
+        m.put("updatedAt", r.str("updated_at"));
+        String branch = GitStatus.currentBranch(Path.of(r.str("path")));
+        if (!branch.isEmpty()) {
+            m.put("branch", branch);
+        }
+        return m;
+    }
+
+    private Map<String, Object> gitRootList(Params p) {
+        String id = requireWorkspace(p);
+        store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("not found: workspace " + id));
+        var rows = store.tx(db -> store.listGitRoots(db, id));
+        return Map.of("gitRoots",
+                rows.stream()
+                    .map(GitService::gitRootWire)
+                    .toList());
     }
 }

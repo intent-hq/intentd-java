@@ -325,6 +325,27 @@ public final class Store implements AutoCloseable {
         ALTER TABLE workspace ADD COLUMN branch_auto_generated INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE workspace ADD COLUMN auto_commit_enabled INTEGER;
         """,
+        // Secondary git roots of a workspace (agent-registered or auto-detected submodules).
+        """
+        CREATE TABLE workspace_git_root (
+          id                      TEXT PRIMARY KEY,
+          workspace_id            TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          path                    TEXT NOT NULL,
+          source                  TEXT NOT NULL CHECK (source IN ('agent', 'auto')),
+          repo_owner              TEXT,
+          repo_name               TEXT,
+          registered_by_agent_ids TEXT NOT NULL DEFAULT '[]',
+          pr_number               INTEGER,
+          pr_url                  TEXT,
+          pr_status               TEXT,
+          pull_requests           TEXT,
+          created_at              TEXT NOT NULL,
+          updated_at              TEXT NOT NULL,
+          registered_commit_sha   TEXT
+        );
+        CREATE INDEX idx_workspace_git_root_workspace ON workspace_git_root(workspace_id);
+        CREATE UNIQUE INDEX idx_workspace_git_root_identity ON workspace_git_root(workspace_id, path);
+        """,
     };
 
     /**
@@ -619,6 +640,60 @@ public final class Store implements AutoCloseable {
      * The per-workspace {@code git.autoCommit} override seeded at create
      * (store-only).
      */
+    /** A {@code workspace_git_root} row as column → value. */
+    public record GitRootRow(Map<String, Object> cols) {
+        public String str(String col) {
+            return cols.get(col) instanceof String s ? s : null;
+        }
+    }
+
+    private static final List<String> GIT_ROOT_COLUMNS = List.of(
+            "id",
+            "workspace_id",
+            "path",
+            "source",
+            "repo_owner",
+            "repo_name",
+            "registered_by_agent_ids",
+            "registered_commit_sha",
+            "pr_number",
+            "pr_url",
+            "pr_status",
+            "pull_requests",
+            "created_at",
+            "updated_at");
+
+    private static GitRootRow gitRoot(ResultSet rs) throws SQLException {
+        var m = new LinkedHashMap<String, Object>();
+        for (String col : GIT_ROOT_COLUMNS) {
+            Object v = rs.getObject(col);
+            m.put(col, v instanceof Integer n ? Long.valueOf(n) : v);
+        }
+        return new GitRootRow(m);
+    }
+
+    public List<GitRootRow> listGitRoots(Connection c, String workspaceId) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + String.join(",", GIT_ROOT_COLUMNS) + " FROM workspace_git_root WHERE workspace_id = ? ORDER BY created_at")) {
+            ps.setString(1, workspaceId);
+            var out = new ArrayList<GitRootRow>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(gitRoot(rs));
+                }
+            }
+            return out;
+        }
+    }
+
+    public Optional<GitRootRow> findGitRoot(Connection c, String id) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT " + String.join(",", GIT_ROOT_COLUMNS) + " FROM workspace_git_root WHERE id = ?")) {
+            ps.setString(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(gitRoot(rs)) : Optional.empty();
+            }
+        }
+    }
+
     /**
      * The per-workspace {@code git.autoCommit} override, or null when unset (or
      * no such workspace).
