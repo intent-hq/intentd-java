@@ -576,6 +576,11 @@ check 'workspace.getSetupScript / saveSetupScript keep the script in the repo co
 check 'workspace.detectProjectType (later manifests win) and generateSetupScript templates' '"detectNone": {"projectType": null}, "detect": {"projectType": "rust"}, "generate": {"setupScript": {"script": "#!/usr/bin/env bash\nset -euo pipefail\n# Available variables: $MAIN_CHECKOUT, $WORKTREE_PATH, $BRANCH_NAME, $SOURCE_BRANCH\n\n# Copy environment files from the main checkout\nfor envfile in .env .env.local .env.development .env.development.local; do\n  if [ -f \"$MAIN_CHECKOUT/$envfile\" ]; then\n    cp \"$MAIN_CHECKOUT/$envfile\" \"./$envfile\"\n    echo \"Copied $envfile\"\n  fi\ndone\n\necho \"Fetching Cargo dependencies...\"\ncargo fetch\n", "projectType": "rust", "updatedAt": "<ms>", "generatedBy": "agent"}}' "$up"
 check 'setup-script errors follow intentd' '"errors": {"getUnknown": [-32602, "Workspace not found", {"code": "not-found"}], "noWorkspace": [-32602, "Missing required parameter: workspaceId", {"code": "invalid-params"}], "noScript": [-32602, "Missing required parameter: script", {"code": "invalid-params"}], "badSetupType": [-32602, "invalid params: invalid type: integer `5`, expected a string", {"code": "invalid-params"}]}' "$up"
 
+# ---- archive scripts (intent-hq/intent#8850) ----
+ascratch="$data/archive-scratch"; mkdir -p "$ascratch"
+ap="$(python3 -I "$root/scripts/archiveprobe.py" "$sock" "$ascratch" 2>&1 || true)"
+check 'the repo archiveScript runs once per Active to Archived flip and on delete of an active workspace; a failure shows on the card' '"archive": ["arch-a arepo arepo arepo"], "archiveAgain": 1, "afterUnarchive": 2, "noLeftovers": [], "delete": "arch-del arepo arepo arepo", "failure": "Archive script failed (exit code 4)."' "$ap"
+
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"
 check "note.create converts @@@task blocks into child task notes, with header warnings" \
