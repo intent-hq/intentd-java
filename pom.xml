@@ -92,6 +92,9 @@
               <buildArgs>
                 <buildArg>--no-fallback</buildArg>
                 <buildArg>-march=compatibility</buildArg>
+                <buildArg>-H:+UnlockExperimentalVMOptions</buildArg>
+                <buildArg>-H:+ForeignAPISupport</buildArg>
+                <buildArg>--enable-native-access=ALL-UNNAMED</buildArg>
               </buildArgs>
             </configuration>
           </plugin>

@@ -15,6 +15,7 @@ import dev.intentapp.intentd.event.EventLogService;
 import dev.intentapp.intentd.event.EventService;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
+import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
@@ -32,6 +33,7 @@ import dev.intentapp.intentd.service.SettingsService.Pin;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
+import dev.intentapp.intentd.service.TerminalService;
 import dev.intentapp.intentd.service.WorkspaceService;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
@@ -134,6 +136,12 @@ public final class Main {
             var files = new FileService(store, git, dataDir);
             files.register(router);
             new AttachmentService(store, files, workspaces).register(router);
+            var pty = new PtyHost();
+            Runtime.getRuntime().addShutdownHook(new Thread(pty::killAll));
+            var terminals = new TerminalService(store, events, pty, files);
+            terminals.register(router);
+            workspaces.onRetire(terminals::killWorkspace);
+            workspaces.onDelete(terminals::killWorkspace);
             new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);

@@ -1,0 +1,640 @@
+package dev.intentapp.intentd.pty;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+
+import dev.intentapp.intentd.config.Toml;
+import dev.intentapp.intentd.pty.Native.NativeException;
+import dev.intentapp.intentd.pty.Scrollback.Chunk;
+import dev.intentapp.intentd.pty.Scrollback.LineSnapshot;
+
+/**
+ * The PTY host for terminals and scripts (intentd's {@code
+ * intent_pty::host::PtyHost}): every process runs on a real PTY as a session
+ * leader, its output goes to a bounded {@link Scrollback} and to attached
+ * listeners in order, its exit is latched once observed, and teardown
+ * signals the whole process group (TERM, then KILL after a grace period).
+ */
+public final class PtyHost {
+    public static final Duration TERM_GRACE = Duration.ofSeconds(2);
+    public static final Duration OUTPUT_EOF_WAIT = Duration.ofSeconds(2);
+    static final long REAP_POLL_MS = 20;
+    static final int READ_CHUNK = 8192;
+
+    /** A spawn request ({@code SpawnSpec}). */
+    public static final class Spec {
+        public final String scope;
+        public final String command;
+        public List<String> args = List.of();
+        public String cwd;
+
+        /**
+         * Variables set for the child, in order (later wins), over the daemon's
+         * environment.
+         */
+        public List<Entry<String, String>> env = List.of();
+
+        public List<String> envRemove = List.of();
+        public int rows = 24;
+        public int cols = 80;
+        public int scrollbackBytes = Scrollback.DEFAULT_BYTES;
+        public String name;
+        public boolean listed = true;
+
+        /** Called with every output chunk, in order, before listeners. */
+        public Consumer<byte[]> sink;
+
+        public Spec(String scope, String command) {
+            this.scope = scope;
+            this.command = command;
+        }
+    }
+
+    /** {@code PtyExit}: an unobservable exit reads as code 1, not observed. */
+    public record Exit(int code, boolean success, boolean observed) {
+        static final Exit UNOBSERVABLE = new Exit(1, false, false);
+    }
+
+    /** {@code PtyProcess}: the foreground program and the one before it. */
+    public record Process(String foreground, String last) {}
+
+    /** {@code PtyInfo}. */
+    public record Info(String scope, String cwd, boolean alive,
+                       String name, Process process) {}
+
+    /** A host error: the id is unknown ({@code notFound}) or the operation failed. */
+    public static final class PtyException extends RuntimeException {
+        public final boolean notFound;
+
+        PtyException(String message, boolean notFound) {
+            super(message, null, false, false);
+            this.notFound = notFound;
+        }
+    }
+
+    final class Session {
+        final String scope;
+        final String name;
+        final boolean listed;
+        final String cwd;
+        final int pid;
+        final int master;
+        final Scrollback scrollback;
+        final Consumer<byte[]> sink;
+        final List<Consumer<Chunk>> listeners = new CopyOnWriteArrayList<>();
+        final Object fanout = new Object();
+        final Object writeLock = new Object();
+        boolean eof;
+        Exit exit;
+        Process process = new Process(null, null);
+        Thread reader;
+        final AtomicBoolean closed = new AtomicBoolean();
+
+        Session(Spec spec, String cwd, int pid,
+                int master) {
+            this.scope = spec.scope;
+            this.name = spec.name;
+            this.listed = spec.listed;
+            this.cwd = cwd;
+            this.pid = pid;
+            this.master = master;
+            this.scrollback = new Scrollback(spec.scrollbackBytes);
+            this.sink = spec.sink;
+        }
+
+        /** {@code observe_exit}: latch the exit once {@code waitpid} reports it. */
+        synchronized Exit observeExit() {
+            if (exit != null) {
+                return exit;
+            }
+            Integer status = Native.tryWait(pid);
+            if (status == null) {
+                return null;
+            }
+            if (status == Integer.MIN_VALUE) {
+                exit = Exit.UNOBSERVABLE;
+            } else if ((status & 0x7f) == 0) {
+                int code = (status >> 8) & 0xff;
+                exit = new Exit(code, code == 0, true);
+            } else {
+                // Killed by a signal: portable-pty reports code 1.
+                exit = new Exit(1, false, true);
+            }
+            return exit;
+        }
+
+        void publish(byte[] buf, int n) {
+            byte[] bytes = Arrays.copyOf(buf, n);
+            synchronized (fanout) {
+                long start = scrollback.endOffset();
+                scrollback.push(bytes);
+                if (sink != null) {
+                    sink.accept(bytes);
+                }
+                var chunk = new Chunk(bytes, start, scrollback.endOffset());
+                for (var l : listeners) {
+                    l.accept(chunk);
+                }
+            }
+        }
+
+        void readLoop() {
+            var buf = new byte[READ_CHUNK];
+            try {
+                while (true) {
+                    int n = Native.read(master, buf);
+                    if (n == 0) {
+                        break;
+                    }
+                    if (n > 0) {
+                        publish(buf, n);
+                    }
+                }
+            } finally {
+                synchronized (fanout) {
+                    eof = true;
+                    fanout.notifyAll();
+                }
+            }
+        }
+    }
+
+    private final String bootId = UUID.randomUUID().toString();
+    private final Map<Long, Session> sessions = new ConcurrentHashMap<>();
+    private final AtomicLong nextId = new AtomicLong();
+    private volatile boolean shutDown;
+
+    public String daemonBootId() {
+        return bootId;
+    }
+
+    public static String idString(long id) {
+        return "pty-" + id;
+    }
+
+    /** {@code PtyId::parse}: "pty-N", else null. */
+    public static Long parseId(String s) {
+        if (s == null || !s.startsWith("pty-")) {
+            return null;
+        }
+        String digits = s.substring(4);
+        if (digits.isEmpty() || !digits.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            return null;
+        }
+        try {
+            return Long.parseUnsignedLong(digits);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    Session get(long id) {
+        Session s = sessions.get(id);
+        if (s == null) {
+            throw new PtyException(idString(id), true);
+        }
+        return s;
+    }
+
+    /** Spawn {@code spec} on a new PTY; returns its id. */
+    public long spawn(Spec spec) {
+        int[] fds = null;
+        RuntimeException last = null;
+        long backoff = 10;
+        for (int attempt = 0;
+             attempt < 8 && fds == null;
+             attempt++) {
+            try {
+                fds = Native.openpty(spec.rows, spec.cols);
+            } catch (NativeException e) {
+                last = e;
+                try {
+                    Thread.sleep(backoff);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                backoff = Math.min(backoff * 2, 250);
+            }
+        }
+        if (fds == null) {
+            throw new PtyException(last == null ? "openpty failed" : last.getMessage(), false);
+        }
+        int master = fds[0];
+        int slave = fds[1];
+        var env = new LinkedHashMap<String, String>(System.getenv());
+        env.putIfAbsent("SHELL", loginShell());
+        for (var e : spec.env) {
+            env.put(e.getKey(), e.getValue());
+        }
+        for (String k : spec.envRemove) {
+            env.remove(k);
+        }
+        // portable-pty: a cwd that is not a directory falls back to HOME.
+        String home = env.getOrDefault("HOME", "/");
+        String dir = spec.cwd != null && Files.isDirectory(Path.of(spec.cwd))
+                ? spec.cwd
+                : home;
+        var argv = new ArrayList<String>();
+        argv.add(spec.command);
+        argv.addAll(spec.args);
+        int pid;
+        try {
+            String program = searchPath(spec.command, dir, env.get("PATH"));
+            String slavePath = Native.ttyname(slave);
+            pid = Native.spawn(program, argv, env, dir, slavePath, master,
+                    slave);
+        } catch (PtyException e) {
+            Native.close(master);
+            Native.close(slave);
+            throw e;
+        } catch (NativeException e) {
+            Native.close(master);
+            Native.close(slave);
+            throw new PtyException(osError(e.errno), false);
+        }
+        Native.close(slave);
+        String cwd = spec.cwd != null ? spec.cwd : System.getProperty("user.dir");
+        var session = new Session(spec, cwd, pid, master);
+        session.reader = Thread.ofPlatform()
+                .daemon()
+                .name("pty-reader-" + pid)
+                .start(session::readLoop);
+        Thread.ofVirtual()
+                .name("pty-watch-" + pid)
+                .start(() -> {
+                    while (!session.closed.get() && session.observeExit() == null) {
+                        sleep(REAP_POLL_MS);
+                    }
+                });
+        long id = nextId.getAndIncrement();
+        if (shutDown) {
+            Native.kill(-pid, Native.SIGKILL);
+            throw new PtyException("pty host is shut down", false);
+        }
+        sessions.put(id, session);
+        return id;
+    }
+
+    /**
+     * The login shell from the password database, else /bin/sh (portable-pty's
+     * {@code get_shell}).
+     */
+    static String loginShell() {
+        try {
+            String user = System.getProperty("user.name");
+            for (String line : Files.readAllLines(Path.of("/etc/passwd"))) {
+                String[] f = line.split(":", -1);
+                if (f.length >= 7 && f[0].equals(user) && !f[6].isEmpty()) {
+                    return f[6];
+                }
+            }
+        } catch (IOException e) {
+            // The fallback.
+        }
+        return "/bin/sh";
+    }
+
+    /**
+     * portable-pty's {@code search_path}: a {@code ./} or {@code ../}
+     * program is taken relative to {@code dir}; another relative one is
+     * looked up on the child's PATH (each entry relative to {@code dir}); an
+     * absolute one must be executable. Failures carry portable-pty's texts.
+     */
+    static String searchPath(String exe, String dir, String pathVar) {
+        Path exePath = Path.of(exe);
+        if (!exePath.isAbsolute()) {
+            String first = exePath.getNameCount() > 0 ? exePath.getName(0).toString() : "";
+            if (first.equals(".") || first.equals("..")) {
+                Path abs = Path.of(dir).resolve(exePath);
+                if (Files.isDirectory(abs)) {
+                    throw new PtyException("Unable to spawn " + abs + " because it is a directory", false);
+                }
+                if (Files.isExecutable(abs)) {
+                    return abs.toString();
+                }
+                if (Files.exists(abs)) {
+                    throw new PtyException("Unable to spawn " + abs + " because it is not executable", false);
+                }
+                throw new PtyException("Unable to spawn " + abs + " because it does not exist", false);
+            }
+            var errors = new ArrayList<String>();
+            if (pathVar != null) {
+                for (String entry : pathVar.split(":", -1)) {
+                    Path candidate = Path.of(dir)
+                            .resolve(entry)
+                            .resolve(exe);
+                    if (Files.isDirectory(candidate)) {
+                        errors.add(candidate + " exists but is a directory");
+                    } else if (Files.isExecutable(candidate)) {
+                        return candidate.toString();
+                    } else if (Files.exists(candidate)) {
+                        errors.add(candidate + " exists but is not executable");
+                    }
+                }
+                errors.add("No viable candidates found in PATH " + Toml.rustDebug(pathVar));
+            } else {
+                errors.add("Unable to resolve the PATH");
+            }
+            throw new PtyException("Unable to spawn " + exe + " because:\n" + String.join(".\n", errors), false);
+        }
+        if (Files.isDirectory(exePath)) {
+            throw new PtyException("Unable to spawn " + exe + " because it is a directory", false);
+        }
+        if (!Files.isExecutable(exePath)) {
+            if (Files.exists(exePath)) {
+                throw new PtyException("Unable to spawn " + exe + " because it is not executable (EACCES: Permission denied)", false);
+            }
+            throw new PtyException("Unable to spawn " + exe + " because it doesn't exist on the filesystem (ENOENT: No such file or directory)", false);
+        }
+        return exe;
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * {@code attach}: the backlog and its position, then every later chunk to
+     * {@code listener} (in order, with no gap or overlap).
+     */
+    public Chunk attach(long id, Consumer<Chunk> listener) {
+        Session s = get(id);
+        synchronized (s.fanout) {
+            Chunk backlog = s.scrollback.positionedSnapshot(Integer.MAX_VALUE);
+            s.listeners.add(listener);
+            return backlog;
+        }
+    }
+
+    public void detach(long id, Consumer<Chunk> listener) {
+        Session s = sessions.get(id);
+        if (s != null) {
+            s.listeners.remove(listener);
+        }
+    }
+
+    public Chunk positionedScrollback(long id, int maxBytes) {
+        Session s = get(id);
+        synchronized (s.fanout) {
+            return s.scrollback.positionedSnapshot(maxBytes);
+        }
+    }
+
+    public byte[] scrollback(long id) {
+        Session s = get(id);
+        synchronized (s.fanout) {
+            return s.scrollback.snapshot();
+        }
+    }
+
+    public LineSnapshot scrollbackLines(long id, int maxLines, Integer endLine) {
+        Session s = get(id);
+        synchronized (s.fanout) {
+            return s.scrollback.snapshotLines(maxLines, endLine);
+        }
+    }
+
+    public boolean outputEof(long id) {
+        Session s = get(id);
+        synchronized (s.fanout) {
+            return s.eof;
+        }
+    }
+
+    public Exit tryExit(long id) {
+        return get(id).observeExit();
+    }
+
+    public Integer pid(long id) {
+        Session s = sessions.get(id);
+        return s == null ? null : s.pid;
+    }
+
+    /**
+     * {@code wait_exit}: block until the exit is observed, optionally reap the
+     * rest of the process group, then wait up to {@code outputEof} for the
+     * output to end. Returns null for an unknown id.
+     */
+    public Exit waitExit(long id, Duration outputEof, boolean reapGroup) {
+        Session s = sessions.get(id);
+        if (s == null) {
+            return null;
+        }
+        Exit exit;
+        while ((exit = s.observeExit()) == null) {
+            sleep(REAP_POLL_MS);
+        }
+        if (reapGroup) {
+            escalateGroupKill(s);
+        }
+        if (outputEof != null) {
+            long deadline = System.nanoTime() + outputEof.toNanos();
+            synchronized (s.fanout) {
+                while (!s.eof) {
+                    long left = deadline - System.nanoTime();
+                    if (left <= 0) {
+                        break;
+                    }
+                    try {
+                        s.fanout.wait(Math.max(1, left / 1_000_000));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        return exit;
+    }
+
+    public void write(long id, byte[] data) {
+        Session s = get(id);
+        synchronized (s.writeLock) {
+            try {
+                Native.writeAll(s.master, data);
+            } catch (NativeException e) {
+                throw new PtyException(osError(e.errno), false);
+            }
+        }
+    }
+
+    public void resize(long id, int rows, int cols) {
+        Session s = get(id);
+        try {
+            Native.resize(s.master, rows, cols);
+        } catch (NativeException e) {
+            throw new PtyException(osError(e.errno), false);
+        }
+    }
+
+    /** Signal the process group: "interrupt", "terminate" or "kill". */
+    public void signal(long id, String sig) {
+        Session s = get(id);
+        int signal = switch (sig) {
+            case "interrupt" -> Native.SIGINT;
+            case "terminate" -> Native.SIGTERM;
+            default -> Native.SIGKILL;
+        };
+        int err = Native.kill(-s.pid, signal);
+        if (err != 0) {
+            throw new PtyException(osError(err), false);
+        }
+    }
+
+    static String osError(int errno) {
+        String text = switch (errno) {
+            case 1 -> "Operation not permitted";
+            case 3 -> "No such process";
+            case 5 -> "Input/output error";
+            case 9 -> "Bad file descriptor";
+            case 22 -> "Invalid argument";
+            case 25 -> "Inappropriate ioctl for device";
+            default -> "Unknown error " + errno;
+        };
+        return text + " (os error " + errno + ")";
+    }
+
+    public boolean isAlive(long id) {
+        Session s = sessions.get(id);
+        return s != null && s.observeExit() == null;
+    }
+
+    public Info info(long id) {
+        Session s = sessions.get(id);
+        if (s == null) {
+            return null;
+        }
+        synchronized (s) {
+            return new Info(s.scope, s.cwd, s.observeExit() == null, s.name, s.process);
+        }
+    }
+
+    /**
+     * {@code refresh_process}: the new foreground program, or null when it did
+     * not change.
+     */
+    public Process refreshProcess(long id) {
+        Session s = get(id);
+        String foreground = foregroundProgram(s);
+        synchronized (s) {
+            if (Objects.equals(s.process.foreground(), foreground)) {
+                return null;
+            }
+            String last = s.process.foreground() != null ? s.process.foreground() : s.process.last();
+            s.process = new Process(foreground, last);
+            return s.process;
+        }
+    }
+
+    private static String foregroundProgram(Session s) {
+        int group = Native.foregroundGroup(s.master);
+        if (group <= 0 || group == s.pid) {
+            return null;
+        }
+        try {
+            String comm = Files.readString(Path.of("/proc/" + group + "/comm"), StandardCharsets.UTF_8).stripTrailing();
+            return comm.isEmpty() ? null : comm;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    public int count() {
+        return sessions.size();
+    }
+
+    /** {@code list_scope}: listed, still-running PTYs of a scope. */
+    public List<Long> listScope(String scope) {
+        var out = new ArrayList<Long>();
+        for (var e : sessions.entrySet()) {
+            Session s = e.getValue();
+            if (s.scope.equals(scope) && s.listed && s.observeExit() == null) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
+    /** {@code kill}: remove the PTY and tear it down; false for an unknown id. */
+    public boolean kill(long id) {
+        Session s = sessions.remove(id);
+        if (s == null) {
+            return false;
+        }
+        teardown(s);
+        return true;
+    }
+
+    /** {@code kill_all}: refuse new spawns and tear every PTY down. */
+    public int killAll() {
+        shutDown = true;
+        var victims = new ArrayList<>(sessions.values());
+        sessions.clear();
+        var threads = new ArrayList<Thread>();
+        for (Session s : victims) {
+            threads.add(Thread.ofVirtual().start(() -> teardown(s)));
+        }
+        for (Thread t : threads) {
+            try {
+                t.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return victims.size();
+    }
+
+    private void teardown(Session s) {
+        escalateGroupKill(s);
+        s.closed.set(true);
+        try {
+            s.reader.join(Duration.ofSeconds(5));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (!s.reader.isAlive()) {
+            Native.close(s.master);
+        }
+    }
+
+    /**
+     * {@code escalate_group_kill}: TERM the group, wait for it to empty, else
+     * KILL.
+     */
+    private static void escalateGroupKill(Session s) {
+        Native.kill(-s.pid, Native.SIGTERM);
+        long iters = Math.max(1, TERM_GRACE.toMillis() / REAP_POLL_MS);
+        boolean empty = false;
+        for (long i = 0; i < iters; i++) {
+            s.observeExit();
+            if (Native.kill(-s.pid, 0) == 3) {
+                empty = true;
+                break;
+            }
+            sleep(REAP_POLL_MS);
+        }
+        if (!empty) {
+            Native.kill(-s.pid, Native.SIGKILL);
+        }
+    }
+}

@@ -1,0 +1,499 @@
+package dev.intentapp.intentd.service;
+
+import java.nio.file.Path;
+import java.util.AbstractMap.SimpleEntry;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.TreeMap;
+import java.util.function.Consumer;
+
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.json.Utf8;
+import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.pty.PtyHost.Exit;
+import dev.intentapp.intentd.pty.PtyHost.Info;
+import dev.intentapp.intentd.pty.PtyHost.Process;
+import dev.intentapp.intentd.pty.PtyHost.PtyException;
+import dev.intentapp.intentd.pty.PtyHost.Spec;
+import dev.intentapp.intentd.pty.Scrollback.Chunk;
+import dev.intentapp.intentd.pty.Scrollback.LineSnapshot;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.TerminalText.Tail;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * {@code terminal.*} (PROTOCOL §5.10), ported from intentd's {@code
+ * terminal_ops.rs}: interactive PTYs scoped to a workspace (the user's login
+ * shell by default), base64 input / output, {@code terminal:data} /
+ * {@code terminal:process} / {@code terminal:exit} events with absolute
+ * stream offsets, and ANSI-stripped reads for agents. Not ported yet: the
+ * GitHub credential environment (Phase 6), terminals on a remote home, and
+ * cgroup workload limits.
+ */
+public final class TerminalService {
+    static final String DEFAULT_TERM = "xterm-256color";
+    static final int BUFFER_MAX_BYTES = 351 * 1024;
+    static final long PROCESS_SETTLE_MS = 250;
+    static final long PROCESS_IDLE_CHECK_MS = 5_000;
+    static final long EXIT_POLL_MS = 25;
+    static final List<String> SCRUBBED_ENV_VARS = List.of("npm_config_prefix");
+
+    private final Store store;
+    private final EventBus events;
+    private final PtyHost pty;
+    private final FileService files;
+
+    public TerminalService(Store store, EventBus events, PtyHost pty,
+                           FileService files) {
+        this.store = store;
+        this.events = events;
+        this.pty = pty;
+        this.files = files;
+    }
+
+    public void register(Router router) {
+        router.register("terminal.create", (p, c) -> create(p));
+        router.register("terminal.write", (p, c) -> write(p));
+        router.register("terminal.resize", (p, c) -> resize(p));
+        router.register("terminal.kill", (p, c) -> kill(p));
+        router.register("terminal.getBuffer", (p, c) -> getBuffer(p));
+        router.register("terminal.list", (p, c) -> list(p));
+        router.register("terminal.readOutput", (p, c) -> readOutput(p));
+    }
+
+    // ---- params ------------------------------------------------------------------------------
+
+    /** {@code opt_dim}: a positive integer that fits u16, else the default. */
+    static int optDim(Params p, String name, int fallback) {
+        Long n = CatalogPage.optInt(p.raw(), name);
+        return n != null && n > 0 && n <= 0xFFFF
+                ? (int) (long) n
+                : fallback;
+    }
+
+    private static String optStr(Params p, String name) {
+        return p.raw().get(name) instanceof String s ? s : null;
+    }
+
+    /**
+     * {@code opt_string_map}: string values of an object, sorted by key; null
+     * when not an object.
+     */
+    private static Map<String, String> optStringMap(Params p, String name) {
+        if (!(p.raw().get(name) instanceof Map<?, ?> m)) {
+            return null;
+        }
+        var out = new TreeMap<String, String>(GitService::byteCompare);
+        for (var e : m.entrySet()) {
+            if (e.getValue() instanceof String v) {
+                out.put((String) e.getKey(), v);
+            }
+        }
+        return out;
+    }
+
+    /** {@code resolve}: "pty-N", else not found "terminal X". */
+    private static long resolve(String terminalId) {
+        Long id = PtyHost.parseId(terminalId);
+        if (id == null) {
+            throw RpcException.notFound("not found: terminal " + terminalId);
+        }
+        return id;
+    }
+
+    private RuntimeException ptyError(PtyException e) {
+        return e.notFound ? RpcException.notFound("not found: " + e.getMessage()) : RpcException.internal(e.getMessage());
+    }
+
+    /**
+     * {@code refuse_terminal_if_retired}: the owning workspace of a live
+     * terminal.
+     */
+    private void refuseIfRetired(String terminalId) {
+        Long id = PtyHost.parseId(terminalId);
+        Info info = id == null ? null : pty.info(id);
+        if (info != null) {
+            files.refuseIfRetired(info.scope());
+        }
+    }
+
+    // ---- create ------------------------------------------------------------------------------
+
+    /** {@code default_shell}: $SHELL, else /bin/sh. */
+    static String defaultShell() {
+        String shell = System.getenv("SHELL");
+        return shell != null ? shell : "/bin/sh";
+    }
+
+    /** {@code interactive_login_args}: "-l" for zsh and bash. */
+    static List<String> loginArgs(String shell) {
+        String base = Path.of(shell).getFileName() == null ? shell : Path.of(shell)
+                .getFileName()
+                .toString();
+        base = RepoCache.asciiLower(base);
+        return base.equals("zsh") || base.equals("bash")
+                ? List.of("-l")
+                : List.of();
+    }
+
+    /**
+     * {@code ensure_terminal_term}: an empty TERM becomes xterm-256color; none
+     * at all gets one.
+     */
+    static void ensureTerm(List<Entry<String, String>> env, String inherited) {
+        for (int i = env.size() - 1; i >= 0; i--) {
+            if (env.get(i)
+                   .getKey()
+                   .equals("TERM")) {
+                if (env.get(i)
+                       .getValue()
+                       .isEmpty()) {
+                    env.set(i, new SimpleEntry<>("TERM", DEFAULT_TERM));
+                }
+                return;
+            }
+        }
+        if (inherited == null || inherited.isEmpty()) {
+            env.add(new SimpleEntry<>("TERM", DEFAULT_TERM));
+        }
+    }
+
+    private Map<String, Object> create(Params p) {
+        String ws = GitService.requireWorkspace(p);
+        int cols = optDim(p, "cols", 80);
+        int rows = optDim(p, "rows", 24);
+        String cwd = optStr(p, "cwd");
+        String command = optStr(p, "command");
+        Map<String, String> env = optStringMap(p, "env");
+        files.refuseIfRetired(ws);
+        boolean defaultShell = command == null;
+        if (defaultShell) {
+            command = defaultShell();
+        }
+        String spawnCwd = cwd;
+        if (spawnCwd == null) {
+            spawnCwd = store.tx(db -> store.findWorkspace(db, ws))
+                            .map(GitService::worktreePath)
+                            .map(Path::toString)
+                            .orElse(null);
+        }
+        var spawnEnv = new ArrayList<Entry<String, String>>();
+        if (env != null) {
+            for (var e : env.entrySet()) {
+                spawnEnv.add(new SimpleEntry<>(e.getKey(), e.getValue()));
+            }
+        }
+        ensureTerm(spawnEnv, System.getenv("TERM"));
+        var spec = new Spec(ws, command);
+        if (defaultShell) {
+            spec.args = loginArgs(command);
+        }
+        spec.env = spawnEnv;
+        spec.envRemove = SCRUBBED_ENV_VARS.stream()
+                .filter(k -> spawnEnv.stream().noneMatch(e -> e.getKey().equals(k)))
+                .toList();
+        spec.rows = rows;
+        spec.cols = cols;
+        spec.cwd = spawnCwd;
+        long id;
+        try {
+            id = pty.spawn(spec);
+        } catch (PtyException e) {
+            throw ptyError(e);
+        }
+        String terminalId = PtyHost.idString(id);
+        streamOutput(ws, id, terminalId);
+        return Map.of("terminalId", terminalId);
+    }
+
+    // ---- events ------------------------------------------------------------------------------
+
+    private void emitData(String ws, String terminalId, Chunk chunk) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("terminalId", terminalId);
+        data.put("chunk", Base64.getEncoder().encodeToString(chunk.bytes()));
+        data.put("daemonBootId", pty.daemonBootId());
+        data.put("startOffset", Long.toString(chunk.startOffset()));
+        data.put("endOffset", Long.toString(chunk.endOffset()));
+        events.publishTransient("terminal:data", ws, data);
+    }
+
+    private void emitProcess(String ws, String terminalId, Process process) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("terminalId", terminalId);
+        data.put("foregroundProcess", process.foreground());
+        data.put("lastProcess", process.last());
+        events.publishTransient("terminal:process", ws, data);
+    }
+
+    private void emitExit(String ws, String terminalId, Exit exit) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("terminalId", terminalId);
+        data.put("exitCode",
+                exit != null && exit.observed()
+                        ? (Object) (long) exit.code()
+                        : null);
+        data.put("signal", null);
+        events.publish("terminal:exit", ws, data);
+    }
+
+    /**
+     * {@code spawn_output_stream}: the backlog, then every chunk as {@code
+     * terminal:data}; foreground-program changes as {@code terminal:process}
+     * (checked 250 ms after output, else every 5 s); {@code terminal:exit} at
+     * the end.
+     */
+    private void streamOutput(String ws, long id, String terminalId) {
+        long[] checkAt = {System.nanoTime() + PROCESS_IDLE_CHECK_MS * 1_000_000};
+        boolean[] soon = {false};
+        Consumer<Chunk> listener = chunk -> {
+            emitData(ws, terminalId, chunk);
+            synchronized (checkAt) {
+                if (!soon[0]) {
+                    soon[0] = true;
+                    checkAt[0] = System.nanoTime() + PROCESS_SETTLE_MS * 1_000_000;
+                }
+            }
+        };
+        Chunk backlog;
+        try {
+            backlog = pty.attach(id, listener);
+        } catch (PtyException e) {
+            emitExit(ws, terminalId, null);
+            return;
+        }
+        if (backlog.bytes().length > 0) {
+            emitData(ws, terminalId, backlog);
+        }
+        Thread.ofVirtual()
+                .name("terminal-" + terminalId)
+                .start(() -> {
+                    try {
+                        while (true) {
+                            Exit exit;
+                            try {
+                                exit = pty.tryExit(id);
+                            } catch (PtyException e) {
+                                break;
+                            }
+                            if (exit != null) {
+                                break;
+                            }
+                            boolean due;
+                            synchronized (checkAt) {
+                                due = System.nanoTime() >= checkAt[0];
+                            }
+                            if (due) {
+                                try {
+                                    Process process = pty.refreshProcess(id);
+                                    if (process != null) {
+                                        emitProcess(ws, terminalId, process);
+                                    }
+                                } catch (PtyException e) {
+                                    break;
+                                }
+                                synchronized (checkAt) {
+                                    soon[0] = false;
+                                    checkAt[0] = System.nanoTime() + PROCESS_IDLE_CHECK_MS * 1_000_000;
+                                }
+                            }
+                            Thread.sleep(EXIT_POLL_MS);
+                        }
+                        Exit exit = pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
+                        pty.detach(id, listener);
+                        emitExit(ws, terminalId, exit);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+    }
+
+    // ---- other methods -----------------------------------------------------------------------
+
+    private Map<String, Object> write(Params p) {
+        String terminalId = GitService.requireStr(p, "terminalId");
+        String data = GitService.requireStr(p, "data");
+        refuseIfRetired(terminalId);
+        long id = resolve(terminalId);
+        byte[] bytes;
+        try {
+            bytes = AssetService.decodeStandard(data);
+        } catch (IllegalArgumentException e) {
+            throw RpcException.invalidParams("invalid params: invalid base64 data: " + e.getMessage());
+        }
+        try {
+            pty.write(id, bytes);
+        } catch (PtyException e) {
+            throw ptyError(e);
+        }
+        return Map.of("ok", true);
+    }
+
+    private Map<String, Object> resize(Params p) {
+        String terminalId = GitService.requireStr(p, "terminalId");
+        int cols = optDim(p, "cols", 80);
+        int rows = optDim(p, "rows", 24);
+        refuseIfRetired(terminalId);
+        long id = resolve(terminalId);
+        try {
+            pty.resize(id, rows, cols);
+        } catch (PtyException e) {
+            throw ptyError(e);
+        }
+        return Map.of("ok", true);
+    }
+
+    private Map<String, Object> kill(Params p) {
+        String terminalId = GitService.requireStr(p, "terminalId");
+        refuseIfRetired(terminalId);
+        pty.kill(resolve(terminalId));
+        return Map.of("ok", true);
+    }
+
+    private Map<String, Object> getBuffer(Params p) {
+        String terminalId = GitService.requireStr(p, "terminalId");
+        Long maxBytes = CatalogPage.optInt(p.raw(), "maxBytes");
+        long id = resolve(terminalId);
+        int max = maxBytes == null || maxBytes < 0
+                ? BUFFER_MAX_BYTES
+                : (int) Math.min(maxBytes, BUFFER_MAX_BYTES);
+        Chunk snap;
+        try {
+            snap = pty.positionedScrollback(id, max);
+        } catch (PtyException e) {
+            throw ptyError(e);
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("terminalId", terminalId);
+        m.put("data", Base64.getEncoder().encodeToString(snap.bytes()));
+        m.put("daemonBootId", pty.daemonBootId());
+        m.put("startOffset", Long.toString(snap.startOffset()));
+        m.put("endOffset", Long.toString(snap.endOffset()));
+        return m;
+    }
+
+    private Map<String, Object> list(Params p) {
+        String ws = GitService.requireWorkspace(p);
+        var ids = new ArrayList<>(pty.listScope(ws));
+        var rows = new ArrayList<Entry<String, Map<String, Object>>>();
+        for (long id : ids) {
+            Info info = pty.info(id);
+            var m = new LinkedHashMap<String, Object>();
+            String idStr = PtyHost.idString(id);
+            m.put("id", idStr);
+            m.put("name",
+                    info != null && info.name() != null
+                            ? info.name()
+                            : "Terminal");
+            m.put("cwd",
+                    info != null && info.cwd() != null
+                            ? info.cwd()
+                            : "");
+            m.put("isExecutingCommand", info != null && info.alive());
+            m.put("foregroundProcess", info == null ? null : info.process().foreground());
+            m.put("lastProcess", info == null ? null : info.process().last());
+            rows.add(new SimpleEntry<>(idStr, m));
+        }
+        rows.sort((a, b) -> GitService.byteCompare(a.getKey(), b.getKey()));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("terminals",
+                rows.stream()
+                    .map(Entry::getValue)
+                    .toList());
+        out.put("daemonBootId", pty.daemonBootId());
+        return out;
+    }
+
+    private Object readOutput(Params p) {
+        String ws = GitService.requireWorkspace(p);
+        String terminalId = GitService.requireStr(p, "terminalId");
+        Long maxLines = CatalogPage.optInt(p.raw(), "maxLines");
+        boolean paginate = Boolean.TRUE.equals(p.raw().get("paginate"));
+        String pageToken = optStr(p, "nextToken");
+        Long id = PtyHost.parseId(terminalId);
+        Info info = id == null ? null : pty.info(id);
+        if (info == null) {
+            throw RpcException.internal("Terminal not found: " + terminalId);
+        }
+        if (!info.scope().equals(ws)) {
+            throw RpcException.internal("Terminal does not belong to this workspace");
+        }
+        LineSnapshot snapshot;
+        try {
+            snapshot = pty.scrollbackLines(id, Integer.MAX_VALUE, null);
+        } catch (PtyException e) {
+            throw ptyError(e);
+        }
+        return renderOutput(
+                snapshot,
+                terminalId,
+                info.cwd() == null ? "" : info.cwd(),
+                maxLines,
+                paginate,
+                pageToken);
+    }
+
+    /**
+     * {@code render_output}: the newest lines, ANSI-stripped, with a header; or
+     * a page of lines.
+     */
+    static Object renderOutput(LineSnapshot snapshot, String terminalId, String cwd,
+            Long maxLines, boolean paginate, String pageToken) {
+        String clean = TerminalText.stripAnsi(Utf8.lossy(snapshot.bytes()));
+        if (paginate || pageToken != null) {
+            return TerminalText.paginateTextLines(clean, maxLines, pageToken);
+        }
+        if (!snapshot.retainedHasNonWhitespace()) {
+            return "Terminal has no output yet.";
+        }
+        String[] lines = clean.split("\n", -1);
+        int max = (int) Math.clamp(maxLines == null ? 200 : maxLines, 1, 10_000);
+        var out = new ArrayList<>(List.of(lines).subList(Math.max(0, lines.length - max), lines.length));
+        while (!out.isEmpty() && SetContentRules.trimUnicode(out.getLast()).isEmpty()) {
+            out.removeLast();
+        }
+        Tail tail = TerminalText.tailWithinJsonBytes(String.join("\n", out), TerminalText.OUTPUT_TAIL_MAX_JSON_BYTES);
+        String header;
+        if (tail.cut()) {
+            header = "Terminal "
+                     + terminalId
+                     + " (cwd: "
+                     + cwd
+                     + ") [showing last "
+                     + tail.text().split("\n", -1).length
+                     + " of "
+                     + lines.length
+                     + " lines; older output omitted to fit the reply size limit]";
+        } else if (lines.length > max) {
+            header = "Terminal "
+                     + terminalId
+                     + " (cwd: "
+                     + cwd
+                     + ") [showing last "
+                     + max
+                     + " of "
+                     + lines.length
+                     + " lines]";
+        } else {
+            header = "Terminal " + terminalId + " (cwd: " + cwd + ")";
+        }
+        return header
+                + "\n"
+                + "─".repeat(40)
+                + "\n"
+                + tail.text();
+    }
+
+    /** Kill every terminal of a workspace (retire / delete). */
+    public void killWorkspace(String workspaceId) {
+        for (long id : pty.listScope(workspaceId)) {
+            pty.kill(id);
+        }
+    }
+}
