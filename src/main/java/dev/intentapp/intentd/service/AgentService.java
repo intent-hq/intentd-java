@@ -1,7 +1,13 @@
 package dev.intentapp.intentd.service;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.ProcessBuilder.Redirect;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -14,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -130,6 +137,13 @@ public final class AgentService {
                 (p, c) ->
                         Map.of("session", getSession(requireAgentId(p.raw()))));
         router.register("agent.rename", (p, c) -> rename(p.raw()));
+        router.register("agent.listUserMessages",
+                (p, c) -> {
+                    String id = requireAgentId(p.raw());
+                    return new Conversation(store, runtime).listUserMessages(p.raw(), load(id), id);
+                });
+        router.register("agent.listActive", (p, c) -> listActive());
+        router.register("agent.getSessionStats", (p, c) -> sessionStats(p.raw()));
         router.register("agent.summary", (p, c) -> summary(p.raw()));
         router.register("agent.delete", (p, c) -> delete(p.raw()));
         router.register("agent.cancelDelete", (p, c) -> cancelDelete(p.raw()));
@@ -1311,6 +1325,159 @@ public final class AgentService {
             out.put("lastResponse", lastResponse);
         }
         return out;
+    }
+
+    /**
+     * {@code agent.listActive}: the busy agents across workspaces with their
+     * {@code updated_at} as {@code startTime} (epoch ms); a busy agent whose
+     * row is gone is skipped.
+     */
+    Map<String, Object> listActive() {
+        var streams = new ArrayList<Object>();
+        for (String id : runtime.busyAgents()
+                                .stream()
+                                .sorted()
+                                .toList()) {
+            var rows = store.tx(db -> store.rows(db, "SELECT workspace_id, updated_at FROM agent_session WHERE id = ?", id));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            var r = rows.getFirst();
+            long start;
+            try {
+                start = Instant.parse((String) r.get("updated_at")).toEpochMilli();
+            } catch (RuntimeException e) {
+                start = 0;
+            }
+            var m = new LinkedHashMap<String, Object>();
+            m.put("agentId", id);
+            m.put("sessionId", id);
+            m.put("workspaceId", r.get("workspace_id"));
+            m.put("startTime", start);
+            streams.add(m);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("streams", streams);
+        return out;
+    }
+
+    private final Map<String, Map<String, Object>> statsCache = new ConcurrentHashMap<>();
+
+    /**
+     * {@code agent.getSessionStats}: the Auggie CLI rollup for an Auggie
+     * session (by its ACP session id; bug #39: intentd asks the CLI about the
+     * Intent agent id for every provider, through npx when Auggie is not
+     * installed), else transcript counts with {@code creditsUsed: null}; a
+     * changed rollup emits {@code agent:session-stats-changed}.
+     */
+    Map<String, Object> sessionStats(Map<String, Object> p) {
+        if (!(p.get("sessionId") instanceof String id)) {
+            throw RpcException.invalidParams("Missing required parameter: sessionId");
+        }
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        var s = load(id);
+        if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+            throw RpcException.notFound("Session not found");
+        }
+        Map<String, Object> stats = "auggie".equals(s.provider) && s.acpSessionId != null
+                ? auggieStats(s.acpSessionId)
+                : null;
+        if (stats == null) {
+            var rows = store.tx(db -> store.rows(db, "SELECT content FROM agent_message WHERE agent_id = ?", id));
+            long tools = 0;
+            for (var r : rows) {
+                if (SerdeJson.parse((String) r.get("content")) instanceof List<?> blocks) {
+                    for (Object b : blocks) {
+                        if (b instanceof Map<?, ?> m && "tool_use".equals(m.get("type"))) {
+                            tools++;
+                        }
+                    }
+                }
+            }
+            stats = new LinkedHashMap<>();
+            stats.put("creditsUsed", null);
+            stats.put("messageCount", (long) rows.size());
+            stats.put("toolCount", tools);
+        }
+        if (!stats.equals(statsCache.put(id, stats))) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("sessionId", id);
+            data.put("agentId", id);
+            data.put("stats", stats);
+            events.publishSession("agent:session-stats-changed", s.workspaceId, id, data);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("stats", stats);
+        return out;
+    }
+
+    private static byte[] readAll(InputStream in) {
+        try (in) {
+            return in.readAllBytes();
+        } catch (IOException e) {
+            return new byte[0];
+        }
+    }
+
+    /**
+     * {@code auggie session stats <id> --json} from an installed Auggie (15 s),
+     * or null.
+     */
+    private static Map<String, Object> auggieStats(String acpSessionId) {
+        Path bin = Path.of(System.getProperty("user.home"), ".augment", "bin", "auggie");
+        if (!Files.isExecutable(bin)) {
+            bin = null;
+            for (String dir : System.getenv()
+                    .getOrDefault("PATH", "")
+                    .split(File.pathSeparator)) {
+                if (!dir.isEmpty() && Files.isExecutable(Path.of(dir, "auggie"))) {
+                    bin = Path.of(dir, "auggie");
+                    break;
+                }
+            }
+        }
+        if (bin == null) {
+            return null;
+        }
+        try {
+            var proc = new ProcessBuilder(bin.toString(), "session", "stats", acpSessionId, "--json")
+                    .redirectInput(Redirect.DISCARD)
+                    .start();
+            var outF = CompletableFuture.supplyAsync(() -> readAll(proc.getInputStream()), Thread::startVirtualThread);
+            var errF = CompletableFuture.supplyAsync(() -> readAll(proc.getErrorStream()), Thread::startVirtualThread);
+            if (!proc.waitFor(15, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                return null;
+            }
+            var out = outF.join();
+            var err = errF.join();
+            for (byte[] text : List.of(out, err)) {
+                try {
+                    if (SerdeJson.parse(SkillService.rustTrim(new String(text, StandardCharsets.UTF_8))) instanceof Map<?, ?> m) {
+                        var stats = new LinkedHashMap<String, Object>();
+                        stats.put("creditsUsed", m.get("creditsUsed") instanceof Number n ? n.doubleValue() : null);
+                        stats.put("messageCount",
+                                m.get("messageCount") instanceof Long l && l >= 0
+                                        ? l
+                                        : 0L);
+                        stats.put("toolCount",
+                                m.get("toolCount") instanceof Long l && l >= 0
+                                        ? l
+                                        : 0L);
+                        return stats;
+                    }
+                } catch (RuntimeException e) {
+                    // try stderr
+                }
+            }
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return null;
     }
 
     Session load(String id) {

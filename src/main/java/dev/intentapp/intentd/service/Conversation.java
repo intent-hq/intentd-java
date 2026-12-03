@@ -541,6 +541,140 @@ final class Conversation {
                 end < total ? (long) end : null);
     }
 
+    // ---- agent.listUserMessages ----------------------------------------------------------------
+
+    private static final String TEXT_SQL = "CASE WHEN json_valid(m.content) = 0 THEN m.content WHEN json_type(m.content) = 'text' THEN m.content ->> '$' " + "WHEN json_type(m.content) = 'array' THEN COALESCE((SELECT group_concat(m.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key) " + "FROM json_each(m.content) AS je WHERE json_type(m.content, je.fullkey || '.text') = 'text'), '') ELSE json(m.content) END";
+
+    private static final String QUALIFIED_SQL = "(COALESCE(json_extract(m.metadata, '$.type') = 'pr_monitor_wake' AND (json_type(m.metadata, '$.resource') IS NOT NULL " + "OR json_type(m.metadata, '$.availability') IS NOT NULL), 0) OR CASE WHEN json_valid(m.content) AND json_type(m.content) = 'array' THEN EXISTS(" + "SELECT 1 FROM json_each(m.content) block WHERE json_extract(m.content, block.fullkey || '.messageMetadata.type') = 'pr_monitor_wake' " + "AND (json_type(m.content, block.fullkey || '.messageMetadata.resource') IS NOT NULL " + "OR json_type(m.content, block.fullkey || '.messageMetadata.availability') IS NOT NULL)) ELSE 0 END)";
+
+    /** {@code project_user_message_index_metadata}. */
+    static Map<String, Object> indexMetadata(Object metadata) {
+        if (!(metadata instanceof Map<?, ?> source)) {
+            return null;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        for (String key : List.of("type", "source", "fromAgentId", "fromPrincipalId")) {
+            if (source.get(key) instanceof String v) {
+                out.put(key, v);
+            }
+        }
+        if (source.get("queueInfo") instanceof Map<?, ?> q) {
+            var projected = new LinkedHashMap<String, Object>();
+            if (q.get("queuedAt") instanceof String v) {
+                projected.put("queuedAt", v);
+            }
+            if (q.get("waitedMs") instanceof Number v) {
+                projected.put("waitedMs", v);
+            }
+            if (q.get("batchId") instanceof String v) {
+                projected.put("batchId", v);
+            }
+            if (!projected.isEmpty()) {
+                out.put("queueInfo", projected);
+            }
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    /** The router's parse of {@code agent.listUserMessages}. */
+    Map<String, Object> listUserMessages(Map<String, Object> p, Session session, String agentId) {
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        Long previewParam = p.get("previewChars") instanceof Long l
+                ? l
+                : p.get("previewChars") instanceof Double d ? (long) (double) d : null;
+        Long limitParam = p.get("limit") instanceof Long l
+                ? l
+                : p.get("limit") instanceof Double d ? (long) (double) d : null;
+        String token = null;
+        if (p.get("nextToken") != null) {
+            if (!(p.get("nextToken") instanceof String t)) {
+                throw RpcException.invalidParams("nextToken must be a string");
+            }
+            token = t;
+        }
+        Long beforeSeq = null;
+        if (token != null) {
+            Long seq = null;
+            if (token.startsWith("um1:")) {
+                String digits = token.substring(4);
+                if (digits.matches("[+-]?[0-9]+")) {
+                    try {
+                        seq = Long.parseLong(digits.startsWith("+") ? digits.substring(1) : digits);
+                    } catch (NumberFormatException e) {
+                        seq = null;
+                    }
+                }
+            }
+            if (seq == null || seq < 0) {
+                throw RpcException.invalidParams("invalid params: invalid nextToken: " + token);
+            }
+            beforeSeq = seq;
+        }
+        if (session == null || (ws != null && !ws.equals(session.workspaceId))) {
+            throw RpcException.notFound("Agent not found");
+        }
+        long previewChars = Math.clamp(previewParam == null ? 300 : previewParam, 1, 2000);
+        long limit = Math.clamp(limitParam == null ? 100 : limitParam, 1, 500);
+        Long before = beforeSeq;
+        var rows = store.tx(db -> {
+            var args = new ArrayList<Object>(List.of(previewChars, agentId));
+            if (before != null) {
+                args.add(before);
+            }
+            args.add(limit + 1);
+            return store.rows(db, "SELECT m.id, m.seq, substr("
+                    + TEXT_SQL
+                    + ", 1, ?) AS preview, m.metadata, m.created_at, "
+                    + QUALIFIED_SQL
+                    + " AS qualified_monitor FROM agent_message m WHERE m.agent_id = ? AND m.role = 'user' "
+                    + (before != null ? "AND m.seq < ? " : "")
+                    + "ORDER BY m.seq DESC LIMIT ?",
+                    args.toArray());
+        });
+        Long nextBefore = null;
+        if (rows.size() > limit) {
+            rows = new ArrayList<>(rows.subList(0, (int) limit));
+            nextBefore = (Long) rows.getLast().get("seq");
+        }
+        rows = new ArrayList<>(rows.reversed());
+        var items = new ArrayList<Map<String, Object>>();
+        var seqs = new ArrayList<Long>();
+        for (var r : rows) {
+            if (r.get("qualified_monitor") instanceof Long q && q != 0) {
+                continue; // no monitor delivery receipts are admitted yet
+            }
+            var item = new LinkedHashMap<String, Object>();
+            item.put("id", r.get("id"));
+            item.put("preview", r.get("preview") instanceof String pv ? pv : "");
+            item.put("createdAt", r.get("created_at"));
+            var md = r.get("metadata") instanceof String raw ? indexMetadata(SerdeJson.parse(raw)) : null;
+            if (md != null) {
+                item.put("metadata", md);
+            }
+            items.add(item);
+            seqs.add((Long) r.get("seq"));
+        }
+        var sizes = items.stream()
+                         .map(i -> (int) ToolBlocks.serializedSize(i))
+                         .toList();
+        int lo = Pagination.budgetPage(sizes, new Pagination.Newest(), 480_000)[0];
+        items.subList(0, lo).clear();
+        if (items.size() == 1) {
+            ScriptService.boundRow(items.getFirst(), 480_000, List.of("id", "preview", "createdAt"));
+        }
+        if (lo > 0) {
+            nextBefore = seqs.get(lo);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", agentId);
+        out.put("items", items);
+        out.put("total", (long) items.size());
+        out.put("nextToken", nextBefore == null ? null : "um1:" + nextBefore);
+        return out;
+    }
+
     /** {@code is_qualified_monitor_envelope}. */
     static boolean isQualifiedMonitor(Object content, Object metadata) {
         if (qualifiedMeta(metadata)) {

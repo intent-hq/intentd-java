@@ -129,9 +129,38 @@ def main():
     out["session"] = hide({k: v for k, v in sess.items() if k not in ("messages", "systemPrompt")}
                           | {"hasSystemPrompt": "<system>" not in (sess.get("systemPrompt") or "<system>"), "messages": summary({"messages": sess["messages"]})["messages"]})
     out["sessionErrors"] = hide({"unknown": call("agent.getSession", agentId="agent-nope"), "otherWsIgnored": "session" in call("agent.getSession", agentId=agent, workspaceId="nope")})
+    lum = lambda **p: call("agent.listUserMessages", agentId=agent, **p)
+    page1 = lum(limit=1)
+    out["userMessages"] = hide({
+        "all": lum(),
+        "short": lum(previewChars=6),
+        "page1": page1,
+        "page2": lum(limit=1, nextToken=page1["nextToken"]) if isinstance(page1, dict) and page1.get("nextToken") else None,
+        "errors": {
+            "badToken": lum(nextToken="x"),
+            "negToken": lum(nextToken="um1:-3"),
+            "tokenType": lum(nextToken=5),
+            "unknown": call("agent.listUserMessages", agentId="agent-nope"),
+            "otherWs": lum(workspaceId="nope"),
+        },
+    })
+    stats1 = call("agent.getSessionStats", sessionId=agent)
+    stats2 = call("agent.getSessionStats", sessionId=agent, workspaceId=ws)
+    out["sessionStats"] = hide({
+        "stats": stats1, "again": stats2,
+        "events": [[e["event"]["type"], e["event"]["data"]] for e in sub.events(0.4) if e["event"]["type"] == "agent:session-stats-changed"],
+        "errors": {
+            "missing": call("agent.getSessionStats"),
+            "unknown": call("agent.getSessionStats", sessionId="agent-nope"),
+            "otherWs": call("agent.getSessionStats", sessionId=agent, workspaceId="nope"),
+        },
+    })
+    out["listActiveIdle"] = hide(call("agent.listActive"))
     call("agent.sendMessage", agentId=agent, workspaceId=ws, content="please park-test now")
     until(lambda e: e["type"] == "agent:stream:status")
     time.sleep(0.5)
+    active = call("agent.listActive")
+    out["listActiveBusy"] = hide({"streams": [{k: ("<ms>" if k == "startTime" and isinstance(v, int) and v > 0 else v) for k, v in st.items()} for st in active["streams"]]})
     live = call("agent.getConversation", agentId=agent, includeInProgress=True)
     for m in live["messages"]:
         if m.get("inProgress"):

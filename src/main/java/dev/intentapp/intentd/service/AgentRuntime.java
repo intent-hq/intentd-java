@@ -371,6 +371,11 @@ final class AgentRuntime {
         return busy.add(agentId);
     }
 
+    /** The agents with a claimed turn slot. */
+    List<String> busyAgents() {
+        return List.copyOf(busy);
+    }
+
     boolean isBusy(String agentId) {
         return busy.contains(agentId);
     }
