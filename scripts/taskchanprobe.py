@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def pushes(conn, timeout):
@@ -60,7 +60,7 @@ def main():
         "ack": "subscriptionId" in ack,
         "snapshot": {"seq": snap[0]["seq"], "rows": len(snap[0]["snapshot"]), "next": snap[0]["nextToken"], "last": list(row)[-1], "specLinked": row["specLinked"], "task": row["metadata"]["task"]["status"]},
         "plain": plain, "marked": marked, "linked": linked, "same": same, "status": status, "deleted": deleted, "unlinked": unlinked,
-        "noWorkspace": chan.call("task.subscribe", {}).get("error", {}).get("message"),
+        "noWorkspace": emsg(chan.call("task.subscribe", {})),
     }))
 
 

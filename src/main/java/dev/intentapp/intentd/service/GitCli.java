@@ -2,6 +2,7 @@ package dev.intentapp.intentd.service;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.ProcessBuilder.Redirect;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -41,6 +42,16 @@ final class GitCli {
     }
 
     static Result run(Path dir, Duration timeout, String... args) {
+        return exec(dir, timeout, null, args);
+    }
+
+    /** {@link #run} with {@code input} written to the process's stdin. */
+    static Result runInput(Path dir, String input, String... args) {
+        return exec(dir, Duration.ofSeconds(60), input, args);
+    }
+
+    private static Result exec(Path dir, Duration timeout, String input,
+            String... args) {
         var cmd = new ArrayList<String>();
         cmd.add("git");
         cmd.addAll(List.of(args));
@@ -49,7 +60,17 @@ final class GitCli {
         pb.environment().put("LC_ALL", "C");
         try {
             Process p = pb.start();
-            p.getOutputStream().close();
+            if (input != null) {
+                Thread.ofVirtual().start(() -> {
+                    try (var os = p.getOutputStream()) {
+                        os.write(input.getBytes(StandardCharsets.UTF_8));
+                    } catch (IOException ignored) {
+                        // The process exited early; its exit code reports why.
+                    }
+                });
+            } else {
+                p.getOutputStream().close();
+            }
             byte[][] streams = new byte[2][];
             Thread o = Thread.ofVirtual().start(() -> {
                 try {
@@ -80,6 +101,29 @@ final class GitCli {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             return new Result(-1, "", "interrupted");
+        }
+    }
+
+    /** Raw stdout bytes of a successful git command, or null. */
+    static byte[] runBytes(Path dir, String... args) {
+        var cmd = new ArrayList<String>();
+        cmd.add("git");
+        cmd.addAll(List.of(args));
+        var pb = new ProcessBuilder(cmd)
+                .directory(dir.toFile())
+                .redirectError(Redirect.DISCARD);
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        pb.environment().put("LC_ALL", "C");
+        try {
+            Process p = pb.start();
+            p.getOutputStream().close();
+            byte[] out = p.getInputStream().readAllBytes();
+            return p.waitFor() == 0 ? out : null;
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
         }
     }
 
@@ -257,7 +301,7 @@ final class GitCli {
         } else {
             base = commitOf(repo, "HEAD");
             if (base == null) {
-                throw new RpcException(RpcException.INTERNAL, "git error: reference 'refs/heads/master' not found", null);
+                throw RpcException.internal("git error: reference 'refs/heads/master' not found");
             }
         }
         if (commitOf(repo, "refs/heads/" + branch) == null) {
@@ -265,7 +309,7 @@ final class GitCli {
             Result made = run(repo, "branch", branch,
                     remoteTip != null ? remoteTip : base);
             if (!made.ok()) {
-                throw new RpcException(RpcException.INTERNAL, "git error: " + made.err().strip(), null);
+                throw RpcException.internal("git error: " + made.err().strip());
             }
             if (remoteTip != null) {
                 run(repo, "branch", "--set-upstream-to=" + remote + "/" + branch, branch);
@@ -275,14 +319,14 @@ final class GitCli {
             Files.createDirectories(worktreePath.toAbsolutePath()
                     .getParent());
         } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot create worktree parent dir: " + e.getMessage(), null);
+            throw RpcException.internal("cannot create worktree parent dir: " + e.getMessage());
         }
         Result added = run(repo, "worktree", "add", worktreePath.toString(), branch);
         if (!added.ok()) {
             if (added.err().contains("already checked out") || added.err().contains("already used by worktree")) {
-                throw RpcException.invalidParams("branch '" + branch + "' is already checked out in another worktree; choose a different branch or remove the conflicting worktree");
+                throw RpcException.invalidParams("invalid params: branch '" + branch + "' is already checked out in another worktree; choose a different branch or remove the conflicting worktree");
             }
-            throw new RpcException(RpcException.INTERNAL, "git error: " + added.err().strip(), null);
+            throw RpcException.internal("git error: " + added.err().strip());
         }
         String sha = commitOf(worktreePath, "HEAD");
         return sha == null ? "" : sha;

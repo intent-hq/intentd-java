@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 WS = "java-port"
 BUDGET = 480_000
@@ -32,13 +32,13 @@ def fixtures(path, fixture):
     errors = set()
     for value in spec["invalidMaxContentBytes"]:
         r = c.call("note.get", {"workspaceId": WS, "noteId": "spec", "maxContentBytes": value})
-        errors.add(r.get("error", {}).get("message"))
+        errors.add(emsg(r))
     base_errors = set()
     nid = note_with(c, "fx-base", "abc")
     for value in spec["invalidBaseContentBytes"]:
         for method, extra in (("note.setContent", {}), ("note.update", {})):
             r = c.call(method, {"workspaceId": WS, "noteId": nid, "content": "abcd", "baseContentBytes": value, **extra})
-            base_errors.add(r.get("error", {}).get("message"))
+            base_errors.add(emsg(r))
     print(json.dumps({"cases": len(spec["cases"]), "failed": bad, "maxErrors": sorted(map(str, errors)),
                       "baseErrors": sorted(map(str, base_errors))}, ensure_ascii=False))
 
@@ -80,13 +80,13 @@ def bounded(path):
         "firstOffsets": offsets[0],
         "lastNext": offsets[-1][1],
         "capped": {k: capped[k] for k in ("contentOffset", "nextContentOffset", "contentBytes")} | {"len": len(capped["content"].encode())},
-        "midChar": mid_char["error"]["message"],
-        "pastEnd": past_end["error"]["message"],
-        "zero": zero["error"]["message"],
+        "midChar": emsg(mid_char),
+        "pastEnd": emsg(past_end),
+        "zero": emsg(zero),
         "smallOffset": {k: small_offset.get(k) for k in ("content", "contentTruncated", "contentBytes", "contentOffset", "nextContentOffset")},
         "guardSet": guard_set["error"]["data"],
         "guardUpdate": guard_upd["error"]["data"],
-        "guardMessage": guard_set["error"]["message"],
+        "guardMessage": emsg(guard_set),
         "metadataUnguarded": "result" in meta,
         "guardedWrite": ok_set.get("result", {}).get("rev"),
     }, ensure_ascii=False))
@@ -130,9 +130,9 @@ def listing(path):
     print(json.dumps({
         "walk": set(ids) <= set(seen) and len(seen) == len(set(seen)) == 6,
         "count": len(seen), "pages": pages,
-        "otherWorkspace": other["error"]["message"], "garbage": garbage["error"]["message"],
-        "emptyToken": empty_tok["error"]["message"], "zeroLimit": zero["error"]["message"],
-        "clamped": len(clamp["notes"]), "noWorkspace": no_ws["error"]["message"],
+        "otherWorkspace": emsg(other), "garbage": emsg(garbage),
+        "emptyToken": emsg(empty_tok), "zeroLimit": emsg(zero),
+        "clamped": len(clamp["notes"]), "noWorkspace": emsg(no_ws),
         "budgetRows": len(budget_page["notes"]), "budgetNext": budget_page["nextToken"] is not None,
         "hugeRow": {k: huge_page["notes"][0].get(k) for k in ("contentTruncated", "contentBytes")},
         # take_page leaves budget - 3 bytes for a first row; the cut fills it to within a few bytes.

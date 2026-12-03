@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def block(content):
@@ -32,8 +32,8 @@ def main():
         "keys": list(ref), "ok": ref["ok"], "idMatches": ref["primitiveId"] == json.loads(raw)["id"],
         "kind": kind, "start": ref["content"].startswith("# Plan\n\n```ws-block:reference\n{\n  \"id\": "),
         "end": ref["content"].endswith("\n}\n```"), "ref": ref_block, "cli": cli_block, "patch": patch_block,
-        "missing": call("primitive.addCli", noteId=note, command="x").get("error", {}).get("message"),
-        "noNote": call("primitive.addCli", noteId="nope", command="x", description="d").get("error", {}).get("message"),
+        "missing": emsg(call("primitive.addCli", noteId=note, command="x")),
+        "noNote": emsg(call("primitive.addCli", noteId="nope", command="x", description="d")),
     }))
 
 

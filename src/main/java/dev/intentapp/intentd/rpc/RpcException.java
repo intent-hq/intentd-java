@@ -13,12 +13,32 @@ public final class RpcException extends RuntimeException {
     public static final int CONFLICT = -32005;
 
     private final int code;
-    private final Map<String, Object> data;
+    private final Object data;
 
     public RpcException(int code, String message, Map<String, Object> data) {
         super(message);
         this.code = code;
         this.data = data;
+    }
+
+    private RpcException(int code, String message, Object data,
+                         boolean raw) {
+        super(message);
+        this.code = code;
+        this.data = data;
+    }
+
+    /**
+     * intentd's {@code Error::Internal}: {@code domain_to_rpc} sends the bare
+     * message "Internal error" and the detail as a string {@code data}.
+     */
+    public static RpcException internal(String detail) {
+        return new RpcException(INTERNAL, "Internal error", detail, true);
+    }
+
+    /** The detail of an {@link #internal} error, or the message otherwise. */
+    public String detail() {
+        return data instanceof String s ? s : getMessage();
     }
 
     public static RpcException invalidParams(String message) {

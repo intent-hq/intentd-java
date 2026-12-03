@@ -1019,7 +1019,7 @@ public final class TaskWriteService {
                 setRelations(workspaceId, self, deps.isEmpty() ? null : deps,
                         conflicts.isEmpty() ? null : conflicts);
             } catch (RpcException e) {
-                warnings.add("task block " + label + ": failed to seed relations: " + e.getMessage());
+                warnings.add("task block " + label + ": failed to seed relations: " + e.detail());
             }
         }
     }

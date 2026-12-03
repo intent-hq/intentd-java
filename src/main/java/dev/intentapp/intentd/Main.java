@@ -18,6 +18,7 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.CommentService;
+import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.SearchService;
@@ -124,6 +125,7 @@ public final class Main {
             new CommentService(store, events, notes).register(router);
             new PrimitiveService(notes).register(router);
             new SearchService(store, events, workspaces).register(router);
+            new GitService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
             var server = new ServerService(config, tokens, cert, wss);

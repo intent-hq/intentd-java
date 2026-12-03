@@ -5,12 +5,12 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def main():
     c = Conn(sys.argv[1])
-    err = lambda r: r.get("error", {}).get("message")
+    err = lambda r: emsg(r)
     ws = c.call("workspace.create", {"title": "Shape"})["result"]["workspace"]
     got = c.call("workspace.get", {"workspaceId": ws["id"]})["result"]["workspace"]
     c.call("task.createPrerequisite", {"workspaceId": ws["id"], "dependentNoteId": "spec", "title": "One", "status": "in_progress"})

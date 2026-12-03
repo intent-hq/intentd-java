@@ -191,7 +191,7 @@ final class NoteTasks {
     }
 
     /** The JSON-escaped size of one code point, as serde_json writes it. */
-    private static int escapedLen(int cp) {
+    static int escapedLen(int cp) {
         if (cp == '"'
                 || cp == '\\'
                 || cp == '\n'

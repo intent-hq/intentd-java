@@ -168,11 +168,13 @@ check "baseContentBytes must match the base size" '"code":"content-base-mismatch
   "$(sc "$long" '"content":"quoted wordz","baseContentBytes":3')"
 check "a matching baseContentBytes writes" '"newContent":"quoted wordz",' "$(sc "$long" '"content":"quoted wordz","baseContentBytes":12')"
 check "a negative baseContentBytes is invalid-params" 'baseContentBytes must be a non-negative integer' "$(sc "$long" '"content":"x","baseContentBytes":-1')"
-check "a missing note is -32603 Note not found" '"code":-32603,"message":"Note not found: nope"' "$(sc nope '"content":"x"')"
+check "a missing note is -32603 Note not found" '"code":-32603,"message":"Internal error","data":"Note not found: nope"' "$(sc nope '"content":"x"')"
 
 # ---- note.add / note.edit / note.editLines (§5.2) ----
 op() { call "$1" "{\"workspaceId\":\"java-port\",\"noteId\":\"$2\"${3:+,$3}}"; }
 s="$(newnote Surgical '# Title\nbody')"
+check "internal errors are intentd's bare \"Internal error\" with the detail as data" '{"code":-32603,"message":"Internal error","data":"Heading not found: \"Nope\". Use position=\"end\" or specify an existing heading."}' \
+  "$(op note.add "$s" '"content":"more","position":"after:Nope"')"
 check "note.add appends after a blank line" '"ok":true,"noteId":"'"$s"'","addedLength":4,"totalLength":18,"position":"at end","oldContent":"# Title\nbody","newContent":"# Title\nbody\n\nmore",' \
   "$(op note.add "$s" '"content":"more"')"
 check "note.add at start with a heading" '"position":"at start","oldContent":"# Title\nbody\n\nmore","newContent":"## H\n\nfirst\n\n# Title\nbody\n\nmore",' \
@@ -182,7 +184,7 @@ check "surgical results carry the conversion fields" '"convertedCount":0,"create
 sec="$(newnote Sections '# A\na text\n## B\nb text')"
 check "note.add after:HEADING inserts before the next heading" '"position":"after \"# A\"","oldContent":"# A\na text\n## B\nb text","newContent":"# A\na text\n\nx\n## B\nb text",' \
   "$(op note.add "$sec" '"content":"x","position":"after: # A"')"
-check "note.add after a missing heading is -32603" '"code":-32603,"message":"Heading not found: \"# Z\". Use position=\"end\" or specify an existing heading."' \
+check "note.add after a missing heading is -32603" '"code":-32603,"message":"Internal error","data":"Heading not found: \"# Z\". Use position=\"end\" or specify an existing heading."' \
   "$(op note.add "$sec" '"content":"x","position":"after:# Z"')"
 check "note.add with an unknown position is -32603" 'Invalid position: \"middle\". Use \"end\", \"start\", or \"after:HEADING\".' "$(op note.add "$sec" '"content":"x","position":"middle"')"
 empty="$(newnote Empty '')"
@@ -193,18 +195,18 @@ check "note.edit replaces the first match and counts code points" '"oldTextLengt
   "$(op note.edit "$ed" '"old":"hello","new":"bye"')"
 check "note.edit with no match is -32603 and names the search" 'Text not found in note. Make sure old matches exactly (including whitespace and line breaks).\n\nNote content length: 15 chars.\n\nSearched for:\nnope' \
   "$(op note.edit "$ed" '"old":"nope","new":"x"')"
-check "note.edit with an empty old is -32603" '"code":-32603,"message":"old is required and cannot be empty"' "$(op note.edit "$ed" '"old":"","new":"x"')"
+check "note.edit with an empty old is -32603" '"code":-32603,"message":"Internal error","data":"old is required and cannot be empty"' "$(op note.edit "$ed" '"old":"","new":"x"')"
 check "note.edit on an empty note writes new" '"oldTextLength":0,"newTextLength":4,"matchPosition":-1,' "$(op note.edit "$(newnote Blank '')" '"old":"zzz","new":"init"')"
 check "note.edit without new is invalid-params" 'Missing required parameter: new' "$(op note.edit "$ed" '"old":"bye"')"
 ln="$(newnote Lines 'one\ntwo\nthree\nfour')"
 check "note.editLines replaces lines 2-3" '"startLine":2,"endLine":3,"totalLinesBefore":4,"totalLinesAfter":3,"oldContent":"one\ntwo\nthree\nfour","newContent":"one\nTWO+THREE\nfour",' \
   "$(op note.editLines "$ln" '"start":2,"end":3,"content":"TWO+THREE"')"
 check "note.editLines with empty content deletes the lines" '"newContent":"one\nfour",' "$(op note.editLines "$ln" '"start":"2abc","end":2.9,"content":""')"
-check "note.editLines past the end is -32603" '"message":"end (9) exceeds total lines in note (2)"' "$(op note.editLines "$ln" '"start":1,"end":9,"content":"x"')"
+check "note.editLines past the end is -32603" '"message":"Internal error","data":"end (9) exceeds total lines in note (2)"' "$(op note.editLines "$ln" '"start":1,"end":9,"content":"x"')"
 check "note.editLines start > end is -32603" 'start cannot be greater than end' "$(op note.editLines "$ln" '"start":2,"end":1,"content":"x"')"
 check "note.editLines non-numeric start is a positive-integer error" 'start must be a positive integer' "$(op note.editLines "$ln" '"start":"x","end":1,"content":"x"')"
 check "note.editLines without start is invalid-params" 'Missing required parameter: start' "$(op note.editLines "$ln" '"end":1,"content":"x"')"
-check "a surgical write to a missing note is -32603" '"code":-32603,"message":"Note not found: nope"' "$(op note.edit nope '"old":"a","new":"b"')"
+check "a surgical write to a missing note is -32603" '"code":-32603,"message":"Internal error","data":"Note not found: nope"' "$(op note.edit nope '"old":"a","new":"b"')"
 check "each successful surgical write adds a version (failed ones add none)" '"v":3,"date":"' "$(call note.listVersions "$(nv "$ln")")"
 check "note methods require workspaceId" '"message":"workspaceId is required"' "$(call note.add '{"noteId":"spec","content":"x"}')"
 
@@ -241,9 +243,9 @@ check "readAssetChunk past the end reads nothing" '"content":"","bytesRead":0,"s
 check "readAssetChunk length 0 is invalid-params" '"code":-32602,"message":"length must be positive"' "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"offset\":0,\"length\":0}")"
 check "readAssetChunk without offset is invalid-params" 'Missing required parameter: offset' "$(call note.readAssetChunk "{\"workspaceId\":\"java-port\",\"asset\":\"$aid\",\"length\":3}")"
 check "an unsupported MIME type is invalid-params" '"code":-32602,"message":"unsupported asset MIME type: text/plain"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"aGVsbG8=","mimeType":"text/plain"}')"
-check "bad base64 is -32603 with the base64 crate's message" '"code":-32603,"message":"Failed to save asset: Invalid padding"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"QQ","mimeType":"image/png"}')"
-check "a missing asset is -32603" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"nope.png"}')"
-check "an asset id cannot leave the workspace folder" '"message":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"../../intentd.db"}')"
+check "bad base64 is -32603 with the base64 crate's message" '"code":-32603,"message":"Internal error","data":"Failed to save asset: Invalid padding"' "$(call note.saveAsset '{"workspaceId":"java-port","data":"QQ","mimeType":"image/png"}')"
+check "a missing asset is -32603" '"message":"Internal error","data":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"nope.png"}')"
+check "an asset id cannot leave the workspace folder" '"message":"Internal error","data":"Failed to read asset: No such file or directory (os error 2)"' "$(call note.readAsset '{"workspaceId":"java-port","asset":"../../intentd.db"}')"
 check "a malformed workspace-asset url is -32603" 'Invalid workspace-asset URL format: workspace-asset://x' "$(call note.readAsset '{"workspaceId":"java-port","asset":"workspace-asset://x"}')"
 
 # ---- Line attribution (§5.2.1) ----
@@ -273,7 +275,7 @@ check "a stale expectedVersion is -32005" '"code":-32005' "$(op note.updateMetad
 check "the spec title cannot change" '{"ok":true,"noteId":"spec","skipped":true,"reason":"spec title cannot be modified"}' \
   "$(op note.updateMetadata spec '"title":"Other"')"
 check "the spec tags can change" '"title":"Spec","tags":["spec","x"],' "$(op note.updateMetadata spec '"title":"Other","tags":"spec,x"')"
-check "updateMetadata needs a title or tags" '"code":-32603,"message":"At least one of title or tags must be provided"' "$(op note.updateMetadata "$md" '')"
+check "updateMetadata needs a title or tags" '"code":-32603,"message":"Internal error","data":"At least one of title or tags must be provided"' "$(op note.updateMetadata "$md" '')"
 tk="$(newnote Tasks '- [ ] one\n* [x] two\n  - [/] three\ntext\n- [X] [Label](intent://local/task/t-1) more\n- [ ] keep <!--agent:a1--> me\n- [ ]\n-[x]nospace')"
 check "note.listTasks parses checkbox lines, links and agent comments" \
   '{"tasks":[{"lineNumber":1,"text":"one","status":"todo","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":2,"text":"two","status":"done","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":3,"text":"three","status":"in-progress","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":5,"text":"Label","status":"done","taskNoteId":"t-1","linkedTaskNoteId":"t-1"},{"lineNumber":6,"text":"keep  me","status":"todo","taskNoteId":null,"linkedTaskNoteId":null},{"lineNumber":8,"text":"nospace","status":"done","taskNoteId":null,"linkedTaskNoteId":null}],"nextToken":null}' \
@@ -414,12 +416,23 @@ check "a create on a local repo provisions <root>/<id>/<repo-slug> on a prompt-s
 check "ids and branches are uniquified; an omitted title is empty" '"second": {"id": "login-fix-2", "branch": "login-fix-2", "title": ""}' "$gp"
 check "a remote baseRef is canonicalised and fetched before checkout" '"fetched": {"baseRef": "main", "branch": "feature/x", "baseIsRemoteTip": true, "worktreeHead": true}' "$gp"
 check "an unresolvable baseRef is base-ref-unresolvable" '"unresolvable": [-32602, "invalid params: cannot resolve base ref '"'"'nope'"'"'", {"code": "base-ref-unresolvable", "baseRef": "nope"}]' "$gp"
-check "a branch checked out elsewhere is refused, leaving no folder behind" '"checkedOut": [-32602, "branch '"'"'feature/x'"'"' is already checked out in another worktree; choose a different branch or remove the conflicting worktree", {"code": "invalid-params"}], "noLeftover": true' "$gp"
+check "a branch checked out elsewhere is refused, leaving no folder behind" '"checkedOut": [-32602, "invalid params: branch '"'"'feature/x'"'"' is already checked out in another worktree; choose a different branch or remove the conflicting worktree", {"code": "invalid-params"}], "noLeftover": true' "$gp"
 check "a failed base fetch is base-refresh-failed with a category" '"refresh": [-32603, "Couldn'"'"'t update main from origin: fatal: '"'"'<scratch>/missing.git'"'"' does not appear to be a git repository", {"code": "base-refresh-failed", "category": "repo-not-found", "baseRef": "main", "remote": "origin"}, true]' "$gp"
 check "skipBaseRefresh starts from the last-fetched remote branch" '"skipped": {"baseIsLastFetched": true, "checkoutMode": "worktree"}' "$gp"
 check "deleted ids are never reused; no repository means no worktree" '"plain": {"id": "login-fix-3", "branch": "login-fix", "noWorktree": true}' "$gp"
 check "delete removes the worktree, the generated branch and the folder, and keeps a named branch" '"cleaned": {"dirGone": true, "branchGone": true, "worktreeUnlisted": true, "explicitBranchKept": true}' "$gp"
-check "create errors follow intentd" '"errors": {"parent": [-32602, "invalid params: parent workspace ghost not found", {"code": "parent-workspace-not-found", "parentWorkspaceId": "ghost"}], "blankParent": [-32602, "parentWorkspaceId must be a non-blank string", {"code": "invalid-params"}], "badTitle": [-32602, "invalid params: invalid type: integer `3`, expected a string", {"code": "invalid-params"}], "remoteNoWorktree": true}' "$gp"
+check "git.status serves intentd's GitStatus shape" '"status": {"keys": ["branch", "ahead", "behind", "diverged", "files", "hasUncommittedChanges", "hasUntrackedFiles", "hasUpstream"], "branch": "login-fix", "files": [{"path": "new.txt", "status": "?", "staged": false}, {"path": "staged.txt", "status": "A", "staged": true}], "flags": [true, true], "upstream": [false, false]' "$gp"
+check "git.changes is the bare file list; empty fallbacks and errors follow intentd" '"changes": [{"path": "new.txt", "status": "?", "staged": false}, {"path": "staged.txt", "status": "A", "staged": true}], "unknownWs": {"branch": "", "ahead": 0, "behind": 0, "diverged": false, "files": [], "hasUncommittedChanges": false, "hasUntrackedFiles": false, "hasUpstream": false}, "noRepo": [], "badRoot": [-32602, "invalid params: Unknown git root: wgr-x", {"code": "invalid-params"}], "noWs": [-32602, "workspaceId is required", {"code": "invalid-params"}]' "$gp"
+check "git.getBranches sorts default, current, then by name" '"local": {"branches": ["main", "feature/x", "from-cache", "login-fix"], "remoteBranches": [], "currentBranch": "main", "defaultBranch": "main"}, "remote": {"branches": ["main", "feature/x", "from-cache", "login-fix"], "remoteBranches": ["origin/zeta", "origin/alpha"], "currentBranch": "main", "defaultBranch": "zeta"}' "$gp"
+check "git.branchStatus and git.getRemoteUrl read the path's repository" '"status": {"branch": "login-fix", "currentBranch": "login-fix", "isCurrentBranch": true, "ahead": 0, "behind": 0, "hasUncommittedChanges": true}, "behind": {"branch": "main", "currentBranch": "main", "isCurrentBranch": true, "ahead": 0, "behind": 1, "hasUncommittedChanges": false}, "url": "<scratch>/missing.git", "noRemote": {"url": null}' "$gp"
+check "path-based branch reads validate the path like intentd" '"errors": [[-32602, "Repository path does not exist: <scratch>/nope", {"code": "invalid-params"}], [-32602, "Path is not a git repository: <scratch>", {"code": "invalid-params"}], [-32602, "Missing required parameter: repoPath", {"code": "invalid-params"}], [-32602, "invalid params: Unknown git root: wgr-1", {"code": "invalid-params"}], [-32602, "not found: workspace ghost", {"code": "not-found"}]]' "$gp"
+check "git.stage / git.unstage / git.discard change the index and worktree and echo the paths" '"stage": {"csv": {"ok": true, "paths": ["new.txt", "README.md"]}, "afterStage": ["A  README.md", "A  new.txt", "A  staged.txt"], "unstage": {"ok": true, "paths": ["new.txt"]}, "afterUnstage": ["A  README.md", "A  staged.txt", "?? new.txt"], "discard": {"ok": true, "paths": ["README.md", "new.txt"]}, "afterDiscard": ["A  README.md", "A  staged.txt"]' "$gp"
+check "stage-all, empty, escaping and unmatched paths fail like intentd" '"errors": [[-32603, "Internal error", "Staging all files is not allowed. Please specify individual file paths to stage. Use git_status to see which files you have modified, then stage only those specific files."], [-32603, "Internal error", "Staging all files is not allowed. Please specify individual file paths to stage. Use git_status to see which files you have modified, then stage only those specific files."], [-32603, "Internal error", "No file paths provided. Please specify at least one file path to stage."], [-32603, "Internal error", "Discarding all files is not allowed. Please specify individual file paths to discard."], [-32603, "Internal error", "No file paths provided. Please specify at least one file path to discard."], [-32602, "invalid params: Path escapes the worktree: ../x", {"code": "invalid-params"}], [-32603, "Internal error", "fatal: pathspec '"'"'nope.txt'"'"' did not match any files"], [-32602, "Missing required parameter: paths", {"code": "invalid-params"}], [-32603, "Internal error", "Failed to stage files: not found: workspace ghost"], [-32603, "Internal error", "Failed to discard changes: workspace has no worktree"]]' "$gp"
+check "git.commits pages the first-parent history with trailers and an offset token" '"page1": [{"author": "e2e", "email": "e2e@example.com", "message": "fix: second"}, {"author": "e2e", "email": "e2e@example.com", "message": "feat: add files", "agentId": "agent-1", "linkedNoteId": "note-9"}], "shaIsPrefix": true, "dateZ": true, "token": "eyJvIjoyfQ", "page2": ["one"], "page2Token": null' "$gp"
+check "git.commitDetails reads one commit; unknown hashes and workspaces degrade like intentd" '"details": {"commitHash": true, "author": "e2e", "authorEmail": "e2e@example.com", "date": null, "message": "feat: add files", "files": ["README.md", "staged.txt"], "fileDetails": [{"path": "README.md", "additions": 1, "deletions": 0}, {"path": "staged.txt", "additions": 1, "deletions": 0}]}, "unknown": {"commitHash": "nope", "author": "", "authorEmail": "", "date": "", "message": "", "files": [], "fileDetails": []}, "noRepo": {"items": [], "nextToken": null}, "badToken": 3, "noHash": [-32602, "Missing required parameter: commitHash", {"code": "invalid-params"}]' "$gp"
+check "git.showFile reads a ref, the index and absolute paths; missing paths are empty" '"showFile": {"head": {"content": "s\nmore\nlines\n"}, "prev": {"content": "s\n"}, "index": {"content": "idx\u00e9\n"}, "missing": {"content": ""}, "tree": {"content": ""}, "dir": {"content": ""}' "$gp"
+check "git.showFile errors and bounded reads follow intentd" '"badRef": [-32603, "Internal error", "revspec '"'"'nope'"'"' not found"], "bounded": {"content": "s\nmore\nlines\n", "truncated": false, "totalBytes": 13}, "badMax": [-32602, "maxBytes must be a positive integer", {"code": "invalid-params"}], "noRef": [-32602, "Missing required parameter: ref", {"code": "invalid-params"}], "noRepo": {"content": ""}' "$gp"
+check "create errors follow intentd" '"errors": {"parent": [-32602, "invalid params: parent workspace ghost not found", {"code": "parent-workspace-not-found", "parentWorkspaceId": "ghost"}], "blankParent": [-32602, "invalid params: parentWorkspaceId must be a non-blank string", {"code": "invalid-params"}], "badTitle": [-32602, "invalid params: invalid type: integer `3`, expected a string", {"code": "invalid-params"}], "remoteNoWorktree": true}' "$gp"
 
 # ---- @@@task conversion (§5.4) ----
 bp="$(python3 -I "$root/scripts/blockprobe.py" "$sock" 2>&1 || true)"

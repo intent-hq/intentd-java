@@ -616,7 +616,7 @@ public final class SettingsService {
                 config.putAll(toml);
             }
         } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot save settings: " + e.getMessage(), null);
+            throw RpcException.internal("cannot save settings: " + e.getMessage());
         }
         for (var entry : applied) {
             String origin = origin((String) entry.get("path"));
@@ -677,7 +677,7 @@ public final class SettingsService {
                 }
             }
         } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot save settings: " + e.getMessage(), null);
+            throw RpcException.internal("cannot save settings: " + e.getMessage());
         }
         var result = new LinkedHashMap<String, Object>();
         result.put("path", def.get("path"));

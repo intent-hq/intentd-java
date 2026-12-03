@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def main():
@@ -30,12 +30,12 @@ def main():
     c.call("note.update", {"workspaceId": ws, "noteId": next(k for k, v in names.items() if v == "Notes"), "content": "now only about cats"})
     after_edit = [names[m["noteId"]] for m in s(query="deploy", workspaceId=ws)["result"]["matches"]]
     errors = {
-        "badToken": s(query="deploy", nextToken="x").get("error", {}).get("message"),
-        "otherSearch": s(query="other", nextToken=page1["nextToken"]).get("error", {}).get("message"),
-        "negative": s(query="deploy", limit=-1).get("error", {}).get("message"),
-        "emptyWs": s(query="deploy", workspaceId="").get("error", {}).get("message"),
-        "badArchived": s(query="deploy", includeArchived="yes").get("error", {}).get("message"),
-        "noQuery": s().get("error", {}).get("message"),
+        "badToken": emsg(s(query="deploy", nextToken="x")),
+        "otherSearch": emsg(s(query="other", nextToken=page1["nextToken"])),
+        "negative": emsg(s(query="deploy", limit=-1)),
+        "emptyWs": emsg(s(query="deploy", workspaceId="")),
+        "badArchived": emsg(s(query="deploy", includeArchived="yes")),
+        "noQuery": emsg(s()),
     }
     # search.events: inline, then streamed above 25 matches
     ev = c.call("search.events", {"query": "note:created", "workspaceId": ws, "requestId": "r1"})["result"]

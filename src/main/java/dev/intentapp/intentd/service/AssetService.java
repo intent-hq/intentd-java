@@ -210,7 +210,7 @@ public final class AssetService {
      * intentd's {@code max_bytes_param}: a positive integer clamped into
      * [4,096, 480,000].
      */
-    private static Long maxBytes(Object value) {
+    static Long maxBytes(Object value) {
         if (value == null) {
             return null;
         }

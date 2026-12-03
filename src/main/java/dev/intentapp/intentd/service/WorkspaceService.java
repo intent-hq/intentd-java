@@ -552,12 +552,12 @@ public final class WorkspaceService {
         }
         var dir = Path.of(expandTilde(location));
         if (!dir.isAbsolute()) {
-            throw new RpcException(RpcException.INTERNAL, "workspace.worktreesLocation must be an absolute path, got `" + location + "`", null);
+            throw RpcException.internal("workspace.worktreesLocation must be an absolute path, got `" + location + "`");
         }
         try {
             Files.createDirectories(dir);
         } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot create workspace.worktreesLocation directory " + dir + ": " + e.getMessage(), null);
+            throw RpcException.internal("cannot create workspace.worktreesLocation directory " + dir + ": " + e.getMessage());
         }
         return dir;
     }
@@ -643,7 +643,7 @@ public final class WorkspaceService {
         if (raw.get("parentWorkspaceId") != null) {
             parentId = createString(raw, "parentWorkspaceId").strip();
             if (parentId.isEmpty()) {
-                throw RpcException.invalidParams("parentWorkspaceId must be a non-blank string");
+                throw RpcException.invalidParams("invalid params: parentWorkspaceId must be a non-blank string");
             }
             String pid = parentId;
             if (!CHIEF_ID.equals(pid) && store.tx(db -> store.findWorkspace(db, pid)).isEmpty()) {
@@ -858,7 +858,7 @@ public final class WorkspaceService {
     private final ScheduledExecutorService deleteTimers = Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual()
             .factory());
 
-    private static RpcException retired(String id) {
+    static RpcException retired(String id) {
         return new RpcException(RpcException.INVALID_PARAMS, "workspace " + id + " is retired; its folder on disk was deleted",
                 GitCli.ordered("code", "workspace-retired", "workspaceId", id));
     }

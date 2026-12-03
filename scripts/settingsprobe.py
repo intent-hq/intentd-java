@@ -5,13 +5,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def main():
     c, sub = Conn(sys.argv[1]), Conn(sys.argv[1])
     data = sys.argv[2]
-    err = lambda r: r.get("error", {}).get("message")
+    err = lambda r: emsg(r)
     sub.call("events.subscribe", {"eventTypes": ["settings:changed"]})
     listed = c.call("settings.list")["result"]
     rows = {r["path"]: r for r in listed["settings"]}

@@ -6,7 +6,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
@@ -25,7 +25,7 @@ def main():
     ws = c.call("workspace.create", {"title": "Comments"})["result"]["workspace"]["id"]
     other = c.call("workspace.create", {"title": "Other"})["result"]["workspace"]["id"]
     call = lambda method, **params: c.call(method, {"workspaceId": ws, **params})
-    err = lambda r: r.get("error", {}).get("message")
+    err = lambda r: emsg(r)
     note = call("note.create", title="Doc", content="# Plan\n\nShip the **daemon** soon.\nThen test it.")["result"]["note"]["id"]
     sub.call("events.subscribe", {"eventTypes": ["note:updated", "comment:*"], "workspaceId": ws})
     rid = chan.send("comment.subscribe", {"workspaceId": ws, "noteId": note})

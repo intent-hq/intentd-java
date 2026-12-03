@@ -90,7 +90,85 @@ def main():
         "badTitle": err(create(title=3)),
         "remoteNoWorktree": "worktreePath" not in remote_ws,
     }
-    print(json.dumps({"first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
+    # git.status / git.changes on the first workspace's worktree.
+    with open(os.path.join(wt, "new.txt"), "w") as f:
+        f.write("n\n")
+    with open(os.path.join(wt, "staged.txt"), "w") as f:
+        f.write("s\n")
+    git(wt, "add", "staged.txt")
+    st = c.call("git.status", {"workspaceId": w1["id"]})["result"]
+    status = {
+        "keys": list(st), "branch": st["branch"], "files": st["files"], "flags": [st["hasUncommittedChanges"], st["hasUntrackedFiles"]],
+        "upstream": [st["hasUpstream"], "unpushedCount" in st],
+        "changes": c.call("git.changes", {"workspaceId": w1["id"], "gitRootId": " "})["result"],
+        "unknownWs": c.call("git.status", {"workspaceId": "ghost"})["result"],
+        "noRepo": c.call("git.changes", {"workspaceId": w4["id"]})["result"],
+        "badRoot": err(c.call("git.status", {"workspaceId": w1["id"], "gitRootId": "wgr-x"})),
+        "noWs": err(c.call("git.status", {})),
+    }
+    # git.stage / git.unstage / git.discard on the first worktree (new.txt untracked, staged.txt staged).
+    op = lambda m, **p: err(c.call(m, {"workspaceId": w1["id"], **p}))
+    porcelain = lambda: git(wt, "status", "--porcelain").splitlines()
+    with open(os.path.join(wt, "README.md"), "a") as f:
+        f.write("edit\n")
+    stage = {
+        "csv": op("git.stage", paths="new.txt, README.md"), "afterStage": porcelain(),
+        "unstage": op("git.unstage", paths=["new.txt"]), "afterUnstage": porcelain(),
+        "discard": op("git.discard", paths=["README.md", "new.txt"]), "afterDiscard": porcelain(),
+        "errors": [op("git.stage", paths="."), op("git.stage", paths=["src", "*"]), op("git.stage", paths=" , "),
+                   op("git.discard", paths=["*"]), op("git.discard", paths=[]), op("git.stage", paths=["../x"]),
+                   op("git.stage", paths=["nope.txt"]), op("git.stage"), err(c.call("git.stage", {"workspaceId": "ghost", "paths": ["a"]})),
+                   err(c.call("git.discard", {"workspaceId": w4["id"], "paths": ["a"]}))],
+    }
+    # git.commits / git.commitDetails: two commits on the worktree branch, one with trailers.
+    git(wt, "commit", "-qm", "feat: add files\n\nBody line\nAgent-Id: agent-1\nLinked-Note-Id: note-9")
+    with open(os.path.join(wt, "staged.txt"), "a") as f:
+        f.write("more\nlines\n")
+    git(wt, "commit", "-qam", "fix: second")
+    page1 = c.call("git.commits", {"workspaceId": w1["id"], "limit": 2})["result"]
+    page2 = c.call("git.commits", {"workspaceId": w1["id"], "page": {"limit": 2, "continuationToken": page1["nextToken"]}})["result"]
+    first_hash = page1["items"][1]["hash"]
+    details = c.call("git.commitDetails", {"workspaceId": w1["id"], "commitHash": "HEAD~1"})["result"]
+    history = {
+        "page1": [{k: v for k, v in i.items() if k not in ("hash", "sha", "date")} for i in page1["items"]],
+        "shaIsPrefix": all(i["sha"] == i["hash"][:7] for i in page1["items"]), "dateZ": page1["items"][0]["date"].endswith("Z"),
+        "token": page1["nextToken"], "page2": [i["message"] for i in page2["items"]], "page2Token": page2["nextToken"],
+        "details": {**details, "commitHash": details["commitHash"] == first_hash, "date": None},
+        "unknown": c.call("git.commitDetails", {"workspaceId": w1["id"], "commitHash": "nope"})["result"],
+        "noRepo": c.call("git.commits", {"workspaceId": w4["id"]})["result"],
+        "badToken": len(c.call("git.commits", {"workspaceId": w1["id"], "nextToken": "garbage"})["result"]["items"]),
+        "noHash": err(c.call("git.commitDetails", {"workspaceId": w1["id"]})),
+    }
+    # git.showFile: content at a ref, the index, missing paths, trees, bad refs, bounded reads.
+    os.makedirs(os.path.join(wt, "sub"), exist_ok=True)
+    with open(os.path.join(wt, "sub", "x.txt"), "w") as f:
+        f.write("idx\u00e9\n")
+    git(wt, "add", "sub/x.txt")
+    show = lambda **p: err(c.call("git.showFile", {"workspaceId": w1["id"], **p}))
+    showfile = {
+        "head": show(filePath="staged.txt", ref="HEAD"), "prev": show(filePath=os.path.join(wt, "staged.txt"), ref="HEAD~1"),
+        "index": show(filePath="sub/x.txt", ref=":0"), "missing": show(filePath="nope.txt", ref="HEAD"),
+        "tree": show(filePath="sub", ref=":0"), "dir": show(filePath="README.md/x", ref="HEAD"),
+        "badRef": show(filePath="staged.txt", ref="nope"), "bounded": show(filePath="staged.txt", ref="HEAD", maxBytes=5),
+        "badMax": show(filePath="staged.txt", ref="HEAD", maxBytes=0), "noRef": show(filePath="a"),
+        "noRepo": err(c.call("git.showFile", {"workspaceId": w4["id"], "filePath": "a", "ref": "HEAD"})),
+    }
+    missing = os.path.join(scratch, "nope")
+    branches = {
+        "local": c.call("git.getBranches", {"repoPath": repo})["result"],
+        "remote": (git(repo, "update-ref", "refs/remotes/origin/zeta", tip), git(repo, "update-ref", "refs/remotes/origin/alpha", tip),
+                   git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/zeta"),
+                   c.call("git.getBranches", {"repoPath": repo, "includeRemote": "true"})["result"])[3],
+        "status": c.call("git.branchStatus", {"repoPath": wt, "branchName": "login-fix"})["result"],
+        "behind": c.call("git.branchStatus", {"repoPath": repo, "branchName": "main"})["result"],
+        "url": c.call("git.getRemoteUrl", {"repoPath": repo})["result"]["url"].replace(scratch, "<scratch>"),
+        "noRemote": c.call("git.getRemoteUrl", {"repoPath": repo, "remoteName": "upstream"})["result"],
+        "errors": [err(c.call("git.getBranches", {"repoPath": missing})), err(c.call("git.getBranches", {"repoPath": scratch})),
+                   err(c.call("git.branchStatus", {"branchName": "x"})), err(c.call("git.branchStatus", {"workspaceId": w1["id"], "gitRootId": "wgr-1", "branchName": "x"})),
+                   err(c.call("git.branchStatus", {"workspaceId": "ghost", "gitRootId": "wgr-1", "branchName": "x"}))],
+    }
+    branches["errors"] = [[e[0], e[1].replace(scratch, "<scratch>"), e[2]] for e in branches["errors"]]
+    print(json.dumps({"showFile": showfile, "history": history, "stage": stage, "branches": branches, "status": status, "first": first, "second": second, "fetched": fetched, "unresolvable": unresolvable,
                       "checkedOut": checked_out, "noLeftover": leftover, "refresh": refresh, "skipped": skipped,
                       "plain": plain, "cleaned": cleaned, "errors": errors}))
 

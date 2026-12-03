@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from eventprobe import Conn  # noqa: E402
+from eventprobe import Conn, emsg  # noqa: E402
 
 
 def main():
@@ -22,9 +22,9 @@ def main():
     got = call("task.get", taskNoteId=a)["result"]["task"]
     meta = call("note.get", noteId=a)["result"]["note"]["metadata"]["task"]
     # relations
-    rel_errors = [call("task.setRelations", noteId=a, dependsOn=deps).get("error", {}).get("message") for deps in ([a], ["nope"])]
+    rel_errors = [emsg(call("task.setRelations", noteId=a, dependsOn=deps)) for deps in ([a], ["nope"])]
     rel = call("task.setRelations", noteId=a, dependsOn=[b, b], conflictsWith=[])["result"]
-    cycle = call("task.setRelations", noteId=b, dependsOn=[a]).get("error", {}).get("message")
+    cycle = emsg(call("task.setRelations", noteId=b, dependsOn=[a]))
     unmet_get = call("note.get", noteId=a)["result"]["note"]["metadata"]["task"].get("unmetDependsOn")
     listed = call("task.list")["result"]
     rel_events = [(p["event"]["type"], p["event"]["data"].get("triggeredBy", {}).get("reason")) for p in sub.events(0.5)]
@@ -46,7 +46,7 @@ def main():
     c_content = call("note.get", noteId=c_note)["result"]["note"]["content"]
     c_author = call("note.listVersions", noteId=c_note)["result"][-1]["author"]["id"]
     unmet_after = call("note.get", noteId=a)["result"]["note"]["metadata"]["task"].get("unmetDependsOn")
-    my = call("task.getMyTask", taskNoteId="spec").get("error", {}).get("message")
+    my = emsg(call("task.getMyTask", taskNoteId="spec"))
     mine = call("task.getMyTask", taskNoteId=b)["result"]
     paged = call("task.list", limit=1)["result"]
     page2 = call("task.list", limit=1, nextToken=paged["nextToken"])["result"]
@@ -70,16 +70,16 @@ def main():
     e_done = get(e_note)
     rows = call("note.listTasks", noteId=e_note)["result"]["tasks"]
     checkbox_errors = {
-        "noText": call("task.updateStatus", noteId=d_note, taskText="", status="done").get("error", {}).get("message"),
-        "badWord": call("task.updateStatus", noteId=d_note, taskText="x", status="complete").get("error", {}).get("message"),
-        "missingText": call("task.updateStatus", noteId=d_note, taskText="zzz", status="done").get("error", {}).get("message"),
-        "noLine": call("task.update", noteId=d_note, status="done").get("error", {}).get("message"),
-        "neither": call("task.update", noteId=d_note, line=1).get("error", {}).get("message"),
-        "zero": call("task.update", noteId=d_note, line=0, status="done").get("error", {}).get("message"),
-        "past": call("task.update", noteId=d_note, line=9, status="done").get("error", {}).get("message"),
-        "notTask": call("task.update", noteId=d_note, line=4, status="done").get("error", {}).get("message"),
-        "expected": call("task.update", noteId=d_note, line=1, text="y", expected="nope").get("error", {}).get("message"),
-        "noNote": call("task.update", noteId="nope", line=1, status="done").get("error", {}).get("message"),
+        "noText": emsg(call("task.updateStatus", noteId=d_note, taskText="", status="done")),
+        "badWord": emsg(call("task.updateStatus", noteId=d_note, taskText="x", status="complete")),
+        "missingText": emsg(call("task.updateStatus", noteId=d_note, taskText="zzz", status="done")),
+        "noLine": emsg(call("task.update", noteId=d_note, status="done")),
+        "neither": emsg(call("task.update", noteId=d_note, line=1)),
+        "zero": emsg(call("task.update", noteId=d_note, line=0, status="done")),
+        "past": emsg(call("task.update", noteId=d_note, line=9, status="done")),
+        "notTask": emsg(call("task.update", noteId=d_note, line=4, status="done")),
+        "expected": emsg(call("task.update", noteId=d_note, line=1, text="y", expected="nope")),
+        "noNote": emsg(call("task.update", noteId="nope", line=1, status="done")),
     }
     # fixes of intentd bugs: a task under the spec can be ready; a same-status markAsTask keeps the metadata
     open_pre = call("task.createPrerequisite", dependentNoteId="spec", title="Open pre", status="not_started")["result"]["prerequisiteNoteId"]
@@ -91,14 +91,14 @@ def main():
     kept = {k: k in kept for k in ("acceptanceCriteria", "estimatedEffort", "startedAt", "completedAt")}
     stamp = call("note.get", noteId=a)["result"]["note"]["updatedAt"]
     errors = {
-        "badStatus": call("task.updateNoteStatus", noteId=a, status="done").get("error", {}).get("message"),
-        "notTask": call("task.updateNoteStatus", noteId=c_note, status="complete").get("error", {}).get("message"),
+        "badStatus": emsg(call("task.updateNoteStatus", noteId=a, status="done")),
+        "notTask": emsg(call("task.updateNoteStatus", noteId=c_note, status="complete")),
         "stale": call("task.updateNoteStatus", noteId=a, status="blocked", expectedVersion=0).get("error", {}).get("code"),
-        "markBad": call("task.markAsTask", noteId=a, status="nope").get("error", {}).get("message"),
-        "getMissing": call("task.get", taskNoteId="nope").get("error", {}).get("message"),
-        "listBad": call("task.list", status="nope").get("error", {}).get("message"),
-        "preMissing": call("task.createPrerequisite", dependentNoteId="nope", title="x").get("error", {}).get("message"),
-        "myMissing": call("task.getMyTask", taskNoteId="nope").get("error", {}).get("message"),
+        "markBad": emsg(call("task.markAsTask", noteId=a, status="nope")),
+        "getMissing": emsg(call("task.get", taskNoteId="nope")),
+        "listBad": emsg(call("task.list", status="nope")),
+        "preMissing": emsg(call("task.createPrerequisite", dependentNoteId="nope", title="x")),
+        "myMissing": emsg(call("task.getMyTask", taskNoteId="nope")),
     }
     out = json.dumps({
         "mark": mark, "markEvents": mark_events,

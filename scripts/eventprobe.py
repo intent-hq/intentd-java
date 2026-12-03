@@ -11,6 +11,12 @@ UUID_V7 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 EVENT_KEYS = ["type", "workspaceId", "id", "timestamp", "actor", "data"]
 
 
+def emsg(reply):
+    """An error's text: the message, or for intentd's Error::Internal ("Internal error") the data detail."""
+    e = reply.get("error", {})
+    return e.get("data") if e.get("message") == "Internal error" and isinstance(e.get("data"), str) else e.get("message")
+
+
 class Conn:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -205,7 +211,7 @@ def channel(path):
     after_unsub = cut.recv(1.0)
     via_events = sub.call("events.unsubscribe", {"subscriptionId": sid})["result"]
     errs = Conn(path)
-    bad = [errs.call("note.subscribe", params).get("error", {}).get("message") for params in (
+    bad = [emsg(errs.call("note.subscribe", params)) for params in (
         {}, {"workspaceId": ws, "projection": "x"}, {"workspaceId": ws, "limit": 1.5}, {"workspaceId": ws, "maxContentBytes": 0})]
     print(json.dumps({
         "ackFirst": first.get("id") == rid and sid.startswith("ws-sub-"),

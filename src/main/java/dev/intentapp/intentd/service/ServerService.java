@@ -55,7 +55,7 @@ public final class ServerService {
                     } catch (IllegalStateException e) {
                         throw RpcException.invalidParams(e.getMessage());
                     } catch (IOException e) {
-                        throw new RpcException(RpcException.INTERNAL, "cannot save token: " + e.getMessage(), null);
+                        throw RpcException.internal("cannot save token: " + e.getMessage());
                     }
                     return rawPairingInfo();
                 });
@@ -78,7 +78,7 @@ public final class ServerService {
                     .stream()
                     .map(HostAddresses::parse)
                     .allMatch(a -> a != null && a.isLoopbackAddress());
-            throw new RpcException(RpcException.INTERNAL, loopbackOnly ? "listener is bound to loopback only and no tunnel is active — set server.bindAddress to a LAN address or enable the tunnel (server.tunnel.enabled) before pairing" : "no non-loopback IPv4 address found — connect this machine to a network before pairing",
+            throw new RpcException(RpcException.INTERNAL, "unsupported: " + (loopbackOnly ? "listener is bound to loopback only and no tunnel is active — set server.bindAddress to a LAN address or enable the tunnel (server.tunnel.enabled) before pairing" : "no non-loopback IPv4 address found — connect this machine to a network before pairing"),
                     null);
         }
         int port = wss.server().port();
@@ -177,7 +177,7 @@ public final class ServerService {
                 wss.restartIfRunning();
             }
         } catch (IOException e) {
-            throw new RpcException(RpcException.INTERNAL, "cannot apply settings: " + e.getMessage(), null);
+            throw RpcException.internal("cannot apply settings: " + e.getMessage());
         }
     }
 

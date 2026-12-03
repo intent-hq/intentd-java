@@ -198,6 +198,6 @@ final class SetContentRules {
     }
 
     static RpcException internal(String message) {
-        return new RpcException(RpcException.INTERNAL, message, null);
+        return RpcException.internal(message);
     }
 }
