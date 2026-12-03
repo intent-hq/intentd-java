@@ -212,6 +212,24 @@ public final class TerminalService {
         return Map.of("terminalId", terminalId);
     }
 
+    /**
+     * Spawn a daemon-owned terminal (the setup script's) whose output streams
+     * as {@code terminal:*} events like a {@code terminal.create} one.
+     */
+    public long spawnStreamed(Spec spec) {
+        long id = pty.spawn(spec);
+        streamOutput(spec.scope, id, PtyHost.idString(id));
+        return id;
+    }
+
+    /**
+     * {@code wait_exit(TERMINAL)}: the exit, then up to 2 s for the output to
+     * end.
+     */
+    public Exit waitExit(long id) {
+        return pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
+    }
+
     // ---- events ------------------------------------------------------------------------------
 
     private void emitData(String ws, String terminalId, Chunk chunk) {

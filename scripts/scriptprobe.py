@@ -57,7 +57,7 @@ def main():
     out["fullPaged"] = [len(page["scripts"]), "nextCursor" in page, sorted(s["name"] for s in page["scripts"] + rest), [s["name"] for s in rest][-2:]]
     out["get"] = hide(call("script.get", workspaceId=w, scriptId="lint-1"))
     out["archive"] = hide(call("script.archive", workspaceId=w, scriptIds=["lint-1", "api-1", "nope", "lint-1"]))
-    out["afterArchive"] = [[s["name"] for s in call("script.list", workspaceId=w)["scripts"]], call("script.get", workspaceId=w, scriptId="lint-1")]
+    out["afterArchive"] = [sorted(s["name"] for s in call("script.list", workspaceId=w)["scripts"]), call("script.get", workspaceId=w, scriptId="lint-1")]
     out["restore"] = hide(call("script.restore", workspaceId=w, scriptIds=["lint-1"]))
     out["remove"] = [hide(call("script.remove", workspaceId=w, scriptId="lint-1")), call("script.remove", workspaceId=w, scriptId="lint-1")]
     out["errors"] = {

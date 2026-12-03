@@ -24,6 +24,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
@@ -906,6 +907,7 @@ public final class WorkspaceService {
 
     private Map<String, Object> createBody(Map<String, Object> raw, String progressId, CreateProgress[] progressSlot) {
         String title = createString(raw, "title");
+        String setupScript = createString(raw, "setupScript");
         String statusMessage = createString(raw, "statusMessage");
         String explicitBranch = nonEmpty(createString(raw, "branch"));
         String baseRef = createString(raw, "baseRef");
@@ -1093,7 +1095,7 @@ public final class WorkspaceService {
                     }
                 }
             }
-            return createWith(
+            Map<String, Object> created = createWith(
                     id,
                     root,
                     title,
@@ -1120,6 +1122,11 @@ public final class WorkspaceService {
                     cacheHydration,
                     hydrationUrl,
                     progress);
+            var setup = setupHook;
+            if (setup != null) {
+                store.tx(db -> store.findWorkspace(db, id)).ifPresent(row -> setup.accept(row, setupScript));
+            }
+            return created;
         } finally {
             reservedIds.remove(id);
         }
@@ -1601,6 +1608,16 @@ public final class WorkspaceService {
     private final List<Consumer<String>> deleteHooks = new CopyOnWriteArrayList<>();
 
     private final List<Consumer<String>> archiveHooks = new CopyOnWriteArrayList<>();
+
+    private volatile BiConsumer<WorkspaceRow, String> setupHook;
+
+    /**
+     * Late wiring: the setup stage, given each created row and the create's
+     * {@code setupScript}.
+     */
+    public void onCreated(BiConsumer<WorkspaceRow, String> hook) {
+        this.setupHook = hook;
+    }
 
     private final List<Consumer<String>> unarchiveHooks = new CopyOnWriteArrayList<>();
 

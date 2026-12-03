@@ -31,6 +31,7 @@ import dev.intentapp.intentd.service.SearchService;
 import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SettingsService;
 import dev.intentapp.intentd.service.SettingsService.Pin;
+import dev.intentapp.intentd.service.SetupService;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
@@ -152,6 +153,9 @@ public final class Main {
             workspaces.onDelete(scripts::closeWorkspace);
             workspaces.onArchive(scripts::stopForArchive);
             workspaces.onUnarchive(ws -> Thread.ofVirtual().start(() -> scripts.startAutoStart(ws)));
+            var setup = new SetupService(store, events, terminals, scripts);
+            setup.register(router);
+            workspaces.onCreated(setup::afterCreate);
             new RepoConfigService(store).register(router);
             new SystemService(store, uds::clientCount, stopped::countDown, wss,
                     cert).register(router);
