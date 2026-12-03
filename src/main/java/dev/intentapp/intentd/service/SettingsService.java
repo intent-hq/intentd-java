@@ -551,6 +551,33 @@ public final class SettingsService {
         return RpcException.invalidParams(path + " is overridden by startup flag " + pins.get(path).flag() + " and cannot be changed while the daemon is running");
     }
 
+    /**
+     * After a provider profile is deleted: drop its keys from {@code
+     * model.providerDefaults} and {@code providers.fastMode} (best effort).
+     */
+    @SuppressWarnings("unchecked")
+    public void pruneProviderReference(String reference) {
+        var changes = new ArrayList<Object>();
+        for (String path : List.of("model.providerDefaults", "providers.fastMode")) {
+            if (effective(path) instanceof Map<?, ?> m && m.containsKey(reference)) {
+                var next = new LinkedHashMap<String, Object>((Map<String, Object>) m);
+                next.remove(reference);
+                var change = new LinkedHashMap<String, Object>();
+                change.put("path", path);
+                change.put("value", next);
+                changes.add(change);
+            }
+        }
+        if (changes.isEmpty()) {
+            return;
+        }
+        try {
+            update(new Params(Map.of("changes", changes)), null);
+        } catch (RuntimeException e) {
+            System.err.println("pruning the deleted profile's settings keys failed: " + e);
+        }
+    }
+
     private Map<String, Object> update(Params p, Connection c) {
         if (!p.raw().containsKey("changes") || p.raw().get("changes") == null) {
             throw RpcException.invalidParams("Missing required parameter: changes");

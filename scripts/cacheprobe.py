@@ -68,7 +68,9 @@ def main():
     w2 = c.call("workspace.create", {"githubUrl": url, "branch": "c2", "progressId": "cache-2"})["result"]["workspace"]
     f2 = frames("cache-2")
     out["refreshed"] = [open(os.path.join(w2["worktreePath"], "app.txt")).read(), w2["checkoutMode"],
-                        [f["message"] for f in f2 if f.get("phase") in ("cache", "submodules") and "Cloning" not in f["message"]]]
+                        [f["message"] for f in f2 if f.get("phase") in ("cache", "submodules") and "Cloning" not in f["message"]
+                         # git prints object progress only when it takes long enough
+                         and not f["message"].startswith(("Counting objects", "Compressing objects"))]]
     deleted = c.call("workspace.delete", {"workspaceId": w["id"]})["result"]
     for _ in range(30):
         if not os.path.exists(wt):

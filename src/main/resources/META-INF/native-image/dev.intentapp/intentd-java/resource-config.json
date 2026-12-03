@@ -3,6 +3,9 @@
     "includes": [
       {
         "pattern": "dev/intentapp/intentd/config/settings-.*\\.json"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/providers/providers\\.json"
       }
     ]
   }
