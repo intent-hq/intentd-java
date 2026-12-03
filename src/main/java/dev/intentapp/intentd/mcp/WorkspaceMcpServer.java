@@ -259,8 +259,13 @@ public final class WorkspaceMcpServer {
         Object value;
         try {
             long deadline = System.nanoTime() + timeout.toNanos();
-            value = JsEngine.eval(full, timeout, JsEngine.DEFAULT_MEMORY_LIMIT_BYTES,
-                    arg -> ScopedValue.where(EVAL_DEADLINE, deadline).call(() -> host(b, f, arg)));
+            value = JsEngine.eval(
+                    full,
+                    timeout,
+                    JsEngine.DEFAULT_MEMORY_LIMIT_BYTES,
+                    arg -> ScopedValue.where(EVAL_DEADLINE, deadline)
+                            .where(EVAL_BUDGET, timeout)
+                            .call(() -> host(b, f, arg)));
         } catch (JsError e) {
             return textResult(formatJsError(e), true);
         }
@@ -295,6 +300,14 @@ public final class WorkspaceMcpServer {
      */
     public static final ScopedValue<Long> EVAL_DEADLINE = ScopedValue.newInstance();
 
+    /** The whole budget of the evaluation whose host frame is running. */
+    public static final ScopedValue<Duration> EVAL_BUDGET = ScopedValue.newInstance();
+
+    /** The current evaluation's whole budget (the bridge default outside one). */
+    public static Duration evalBudget() {
+        return EVAL_BUDGET.isBound() ? EVAL_BUDGET.get() : defaultTimeout();
+    }
+
     /** The time left in the current evaluation's budget, or null outside one. */
     public static Duration remainingBudget() {
         if (!EVAL_DEADLINE.isBound()) {
@@ -318,7 +331,9 @@ public final class WorkspaceMcpServer {
                 budget,
                 JsEngine.DEFAULT_MEMORY_LIMIT_BYTES,
                 arg ->
-                        ScopedValue.where(EVAL_DEADLINE, deadline).call(() -> around.apply(() -> host(b, f, arg))));
+                        ScopedValue.where(EVAL_DEADLINE, deadline)
+                                .where(EVAL_BUDGET, budget)
+                                .call(() -> around.apply(() -> host(b, f, arg))));
     }
 
     /** {@code render_workspace_api_value}: (text, file extension). */

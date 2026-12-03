@@ -2,6 +2,34 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-script",
+   "response": "scripted",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "wsapi-script",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst errs = {};\nconst bad = { mode: ['x', 'y', 'daemon'], missing: ['x'], env: ['x', 'y', 'command', { env: { A: 1 } }], envType: ['x', 'y', 'command', { env: 'A=1' }], secret: ['x', 'y', 'command', { secretEnv: {} }], purpose: ['x', 'y', 'command', { purpose: 'temp' }] };\nfor (const [k, args] of Object.entries(bad)) { try { await ws.script.create(...args); } catch (e) { errs[k] = short(e); } }\nconst made = await ws.script.create('Color', \"printf '\\\\033[31mred\\\\033[0m done\\\\n'\", 'command', { scriptId: 'color-1', purpose: 'saved' });\nconst run = await ws.script.run('color-1');\nconst out = await ws.script.output('color-1');\nconst st = await ws.script.status('color-1');\nconst list = await ws.script.list();\nconst page = await ws.script.listPage({ limit: 1 });\nlet tooLong; try { await ws.script.run('color-1', { timeoutSeconds: 999 }); } catch (e) { tooLong = short(e).slice(0, 95); }\nlet noId; try { await ws.script.start(); } catch (e) { noId = short(e); }\nlet mon; try { await ws.script.monitors(); } catch (e) { mon = short(e).slice(0, 40); }\nconst arch = await ws.script.archive(['color-1']);\nconst after = await ws.script.list();\nreturn { errs, made: Object.keys(made).slice(0, 3), runOutput: run.output, runExit: run.exitCode, out, status: st.status, list: list.map((s) => s.id), pageKeys: Object.keys(page), tooLong, noId, mon, archived: after.length };"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-search",
+   "response": "searched",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "wsapi-search",
+      "code": "const short = (e) => e.message.split('\\n')[0];\nconst all = await ws.search('zebra');\nconst msgs = await ws.search('done', { in: 'messages', role: 'assistant', limit: 1 });\nconst notes = await ws.search({ query: 'stripes', in: 'notes' });\nconst errs = {};\nconst bad = { empty: [''], badIn: ['x', { in: 'files' }], badRole: ['x', { role: 'system' }], mixed: ['x', { in: 'notes', role: 'user' }], badLimit: ['x', { limit: 0 }], nonString: [5] };\nfor (const [k, args] of Object.entries(bad)) { try { await ws.search(...args); } catch (e) { errs[k] = short(e); } }\nreturn { notes: all.notes.map((n) => [n.title, n.markdownLink]), messages: all.messages.map((m) => [m.agentName, m.role, m.link.replace(/message\\/.*/, 'message/M')]), truncated: all.truncated === true,\n  assistant: { n: msgs.messages.length, keys: Object.keys(msgs) }, stripes: notes.notes.map((n) => n.preview), errs };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-hostexec",
    "response": "execs",
    "emitToolBlocks": true,

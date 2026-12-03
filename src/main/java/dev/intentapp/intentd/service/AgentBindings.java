@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
@@ -48,6 +49,8 @@ final class AgentBindings implements Bindings {
             case "hook" -> hook(rest, a);
             case "host" -> host(rest, a);
             case "terminal" -> terminal(rest, a);
+            case "search" -> search(rest, a);
+            case "script" -> script(rest, a);
             case "primitive" -> primitive(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
@@ -57,6 +60,362 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- script (bindings/script.rs) -------------------------------------------------------------
+
+    static final long RUN_TIMEOUT_MARGIN_SECS = 5;
+
+    /** {@code type_name}. */
+    static String jsonTypeName(Object v) {
+        return switch (v) {
+            case null -> "null";
+            case Boolean b -> "boolean";
+            case Number n -> "number";
+            case String str -> "string";
+            case List<?> l -> "array";
+            default -> "object";
+        };
+    }
+
+    /**
+     * {@code plain_text}: escapes and carriage-return redraws removed from
+     * every string.
+     */
+    static Object plainText(Object v) {
+        if (v instanceof String str) {
+            return HookService.cleanTerminalText(str);
+        }
+        if (v instanceof List<?> l) {
+            var out = new ArrayList<Object>();
+            for (Object o : l) {
+                out.add(plainText(o));
+            }
+            return out;
+        }
+        if (v instanceof Map<?, ?> m) {
+            var out = new LinkedHashMap<Object, Object>();
+            for (var e : m.entrySet()) {
+                out.put(e.getKey(), plainText(e.getValue()));
+            }
+            return out;
+        }
+        return v;
+    }
+
+    private Map<String, Object> scriptParams(Map<?, ?> a) {
+        var params = new LinkedHashMap<String, Object>();
+        params.put("workspaceId", session.workspaceId);
+        params.put("scriptId", reqStr(a, "scriptId", "scriptId is required"));
+        return params;
+    }
+
+    private Object script(String method, Map<?, ?> a) {
+        String ws = session.workspaceId;
+        switch (method) {
+            case "listPage" -> {
+                var params = new LinkedHashMap<String, Object>();
+                for (var e : a.entrySet()) {
+                    params.put(String.valueOf(e.getKey()), e.getValue());
+                }
+                params.put("view", "summary");
+                params.put("workspaceId", ws);
+                return rpc("script.list", params);
+            }
+            case "get" -> {
+                var params = new LinkedHashMap<String, Object>();
+                params.put("workspaceId", ws);
+                params.put("scriptId", reqStr(a, "scriptId", null));
+                return rpc("script.get", params);
+            }
+            case "monitor", "monitors", "unmonitor", "monitorsPage", "monitorDetails" ->
+                    throw new HostError("unsupported: script monitors are not available in this daemon yet; poll ws.script.status / ws.script.output instead");
+            case "list" -> {
+                if (a.containsKey("view") && "summary".equals(a.get("view"))) {
+                    throw new HostError("use script.listPage for summary pages");
+                }
+                var all = new ArrayList<Object>();
+                String cursor = null;
+                do {
+                    var params = new LinkedHashMap<String, Object>();
+                    params.put("workspaceId", ws);
+                    params.put("view", "full");
+                    params.put("limit", 200L);
+                    if (a.containsKey("archive")) {
+                        params.put("archive", a.get("archive"));
+                    }
+                    if (cursor != null) {
+                        params.put("cursor", cursor);
+                    }
+                    var page = (Map<?, ?>) rpc("script.list", params);
+                    if (page.get("scripts") instanceof List<?> l) {
+                        all.addAll(l);
+                    }
+                    cursor = page.get("nextCursor") instanceof String c ? c : null;
+                } while (cursor != null);
+                return all;
+            }
+            case "archive", "restore" -> {
+                Object ids = a.get("scriptIds");
+                if (!(ids instanceof List<?> l) || !l.stream().allMatch(String.class::isInstance)) {
+                    throw new HostError("Invalid scriptIds: invalid type: "
+                            + (ids == null ? "null" : jsonTypeName(ids))
+                            + ", expected a sequence");
+                }
+                var params = new LinkedHashMap<String, Object>();
+                params.put("workspaceId", ws);
+                params.put("scriptIds", ids);
+                return rpc("script." + method, params);
+            }
+            case "create" -> {
+                if (a.containsKey("remoteAuthor")) {
+                    throw new HostError("remote-script-author-readonly: remoteAuthor is set by the backend");
+                }
+                if (a.containsKey("secretEnv")) {
+                    throw new HostError("secretEnv is not supported by ws.script: secrets work only with ws.host.exec");
+                }
+                String req = "name, command, and mode are required.";
+                String name = reqStr(a, "name", req);
+                String command = reqStr(a, "command", req);
+                String mode = reqStr(a, "mode", req);
+                if (!mode.equals("service") && !mode.equals("command")) {
+                    throw new HostError("mode must be \"service\" or \"command\".");
+                }
+                var params = new LinkedHashMap<String, Object>();
+                params.put("workspaceId", ws);
+                params.put("name", name);
+                params.put("command", command);
+                params.put("mode", mode);
+                Object env = a.get("env");
+                if (env instanceof Map<?, ?> m) {
+                    var copy = new LinkedHashMap<String, Object>();
+                    for (var e : m.entrySet()) {
+                        if (!(e.getValue() instanceof String)) {
+                            throw new HostError("env."
+                                    + e.getKey()
+                                    + " must be a string (got "
+                                    + jsonTypeName(e.getValue())
+                                    + ")");
+                        }
+                        copy.put(String.valueOf(e.getKey()), e.getValue());
+                    }
+                    params.put("env", copy);
+                } else if (env != null) {
+                    throw new HostError("env must be an object of string values (got " + jsonTypeName(env) + ")");
+                }
+                if (a.containsKey("purpose")) {
+                    Object v = a.get("purpose");
+                    if (!(v instanceof String pv) || !(pv.equals("saved") || pv.equals("oneOff"))) {
+                        String got = v instanceof String pv ? "unknown variant `" + pv + "`, expected `saved` or `oneOff`" : "invalid type: " + jsonTypeName(v) + ", expected a string";
+                        throw new HostError("Invalid purpose: " + got);
+                    }
+                    params.put("purpose", v);
+                }
+                for (String k : List.of("cwd", "category", "scriptId")) {
+                    if (optStr(a, k) != null) {
+                        params.put(k, optStr(a, k));
+                    }
+                }
+                if (a.get("autoStart") instanceof Boolean b) {
+                    params.put("autoStart", b);
+                }
+                return rpc("script.create", params);
+            }
+            case "remove", "start", "stop", "restart" -> {
+                return rpc("script." + method, scriptParams(a));
+            }
+            case "output" -> {
+                var params = scriptParams(a);
+                if (a.get("remoteAgentId") != null) {
+                    throw new HostError("unsupported: scripts on remote agents' machines are not available in this daemon");
+                }
+                if (a.get("maxLines") instanceof Long n) {
+                    params.put("maxLines", n);
+                }
+                return plainText(rpc("script.output", params));
+            }
+            case "status" -> {
+                var params = scriptParams(a);
+                if (a.get("remoteAgentId") != null) {
+                    throw new HostError("unsupported: scripts on remote agents' machines are not available in this daemon");
+                }
+                return rpc("script.status", params);
+            }
+            case "run" -> {
+                var params = scriptParams(a);
+                if (a.get("maxLines") instanceof Long n) {
+                    params.put("maxLines", n);
+                }
+                Duration budget = WorkspaceMcpServer.evalBudget();
+                long ceiling = Math.max(1, budget.toSeconds() - RUN_TIMEOUT_MARGIN_SECS);
+                Long requested = a.get("timeoutSeconds") instanceof Long n
+                        ? n
+                        : a.get("timeout") instanceof Long n2 ? n2 : null;
+                long timeout;
+                if (requested != null && requested > ceiling) {
+                    throw new HostError("ws.script.run: timeoutSeconds "
+                            + requested
+                            + " exceeds what one workspace_api call can wait for (ceiling "
+                            + ceiling
+                            + "s, budget "
+                            + budget.toSeconds()
+                            + "s). Start the script with ws.script.start(scriptId), carry its nonempty runId into ws.script.monitor with required ttlMs, and inspect the result. Wait only on success. Handle run-finished immediately; attribute ws.script.output only when status-before/output/status-after preserve that runId, otherwise unavailable. Follow already-monitored owner instructions; never silently rearm.");
+                }
+                timeout = requested != null && requested > 0
+                        ? requested
+                        : ceiling;
+                params.put("timeoutSeconds", timeout);
+                return plainText(rpc("script.run", params));
+            }
+            default -> throw new HostError("host: unknown method `script." + method + "`");
+        }
+    }
+
+    // ---- search (bindings/search.rs) -------------------------------------------------------------
+
+    static final int SEARCH_DEFAULT_LIMIT = 10;
+    static final int SEARCH_MAX_LIMIT = 20;
+
+    static String[] messageLinks(String ws, String agentId, String messageId,
+            String agentName) {
+        String link = "intent://local/" + ws + "/agent/" + agentId + "/message/" + messageId;
+        String label = SkillService.rustTrim(agentName).isEmpty() ? "Agent" : agentName;
+        return new String[] {link, markdownLink(label, link)};
+    }
+
+    private static String searchFilter(Map<?, ?> a, String key) {
+        Object v = a.get(key);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s && !SkillService.rustTrim(s).isEmpty()) {
+            return SkillService.rustTrim(s);
+        }
+        throw new HostError(key + " must be a non-empty string");
+    }
+
+    private Object search(String method, Map<?, ?> a) {
+        if (!method.equals("workspace")) {
+            throw new HostError("host: unknown method `search." + method + "`");
+        }
+        Object q = a.get("query");
+        if (q != null && !(q instanceof String)) {
+            throw new HostError("query must be a string");
+        }
+        String query = q == null ? "" : SkillService.rustTrim((String) q);
+        if (query.isEmpty()) {
+            throw new HostError("query must be a non-empty string");
+        }
+        boolean notes = true;
+        boolean messages = true;
+        Object in = a.get("in");
+        if ("notes".equals(in)) {
+            messages = false;
+        } else if ("messages".equals(in)) {
+            notes = false;
+        } else if (in != null) {
+            throw new HostError("in must be \"notes\" or \"messages\"");
+        }
+        String agentId = searchFilter(a, "agentId");
+        String role = searchFilter(a, "role");
+        if (role != null && !role.equals("user") && !role.equals("assistant")) {
+            throw new HostError("role must be \"user\" or \"assistant\"");
+        }
+        if (!messages && (agentId != null || role != null)) {
+            throw new HostError("agentId and role filter messages; they cannot be used with in: \"notes\"");
+        }
+        int limit = SEARCH_DEFAULT_LIMIT;
+        Object l = a.get("limit");
+        if (l != null) {
+            if (!(l instanceof Long n) || n < 1 || n > SEARCH_MAX_LIMIT) {
+                throw new HostError("limit must be an integer from 1 to " + SEARCH_MAX_LIMIT);
+            }
+            limit = n.intValue();
+        }
+        String ws = session.workspaceId;
+        var out = new LinkedHashMap<String, Object>();
+        boolean truncated = false;
+        if (notes) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("query", query);
+            params.put("workspaceId", ws);
+            params.put("limit", (long) limit + 1);
+            params.put("includeArchived", true);
+            var reply = (Map<?, ?>) rpc("search.notes", params);
+            var rows = new ArrayList<Object>();
+            truncated |= searchShape(
+                    reply,
+                    limit,
+                    rows,
+                    m -> {
+                        String noteId = m.get("noteId") instanceof String sId ? sId : "";
+                        String title = m.get("title") instanceof String t ? t : "";
+                        String[] links = noteLinks(ws, noteId, title);
+                        var row = new LinkedHashMap<String, Object>();
+                        row.put("noteId", noteId);
+                        row.put("title", title);
+                        row.put("preview", m.get("preview"));
+                        row.put("updatedAt", m.get("updatedAt"));
+                        row.put("isArchived", m.get("isArchived"));
+                        row.put("link", links[0]);
+                        row.put("markdownLink", links[1]);
+                        return row;
+                    });
+            out.put("notes", rows);
+        }
+        if (messages) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("workspaceId", ws);
+            params.put("query", query);
+            if (agentId != null) {
+                params.put("agentId", agentId);
+            }
+            if (role != null) {
+                params.put("role", role);
+            }
+            params.put("limit", (long) limit + 1);
+            var reply = (Map<?, ?>) rpc("search.messages", params);
+            var rows = new ArrayList<Object>();
+            truncated |= searchShape(
+                    reply,
+                    limit,
+                    rows,
+                    m -> {
+                        var row = new LinkedHashMap<String, Object>();
+                        row.put("agentId", m.get("agentId"));
+                        row.put("agentName", m.get("agentName"));
+                        row.put("messageId", m.get("messageId"));
+                        row.put("role", m.get("role"));
+                        row.put("timestamp", m.get("timestamp"));
+                        row.put("preview", m.get("preview"));
+                        if (m.get("agentId") instanceof String aid
+                                && !SkillService.rustTrim(aid).isEmpty()
+                                && m.get("messageId") instanceof String mid
+                                && !SkillService.rustTrim(mid).isEmpty()) {
+                            String name = m.get("agentName") instanceof String n ? n : "";
+                            String[] links = messageLinks(ws, aid, mid, name);
+                            row.put("link", links[0]);
+                            row.put("markdownLink", links[1]);
+                        }
+                        return row;
+                    });
+            out.put("messages", rows);
+        }
+        if (truncated) {
+            out.put("truncated", true);
+        }
+        return out;
+    }
+
+    /** {@code shape}: the first {@code limit} rows; whether more exist. */
+    private static boolean searchShape(Map<?, ?> reply, int limit,
+            List<Object> rows, Function<Map<?, ?>, Object> row) {
+        List<?> matches = reply.get("matches") instanceof List<?> l ? l : List.of();
+        boolean cut = Boolean.TRUE.equals(reply.get("truncated")) || reply.get("nextToken") instanceof String;
+        for (int i = 0; i < Math.min(limit, matches.size()); i++) {
+            rows.add(row.apply(matches.get(i) instanceof Map<?, ?> m ? m : Map.of()));
+        }
+        return cut || matches.size() > limit;
     }
 
     // ---- terminal (bindings/terminal.rs) ---------------------------------------------------------

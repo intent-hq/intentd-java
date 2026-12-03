@@ -61,6 +61,7 @@ public final class SearchService {
     public void register(Router router) {
         router.register("search.notes", (p, c) -> searchNotes(p));
         router.register("search.events", (p, c) -> searchEvents(p));
+        router.register("search.messages", (p, c) -> searchMessages(p));
         router.register("search.cancel",
                 (p, c) -> {
                     if (!(p.raw().get("requestId") instanceof String id)) {
@@ -537,6 +538,122 @@ public final class SearchService {
                 if (matches.size() >= limit) {
                     break;
                 }
+            }
+        }
+        return deliver(requestId, workspaceId, matches, flag);
+    }
+
+    /**
+     * intent-store's {@code PREFER_WORKSPACE_BOOST} / {@code
+     * ARCHIVED_WORKSPACE_PENALTY} (SQLite).
+     */
+    static final double PREFER_WORKSPACE_BOOST = 1.0;
+
+    static final double ARCHIVED_WORKSPACE_PENALTY = 1.0;
+
+    /** {@code search_messages_fts_sql}. */
+    static String searchMessagesFtsSql(boolean workspace, boolean agent, boolean role) {
+        String filters = (workspace ? " AND c.workspace_id = ?" : "")
+                + (agent ? " AND c.agent_id = ?" : "")
+                + (role ? " AND c.role = ?" : "");
+        return "SELECT m.id AS message_id, m.agent_id, m.role, m.content, m.metadata, m.created_at, "
+                + "s.workspace_id, s.name AS agent_name, top.adjusted_rank "
+                + "FROM ( "
+                + "SELECT agent_message_fts.rowid AS msg_rowid, "
+                + "bm25(agent_message_fts) "
+                + "- (CASE WHEN c.workspace_id = ? THEN ? ELSE 0.0 END) "
+                + "+ (CASE WHEN w.archived <> 0 THEN ? ELSE 0.0 END) AS adjusted_rank "
+                + "FROM agent_message_fts "
+                + "JOIN agent_message_search_ctx c ON c.message_rowid = agent_message_fts.rowid "
+                + "JOIN workspace w ON w.id = c.workspace_id "
+                + "WHERE agent_message_fts MATCH ?"
+                + filters
+                + " "
+                + "ORDER BY adjusted_rank ASC, msg_rowid DESC "
+                + "LIMIT ? "
+                + ") top "
+                + "JOIN agent_message m ON m.rowid = top.msg_rowid "
+                + "JOIN agent_session s ON s.id = m.agent_id "
+                + "ORDER BY top.adjusted_rank ASC, m.created_at DESC, m.id ASC";
+    }
+
+    /** {@code message_text}: a message's text blocks joined by spaces. */
+    static String messageText(Object content) {
+        if (content instanceof String str) {
+            return str;
+        }
+        if (content instanceof List<?> blocks) {
+            var parts = new ArrayList<String>();
+            for (Object b : blocks) {
+                if (b instanceof Map<?, ?> m && m.get("text") instanceof String t) {
+                    parts.add(t);
+                }
+            }
+            return String.join(" ", parts);
+        }
+        return Json.write(content);
+    }
+
+    /**
+     * {@code search_messages}: ranked full-text hits over user and assistant
+     * messages (preferred workspace boosted, archived workspaces penalized).
+     */
+    private Map<String, Object> searchMessages(Params p) {
+        Map<String, Object> raw = p.raw();
+        String workspaceId = raw.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        if (!(raw.get("query") instanceof String query)) {
+            throw RpcException.invalidParams("Missing required parameter: query");
+        }
+        String agentId = raw.get("agentId") instanceof String a ? a : null;
+        String role = raw.get("role") instanceof String r ? r : null;
+        Long limitRaw = raw.get("limit") instanceof Long n ? n : null;
+        String prefer = raw.get("preferWorkspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        String requestId = raw.get("requestId") instanceof String r ? r : "srch-" + UUID.randomUUID();
+        long limit = matchLimit(limitRaw);
+        var flag = new AtomicBoolean();
+        running.put(requestId, flag);
+        String expr = ftsMatchExpr(query);
+        var matches = new ArrayList<Object>();
+        if (expr != null) {
+            var args = new ArrayList<Object>();
+            args.add(prefer);
+            args.add(PREFER_WORKSPACE_BOOST);
+            args.add(ARCHIVED_WORKSPACE_PENALTY);
+            args.add(expr);
+            if (workspaceId != null) {
+                args.add(workspaceId);
+            }
+            if (agentId != null) {
+                args.add(agentId);
+            }
+            if (role != null) {
+                args.add(role);
+            }
+            args.add(limit);
+            String sql = searchMessagesFtsSql(workspaceId != null, agentId != null, role != null);
+            var rows = store.tx(db -> store.rows(db, sql, args.toArray()));
+            for (var r : rows) {
+                Object content;
+                try {
+                    content = Json.parse((String) r.get("content"));
+                } catch (RuntimeException e) {
+                    throw RpcException.internal("decode message content failed: " + e.getMessage());
+                }
+                var m = new LinkedHashMap<String, Object>();
+                m.put("agentId", r.get("agent_id"));
+                m.put("messageId", r.get("message_id"));
+                m.put("preview", ftsPreview(messageText(content), query));
+                double rank = r.get("adjusted_rank") instanceof Number n ? n.doubleValue() : 0.0;
+                m.put("score", -rank);
+                m.put("workspaceId", r.get("workspace_id"));
+                m.put("agentName", r.get("agent_name"));
+                m.put("role", r.get("role"));
+                m.put("timestamp", r.get("created_at"));
+                matches.add(m);
             }
         }
         return deliver(requestId, workspaceId, matches, flag);

@@ -793,6 +793,97 @@ public final class Store implements AutoCloseable {
         CREATE INDEX IF NOT EXISTS idx_hook_active_agent ON hook(agent_id, created_at) WHERE state IN ('scheduled', 'running');
         CREATE INDEX IF NOT EXISTS idx_hook_active_workspace ON hook(workspace_id, created_at) WHERE state IN ('scheduled', 'running');
         """,
+        // intent-store 0074 + 0112: the agent message full-text index and its search context.
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS agent_message_fts USING fts5(
+          text,
+          content='',
+          contentless_delete=1,
+          tokenize='porter unicode61'
+        );
+        CREATE TRIGGER agent_message_fts_after_insert AFTER INSERT ON agent_message
+        WHEN new.role IN ('user', 'assistant')
+        BEGIN
+          INSERT INTO agent_message_fts(rowid, text)
+          VALUES (new.rowid, CASE
+            WHEN json_valid(new.content) = 0 THEN new.content
+            WHEN json_type(new.content) = 'text' THEN new.content ->> '$'
+            WHEN json_type(new.content) = 'array' THEN COALESCE(
+              (SELECT group_concat(new.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+                 FROM json_each(new.content) AS je
+                WHERE json_type(new.content, je.fullkey || '.text') = 'text'),
+              '')
+            ELSE json(new.content)
+          END);
+        END;
+        CREATE TRIGGER agent_message_fts_after_delete AFTER DELETE ON agent_message
+        WHEN old.role IN ('user', 'assistant')
+        BEGIN
+          DELETE FROM agent_message_fts WHERE rowid = old.rowid;
+        END;
+        CREATE TRIGGER agent_message_fts_after_update
+        AFTER UPDATE OF role, content ON agent_message
+        BEGIN
+          DELETE FROM agent_message_fts WHERE rowid = old.rowid;
+          INSERT INTO agent_message_fts(rowid, text)
+          SELECT new.rowid, CASE
+            WHEN json_valid(new.content) = 0 THEN new.content
+            WHEN json_type(new.content) = 'text' THEN new.content ->> '$'
+            WHEN json_type(new.content) = 'array' THEN COALESCE(
+              (SELECT group_concat(new.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+                 FROM json_each(new.content) AS je
+                WHERE json_type(new.content, je.fullkey || '.text') = 'text'),
+              '')
+            ELSE json(new.content)
+          END
+          WHERE new.role IN ('user', 'assistant');
+        END;
+        INSERT INTO agent_message_fts(rowid, text)
+        SELECT m.rowid, CASE
+            WHEN json_valid(m.content) = 0 THEN m.content
+            WHEN json_type(m.content) = 'text' THEN m.content ->> '$'
+            WHEN json_type(m.content) = 'array' THEN COALESCE(
+              (SELECT group_concat(m.content ->> (je.fullkey || '.text'), ' ' ORDER BY je.key)
+                 FROM json_each(m.content) AS je
+                WHERE json_type(m.content, je.fullkey || '.text') = 'text'),
+              '')
+            ELSE json(m.content)
+          END
+        FROM agent_message m
+        WHERE m.role IN ('user', 'assistant');
+        CREATE TABLE IF NOT EXISTS agent_message_search_ctx (
+          message_rowid INTEGER PRIMARY KEY,
+          agent_id      TEXT NOT NULL,
+          workspace_id  TEXT NOT NULL,
+          role          TEXT NOT NULL
+        );
+        CREATE TRIGGER agent_message_search_ctx_after_insert AFTER INSERT ON agent_message
+        WHEN new.role IN ('user', 'assistant')
+        BEGIN
+          INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role)
+          SELECT new.rowid, new.agent_id, s.workspace_id, new.role
+          FROM agent_session s WHERE s.id = new.agent_id;
+        END;
+        CREATE TRIGGER agent_message_search_ctx_after_delete AFTER DELETE ON agent_message
+        WHEN old.role IN ('user', 'assistant')
+        BEGIN
+          DELETE FROM agent_message_search_ctx WHERE message_rowid = old.rowid;
+        END;
+        CREATE TRIGGER agent_message_search_ctx_after_update
+        AFTER UPDATE OF role, agent_id ON agent_message
+        BEGIN
+          DELETE FROM agent_message_search_ctx WHERE message_rowid = old.rowid;
+          INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role)
+          SELECT new.rowid, new.agent_id, s.workspace_id, new.role
+          FROM agent_session s
+          WHERE s.id = new.agent_id AND new.role IN ('user', 'assistant');
+        END;
+        INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role)
+        SELECT m.rowid, m.agent_id, s.workspace_id, m.role
+        FROM agent_message m
+        JOIN agent_session s ON s.id = m.agent_id
+        WHERE m.role IN ('user', 'assistant');
+        """,
     };
 
     /**
