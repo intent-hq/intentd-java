@@ -17,6 +17,7 @@ import dev.intentapp.intentd.event.EventLogService;
 import dev.intentapp.intentd.event.EventService;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
+import dev.intentapp.intentd.mcp.McpBridge;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AgentService;
@@ -68,6 +69,7 @@ public final class Main {
               status                     same as: call system.status
               pair                       same as: call pairing.getInfo
               stop                       same as: call system.shutdown
+              mcp-bridge --connect <addr> stdio proxy to an agent's workspace MCP server
               version                    print versions
 
             The data dir defaults to $INTENTD_JAVA_DATA_DIR, then ~/.local/share/intentd-java.
@@ -102,6 +104,14 @@ public final class Main {
             case "stop" -> System.exit(call(socket, "system.shutdown", "{}"));
             case "version" -> System.out.println("intentd-java " + Version.DAEMON + " (protocol " + Version.PROTOCOL + ")");
             case "plugin-exec" -> System.exit(pluginExec(Arrays.copyOfRange(args, i + 1, args.length)));
+            case "mcp-bridge" -> {
+                // stdio <-> TCP proxy to an agent's workspace MCP listener (token in INTENTD_MCP_BRIDGE_TOKEN).
+                if (i + 2 >= args.length || !args[i + 1].equals("--connect")) {
+                    fail("mcp-bridge needs --connect <addr>");
+                }
+                McpBridge.runStdioBridge(args[i + 2]);
+                System.exit(0);
+            }
             case "-h", "--help", "help" -> System.out.print(USAGE);
             default -> fail("unknown command: " + command + "\n\n" + USAGE);
         }
@@ -197,6 +207,7 @@ public final class Main {
             new SkillService(store, events).register(router);
             var agents = new AgentService(store, events);
             agents.useSettings(settings);
+            agents.useNotes(notes);
             agents.useGit(git);
             agents.useSpecialists(specialists);
             new HostService(settings).register(router);

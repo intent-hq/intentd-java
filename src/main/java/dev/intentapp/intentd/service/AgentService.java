@@ -70,6 +70,11 @@ public final class AgentService {
     private volatile GitService git;
     final AgentRuntime runtime;
 
+    /** The note service the agent's {@code ws.note.*} bindings read through. */
+    public void useNotes(NoteService notes) {
+        runtime.notes = notes;
+    }
+
     private final AgentQueue queue;
 
     public AgentService(Store store, EventBus events) {
@@ -137,6 +142,7 @@ public final class AgentService {
     }
 
     public void register(Router router) {
+        runtime.router = router;
         router.register("agent.create", (p, c) -> create(p.raw()));
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));

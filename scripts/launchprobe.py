@@ -47,7 +47,9 @@ def main():
     new = next((r["params"] for r in rpc if r["method"] == "session/new"), {})
     proc_cwd = open(os.path.join(scratch, "cwd.txt")).read().strip()
     out["sessionNew"] = {"cwdIsProcessCwd": os.path.realpath(new.get("cwd", "")) == os.path.realpath(proc_cwd),
-                         "mcpServers": new.get("mcpServers"), "meta": new.get("_meta")}
+                         "mcpServers": [{"name": m.get("name"), "args": m.get("args", [])[:2]}
+                                        for m in new.get("mcpServers") or []],
+                         "meta": new.get("_meta")}
     out["setModel"] = next((r["params"] for r in rpc if r["method"] == "session/set_model"), None)
     prompt = next((r["params"] for r in rpc if r["method"] == "session/prompt"), {})
     text = "".join(b.get("text", "") for b in prompt.get("prompt", []))

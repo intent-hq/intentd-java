@@ -70,6 +70,27 @@ public final class Router {
         this.principal = principal;
     }
 
+    /**
+     * Calls a registered handler in-process (the workspace_api bindings reuse
+     * the RPC operations); its {@link RpcException} propagates.
+     */
+    public Object call(String method, Map<String, Object> params, Connection connection) {
+        Handler handler = handlers.get(method);
+        if (handler == null) {
+            throw new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null);
+        }
+        var after = new ArrayList<Runnable>();
+        Object result = ScopedValue.where(AFTER_REPLY, after).call(() -> Caller.with(principal.get(), () -> handler.handle(new Params(params), connection)));
+        for (Runnable action : after) {
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                LOG.log(Level.ERROR, "after-reply action failed", e);
+            }
+        }
+        return result == JSON_NULL ? null : result;
+    }
+
     public Router register(String method, Handler handler) {
         handlers.put(method, handler);
         return this;

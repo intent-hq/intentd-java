@@ -9,8 +9,6 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +20,6 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -110,9 +107,7 @@ public final class JsEngine {
             MethodHandle runJobs,
             MethodHandle settle,
             MethodHandle pendingCalls,
-            MemorySegment hostCallback) {}
-
-    private static final ConcurrentHashMap<Long, Run> RUNS = new ConcurrentHashMap<>();
+            MethodHandle nextCall) {}
 
     static String libraryResource() {
         String arch = System.getProperty("os.arch", "");
@@ -164,8 +159,6 @@ public final class JsEngine {
                 var J = ValueLayout.JAVA_LONG;
                 var I = ValueLayout.JAVA_INT;
                 BiFunction<String, FunctionDescriptor, MethodHandle> h = (name, fd) -> LINKER.downcallHandle(lookup.find(name).orElseThrow(), fd);
-                MethodHandle cb = MethodHandles.lookup().findStatic(JsEngine.class, "onHost", MethodType.methodType(void.class, MemorySegment.class, long.class, MemorySegment.class, long.class));
-                MemorySegment stub = LINKER.upcallStub(cb, FunctionDescriptor.ofVoid(A, J, A, J), Arena.global());
                 lib = new Lib(
                         h.apply("qjs_new", FunctionDescriptor.of(A, J)),
                         h.apply("qjs_interrupt", FunctionDescriptor.ofVoid(A, I)),
@@ -182,9 +175,9 @@ public final class JsEngine {
                                 FunctionDescriptor.of(I, A, J, A, J, A,
                                         J)),
                         h.apply("qjs_pending_calls", FunctionDescriptor.of(J, A)),
-                        stub);
+                        h.apply("qjs_next_call", FunctionDescriptor.of(I, A, A, A, A)));
                 return lib;
-            } catch (IOException | ReflectiveOperationException | RuntimeException e) {
+            } catch (IOException | RuntimeException e) {
                 throw JsError.engine("cannot load the JavaScript engine: " + e.getMessage());
             }
         }
@@ -204,17 +197,22 @@ public final class JsEngine {
     }
 
     /**
-     * The upcall for {@code __hostRaw(json)}: start the host call on a virtual
-     * thread.
+     * Start every host call {@code __hostRaw(json)} queued since the last
+     * drain, each on a virtual thread (the shim queues calls; Java polls with
+     * {@code qjs_next_call} instead of taking an FFM upcall, whose
+     * native-image trampoline is not executable on linux-aarch64).
      */
-    static void onHost(MemorySegment shim, long id, MemorySegment json,
-                       long len) {
-        Run run = RUNS.get(shim.address());
-        String arg = new String(json.reinterpret(len).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
-        if (run == null) {
-            return;
+    private static void drainCalls(Lib l, MemorySegment shim, Run run,
+            MemorySegment idSeg, MemorySegment jsonSeg, MemorySegment lenSeg)
+            throws Throwable {
+        while ((int) l.nextCall().invokeExact(shim, idSeg, jsonSeg, lenSeg) == 1) {
+            long id = idSeg.get(ValueLayout.JAVA_LONG, 0);
+            long len = lenSeg.get(ValueLayout.JAVA_LONG, 0);
+            MemorySegment json = jsonSeg.get(ValueLayout.ADDRESS, 0);
+            String arg = new String(json.reinterpret(len).toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+            l.freeString().invokeExact(json);
+            Thread.ofVirtual().start(() -> run.done.add(new Completion(id, frame(run.host, arg))));
         }
-        Thread.ofVirtual().start(() -> run.done.add(new Completion(id, frame(run.host, arg))));
     }
 
     /** {@code encode_host_outcome} as JSON text. */
@@ -269,6 +267,36 @@ public final class JsEngine {
     public static Object eval(String code, Duration timeout, Long memoryLimit,
             Host host)
             throws JsError {
+        // QuickJS checks stack depth against the native stack it saw at runtime creation: run each
+        // evaluation on its own platform thread (8 MiB stack), never on a virtual thread that may hop carriers.
+        var result = new Object[1];
+        var error = new JsError[1];
+        Thread t = new Thread(null, () -> {
+            try {
+                result[0] = evalHere(code, timeout, memoryLimit, host);
+            } catch (JsError e) {
+                error[0] = e;
+            }
+        },
+                "js-eval", 8L * 1024 * 1024);
+        t.setDaemon(true);
+        t.start();
+        try {
+            t.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            t.interrupt();
+            throw JsError.runtime("execution cancelled");
+        }
+        if (error[0] != null) {
+            throw error[0];
+        }
+        return result[0];
+    }
+
+    private static Object evalHere(String code, Duration timeout, Long memoryLimit,
+            Host host)
+            throws JsError {
         Lib l = lib();
         long timeoutMs = timeout.toMillis();
         long start = System.nanoTime();
@@ -284,7 +312,6 @@ public final class JsEngine {
             throw JsError.engine("cannot create a JavaScript runtime");
         }
         var run = new Run(host);
-        RUNS.put(shim.address(), run);
         var timer = Thread.ofVirtual().start(() -> {
             try {
                 long wait = deadline - System.nanoTime();
@@ -301,11 +328,14 @@ public final class JsEngine {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment out = arena.allocate(ValueLayout.ADDRESS);
             MemorySegment outLen = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment callId = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment callJson = arena.allocate(ValueLayout.ADDRESS);
+            MemorySegment callLen = arena.allocate(ValueLayout.JAVA_LONG);
             if (host != null) {
                 byte[] bridge = HOST_BRIDGE_JS.getBytes(StandardCharsets.UTF_8);
                 MemorySegment b = arena.allocateFrom(ValueLayout.JAVA_BYTE, bridge);
-                int rc = (int) l.installHost().invokeExact(shim, l.hostCallback(), b,
-                        (long) bridge.length, out, outLen);
+                int rc = (int) l.installHost().invokeExact(shim, MemorySegment.NULL, b, (long) bridge.length,
+                        out, outLen);
                 if (rc != 0) {
                     throw JsError.engine(take(l, out, outLen));
                 }
@@ -326,6 +356,7 @@ public final class JsEngine {
             }
             while (true) {
                 int st = (int) l.runJobs().invokeExact(shim, out, outLen);
+                drainCalls(l, shim, run, callId, callJson, callLen);
                 switch (st) {
                     case 1 -> {
                         return envelope(take(l, out, outLen));
@@ -359,7 +390,6 @@ public final class JsEngine {
             throw JsError.engine(String.valueOf(t.getMessage()));
         } finally {
             timer.interrupt();
-            RUNS.remove(shim.address());
             try {
                 l.free().invokeExact(shim);
             } catch (Throwable ignored) {

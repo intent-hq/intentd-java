@@ -133,6 +133,22 @@ final class ProviderLaunch {
             Function<String, Object> setting,
             String rulesFile)
             throws Failure {
+        return build(selection, storedModel, storedEffort, cwd, permissionPolicy, setting,
+                rulesFile, null, null);
+    }
+
+    /** {@link #build} with the agent's MCP config file / opencode MCP block. */
+    static Launch build(
+            String selection,
+            String storedModel,
+            String storedEffort,
+            Path cwd,
+            String permissionPolicy,
+            Function<String, Object> setting,
+            String rulesFile,
+            String mcpConfigFile,
+            String envMcpConfig)
+            throws Failure {
         String providerId = selection.contains("@") ? selection.substring(0, selection.indexOf('@')) : selection;
         Map<String, Object> config = ProviderService.provider(providerId);
         if (config == null) {
@@ -209,13 +225,13 @@ final class ProviderLaunch {
         l.argv.addAll(
                 ProviderArgs.buildArgs(
                         config,
-                        new Inputs(model, rulesFlag ? rulesFile : null, null, false,
+                        new Inputs(model, rulesFlag ? rulesFile : null, mcpConfigFile, false,
                                 List.of())));
 
         // Environment: build_command_in.
         Long heap = setting.apply("agents.acpNodeMaxOldSpaceMb") instanceof Number n ? n.longValue() : null;
         String envRules = "EnvConfig".equals(config.get("injectionMechanism")) ? rulesFile : null;
-        var providerEnv = ProviderArgs.buildEnvForSpawn(config, model, envRules, null, l.viaNpx, heap);
+        var providerEnv = ProviderArgs.buildEnvForSpawn(config, model, envRules, envMcpConfig, l.viaNpx, heap);
         if (providerId.equals("codex") && !"allow".equals(permissionPolicy) && providerEnv.containsKey(ProviderArgs.CODEX_INITIAL_AGENT_MODE_ENV)) {
             providerEnv.put(ProviderArgs.CODEX_INITIAL_AGENT_MODE_ENV, "workspace-write");
         }

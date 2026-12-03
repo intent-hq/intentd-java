@@ -2,6 +2,76 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-test",
+   "response": "wsapi ok",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "help",
+      "code": "return ws.help('note')"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "toon",
+      "code": "return {a: 1, rows: [{x: 1, y: 'b'}, {x: 2, y: 'c, d'}], none: null}"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "nothing",
+      "code": "const x = 1;"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "unknown",
+      "code": "return ws.nte.read('x')"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "missing",
+      "code": "return await ws.note.read('x')"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "notes",
+      "code": "const c = await ws.note.create('Probe [x]', 'one\\ntwo\\nthree', ['probe']);\nconst r = await ws.note.read(c.id, { startLine: 2, maxLines: 1 });\nconst e = await ws.note.edit(c.id, { old: 'two', new: '2' });\nconst l = await ws.note.list('probe');\nlet bad; try { await ws.note.read(c.id, { startLine: 9 }); } catch (err) { bad = String(err.message); }\nreturn { md: c.markdownLink.split(c.id).join('ID').split(c.link.split('/')[3]).join('WS'), content: r.content, raw: r.rawContent, total: r.totalLines, end: r.endLine, truncated: r.truncated, listed: l.map(n => n.title), edited: e.newContent, bad };"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "tasks",
+      "code": "const n = await ws.note.create('Task host', 'body', []);\nawait ws.task.markAsTask(n.id, 'not_started', { acceptanceCriteria: ['a'], effort: 'S' });\nlet bad; try { await ws.task.assignAgent(n.id, 'nope'); } catch (e) { bad = e.message.slice(0, 40); }\nconst a1 = await ws.task.assignAgent(n.id, 'agent-00000000-0000-4000-8000-000000000001');\nconst r1 = await ws.note.read(n.id);\nconst s = await ws.task.updateNoteStatus(n.id, 'review_required');\nlet badStatus; try { await ws.task.updateNoteStatus(n.id, 'x'); } catch (e) { badStatus = e.message.split('\\n')[0]; }\nconst pre = await ws.task.createPrerequisite(n.id, 'Pre [1]');\nreturn { bad, assigned: a1.ok, read: r1.content, status: s.status, badStatus, pre: pre.markdownLink.split(pre.prerequisiteNoteId).join('ID').replace(/local\\/[^/]+\\//, 'local/WS/') };"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "syntax",
+      "code": "return {"
+     }
+    },
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "gated",
+      "code": "return await host({ method: 'hook.list', args: {} })"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "fs-test",
    "response": "fs ok",
    "clientCalls": [

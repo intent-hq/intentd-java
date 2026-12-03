@@ -27,6 +27,9 @@
       },
       {
         "pattern": "dev/intentapp/intentd/js/.*"
+      },
+      {
+        "pattern": "dev/intentapp/intentd/mcp/.*"
       }
     ]
   }

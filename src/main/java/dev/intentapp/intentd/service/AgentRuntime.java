@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -30,7 +31,13 @@ import java.util.logging.Logger;
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.mcp.McpBridge;
+import dev.intentapp.intentd.mcp.McpConfig;
+import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
+import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
+import dev.intentapp.intentd.mcp.WorkspaceMcpServer.SerdePretty;
 import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
 import dev.intentapp.intentd.service.AcpMapping.Mapped;
@@ -64,7 +71,7 @@ final class AgentRuntime {
 
     static final Duration INITIALIZE_TIMEOUT = AcpSession.envMillis("INTENTD_ACP_INITIALIZE_TIMEOUT_MS", Duration.ofSeconds(30));
 
-    private final Store store;
+    final Store store;
     private final EventBus events;
     private final Map<String, Live> live = new ConcurrentHashMap<>();
 
@@ -76,6 +83,11 @@ final class AgentRuntime {
 
     /** Effective settings by dotted path, set by {@link AgentService}. */
     volatile Function<String, Object> setting = path -> null;
+
+    /** The RPC router the workspace_api bindings call into. */
+    volatile Router router;
+
+    volatile NoteService notes;
 
     /**
      * The MCP service (Intent's configured servers for the skills block), when
@@ -415,6 +427,9 @@ final class AgentRuntime {
         /** Removes launch folders and rules files after the tree is reaped. */
         Runnable cleanup = () -> {};
 
+        /** The agent's workspace MCP listener (closed with the process). */
+        McpBridge bridge;
+
         /** PTYs this agent created with {@code terminal/create}. */
         final Set<Long> terminals = ConcurrentHashMap.newKeySet();
     }
@@ -458,11 +473,21 @@ final class AgentRuntime {
         }
         Path cwd = cwd(s.workspaceId);
         assembleSystemPrompt(s, cwd);
-        var pb = new ProcessBuilder("node", script).directory(cwd.toFile());
+        boolean sessionMcp = "1".equals(System.getenv("MOCK_AGENT_SESSION_MCP"));
+        Map<String, Object> mockCfg = ProviderService.provider("mock");
+        AgentMcp mcp = startMcp(s, mockCfg == null ? Map.of() : mockCfg,
+                !sessionMcp, sessionMcp);
+        var mockArgv = new ArrayList<String>(List.of("node", script));
+        if (mcp.configFile() != null) {
+            mockArgv.add("--mcp-config");
+            mockArgv.add(mcp.configFile().toString());
+        }
+        var pb = new ProcessBuilder(mockArgv).directory(cwd.toFile());
         Process p;
         try {
             p = pb.start();
         } catch (IOException e) {
+            mcp.close();
             throw new Failure("failed to spawn provider: " + FileService.ioText(e));
         }
         var l = new Live();
@@ -473,17 +498,20 @@ final class AgentRuntime {
         l.root = cwd;
         l.session = s;
         l.conn.onRequest(r -> onRequest(l, r));
+        l.bridge = mcp.bridge();
+        l.cleanup = mcp::close;
         try {
             initialize(l.conn);
             var auth = new LinkedHashMap<String, Object>();
             auth.put("methodId", "none");
             l.conn.request("authenticate", auth);
-            var created = AcpSession.newSession(l.conn, cwd.toString(), new ArrayList<>(), null);
+            var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), null);
             l.acpSessionId = (String) created.get("sessionId");
             // arm_first_turn_prepend: the mock provider takes the system prompt on its first turn.
             prependPending.add(s.id);
         } catch (AcpConnection.Failure f) {
             McpService.reapProcess(p);
+            l.cleanup.run();
             throw new Failure(f.getMessage());
         }
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
@@ -518,12 +546,22 @@ final class AgentRuntime {
             }
         }
         String policy = policyFor(s);
+        AgentMcp mcp = startMcp(s, cfg, Boolean.TRUE.equals(cfg.get("supportsMcpConfig")), Boolean.TRUE.equals(cfg.get("supportsSessionMcpServers")));
         Launch launch;
         try {
-            launch = ProviderLaunch.build(s.provider, s.model, s.reasoningEffort, cwd, policy, setting,
-                    rulesPath == null ? null : rulesPath.toString());
+            launch = ProviderLaunch.build(
+                    s.provider,
+                    s.model,
+                    s.reasoningEffort,
+                    cwd,
+                    policy,
+                    setting,
+                    rulesPath == null ? null : rulesPath.toString(),
+                    mcp.configFile() == null ? null : mcp.configFile().toString(),
+                    mcp.envConfig());
         } catch (ProviderLaunch.Failure f) {
             deleteQuietly(rulesPath);
+            mcp.close();
             throw new Failure(f.getMessage());
         }
         var argv = new ArrayList<String>();
@@ -540,6 +578,7 @@ final class AgentRuntime {
         } catch (IOException e) {
             launch.release();
             deleteQuietly(rulesPath);
+            mcp.close();
             throw new Failure("spawn provider failed: failed to spawn provider: " + launch.argv.getFirst() + ": " + FileService.ioText(e));
         }
         var patterns = new ArrayList<String>();
@@ -556,9 +595,11 @@ final class AgentRuntime {
         l.root = cwd;
         l.session = s;
         Path rules = rulesPath;
+        l.bridge = mcp.bridge();
         l.cleanup = () -> {
             launch.release();
             deleteQuietly(rules);
+            mcp.close();
         };
         l.conn.onRequest(r -> onRequest(l, r));
         try {
@@ -570,7 +611,7 @@ final class AgentRuntime {
             }
             boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
             var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
-            var created = AcpSession.newSession(l.conn, cwd.toString(), new ArrayList<>(), meta);
+            var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), meta);
             l.acpSessionId = (String) created.get("sessionId");
             if ("allow".equals(policy) && !"codex".equals(launch.providerId)) {
                 String mode = ProviderLaunch.preferredBypassMode(cfg, created.get("modes"));
@@ -599,7 +640,86 @@ final class AgentRuntime {
         return l;
     }
 
-    private static void deleteQuietly(Path p) {
+    /**
+     * The agent's workspace MCP server: its bridge and how the provider
+     * receives it.
+     */
+    record AgentMcp(McpBridge bridge, Path configFile, String envConfig,
+                    List<Object> sessionServers) {
+        void close() {
+            bridge.close();
+            deleteQuietly(configFile);
+        }
+    }
+
+    /**
+     * The executable that runs {@code mcp-bridge} (this daemon;
+     * INTENTD_MCP_BRIDGE_EXE overrides).
+     */
+    static String bridgeExe() {
+        String env = System.getenv("INTENTD_MCP_BRIDGE_EXE");
+        if (env != null && !env.isEmpty()) {
+            return env;
+        }
+        return ProcessHandle.current()
+                .info()
+                .command()
+                .orElse("intentd-java");
+    }
+
+    /**
+     * {@code create_agent}'s MCP half: serve a {@link
+     * dev.intentapp.intentd.mcp.WorkspaceMcpServer} on a loopback bridge and
+     * render the server map for the provider: {@code --mcp-config} file,
+     * opencode {@code mcp} block, or {@code session/new} servers.
+     */
+    @SuppressWarnings("unchecked")
+    AgentMcp startMcp(Session s, Map<String, Object> cfg, boolean mcpConfigFile,
+                      boolean sessionServers) {
+        Map<String, Object> hf = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        var features = Features.of(k -> hf != null && hf.containsKey(k)
+                ? hf.get(k)
+                : setting.apply("agentFeatures." + k));
+        boolean sub = s.parentAgentId != null || s.isBackground;
+        boolean chief = SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId);
+        boolean v310 = List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
+                "3.17", "3.18", "3.19", "3.20")
+                .contains(s.harnessVersion);
+        var bindings = new AgentBindings(this, s);
+        var server = new WorkspaceMcpServer(
+                Version.DAEMON,
+                chief,
+                features,
+                sub,
+                List.of(),
+                bindings.plainFolder(),
+                Boolean.TRUE.equals(cfg.get("truncatesToolDescriptions")),
+                v310,
+                WorkspaceMcpServer.defaultTimeout(),
+                () -> bindings);
+        McpBridge bridge;
+        try {
+            bridge = McpBridge.serve(server::handle, McpBridge.effectiveDispatchTimeout(server.timeout()));
+        } catch (IOException e) {
+            throw new Failure("mcp bridge bind failed: " + FileService.ioText(e));
+        }
+        var servers = McpConfig.workspaceServers(bridgeExe(), bridge.connectAddr(), bridge.authToken());
+        Path configFile = null;
+        if (mcpConfigFile) {
+            try {
+                configFile = Files.createTempFile("intentd-mcp-", ".json", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+                Files.writeString(configFile, SerdePretty.write(McpConfig.toAuggieConfig(servers)));
+            } catch (IOException e) {
+                bridge.close();
+                throw new Failure("write mcp config failed: " + FileService.ioText(e));
+            }
+        }
+        String envConfig = "EnvConfig".equals(cfg.get("injectionMechanism")) ? Json.write(McpConfig.toOpencodeConfig(servers)) : null;
+        List<Object> session = sessionServers ? McpConfig.toAcpSession(servers) : new ArrayList<>();
+        return new AgentMcp(bridge, configFile, envConfig, session);
+    }
+
+    static void deleteQuietly(Path p) {
         if (p != null) {
             try {
                 Files.deleteIfExists(p);

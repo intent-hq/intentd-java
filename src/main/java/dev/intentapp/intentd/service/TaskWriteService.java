@@ -60,6 +60,7 @@ public final class TaskWriteService {
         router.register("task.updateStatus", (p, c) -> updateStatus(p));
         router.register("task.update", (p, c) -> update(p));
         router.register("task.convertBlocks", (p, c) -> convertBlocks(p));
+        router.register("task.assignAgent", (p, c) -> assignAgent(p));
     }
 
     // ---- params ------------------------------------------------------------------------------
@@ -368,7 +369,16 @@ public final class TaskWriteService {
         data.put("previousStatus", previous);
         data.put("newStatus", next);
         data.put("changedAt", changedAt);
-        events.publish("task:status-changed", note.workspaceId(), data);
+        String agent = CallerAgent.id();
+        if (agent == null) {
+            events.publish("task:status-changed", note.workspaceId(), data);
+            return;
+        }
+        // intentd's LC-1 provenance: an agent's change carries agentId and the agent actor.
+        data.put("agentId", agent);
+        String name = store.tx(db -> CallerAgent.name(store, db, agent));
+        events.publishAs("task:status-changed", note.workspaceId(), CallerAgent.actor(agent, name), null,
+                data);
     }
 
     void publishReadyTasks(String workspaceId, List<NoteRow> all, Map<String, Object> triggeredBy) {
@@ -722,13 +732,18 @@ public final class TaskWriteService {
     Map<String, Object> setNoteStatus(String workspaceId, String noteId, String status,
             Long expected) {
         String now = Ids.now();
-        record Updated(NoteRow before, NoteRow wire, String previous) {}
+        record Updated(NoteRow before, NoteRow wire, String previous,
+                       boolean guarded) {}
+        String caller = CallerAgent.id();
         Updated u = store.tx(
                 db -> {
                     NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> RpcException.notFound("not found: note " + noteId));
                     TaskMeta task = TaskMeta.parse(note.taskJson());
                     if (task == null) {
                         throw SetContentRules.internal("Note is not a task. Use markAsTask() first.");
+                    }
+                    if (terminalGuardBlocks(db, task, note.id(), status, caller)) {
+                        return new Updated(note, note, task.status(), true);
                     }
                     if (expected != null && expected != note.rev()) {
                         throw RpcException.conflict(NoteService.toWire(note));
@@ -751,8 +766,20 @@ public final class TaskWriteService {
                             note.createdAt(),
                             now);
                     store.updateNoteMetadata(db, wire);
-                    return new Updated(note, wire, task.status());
+                    return new Updated(note, wire, task.status(), false);
                 });
+        if (u.guarded()) {
+            materializeLinkedCheckboxes(workspaceId, u.wire().id(),
+                    all(workspaceId));
+            String word = u.previous().equals("cancelled") ? "cancelled" : "complete";
+            var result = new LinkedHashMap<String, Object>();
+            result.put("ok", true);
+            result.put("noteId", u.wire().id());
+            result.put("status", u.previous());
+            result.put("note", NoteService.toWire(u.wire()));
+            result.put("advisory", "Task is " + word + "; a task's own linked agent cannot reopen it. " + "Ask the coordinator or user to reopen the task if more work is needed.");
+            return result;
+        }
         List<NoteRow> all = all(workspaceId);
         if (!u.previous().equals(status)) {
             publishStatusChanged(u.wire(), u.previous(), status, now);
@@ -772,6 +799,204 @@ public final class TaskWriteService {
         result.put("noteId", u.wire().id());
         result.put("status", status);
         result.put("note", NoteService.toWire(u.wire()));
+        return result;
+    }
+
+    /**
+     * intentd's {@code terminal_guard_blocks}: a complete or cancelled task
+     * cannot be moved to another status by its own linked agent (an assignee,
+     * or the session whose {@code task_note_id} names the task).
+     */
+    private boolean terminalGuardBlocks(Connection db, TaskMeta task, String noteId,
+            String next, String caller)
+            throws SQLException {
+        if (task.status().equals(next) || !(task.status().equals("complete") || task.status().equals("cancelled"))) {
+            return false;
+        }
+        if (caller == null) {
+            return false;
+        }
+        if (task.assignedAgentIds().contains(caller)) {
+            return true;
+        }
+        var rows = store.rows(db, "SELECT task_note_id FROM agent_session WHERE id = ?", caller);
+        return !rows.isEmpty() && noteId.equals(rows.getFirst().get("task_note_id"));
+    }
+
+    // ---- task.assignAgent --------------------------------------------------------------------
+
+    /** intentd's {@code is_valid_agent_id}: {@code agent-} plus a hyphenated UUID. */
+    static boolean isAgentId(String s) {
+        if (!s.startsWith("agent-") || s.length() != 42) {
+            return false;
+        }
+        for (int i = 0; i < 36; i++) {
+            char c = s.charAt(6 + i);
+            boolean hyphen = i == 8
+                    || i == 13
+                    || i == 18
+                    || i == 23;
+            boolean ok = hyphen
+                    ? c == '-'
+                    : (c >= '0' && c <= '9')
+                            || (c >= 'a' && c <= 'f')
+                            || (c >= 'A' && c <= 'F');
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String invalidAgentIdMessage(String agentId, String noteId) {
+        return "Invalid agentId format: \""
+                + agentId
+                + "\". Agent IDs must be in format \"agent-{uuid}\" "
+                + "(e.g., \"agent-b0a8044a-5eac-4b52-8456-15d3b784decb\"). To create a new agent and assign it to "
+                + "this task, use create_agent with taskNoteId=\""
+                + noteId
+                + "\" instead.";
+    }
+
+    /**
+     * intentd's {@code is_session_fatal_error}: a provider safety block or the
+     * deterministic {@code invalidArgument} prompt rejection. The identical-failure
+     * streak half of {@code session_poisoned} is not ported (no streak tracking).
+     */
+    static boolean sessionFatal(String stopReason) {
+        String lower = stopReason.toLowerCase(Locale.ROOT);
+        boolean block = lower.contains("blocked") && lower.contains("for safety reasons");
+        boolean rejection = lower.contains("session/prompt failed") && lower.contains("400 bad request") && lower.contains("\"apistatus\":\"invalidargument\"");
+        return block || lower.contains("please start a new session") || lower.contains("start a new session to continue") || rejection;
+    }
+
+    /**
+     * The newest live assignee ({@code scan_assigned_agents().live_session}):
+     * a session that exists, is not retired, not deleted and not poisoned.
+     */
+    private Map<String, Object> liveAssignee(Connection db, List<String> assigned) throws SQLException {
+        for (int i = assigned.size() - 1; i >= 0; i--) {
+            var rows = store.rows(db, "SELECT id, name, status, retired_at, stop_reason FROM agent_session WHERE id = ?",
+                    assigned.get(i));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            var row = rows.getFirst();
+            if (row.get("retired_at") != null || "deleted".equals(row.get("status"))) {
+                continue;
+            }
+            if ("error".equals(row.get("status")) && row.get("stop_reason") instanceof String reason && sessionFatal(reason)) {
+                continue;
+            }
+            return row;
+        }
+        return null;
+    }
+
+    /**
+     * {@code task.assignAgent} (intentd's {@code assign_agent}): add the agent
+     * to the task's assignees and move a {@code not_started} task to {@code
+     * in_progress}. A second live assignee needs {@code force: true}; a
+     * retired agent is refused.
+     */
+    private Map<String, Object> assignAgent(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        String agentId = requireStr(p, "agentId");
+        boolean force = Boolean.TRUE.equals(p.raw().get("force"));
+        if (!isAgentId(agentId)) {
+            throw SetContentRules.internal(invalidAgentIdMessage(agentId, noteId));
+        }
+        String now = Ids.now();
+        record Assigned(NoteRow wire, String previous, boolean statusChanged) {}
+        Assigned a = store.tx(
+                db -> {
+                    NoteRow note = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
+                    TaskMeta task = TaskMeta.parse(note.taskJson());
+                    if (task == null) {
+                        throw SetContentRules.internal("Note " + noteId + " is not a task");
+                    }
+                    var session = store.rows(db, "SELECT retired_at FROM agent_session WHERE id = ?", agentId);
+                    if (!session.isEmpty() && session.getFirst().get("retired_at") != null) {
+                        throw RpcException.invalidParams("invalid params: agent " + agentId + " is retired; restore it with agent.restore before assigning");
+                    }
+                    boolean already = task.assignedAgentIds().contains(agentId);
+                    boolean updateStatus = task.status().equals("not_started");
+                    if (already && !updateStatus) {
+                        return null;
+                    }
+                    if (!already
+                            && !force
+                            && !task.status().equals("complete")
+                            && !task.status().equals("cancelled")) {
+                        var live = liveAssignee(db, task.assignedAgentIds());
+                        if (live != null) {
+                            throw RpcException.invalidParams("invalid params: Task is already being worked by agent "
+                                    + live.get("id")
+                                    + " (\""
+                                    + live.get("name")
+                                    + "\"). Use agent.sendToTask or "
+                                    + "agent.wakeOrCreate to reach the existing agent, or pass force: true to "
+                                    + "intentionally assign a second agent.");
+                        }
+                    }
+                    var ids = new ArrayList<>(task.assignedAgentIds());
+                    if (!already) {
+                        ids.add(agentId);
+                    }
+                    TaskMeta next = new TaskMeta(
+                            task.status(),
+                            ids,
+                            task.acceptanceCriteria(),
+                            task.estimatedEffort(),
+                            task.actualEffort(),
+                            task.blockedReason(),
+                            task.startedAt(),
+                            task.completedAt(),
+                            task.peerOrder(),
+                            task.dependsOn(),
+                            task.conflictsWith(),
+                            task.unmetDependsOn());
+                    if (updateStatus) {
+                        next = transition(next, "in_progress", now);
+                    }
+                    NoteRow wire = new NoteRow(
+                            note.id(),
+                            note.workspaceId(),
+                            note.title(),
+                            note.content(),
+                            note.contentType(),
+                            note.tags(),
+                            note.isPinned(),
+                            note.isArchived(),
+                            note.isDefault(),
+                            note.parentId(),
+                            note.visibility(),
+                            next.storedJson(),
+                            note.rev() + 1,
+                            note.createdAt(),
+                            now);
+                    store.updateNoteMetadata(db, wire);
+                    return new Assigned(wire, task.status(), updateStatus);
+                });
+        if (a != null) {
+            notes.publishChange("note:updated", a.wire(), "update");
+            List<NoteRow> all = all(workspaceId);
+            materializeLinkedCheckboxes(workspaceId, a.wire().id(),
+                    all);
+            if (a.statusChanged()) {
+                publishStatusChanged(a.wire(), a.previous(), "in_progress", now);
+                publishReadyTasks(
+                        workspaceId,
+                        all(workspaceId),
+                        statusTrigger(a.wire().id(),
+                                a.previous(), "in_progress"));
+            }
+        }
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", noteId);
+        result.put("agentId", agentId);
         return result;
     }
 
@@ -901,10 +1126,10 @@ public final class TaskWriteService {
                     }
                     NoteRow next = withContent(note, CommentService.reanchor(store, db, workspaceId, note.id(), working));
                     store.updateNote(db, next);
-                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     for (NoteRow child : created) {
                         store.insertNote(db, child);
-                        store.appendNoteVersion(db, child, child.updatedAt(), VersionAuthor.USER);
+                        store.appendNoteVersion(db, child, child.updatedAt(), CallerAgent.author(store, db));
                     }
                     return new Plan(next, ex.blocks(), warnings, created, entries,
                             blockIds, true);
@@ -1166,7 +1391,7 @@ public final class TaskWriteService {
                             CommentService.reanchor(store, db, workspaceId, note.id(),
                                     CheckboxLines.applyStatus(note.content(), normalized, checkbox)));
                     store.updateNote(db, next);
-                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     return new Outcome(next, null, null);
                 });
         if (o.taskId() != null) {
@@ -1244,7 +1469,7 @@ public final class TaskWriteService {
                             CommentService.reanchor(store, db, workspaceId, note.id(),
                                     update.content()));
                     store.updateNote(db, written);
-                    store.appendNoteVersion(db, written, written.updatedAt(), VersionAuthor.USER);
+                    store.appendNoteVersion(db, written, written.updatedAt(), CallerAgent.author(store, db));
                     return new Derived(written, update, task == null ? null : linkedId,
                             next, true);
                 });
@@ -1312,7 +1537,7 @@ public final class TaskWriteService {
                 effort);
         store.tx(db -> {
             store.insertNote(db, note);
-            store.appendNoteVersion(db, note, note.createdAt(), VersionAuthor.USER);
+            store.appendNoteVersion(db, note, note.createdAt(), CallerAgent.author(store, db));
             return null;
         });
         publishChildCreated(note, status);

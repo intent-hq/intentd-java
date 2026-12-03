@@ -26,6 +26,16 @@ typedef struct {
     int used;
 } pending_call;
 
+// A host call waiting for Java to collect it (qjs_next_call). Java polls
+// instead of taking an FFM upcall: native-image upcall trampolines are not
+// executable on linux-aarch64 (SEGV_ACCERR jumping into the stub).
+typedef struct out_call {
+    int64_t id;
+    char *json;
+    size_t len;
+    struct out_call *next;
+} out_call;
+
 typedef struct {
     JSRuntime *rt;
     JSContext *ctx;
@@ -37,6 +47,8 @@ typedef struct {
     size_t capcalls;
     JSValue result;
     int has_result;
+    out_call *out_head;
+    out_call *out_tail;
 } qjs_shim;
 
 static int interrupt_handler(JSRuntime *rt, void *opaque) {
@@ -85,6 +97,12 @@ void qjs_free(void *p) {
         }
     }
     free(s->calls);
+    while (s->out_head) {
+        out_call *c = s->out_head;
+        s->out_head = c->next;
+        free(c->json);
+        free(c);
+    }
     if (s->has_result) {
         JS_FreeValue(s->ctx, s->result);
     }
@@ -304,6 +322,25 @@ static JSValue host_raw(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     s->ncalls++;
     if (s->cb) {
         s->cb(s, id, arg, len);
+    } else {
+        out_call *c = malloc(sizeof(out_call));
+        char *copy = c ? dup_bytes(arg, len, NULL) : NULL;
+        if (!copy) {
+            free(c);
+            JS_FreeCString(ctx, arg);
+            JS_FreeValue(ctx, promise);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        c->id = id;
+        c->json = copy;
+        c->len = len;
+        c->next = NULL;
+        if (s->out_tail) {
+            s->out_tail->next = c;
+        } else {
+            s->out_head = c;
+        }
+        s->out_tail = c;
     }
     JS_FreeCString(ctx, arg);
     return promise;
@@ -443,4 +480,23 @@ int64_t qjs_pending_calls(void *p) {
         n += s->calls[i].used;
     }
     return n;
+}
+
+// Take the oldest host call made since the last take: 1 with *id, *json
+// (free with qjs_free_string) and *len set, or 0 when there is none.
+int qjs_next_call(void *p, int64_t *id, char **json, size_t *len) {
+    qjs_shim *s = p;
+    out_call *c = s->out_head;
+    if (!c) {
+        return 0;
+    }
+    s->out_head = c->next;
+    if (!s->out_head) {
+        s->out_tail = NULL;
+    }
+    *id = c->id;
+    *json = c->json;
+    *len = c->len;
+    free(c);
+    return 1;
 }

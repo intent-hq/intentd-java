@@ -201,34 +201,17 @@
         "parameterTypes": [
           "void*"
         ]
-      }
-    ],
-    "upcalls": [
+      },
       {
-        "returnType": "void",
+        "returnType": "jint",
         "parameterTypes": [
           "void*",
-          "jlong",
           "void*",
-          "jlong"
+          "void*",
+          "void*"
         ]
       }
     ]
   },
-  "reflection": [
-    {
-      "type": "dev.intentapp.intentd.js.JsEngine",
-      "methods": [
-        {
-          "name": "onHost",
-          "parameterTypes": [
-            "java.lang.foreign.MemorySegment",
-            "long",
-            "java.lang.foreign.MemorySegment",
-            "long"
-          ]
-        }
-      ]
-    }
-  ]
+  "reflection": []
 }

@@ -275,6 +275,17 @@ public final class NoteService {
      * budget is cut to fit; {@code contentOffset} reads on from a cut row's
      * {@code nextContentOffset}.
      */
+    /**
+     * intentd's {@code WorkspaceApi::get_note} for the agent bindings: the
+     * whole note (no read budget) with {@code unmetDependsOn} projected;
+     * a missing note is the store's "not found: note {id}".
+     */
+    Map<String, Object> fullNote(String workspaceId, String noteId) {
+        workspaces.require(workspaceId);
+        NoteRow note = store.tx(db -> store.findNote(db, workspaceId, noteId)).orElseThrow(() -> new IllegalArgumentException("not found: note " + noteId));
+        return toWire(projectUnmet(note, workspaceId));
+    }
+
     private Map<String, Object> get(Params p) {
         String workspaceId = requireWorkspace(p);
         String noteId = p.requireString("noteId");
@@ -362,7 +373,7 @@ public final class NoteService {
                 }
             }
             store.insertNote(db, row);
-            store.appendNoteVersion(db, row, now, VersionAuthor.USER);
+            store.appendNoteVersion(db, row, now, CallerAgent.author(store, db));
             if (idempotencyKey != null) {
                 store.insertIdempotent(db, workspaceId, idempotencyKey, "note.create", Json.write(preliminary),
                         now);
@@ -438,7 +449,7 @@ public final class NoteService {
                             Ids.now());
                     store.updateNote(db, next);
                     if (content != null) {
-                        store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                        store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     }
                     return next;
                 });
@@ -528,7 +539,7 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
-                    newV[0] = store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    newV[0] = store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     return next;
                 });
         publishChange("note:updated", restored, "update");
@@ -611,7 +622,7 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
-                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     return new NoteRow[] {cur, next};
                 });
         NoteRow before = rows[0];
@@ -984,7 +995,7 @@ public final class NoteService {
                             cur.createdAt(),
                             Ids.now());
                     store.updateNote(db, next);
-                    store.appendNoteVersion(db, next, next.updatedAt(), VersionAuthor.USER);
+                    store.appendNoteVersion(db, next, next.updatedAt(), CallerAgent.author(store, db));
                     return new Written<>(cur, next, applied.info(), Converted.NONE);
                 });
         scheduleAttribution(written.after());
