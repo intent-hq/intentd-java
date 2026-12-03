@@ -134,7 +134,9 @@ def listing(path):
         "emptyToken": empty_tok["error"]["message"], "zeroLimit": zero["error"]["message"],
         "clamped": len(clamp["notes"]), "noWorkspace": no_ws["error"]["message"],
         "budgetRows": len(budget_page["notes"]), "budgetNext": budget_page["nextToken"] is not None,
-        "hugeRow": {k: huge_page["notes"][0].get(k) for k in ("contentTruncated", "contentBytes")} | {"len": len(huge_page["notes"][0]["content"])},
+        "hugeRow": {k: huge_page["notes"][0].get(k) for k in ("contentTruncated", "contentBytes")},
+        # take_page leaves budget - 3 bytes for a first row; the cut fills it to within a few bytes.
+        "hugeRowTight": BUDGET - 3 - 16 <= len(json.dumps(huge_page["notes"][0], ensure_ascii=False, separators=(",", ":")).encode()) <= BUDGET - 3,
         "hugeFits": len(json.dumps(huge_page, separators=(",", ":")).encode()) <= BUDGET + 64,
         "slimKeys": list(slim)[:5],
     }, ensure_ascii=False))

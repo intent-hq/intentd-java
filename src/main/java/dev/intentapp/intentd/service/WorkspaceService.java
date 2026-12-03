@@ -64,7 +64,8 @@ public final class WorkspaceService {
                             now);
                     store.insertWorkspace(db, w);
                     var spec = new NoteRow(
-                            Ids.random("note-", 8),
+                            // intentd's workspace spec has the literal id "spec".
+                            "spec",
                             id,
                             "Spec",
                             "",

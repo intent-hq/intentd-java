@@ -205,6 +205,21 @@ check "a surgical write to a missing note is -32603" '"code":-32603,"message":"N
 check "each successful surgical write adds a version (failed ones add none)" '"v":3,"date":"' "$(call note.listVersions "$(nv "$ln")")"
 check "note methods require workspaceId" '"message":"workspaceId is required"' "$(call note.add '{"noteId":"spec","content":"x"}')"
 
+# ---- Note ids, parents and idempotency (§5.2) ----
+check "note ids are UUIDv4" 'ok' "$(call note.create '{"workspaceId":"java-port","title":"Uuid"}' | python3 -I -c 'import json,re,sys; i=json.load(sys.stdin)["note"]["id"]; print("ok" if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", i) else i)')"
+check "the spec note has the literal id spec" '"note":{"id":"spec","workspaceId":"java-port","title":"Spec",' "$(call note.get '{"workspaceId":"java-port","noteId":"spec"}')"
+first="$(call note.create '{"workspaceId":"java-port","title":"Once","idempotencyKey":"k-1"}')"
+again="$(call note.create '{"workspaceId":"java-port","title":"Twice","idempotencyKey":"k-1"}')"
+check "an idempotencyKey replay returns the stored result" 'same' "$([[ "$first" == "$again" ]] && echo same || echo "differs: $again")"
+check "a replay creates no second note" '1' "$(call note.list '{"workspaceId":"java-port","projection":"slim","limit":500}' | python3 -I -c 'import json,sys; print(sum(n["title"] in ("Once","Twice") for n in json.load(sys.stdin)["notes"]))')"
+other_ws="$(call workspace.create '{"title":"Other Keys"}' | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["workspace"]["id"])')"
+check "the same key in another workspace creates a note" '"title":"Elsewhere"' "$(call note.create "{\"workspaceId\":\"$other_ws\",\"title\":\"Elsewhere\",\"idempotencyKey\":\"k-1\"}")"
+parent="$(newnote Parent 'p')"
+child="$(call note.create "{\"workspaceId\":\"java-port\",\"title\":\"Child\",\"parentId\":\"$parent\"}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["note"]["id"])')"
+check "an unknown parentId is accepted, as in intentd" '"parentId":"no-such-note"' "$(call note.create '{"workspaceId":"java-port","title":"Orphan","parentId":"no-such-note"}')"
+call note.delete "{\"workspaceId\":\"java-port\",\"noteId\":\"$parent\"}" >/dev/null
+check "deleting a parent clears its children's parentId" '"parentId":null' "$(op note.get "$child")"
+
 # ---- note.updateMetadata and note.listTasks (§5.2) ----
 md="$(newnote Meta 'body')"
 check "note.updateMetadata sets title and tags and bumps rev" '"ok":true,"noteId":"'"$md"'","title":"Renamed","tags":["a","b"],"updatedAt":"' \
@@ -255,7 +270,7 @@ check "note.list pages with limit and nextToken, each note once" '"walk": true, 
 check "a nextToken from another workspace or garbage is invalid" '"otherWorkspace": "invalid nextToken", "garbage": "invalid nextToken"' "$ls_"
 check "empty nextToken and limit 0 are invalid-params" '"emptyToken": "nextToken must be a non-empty string", "zeroLimit": "limit must be a positive integer"' "$ls_"
 check "a page stops at the byte budget" '"budgetRows": 2, "budgetNext": true' "$ls_"
-check "a first row over the budget is served cut" '"hugeRow": {"contentTruncated": true, "contentBytes": 600000, "len": 479651}, "hugeFits": true' "$ls_"
+check "a first row over the budget is served cut" '"hugeRow": {"contentTruncated": true, "contentBytes": 600000}, "hugeRowTight": true, "hugeFits": true' "$ls_"
 check "slim rows have intentd's key order (updatedAt takes content's place)" '"slimKeys": ["id", "workspaceId", "title", "updatedAt", "contentType"]' "$ls_"
 check "note.list without workspaceId says so" '"noWorkspace": "workspaceId is required"' "$ls_"
 
@@ -276,7 +291,7 @@ check "workspace and note mutations arrive in order" \
 check "events.event carries exactly type/workspaceId/id/timestamp/actor/data, a UUIDv7 id and the system actor" \
   '"shape": "ok"' "$flow"
 check "workspace:created carries workspaceId and workspace" '"workspacePayload": true' "$flow"
-check "note events carry noteId, title and action" '"noteData": {"noteId": "note-' "$flow"
+check "note events carry noteId, title and action" '"noteData": {"noteId": "' "$flow"
 filters="$(events filters)"
 check "a workspaceId-scoped subscription sees only that workspace" '"scoped": true' "$filters"
 check "an exact type matches only that type, across workspaces" '"exact": true' "$filters"

@@ -6,6 +6,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -155,8 +156,8 @@ public final class NoteService {
     private Map<String, Object> create(Params p) {
         String workspaceId = requireWorkspace(p);
         workspaces.require(workspaceId);
-        String title = p.requireString("title");
-        String content = p.optString("content");
+        String title = requireStr(p, "title");
+        String content = optStr(p, "content");
         if (content == null) {
             content = "";
         }
@@ -164,10 +165,12 @@ public final class NoteService {
         // intentd's new_note_content.
         content = SetContentRules.trimNoteEdges(content);
         List<String> tags = optTags(p);
-        String parentId = p.optString("parentId");
+        String parentId = optStr(p, "parentId");
+        String idempotencyKey = optStr(p, "idempotencyKey");
         String now = Ids.now();
         var row = new NoteRow(
-                Ids.random("note-", 8),
+                // intentd mints NoteId as a UUIDv4.
+                UUID.randomUUID().toString(),
                 workspaceId,
                 title,
                 content,
@@ -182,21 +185,35 @@ public final class NoteService {
                 0,
                 now,
                 now);
-        store.tx(db -> {
-            if (parentId != null && store.findNote(db, workspaceId, parentId).isEmpty()) {
-                throw RpcException.notFound("Parent note not found: " + parentId);
-            }
-            store.insertNote(db, row);
-            store.appendNoteVersion(db, row, now, VersionAuthor.USER);
-            return null;
-        });
-        publishChange("note:created", row, "create");
         var result = new LinkedHashMap<String, Object>();
         result.put("note", toWire(row));
         result.put("convertedCount", 0);
         result.put("createdTaskNoteIds", List.of());
         result.put("createdTasks", List.of());
         result.put("warnings", List.of());
+        // intentd's with_idempotency: a replay of (workspaceId, idempotencyKey) returns the stored
+        // result and runs nothing. intentd does not check that parentId exists.
+        String replay = store.tx(db -> {
+            if (idempotencyKey != null) {
+                var stored = store.findIdempotent(db, workspaceId, idempotencyKey);
+                if (stored.isPresent()) {
+                    return stored.get();
+                }
+            }
+            store.insertNote(db, row);
+            store.appendNoteVersion(db, row, now, VersionAuthor.USER);
+            if (idempotencyKey != null) {
+                store.insertIdempotent(db, workspaceId, idempotencyKey, "note.create", Json.write(result),
+                        now);
+            }
+            return null;
+        });
+        if (replay != null) {
+            @SuppressWarnings("unchecked")
+            var stored = (Map<String, Object>) Json.parse(replay);
+            return stored;
+        }
+        publishChange("note:created", row, "create");
         return result;
     }
 

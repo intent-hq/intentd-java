@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -75,7 +76,107 @@ public final class Store implements AutoCloseable {
         );
         CREATE INDEX idx_note_version_rev ON note_version(workspace_id, note_id, rev);
         """,
-    };
+        // intent-store 0030 + 0017: note ids are unique per workspace, the spec note is "spec" in
+        // every workspace, deleting a parent clears its children's parent_id, and versions follow
+        // the composite key. Plus the idempotency table.
+        """
+        CREATE TABLE note_new (
+          id           TEXT NOT NULL,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          title        TEXT NOT NULL,
+          content      TEXT NOT NULL,
+          content_type TEXT NOT NULL DEFAULT 'markdown',
+          tags         TEXT NOT NULL DEFAULT '[]',
+          is_pinned    INTEGER NOT NULL DEFAULT 0,
+          is_archived  INTEGER NOT NULL DEFAULT 0,
+          is_default   INTEGER NOT NULL DEFAULT 0,
+          parent_id    TEXT,
+          visibility   TEXT NOT NULL DEFAULT 'workspace',
+          task_json    TEXT,
+          rev          INTEGER NOT NULL DEFAULT 0,
+          created_at   TEXT NOT NULL,
+          updated_at   TEXT NOT NULL,
+          PRIMARY KEY (id, workspace_id)
+        );
+        INSERT INTO note_new (id, workspace_id, title, content, content_type, tags, is_pinned,
+          is_archived, is_default, parent_id, visibility, task_json, rev, created_at, updated_at)
+        SELECT CASE WHEN n.is_default = 1 THEN 'spec' ELSE n.id END, n.workspace_id, n.title,
+          n.content, n.content_type, n.tags, n.is_pinned, n.is_archived, n.is_default,
+          CASE WHEN p.is_default = 1 THEN 'spec' ELSE n.parent_id END, n.visibility, n.task_json,
+          n.rev, n.created_at, n.updated_at
+        FROM note n LEFT JOIN note p ON p.id = n.parent_id;
+        CREATE TABLE note_version_new (
+          note_id      TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          v            INTEGER NOT NULL,
+          date         TEXT NOT NULL,
+          author_id    TEXT NOT NULL,
+          author_name  TEXT NOT NULL,
+          author_type  TEXT NOT NULL,
+          title        TEXT NOT NULL,
+          content      TEXT NOT NULL,
+          rev          INTEGER NULL,
+          PRIMARY KEY (workspace_id, note_id, v),
+          FOREIGN KEY (note_id, workspace_id) REFERENCES note(id, workspace_id) ON DELETE CASCADE
+        );
+        INSERT INTO note_version_new (note_id, workspace_id, v, date, author_id, author_name,
+          author_type, title, content, rev)
+        SELECT CASE WHEN n.is_default = 1 THEN 'spec' ELSE nv.note_id END, nv.workspace_id, nv.v,
+          nv.date, nv.author_id, nv.author_name, nv.author_type, nv.title, nv.content, nv.rev
+        FROM note_version nv JOIN note n ON n.id = nv.note_id;
+        DROP TABLE note_version;
+        DROP TABLE note;
+        ALTER TABLE note_new RENAME TO note;
+        ALTER TABLE note_version_new RENAME TO note_version;
+        CREATE INDEX idx_note_workspace ON note(workspace_id);
+        CREATE INDEX idx_note_version_rev ON note_version(workspace_id, note_id, rev);
+        CREATE TRIGGER note_parent_set_null_on_delete
+        AFTER DELETE ON note
+        BEGIN
+          UPDATE note SET parent_id = NULL
+          WHERE parent_id = OLD.id AND workspace_id = OLD.workspace_id;
+        END;
+        CREATE TABLE idempotency_key (
+          workspace_id    TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL,
+          method          TEXT NOT NULL,
+          result_json     TEXT NOT NULL,
+          created_at      TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, idempotency_key)
+        );
+        CREATE INDEX idx_idempotency_created ON idempotency_key(created_at);
+        """,};
+
+    /**
+     * Splits a migration into statements: a statement ends with a line ending
+     * in {@code ;}, except inside a {@code CREATE TRIGGER} body, which ends
+     * with {@code END;}.
+     */
+    static List<String> statements(String migration) {
+        var out = new ArrayList<String>();
+        var current = new StringBuilder();
+        boolean inTrigger = false;
+        for (String line : migration.split("\n")) {
+            String t = line.strip();
+            if (t.isEmpty() || t.startsWith("--")) {
+                continue;
+            }
+            current.append(line).append('\n');
+            if (t.toUpperCase(Locale.ROOT).startsWith("CREATE TRIGGER")) {
+                inTrigger = true;
+            }
+            boolean ends = inTrigger ? t.equalsIgnoreCase("END;") : t.endsWith(";");
+            if (ends) {
+                out.add(current.toString().strip());
+                current.setLength(0);
+                inTrigger = false;
+            }
+        }
+        if (!current.toString().isBlank()) {
+            out.add(current.toString().strip());
+        }
+        return out;
+    }
 
     /** intentd's {@code MAX_NOTE_VERSIONS}. */
     public static final int MAX_NOTE_VERSIONS = 50;
@@ -107,22 +208,32 @@ public final class Store implements AutoCloseable {
                     current = rs.getInt(1);
                 }
             }
-            for (int v = current; v < MIGRATIONS.length; v++) {
-                db.setAutoCommit(false);
-                try {
-                    for (String sql : MIGRATIONS[v].split(";")) {
-                        if (!sql.isBlank()) {
+            // Table rebuilds drop parent tables; with foreign keys on, that would cascade-delete the
+            // children. SQLite only honours this pragma outside a transaction.
+            st.execute("PRAGMA foreign_keys=OFF");
+            try {
+                for (int v = current; v < MIGRATIONS.length; v++) {
+                    db.setAutoCommit(false);
+                    try {
+                        for (String sql : statements(MIGRATIONS[v])) {
                             st.execute(sql);
                         }
+                        try (ResultSet rs = st.executeQuery("PRAGMA foreign_key_check")) {
+                            if (rs.next()) {
+                                throw new SQLException("migration " + (v + 1) + " left a foreign key violation in " + rs.getString(1));
+                            }
+                        }
+                        st.execute("INSERT INTO schema_migrations(version) VALUES (" + (v + 1) + ")");
+                        db.commit();
+                    } catch (SQLException e) {
+                        db.rollback();
+                        throw e;
+                    } finally {
+                        db.setAutoCommit(true);
                     }
-                    st.execute("INSERT INTO schema_migrations(version) VALUES (" + (v + 1) + ")");
-                    db.commit();
-                } catch (SQLException e) {
-                    db.rollback();
-                    throw e;
-                } finally {
-                    db.setAutoCommit(true);
                 }
+            } finally {
+                st.execute("PRAGMA foreign_keys=ON");
             }
         }
     }
@@ -411,6 +522,30 @@ public final class Store implements AutoCloseable {
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
             }
+        }
+    }
+
+    /** The stored result of an idempotent call, keyed by workspace and key. */
+    public Optional<String> findIdempotent(Connection c, String workspaceId, String key) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("SELECT result_json FROM idempotency_key WHERE workspace_id=? AND idempotency_key=?")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(rs.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    public void insertIdempotent(Connection c, String workspaceId, String key,
+            String method, String resultJson, String createdAt)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO idempotency_key (workspace_id, idempotency_key, method, result_json, created_at) VALUES (?,?,?,?,?)")) {
+            ps.setString(1, workspaceId);
+            ps.setString(2, key);
+            ps.setString(3, method);
+            ps.setString(4, resultJson);
+            ps.setString(5, createdAt);
+            ps.executeUpdate();
         }
     }
 
