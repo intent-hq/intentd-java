@@ -626,6 +626,28 @@ public final class SkillService {
         return s.substring(0, b);
     }
 
+    /**
+     * Rust {@code str::split_whitespace}: non-empty runs between Unicode
+     * whitespace.
+     */
+    static List<String> splitWhitespace(String s) {
+        var out = new ArrayList<String>();
+        int i = 0;
+        while (i < s.length()) {
+            while (i < s.length() && Plugins.rustWhitespace(s.codePointAt(i))) {
+                i += Character.charCount(s.codePointAt(i));
+            }
+            int start = i;
+            while (i < s.length() && !Plugins.rustWhitespace(s.codePointAt(i))) {
+                i += Character.charCount(s.codePointAt(i));
+            }
+            if (i > start) {
+                out.add(s.substring(start, i));
+            }
+        }
+        return out;
+    }
+
     static String rustTrimStart(String s) {
         int a = 0;
         while (a < s.length() && Plugins.rustWhitespace(s.codePointAt(a))) {
