@@ -30,9 +30,10 @@ outside the table above will get `-32601`.
 ## Build
 
 Requires GraalVM for JDK 25 (`native-image`) and Maven. We build with **Oracle GraalVM**
-under the GraalVM Free Terms and Conditions, for internal use only. Those terms forbid charging
-fees for any product or service that ships or uses binaries built with it. Before such a
-binary ships in anything paid, rebuild with GraalVM Community Edition. The code needs no changes.
+under the GraalVM Free Terms and Conditions (GFTC). The GFTC allows free redistribution of
+native binaries as long as no fee is charged for any product or service that includes or uses
+them. Intent is and stays free, so this holds. If that ever changes, rebuild with GraalVM
+Community Edition; the code needs no changes.
 
 ```sh
 export JAVA_HOME=/path/to/graalvm-jdk-25
