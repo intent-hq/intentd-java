@@ -94,6 +94,10 @@ def main():
         out["stalledThenResumed"] = turn("SLOWISH please")
         out["terminal"] = turn("HANG please")
         out["blocker"] = attention()
+        # The failed turn's message is requeued for agent.retry; drop it so the next send runs alone.
+        q = call("agent.getQueue", agentId=agent, workspaceId=ws)
+        for m in q.get("queue") or q.get("messages") or []:
+            call("agent.removeQueuedMessage", agentId=agent, workspaceId=ws, messageId=m["id"])
         out["recovered"] = turn("all good now")
         out["blockerCleared"] = attention()
         turn("RESERVED prefix")

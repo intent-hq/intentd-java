@@ -31,6 +31,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.event.EventBus;
@@ -3001,6 +3002,7 @@ final class AgentRuntime {
                 }
             }
             if (outcome.equals("done")) {
+                clearFailureStreak(s.id);
                 var svc = service;
                 if (svc != null) {
                     svc.clearDaemonStallBlocker(s.workspaceId, s.id);
@@ -3013,6 +3015,22 @@ final class AgentRuntime {
                 queue.persist(s.id);
                 drain(s);
             } else if (outcome.equals("failed")) {
+                // publish_error_status_and_requeue: the failed message goes back to the queue front
+                // (its user row is already stored) so agent.retry redrives it. A discussion turn settles.
+                if (!discussion) {
+                    var m = new QueuedMessage();
+                    m.id = "user-msg-" + UUID.randomUUID();
+                    m.turnId = turnId != null && !turnId.isEmpty()
+                            ? turnId
+                            : m.id;
+                    m.content = text;
+                    m.queuedAt = Ids.now();
+                    m.persisted = true;
+                    m.requeuedAfterFailure = true;
+                    m.userOrigin = true;
+                    queue.requeueFront(s.id, m);
+                    queue.persistAndPublish(s.id, s.workspaceId);
+                }
                 busy.remove(s.id);
                 if (service != null) {
                     service.flushDeferredAttention(s.id);
@@ -3300,7 +3318,7 @@ final class AgentRuntime {
                     turnBookkeeping(s, t, null, false);
                     return "failover";
                 }
-                setStatus(s, "error", false, false);
+                // The Error status (with stop_reason) is persisted by failed(), before its events.
                 if (pending != null) {
                     pending.attachments.finishTurn(s.id);
                 }
@@ -3511,6 +3529,23 @@ final class AgentRuntime {
     private void failed(Session s, String error, String turnId,
                         boolean quotaClassifiable) {
         lastFailure.put(s.id, error);
+        // persist_terminal_error_status (monorepo#840, #2009): the identical-failure streak, then the
+        // Error status with stop_reason, durable before any terminal event.
+        int streak = recordTerminalFailure(s.id, error);
+        boolean corrupted = streak >= POISONED_FAILURE_STREAK_THRESHOLD || TaskWriteService.sessionFatal(error);
+        if (corrupted) {
+            LOG.warning("session classified as poisoned; deliveries will park in the queue until agent.retry or a fresh agent: " + s.id + " streak " + streak);
+        }
+        String ts = Ids.now();
+        boolean persistedError;
+        try {
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET status = 'error', is_active = 0, updated_at = ?, stop_reason = ?, stop_reason_timestamp = ? WHERE id = ?",
+                    ts, error, ts, s.id));
+            persistedError = true;
+        } catch (RuntimeException e) {
+            LOG.warning("failed to persist error status + stop_reason: " + e.getMessage());
+            persistedError = false;
+        }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("error", error);
@@ -3529,6 +3564,112 @@ final class AgentRuntime {
             }
         }
         events.publishAgent("agent:failed", s.workspaceId, s.id, data);
+        if (persistedError) {
+            var status = new LinkedHashMap<String, Object>();
+            status.put("agentId", s.id);
+            status.put("status", "error");
+            status.put("isActive", false);
+            status.put("stopReason", error);
+            status.put("stopReasonTimestamp", ts);
+            if (corrupted) {
+                status.put("sessionCorrupted", true);
+            }
+            events.publishAgent("agent:status-changed", s.workspaceId, s.id, status);
+        }
+        // One transcript card per distinct failure (a repeat of the same text is not stacked).
+        if (streak == 1) {
+            var block = new LinkedHashMap<String, Object>();
+            block.put("type", "text");
+            block.put("text", error);
+            block.put("meta", new LinkedHashMap<>(Map.of("kind", "turn-failure")));
+            var blocks = new ArrayList<Map<String, Object>>();
+            blocks.add(block);
+            try {
+                var row = appendMessage(s.id, "msg-" + UUID.randomUUID(), "system", blocks, null,
+                        ts);
+                publishMessageEvents(s.workspaceId, s.id, row, null);
+            } catch (RuntimeException e) {
+                LOG.warning("failed to append turn-failure transcript notice: " + e.getMessage());
+            }
+        }
+    }
+
+    /** {@code POISONED_FAILURE_STREAK_THRESHOLD}. */
+    static final int POISONED_FAILURE_STREAK_THRESHOLD = 3;
+
+    /**
+     * Consecutive identical terminal failures per agent: normalized text and
+     * count.
+     */
+    private final Map<String, Object[]> failureStreaks = new ConcurrentHashMap<>();
+
+    /**
+     * {@code record_terminal_failure}: the same normalized error back to back
+     * increments the streak; a different one restarts it at 1.
+     */
+    int recordTerminalFailure(String agentId, String error) {
+        String normalized = normalizeFailureText(error);
+        Object[] next = failureStreaks.compute(agentId,
+                (k, prev) ->
+                        prev != null && prev[0].equals(normalized)
+                                ? new Object[] {normalized, (Integer) prev[1] + 1}
+                                : new Object[] {normalized, 1});
+        return (Integer) next[1];
+    }
+
+    /** {@code failure_streak_count}. */
+    int failureStreak(String agentId) {
+        Object[] e = failureStreaks.get(agentId);
+        return e == null ? 0 : (Integer) e[1];
+    }
+
+    /** {@code clear_failure_streak}: a successful turn, agent.retry, delete. */
+    void clearFailureStreak(String agentId) {
+        failureStreaks.remove(agentId);
+    }
+
+    private static final Pattern UUID_TOKEN = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
+
+    /**
+     * {@code normalize_failure_text}: {@code "requestId":"…"} values (any case)
+     * as {@code <redacted>}, UUIDs as {@code <uuid>}.
+     */
+    static String normalizeFailureText(String text) {
+        String key = "\"requestid\":\"";
+        String lower = text.toLowerCase(Locale.ROOT);
+        var out = new StringBuilder();
+        int pos = 0;
+        while (true) {
+            int rel = lower.indexOf(key, pos);
+            if (rel < 0) {
+                break;
+            }
+            int valueStart = rel + key.length();
+            out.append(text, pos, valueStart);
+            int end = text.indexOf('"', valueStart);
+            if (end < 0) {
+                pos = valueStart;
+                break;
+            }
+            out.append("<redacted>");
+            pos = end;
+        }
+        out.append(text.substring(pos));
+        return UUID_TOKEN.matcher(out).replaceAll("<uuid>");
+    }
+
+    /**
+     * {@code session_poisoned}: Error with a session-fatal stop reason, or a
+     * 3-failure streak.
+     */
+    boolean sessionPoisoned(String agentId, String status, String stopReason) {
+        if (!"error".equals(status)) {
+            return false;
+        }
+        if (stopReason != null && TaskWriteService.sessionFatal(stopReason)) {
+            return true;
+        }
+        return failureStreak(agentId) >= POISONED_FAILURE_STREAK_THRESHOLD;
     }
 
     /**

@@ -1072,7 +1072,7 @@ public final class AgentService {
             runtime.interrupt(target, "preempted_by_message", by);
         }
         queue.nextSubmissionOrder();
-        if (!runtime.tryBegin(target)) {
+        if (quarantined(s) || !runtime.tryBegin(target)) {
             var queued = queue.enqueue(target, messageId, message, null, null, metadata,
                     interrupt, false);
             queue.persistAndPublish(target, s.workspaceId);
@@ -1203,7 +1203,20 @@ public final class AgentService {
                         List<String> poisoned) {}
 
     private boolean poisoned(Map<String, Object> row) {
-        return "error".equals(row.get("status")) && row.get("stop_reason") instanceof String reason && TaskWriteService.sessionFatal(reason);
+        return row.get("id") instanceof String id
+                ? runtime.sessionPoisoned(id, (String) row.get("status"),
+                        row.get("stop_reason") instanceof String r ? r : null)
+                : "error".equals(row.get("status")) && row.get("stop_reason") instanceof String reason && TaskWriteService.sessionFatal(reason);
+    }
+
+    /**
+     * The quarantine gate (monorepo#840): a poisoned session is not redriven
+     * by a delivery; the message parks in the queue until agent.retry.
+     */
+    private boolean quarantined(Session s) {
+        var rows = store.tx(db -> store.rows(db, "SELECT status, stop_reason FROM agent_session WHERE id = ?", s.id));
+        return !rows.isEmpty() && runtime.sessionPoisoned(s.id, (String) rows.getFirst().get("status"),
+                rows.getFirst().get("stop_reason") instanceof String r ? r : null);
     }
 
     /**
@@ -3053,6 +3066,8 @@ public final class AgentService {
             out.put("redriven", true);
             return out;
         }
+        // agent.retry is the deliberate escape hatch: the identical-failure streak clears.
+        runtime.clearFailureStreak(id);
         boolean redriven = queue.hasReadyToSend(id);
         runtime.setStatus(s, redriven ? "pending" : "idle", false, true);
         String turnId = redriven ? queue.peekReadyTurnId(id) : null;
@@ -5332,11 +5347,18 @@ public final class AgentService {
 
     Session load(String id) {
         var rows = store.tx(db -> store.rows(db, "SELECT * FROM agent_session WHERE id = ?", id));
-        return rows.isEmpty() ? null : fromRow(rows.getFirst());
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var s = fromRow(rows.getFirst());
+        // session_poisoned surfaced as sessionCorrupted (monorepo#940).
+        s.sessionCorrupted = runtime.sessionPoisoned(s.id, s.status, s.stopReason);
+        return s;
     }
 
     Map<String, Object> liteOf(Map<String, Object> row) {
         var s = fromRow(row);
+        s.sessionCorrupted = runtime.sessionPoisoned(s.id, s.status, s.stopReason);
         s.pendingDeleteAt = pendingDeleteAt(s.id);
         long count = row.get("message_count") instanceof Long l ? l : 0;
         var assistant = AgentPreview.decodeColumn(row.get("last_assistant_preview"));
@@ -5464,13 +5486,17 @@ public final class AgentService {
         }
         String now = Ids.now();
         queue.nextSubmissionOrder();
-        if (!runtime.tryBegin(id)) {
-            // send_message_claimed: the slot is taken, so the send queues.
+        boolean quarantine = quarantined(s);
+        if (quarantine || !runtime.tryBegin(id)) {
+            // send_message_claimed: the slot is taken (or the session is quarantined), so the send queues.
             var queued = queue.enqueue(id, messageId, content, imageBlocks, fileBlocks, metadata,
                     interrupt, true);
             var out = new LinkedHashMap<String, Object>();
             out.put("success", true);
             out.put("queued", true);
+            if (quarantine) {
+                out.put("quarantined", true);
+            }
             out.put("queuedMessage", queued.entry().toValue(queued.position()));
             out.put("turnId", queued.entry().turnId);
             queued.entry().attachCorrelation(out);
@@ -5558,7 +5584,7 @@ public final class AgentService {
         queue.nextSubmissionOrder();
         // The archived gate: a wake to an agent of an archived workspace parks in its queue and is
         // delivered by the unarchive drain kick (or folded into a later user send).
-        if (workspaceArchived(s.workspaceId) || !runtime.tryBegin(agentId)) {
+        if (workspaceArchived(s.workspaceId) || quarantined(s) || !runtime.tryBegin(agentId)) {
             var queued = queue.enqueue(agentId, id, content, null, null, metadata,
                     false, false);
             queue.persistAndPublish(agentId, s.workspaceId);
