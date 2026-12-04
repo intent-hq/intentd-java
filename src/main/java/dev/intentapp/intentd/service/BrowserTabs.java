@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -1245,9 +1246,7 @@ public final class BrowserTabs {
             }
             List<Object[]> moved = repo(
                     db -> {
-                        var hosts = candidates.stream()
-                                              .filter(h -> !clients.active(h))
-                                              .toList();
+                        var hosts = List.copyOf(candidates);
                         if (hosts.isEmpty()) {
                             return List.of();
                         }
@@ -1271,5 +1270,402 @@ public final class BrowserTabs {
         }
         String head = id.substring(0, i);
         return principals.contains(head) ? head : null;
+    }
+
+    // ---- the agent surface (ws.browser.*) ----
+
+    /** {@code navigation_failure}: refuse a whole batch before any client sees it. */
+    private static Object navigationFailure(List<?> actions, String code, String message) {
+        var failure = new LinkedHashMap<String, Object>();
+        failure.put("action", actions.getFirst() instanceof Map<?, ?> m ? m.get("action") : null);
+        failure.put("success", false);
+        failure.put("errorCode", code);
+        failure.put("error", message);
+        if (actions.size() == 1) {
+            return failure;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", false);
+        out.put("results", List.of(failure));
+        out.put("error", message);
+        return out;
+    }
+
+    private static RpcException agentInvalid(String detail) {
+        return RpcException.invalidParams("invalid params: " + detail);
+    }
+
+    /** {@code browser_tabs_list_for_agent}: the registry answers {@code listTabs}. */
+    private Map<String, Object> listForAgent(String workspaceId, String scope, String agentId) {
+        String s = scope == null ? "all" : scope;
+        if (!List.of("mine", "unclaimed", "all").contains(s)) {
+            throw agentInvalid("browser.exec: listTabs scope must be \"mine\", \"unclaimed\" or \"all\", got \"" + s + "\"");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("action", "listTabs");
+        if (s.equals("mine") && agentId == null) {
+            out.put("success", false);
+            out.put("error", "listTabs scope \"mine\" requires an agent caller (agentId), but this call carries none — user calls have no owned tabs. Use scope \"all\" or \"unclaimed\" instead.");
+            return out;
+        }
+        var presence = clients.presence();
+        var result = new ArrayList<Object>();
+        for (Tab t : listOpen(workspaceId)) {
+            boolean keep = switch (s) {
+                case "mine" -> Objects.equals(t.ownerAgentId, agentId);
+                case "unclaimed" -> t.ownerAgentId == null;
+                default -> true;
+            };
+            if (!keep) {
+                continue;
+            }
+            var e = new LinkedHashMap<String, Object>();
+            e.put("tabId", t.tabId);
+            if (t.navigationOnly) {
+                e.put("navigationOnly", true);
+            }
+            e.put("workspaceId", t.workspaceId);
+            e.put("url", t.url);
+            if (t.requestedUrl != null) {
+                e.put("requestedUrl", t.requestedUrl);
+            }
+            if (t.title != null) {
+                e.put("title", t.title);
+            }
+            e.put("ownerAgentId", t.ownerAgentId);
+            if (t.ownerAgentName != null) {
+                e.put("ownerAgentName", t.ownerAgentName);
+            }
+            if (t.width != null && t.height != null) {
+                e.put("mode", "emulated");
+                e.put("width", t.width);
+                e.put("height", t.height);
+            } else {
+                e.put("mode", "native");
+            }
+            e.put("visibility", t.visibility);
+            if (t.displayed != null) {
+                e.put("displayed", t.displayed);
+            }
+            e.put("hostClientId", t.hostClientId);
+            e.put("hostConnected", presence.containsKey(t.hostClientId));
+            String name = presence.get(t.hostClientId);
+            if (name != null) {
+                e.put("hostName", name);
+            }
+            result.add(e);
+        }
+        out.put("success", true);
+        out.put("result", result);
+        return out;
+    }
+
+    /**
+     * {@code browser_exec} for an agent ({@code runtime.rs}): validate the
+     * named tabs, answer {@code listTabs} from the registry, choose the
+     * target (the tabs' host, else the workspace's driving client), dispatch,
+     * re-home confirmed claims and shape by request arity.
+     */
+    Object agentExec(String workspaceId, List<?> actions, String tabId,
+                     String agentId) {
+        if (actions.isEmpty()) {
+            throw agentInvalid("browser.exec: actions must be a non-empty array");
+        }
+        var named = new TreeSet<String>();
+        for (Object a : actions) {
+            if (a instanceof Map<?, ?> m && m.get("tabId") instanceof String id && !id.isEmpty()) {
+                named.add(id);
+            }
+        }
+        if (tabId != null && !tabId.isEmpty()) {
+            named.add(tabId);
+        }
+        var registry = new ArrayList<Tab>();
+        for (String id : named) {
+            Tab known = get(id);
+            if (known == null || !known.workspaceId.equals(workspaceId)) {
+                throw agentInvalid("browser.exec: tab not found: " + id);
+            }
+            registry.add(known);
+        }
+        long listing = actions.stream()
+                              .filter(a -> a instanceof Map<?, ?> m && "listTabs".equals(m.get("action")))
+                              .count();
+        if (listing > 0) {
+            if (listing != actions.size()) {
+                throw agentInvalid("browser.exec: listTabs is answered by the daemon and cannot be batched with other actions");
+            }
+            var results = new ArrayList<Object>();
+            for (Object a : actions) {
+                Object scope = ((Map<?, ?>) a).get("scope");
+                if (scope != null && !(scope instanceof String)) {
+                    throw agentInvalid("browser.exec: listTabs scope must be \"mine\", \"unclaimed\" or \"all\", got " + Json.write(scope));
+                }
+                results.add(listForAgent(workspaceId, (String) scope, agentId));
+            }
+            return results.size() == 1 ? results.getFirst() : Map.of("results", results);
+        }
+        boolean navigation = Clients.navigationActions(actions);
+        boolean claiming = actions.stream().anyMatch(a -> a instanceof Map<?, ?> m && "claimTab".equals(m.get("action")));
+        var nativeTabs = registry.stream()
+                .filter(t -> t.navigationOnly)
+                .toList();
+        Target target;
+        if (!nativeTabs.isEmpty()) {
+            Tab nat = nativeTabs.getFirst();
+            if (!navigation) {
+                return navigationFailure(actions, "browser-automation-unavailable", "This tab supports native navigation only; page automation requires a desktop tab.");
+            }
+            if (registry.stream().anyMatch(t -> !t.hostClientId.equals(nat.hostClientId) || !t.navigationOnly)) {
+                return navigationFailure(actions, "browser-mixed-hosts", "Native browser batches must address tabs on one physical host.");
+            }
+            target = Target.client(nat.hostClientId);
+        } else if (!claiming && !registry.isEmpty()) {
+            String host = registry.getFirst().hostClientId;
+            if (registry.stream().anyMatch(t -> !t.hostClientId.equals(host))) {
+                return navigationFailure(actions, "browser-mixed-hosts", "Browser batches must address tabs on one physical host.");
+            }
+            target = Target.client(host);
+        } else {
+            target = (Target) route(workspaceId)[0];
+            boolean newTabs = registry.isEmpty() && actions.stream().allMatch(a -> a instanceof Map<?, ?> m && "openTab".equals(m.get("action")));
+            if (newTabs && !target.kind().equals("Pinned") && !clients.navigationReachable(target)) {
+                target = Target.DEFAULT;
+            }
+            if (!target.kind().equals("Default")
+                    && navigationOnlyClient(target.clientId())
+                    && (!navigation || !registry.isEmpty())) {
+                return navigationFailure(actions, "browser-automation-unavailable", "The selected client supports native navigation only; existing desktop tabs cannot move there.");
+            }
+        }
+        if (!navigation && !resolves(target) && clients.navigationReachable(target)) {
+            return navigationFailure(actions, "browser-automation-unavailable", "Only native navigation is available on this client; page automation requires a desktop.");
+        }
+        String executedOn = null;
+        if (claiming) {
+            Map<?, ?> route = (Map<?, ?>) ((List<?>) clients.snapshot(List.of(target)).get("routes"))
+                    .getFirst();
+            executedOn = route.get("error") == null ? (String) route.get("clientId") : null;
+            if (executedOn != null) {
+                var claimed = new HashSet<String>();
+                for (Object a : actions) {
+                    Map<?, ?> m = (Map<?, ?>) a;
+                    String id = m.get("tabId") instanceof String s ? s : tabId;
+                    if (id == null) {
+                        continue;
+                    }
+                    if ("claimTab".equals(m.get("action"))) {
+                        claimed.add(id);
+                    } else if (!claimed.contains(id)) {
+                        String dest = executedOn;
+                        if (registry.stream().anyMatch(t -> t.tabId.equals(id) && !t.hostClientId.equals(dest))) {
+                            return navigationFailure(actions, "browser-mixed-hosts", "Actions in a claim batch must address its destination host or follow a claim of that tab.");
+                        }
+                    }
+                }
+            }
+        }
+        var claims = new ArrayList<String>();
+        for (Object a : actions) {
+            if (a instanceof Map<?, ?> m && "claimTab".equals(m.get("action"))) {
+                String id = m.get("tabId") instanceof String s ? s : tabId;
+                if (id != null) {
+                    claims.add(id);
+                }
+            }
+        }
+        var forwarded = new LinkedHashMap<String, Object>();
+        forwarded.put("actions", actions);
+        if (tabId != null) {
+            forwarded.put("tabId", tabId);
+        }
+        if (agentId != null) {
+            forwarded.put("agentId", agentId);
+        }
+        forwarded.put("workspaceId", workspaceId);
+        Object response;
+        try {
+            response = clients.dispatch("browser.exec", forwarded, target);
+        } catch (DispatchError e) {
+            if (e.kind.equals("NoClient")) {
+                throw RpcException.internal("browser.exec: no client connected");
+            }
+            throw RpcException.internal("browser.exec: " + dispatchMessage(e));
+        }
+        if (executedOn != null && response instanceof Map<?, ?> r && r.get("results") instanceof List<?> results) {
+            for (Object x : results) {
+                if (x instanceof Map<?, ?> m
+                        && "claimTab".equals(m.get("action"))
+                        && Boolean.TRUE.equals(m.get("success"))
+                        && m.get("result") instanceof Map<?, ?> res
+                        && res.get("tabId") instanceof String id
+                        && claims.contains(id)) {
+                    claimMigrate(id, executedOn, agentId);
+                }
+            }
+        }
+        try {
+            return shapeAgentResult(response, actions.size());
+        } catch (ShapeError e) {
+            throw RpcException.internal(e.getMessage());
+        }
+    }
+
+    private boolean resolves(Target target) {
+        try {
+            clients.resolve(target);
+            return true;
+        } catch (DispatchError e) {
+            return false;
+        }
+    }
+
+    /** {@code shape_agent_result}: structured per-action failures stay data. */
+    static Object shapeAgentResult(Object response, int requested) {
+        if (response instanceof Map<?, ?> obj
+                && Boolean.FALSE.equals(obj.get("success"))
+                && obj.get("results") instanceof List<?> results
+                && !results.isEmpty()) {
+            if (requested == 1) {
+                return results.getFirst();
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("success", false);
+            out.put("results", results);
+            out.put("error", obj.get("error"));
+            return out;
+        }
+        return shapeResult(response);
+    }
+
+    /**
+     * {@code browser_tab_claim_migrate}: re-home a claimed tab to the
+     * workspace's driving client as of now, owned by the agent.
+     */
+    private void claimMigrate(String tabId, String executedOn, String agentId) {
+        gate.lock();
+        try {
+            Tab current = get(tabId);
+            if (current == null) {
+                return;
+            }
+            if (current.navigationOnly) {
+                throw agentInvalid("native browser tabs cannot be claimed for automation");
+            }
+            for (int attempt = 1; ; attempt++) {
+                String pinned;
+                try {
+                    pinned = pin(current.workspaceId);
+                } catch (NotFound e) {
+                    pinned = null;
+                }
+                Target target = pinned != null
+                        ? Target.pinned(pinned)
+                        : (Target) route(current.workspaceId)[0];
+                String resolved;
+                try {
+                    resolved = (String) clients.resolve(target).get("clientId");
+                } catch (DispatchError e) {
+                    resolved = null;
+                }
+                String newHost = resolved != null
+                        ? resolved
+                        : target.kind().equals("Default") ? executedOn : target.clientId();
+                if (navigationOnlyClient(newHost)) {
+                    throw agentInvalid("native browser clients cannot host automation tabs");
+                }
+                String expected = pinned;
+                Object[] moved;
+                try {
+                    moved = repo(
+                            db -> {
+                                Tab t = fetch(db, tabId);
+                                if (t == null || t.closed) {
+                                    return null;
+                                }
+                                var pinRows = store.rows(db, "SELECT browser_client_id FROM workspace WHERE id = ?", t.workspaceId);
+                                String stored = pinRows.isEmpty() ? null : (String) pinRows.getFirst().get("browser_client_id");
+                                if (!Objects.equals(stored, expected)) {
+                                    throw new PinMoved();
+                                }
+                                var changes = new LinkedHashMap<String, Object>();
+                                boolean hostChanges = !t.hostClientId.equals(newHost);
+                                if (hostChanges) {
+                                    changes.put("hostClientId", newHost);
+                                    if (t.displayed != null) {
+                                        changes.put("displayed", null);
+                                    }
+                                }
+                                if (agentId != null && !agentId.equals(t.ownerAgentId)) {
+                                    changes.put("ownerAgentId", agentId);
+                                }
+                                if (changes.isEmpty()) {
+                                    return null;
+                                }
+                                t.hostClientId = newHost;
+                                if (hostChanges) {
+                                    t.displayed = null;
+                                }
+                                if (agentId != null) {
+                                    t.ownerAgentId = agentId;
+                                }
+                                t.updatedAt = Ids.now();
+                                store.exec(db, "UPDATE browser_tab SET host_client_id = ?, owner_agent_id = ?, updated_at = ? WHERE tab_id = ? AND closed_at IS NULL", t.hostClientId, t.ownerAgentId, t.updatedAt, t.tabId);
+                                return new Object[] {t, changes};
+                            });
+                } catch (PinMoved e) {
+                    if (attempt < 3) {
+                        continue;
+                    }
+                    var current2 = new LinkedHashMap<String, Object>();
+                    current2.put("browserClientId", pin(current.workspaceId));
+                    throw RpcException.conflict(current2);
+                }
+                if (moved != null) {
+                    if (((Map<?, ?>) moved[1]).containsKey("hostClientId")) {
+                        displayed.remove(tabId);
+                    }
+                    @SuppressWarnings("unchecked")
+                    var changes = (Map<String, Object>) moved[1];
+                    tabEvent("browser:tab-updated", newHost, (Tab) moved[0], changes);
+                }
+                return;
+            }
+        } finally {
+            gate.unlock();
+        }
+    }
+
+    static final class PinMoved extends RuntimeException {
+        PinMoved() {
+            super(null, null, false, false);
+        }
+    }
+
+    /** {@code browser_clients_state}: {@code ws.browser.clients()}. */
+    Map<String, Object> clientsState(String workspaceId) {
+        Object[] route = route(workspaceId);
+        Target target = (Target) route[0];
+        var snap = clients.snapshot(List.of(Target.DEFAULT, target));
+        @SuppressWarnings("unchecked")
+        var routes = (List<Map<String, Object>>) snap.get("routes");
+        var shaped = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < 2; i++) {
+            Target t = i == 0 ? Target.DEFAULT : target;
+            var r = new LinkedHashMap<>(routes.get(i));
+            if (r.get("connectionId") == null && r.get("clientId") instanceof String id && !t.kind().equals("Default")) {
+                var err = DispatchError.offline(id, (String) r.get("name"),
+                        t.kind().equals("Pinned"));
+                r.put("error", dispatchMessage(err));
+            }
+            shaped.add(r);
+        }
+        var workspace = shaped.get(1);
+        workspace.put("source", route[1]);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("clients", snap.get("clients"));
+        out.put("unpinned", shaped.get(0));
+        out.put("workspace", workspace);
+        return out;
     }
 }

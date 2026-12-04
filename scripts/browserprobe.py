@@ -219,8 +219,9 @@ def main():
     second = Host(path, {"clientId": "brw-desk", "name": "Desk 2", "capabilities": {}})
     out["twoConnections"] = roster()
     second.close()
+    time.sleep(0.4)
     phone.close()
-    time.sleep(0.5)
+    time.sleep(0.4)
     out["phoneOffline"] = call("browser.navigateTab", tabId="tab-p", url="https://p.example/3")
     sb(ws, clientId="brw-phone")
     out["pinnedOffline"] = gb(ws)
@@ -229,10 +230,9 @@ def main():
     out["rehomed"] = [[t["tabId"], t["hostClientId"], t["hostConnected"]]
                       for t in lt(plain, workspaceId=ws)["tabs"]]
     out["afterClose"] = roster()
-    lap.close()
-    renamed.close()
-    desk.close()
-    time.sleep(0.5)
+    for h in (lap, renamed, desk):
+        h.close()
+        time.sleep(0.4)
     out["empty"] = roster()
 
     evs = []

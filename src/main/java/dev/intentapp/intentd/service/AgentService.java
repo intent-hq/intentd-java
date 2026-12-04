@@ -123,6 +123,11 @@ public final class AgentService {
         runtime.primitives = primitives;
     }
 
+    /** Late wiring: {@code ws.browser.*}. */
+    public void useBrowserTabs(BrowserTabs browserTabs) {
+        runtime.browserTabs = browserTabs;
+    }
+
     /** Late wiring: {@code ws.host.exec}. */
     public void useHostExec(HostExec hostExec) {
         runtime.hostExec = hostExec;

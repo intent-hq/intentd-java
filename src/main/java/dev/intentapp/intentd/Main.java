@@ -255,6 +255,7 @@ public final class Main {
             hostExec.register(router);
             Runtime.getRuntime().addShutdownHook(new Thread(hostExec.registerStreams(router, events)));
             agents.useHostExec(hostExec);
+            agents.useBrowserTabs(browserTabs);
             agents.usePrimitives(primitives);
             var scriptMonitors = new ScriptMonitors(store, events, agents, router);
             scriptMonitors.register(router);

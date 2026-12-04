@@ -4,12 +4,15 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -20,6 +23,7 @@ import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.service.Desktop.Failure;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -217,6 +221,7 @@ public final class Clients {
         final String connectedAt;
         Identity identity;
         long helloSeq;
+        String desktopEpoch = UUID.randomUUID().toString();
 
         Entry(long id, Connection connection, Channel channel,
               String connectedAt) {
@@ -259,6 +264,7 @@ public final class Clients {
             return ch != null && ch.route(envelope);
         });
         router.register("client.list", (p, c) -> Map.of("clients", list()));
+        HostEditors.clients = this;
     }
 
     /** The connection's reverse channel, created on first use and closed with it. */
@@ -307,9 +313,11 @@ public final class Clients {
                 entries.add(pos, entry);
             }
             entry.helloSeq = nextHello.incrementAndGet();
+            entry.desktopEpoch = UUID.randomUUID().toString();
             entry.identity = identity;
             refreshDevices();
         }
+        desktopChanged();
     }
 
     private void remove(Connection connection) {
@@ -318,6 +326,7 @@ public final class Clients {
                 refreshDevices();
             }
         }
+        desktopChanged();
     }
 
     /**
@@ -559,6 +568,80 @@ public final class Clients {
     }
 
     /**
+     * {@code connection_snapshot}: every live hello'd client with its
+     * connections, and where each target would be delivered now ({@code
+     * ws.browser.clients()}). Routes are {@code {clientId, name?,
+     * connectionId, error?}}.
+     */
+    Map<String, Object> snapshot(List<Target> targets) {
+        synchronized (entries) {
+            var clientsOut = new ArrayList<Map<String, Object>>();
+            var names = new HashMap<String, String>();
+            var groups = new LinkedHashMap<String, List<Entry>>();
+            var newest = new HashMap<String, Entry>();
+            for (Entry e : entries) {
+                if (e.identity == null) {
+                    continue;
+                }
+                String id = e.identity.clientId();
+                groups.computeIfAbsent(id, k -> new ArrayList<>()).add(e);
+                Entry n = newest.get(id);
+                if (n == null || e.helloSeq > n.helloSeq) {
+                    newest.put(id, e);
+                }
+            }
+            for (var g : groups.entrySet()) {
+                var conns = new ArrayList<Map<String, Object>>();
+                boolean any = false;
+                for (Entry e : g.getValue()) {
+                    var c = new LinkedHashMap<String, Object>();
+                    c.put("connectionId", e.id);
+                    c.put("transport", e.transport);
+                    c.put("connectedAt", e.connectedAt);
+                    c.put("canHostBrowser", e.eligible());
+                    any |= e.eligible();
+                    conns.add(c);
+                }
+                var row = new LinkedHashMap<String, Object>();
+                row.put("clientId", g.getKey());
+                String name = newest.get(g.getKey()).identity.name();
+                names.put(g.getKey(), name);
+                if (name != null) {
+                    row.put("name", name);
+                }
+                row.put("canHostBrowser", any);
+                row.put("connections", conns);
+                clientsOut.add(row);
+            }
+            var routes = new ArrayList<Map<String, Object>>();
+            for (Target t : targets) {
+                var route = new LinkedHashMap<String, Object>();
+                try {
+                    Entry e = resolveEntry(t, Entry::eligible);
+                    route.put("clientId", e.identity.clientId());
+                    String name = names.get(e.identity.clientId());
+                    if (name != null) {
+                        route.put("name", name);
+                    }
+                    route.put("connectionId", e.id);
+                } catch (DispatchError err) {
+                    route.put("clientId", err.clientId);
+                    if (err.name != null) {
+                        route.put("name", err.name);
+                    }
+                    route.put("connectionId", null);
+                    route.put("error", err.getMessage());
+                }
+                routes.add(route);
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("clients", clientsOut);
+            out.put("routes", routes);
+            return out;
+        }
+    }
+
+    /**
      * Whether a navigation-only request for {@code target} has a live recipient
      * ({@code resolve_navigation}).
      */
@@ -627,6 +710,140 @@ public final class Clients {
             }
         }
         return resolveEntry(target, Entry::navigationEligible);
+    }
+
+    // ---- desktop control (reverse/primary/desktop.rs) ----
+
+    /**
+     * {@code DesktopConnection}: the logical client, principal and connection
+     * incarnation.
+     */
+    record DesktopConn(String clientId, String principalId, String epoch) {
+        Map<String, Object> json() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("clientId", clientId);
+            m.put("principalId", principalId);
+            m.put("connectionEpoch", epoch);
+            return m;
+        }
+    }
+
+    private final List<Runnable> desktopListeners = new CopyOnWriteArrayList<>();
+
+    /** Called on every registry change ({@code desktop_changes}). */
+    void onDesktopChange(Runnable listener) {
+        desktopListeners.add(listener);
+    }
+
+    private void desktopChanged() {
+        for (Runnable r : desktopListeners) {
+            try {
+                r.run();
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "desktop change listener failed", e);
+            }
+        }
+    }
+
+    private static boolean desktopCapable(Entry e) {
+        return e.identity != null
+                && e.identity.capabilities() instanceof Map<?, ?> m
+                && m.get("desktopControl") instanceof Long v
+                && v == 1L;
+    }
+
+    /**
+     * {@code current_connection}: the hello'd desktop binding of {@code
+     * connection}, or null.
+     */
+    DesktopConn desktopConnection(Connection connection) {
+        synchronized (entries) {
+            for (Entry e : entries) {
+                if (e.connection == connection && e.identity != null) {
+                    return new DesktopConn(e.identity.clientId(), store.primaryPrincipalId(), e.desktopEpoch);
+                }
+            }
+            return null;
+        }
+    }
+
+    /** {@code desktop::candidates}: newest first, one per logical client. */
+    List<DesktopConn> desktopCandidates(String principal) {
+        synchronized (entries) {
+            var out = new ArrayList<DesktopConn>();
+            var seen = new HashSet<String>();
+            String primary = store.primaryPrincipalId();
+            for (int i = entries.size() - 1; i >= 0; i--) {
+                Entry e = entries.get(i);
+                if (!e.eligible()
+                        || !principal.equals(primary)
+                        || !desktopCapable(e)
+                        || !seen.add(e.identity.clientId())) {
+                    continue;
+                }
+                out.add(new DesktopConn(e.identity.clientId(), principal, e.desktopEpoch));
+            }
+            return out;
+        }
+    }
+
+    /** {@code desktop::resolve}: the target's connection, or a desktop error. */
+    DesktopConn desktopResolve(Target target, String principal) {
+        synchronized (entries) {
+            Entry e;
+            try {
+                e = resolveEntry(target, Entry::eligible);
+            } catch (DispatchError err) {
+                boolean connected = !target.kind().equals("Default") && entries.stream().anyMatch(x -> x.hasClient(target.clientId()));
+                throw connected ? new Failure("desktop-unsupported", "Workspace primary does not support desktop control") : new Failure("desktop-offline", "Workspace primary desktop is offline");
+            }
+            if (!desktopCapable(e)) {
+                throw new Failure("desktop-unsupported", "Workspace primary does not support desktop control");
+            }
+            if (!principal.equals(store.primaryPrincipalId())) {
+                throw new Failure("forbidden", "Primary desktop belongs to another principal");
+            }
+            return new DesktopConn(e.identity.clientId(), principal, e.desktopEpoch);
+        }
+    }
+
+    /**
+     * {@code desktop::dispatch}: one {@code desktop.control} reverse request on
+     * the bound connection.
+     */
+    Object desktopDispatch(DesktopConn conn, Map<String, Object> params) {
+        Channel channel = null;
+        synchronized (entries) {
+            for (Entry e : entries) {
+                if (e.desktopEpoch.equals(conn.epoch())
+                        && e.eligible()
+                        && desktopCapable(e)
+                        && conn.principalId().equals(store.primaryPrincipalId())
+                        && e.identity.clientId().equals(conn.clientId())) {
+                    channel = e.channel;
+                    break;
+                }
+            }
+        }
+        if (channel == null) {
+            throw new Failure("desktop-offline", "Bound desktop connection has ended");
+        }
+        if (!conn.epoch().equals(params.get("connectionEpoch")) || !conn.principalId().equals(params.get("principalId"))) {
+            throw new Failure("forbidden", "Desktop dispatch binding mismatch");
+        }
+        boolean executing = "execute".equals(params.get("operation"));
+        try {
+            return channel.request("desktop.control", params, 10_000);
+        } catch (ReverseError e) {
+            Failure failure = Failure.fromData(e.data);
+            if (failure == null) {
+                failure = new Failure("desktop-outcome-unknown", e.getMessage());
+            }
+            if (failure.execution == null) {
+                failure.execution = executing ? "unknown" : "not_started";
+            }
+            throw failure;
+        }
     }
 
     /**

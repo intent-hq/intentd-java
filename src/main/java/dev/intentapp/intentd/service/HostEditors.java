@@ -15,16 +15,18 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Clients.ReverseError;
 
 /**
  * {@code host.findApp}, {@code host.listInstalledEditors} and {@code
  * host.openInEditor} ({@code host_ops.rs}, {@code host.rs}): the editor,
  * terminal and file-manager catalog the FE shows, detected per platform
  * (macOS app bundles; Linux binaries, then flatpaks; Windows binaries), and
- * the local launch of a detected editor. Port difference: on a remote
- * connection intentd forwards {@code host.openInEditor} to the client as a
- * reverse request; this port has no reverse channel and answers an error.
+ * the local launch of a detected editor. On a remote connection {@code
+ * host.openInEditor} goes to the client as a reverse request, so the editor
+ * opens on the user's machine.
  */
 final class HostEditors {
     record Editor(
@@ -276,7 +278,8 @@ final class HostEditors {
 
     /** {@code open_in_editor}. */
     @SuppressWarnings("unchecked")
-    static Map<String, Object> openInEditor(Map<String, Object> params, boolean local) {
+    static Map<String, Object> openInEditor(Map<String, Object> params, Connection c) {
+        boolean local = c == null || c.isLocal();
         String editorId = params.get("editorId") instanceof String s ? s : "";
         String path = params.get("path") instanceof String s ? s : "";
         Long line = params.get("line") instanceof Long l && l >= 0 && l <= 0xFFFFFFFFL
@@ -292,7 +295,25 @@ final class HostEditors {
             throw error(-32602, "Missing required parameter: path");
         }
         if (!local) {
-            throw error(-32603, "host.openInEditor on a remote connection needs the client reverse channel, which this daemon does not have");
+            var forward = new LinkedHashMap<String, Object>();
+            forward.put("editorId", editorId);
+            forward.put("path", path);
+            if (line != null) {
+                forward.put("line", line);
+            }
+            if (column != null) {
+                forward.put("column", column);
+            }
+            Clients registry = clients;
+            if (registry == null) {
+                throw error(-32603, "client connection closed");
+            }
+            try {
+                registry.channel(c).request("host.openInEditor", forward, Clients.DEFAULT_TIMEOUT_MS);
+            } catch (ReverseError e) {
+                throw error(-32603, e.getMessage());
+            }
+            return Map.of("ok", true);
         }
         if (!HostService.hasDisplay()) {
             throw error(-32603, "host is headless (hasDisplay=false); cannot launch '" + editorId + "' on the daemon host — connect a client with a display");
@@ -350,6 +371,9 @@ final class HostEditors {
         return List.of(path);
     }
 
+    /** The reverse registry for the remote path; set when it registers. */
+    static volatile Clients clients;
+
     static void register(Router router) {
         router.register("host.findApp", (p, c) -> {
             if (!(p.raw().get("name") instanceof String name) || name.isEmpty()) {
@@ -358,9 +382,6 @@ final class HostEditors {
             return findApp(name);
         });
         router.register("host.listInstalledEditors", (p, c) -> listInstalledEditors());
-        router.register(
-                "host.openInEditor",
-                (p, c) ->
-                        openInEditor(p.raw(), c == null || c.isLocal()));
+        router.register("host.openInEditor", (p, c) -> openInEditor(p.raw(), c));
     }
 }

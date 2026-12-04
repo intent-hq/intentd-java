@@ -96,6 +96,7 @@ final class AgentRuntime {
     volatile CompletionWatches watches;
     volatile HookService hooks;
     volatile HostExec hostExec;
+    volatile BrowserTabs browserTabs;
     volatile PrimitiveService primitives;
     volatile ScriptMonitors scriptMonitors;
     volatile AgentService service;

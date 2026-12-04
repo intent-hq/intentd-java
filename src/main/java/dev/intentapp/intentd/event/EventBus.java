@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -171,8 +172,12 @@ public final class EventBus {
                 return null;
             });
         }
-        for (Subscriber subscriber : subscribers.values()) {
-            subscriber.offer(event);
+        var v = visibility;
+        boolean desktop = v != null && type.startsWith("desktop:");
+        for (var entry : subscribers.entrySet()) {
+            if (!desktop || v.test(entry.getKey(), event)) {
+                entry.getValue().offer(event);
+            }
         }
         for (var listener : listeners) {
             try {
@@ -184,6 +189,16 @@ public final class EventBus {
     }
 
     private final List<Consumer<Map<String, Object>>> listeners = new CopyOnWriteArrayList<>();
+
+    private volatile BiPredicate<Connection, Map<String, Object>> visibility;
+
+    /**
+     * intentd's {@code desktop::event_visible}: a {@code desktop:*} event goes
+     * only to connections the predicate admits.
+     */
+    public void useVisibility(BiPredicate<Connection, Map<String, Object>> visibility) {
+        this.visibility = visibility;
+    }
 
     /**
      * An in-process listener for every published event (the daemon's own bus

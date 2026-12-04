@@ -16,6 +16,7 @@ import java.util.function.Supplier;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.mcp.WorkspaceApiDocs;
 import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
@@ -86,6 +87,7 @@ final class AgentBindings implements Bindings {
             case "secret" -> secret(rest, a);
             case "discussion" -> discussion(rest, a);
             case "pr" -> pr(rest, a);
+            case "browser" -> browser(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -102,6 +104,71 @@ final class AgentBindings implements Bindings {
      * {@code bindings/pr.rs}: {@code ws.pr.snapshot} (the monitor is not ported
      * yet).
      */
+    /**
+     * {@code ws.browser.*} ({@code bindings/browser.rs}): {@code exec} and
+     * {@code listTabs} go through the agent browser path, {@code clients}
+     * reads the routing snapshot, {@code docs} returns a topic.
+     */
+    private Object browser(String method, Map<?, ?> a) {
+        var tabs = runtime.browserTabs;
+        if (tabs == null || !List.of("exec", "listTabs", "clients", "docs").contains(method)) {
+            throw new HostError("host: unknown method `browser." + method + "`");
+        }
+        try {
+            switch (method) {
+                case "exec" -> {
+                    if (!(a.get("actions") instanceof List<?> actions)) {
+                        throw new HostError("actions parameter is required and must be an array");
+                    }
+                    if (actions.isEmpty()) {
+                        throw new HostError("actions array cannot be empty");
+                    }
+                    String tabId = a.get("tabId") instanceof String s ? s : null;
+                    try {
+                        return tabs.agentExec(session.workspaceId, actions, tabId, session.id);
+                    } catch (RpcException e) {
+                        String m = errorText(e);
+                        if (m.contains(" did not accept or answer the request within ")) {
+                            m += ". Call ws.browser.clients() to see this client's live connections and which one received the request.";
+                        }
+                        throw new HostError(m);
+                    }
+                }
+                case "listTabs" -> {
+                    var action = new LinkedHashMap<String, Object>();
+                    action.put("action", "listTabs");
+                    Object scope = a.get("scope");
+                    if (scope != null) {
+                        if (!(scope instanceof String)) {
+                            throw new HostError("scope must be \"mine\", \"unclaimed\" or \"all\"");
+                        }
+                        action.put("scope", scope);
+                    }
+                    Object envelope = tabs.agentExec(session.workspaceId, List.of(action), null, session.id);
+                    if (envelope instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("success"))) {
+                        return m.get("result");
+                    }
+                    throw new HostError(envelope instanceof Map<?, ?> m && m.get("error") instanceof String err
+                            ? err
+                            : "browser.listTabs failed");
+                }
+                case "clients" -> {
+                    return tabs.clientsState(session.workspaceId);
+                }
+                default -> {
+                    String topic = a.get("topic") instanceof String t ? t : "";
+                    String doc = WorkspaceApiDocs.browserDoc(topic);
+                    if (doc == null) {
+                        throw new HostError("Unknown topic: " + topic + ". Available topics: overview, capture, examples");
+                    }
+                    return doc;
+                }
+            }
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
+
     private Object pr(String method, Map<?, ?> a) {
         var reader = runtime.service.prSnapshot;
         var monitors = runtime.service.prMonitors;

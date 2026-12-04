@@ -2,6 +2,7 @@ package dev.intentapp.intentd.mcp;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -36,6 +37,18 @@ public final class WorkspaceApiDocs {
 
     static String s(String key) {
         return (String) C.get(key);
+    }
+
+    /** A {@code ws.browser.docs} topic ({@code browser_docs/<topic>.md}), or null. */
+    public static String browserDoc(String topic) {
+        if (!List.of("overview", "capture", "examples").contains(topic)) {
+            return null;
+        }
+        try (var in = WorkspaceApiDocs.class.getResourceAsStream("browser_docs/" + topic + ".md")) {
+            return in == null ? null : new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     @SuppressWarnings("unchecked")
