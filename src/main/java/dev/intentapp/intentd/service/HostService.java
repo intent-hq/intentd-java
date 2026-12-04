@@ -51,6 +51,8 @@ public final class HostService {
         router.register("host.createDirectory", (p, c) -> createDirectory(p.raw()));
         router.register("host.directoryStatus", (p, c) -> directoryStatus(p.raw()));
         HostEditors.register(router);
+        router.register("host.providerAuthStatus", (p, c) -> providerAuthStatus(p.raw()));
+        new ProviderPreparation().register(router);
     }
 
     // ---- status ---------------------------------------------------------------------------------
@@ -788,5 +790,40 @@ public final class HostService {
         m.put("varNames",
                 new ArrayList<>(new TreeSet<>(System.getenv().keySet())));
         return m;
+    }
+
+    /**
+     * {@code host.providerAuthStatus}: the Default sign-in verdicts. Port
+     * difference: a named profile ({@code id@name}) and a Default with saved
+     * environment are not probed ({@code authenticated: null}), and
+     * {@code includeProfiles} adds no rows.
+     */
+    private Map<String, Object> providerAuthStatus(Map<String, Object> p) {
+        Object pid = p.get("providerId");
+        String providerId = null;
+        if (pid instanceof String s && !s.isEmpty()) {
+            providerId = s;
+        } else if (pid != null) {
+            throw new RpcException(-32602, "Invalid parameter: providerId must be a non-empty string", null);
+        }
+        Object f = p.get("force");
+        if (f != null && !(f instanceof Boolean)) {
+            throw new RpcException(-32602, "Invalid parameter: force must be a boolean", null);
+        }
+        Object inc = p.get("includeProfiles");
+        if (inc != null && !(inc instanceof Boolean)) {
+            throw new RpcException(-32602, "Invalid parameter: includeProfiles must be a boolean", null);
+        }
+        if (providerId != null && providerId.contains("@")) {
+            var row = new LinkedHashMap<String, Object>();
+            row.put("id", providerId);
+            row.put("authenticated", null);
+            return Map.of("providers", List.of(row));
+        }
+        try {
+            return ProviderAuth.status(providerId, Boolean.TRUE.equals(f), ProviderAuth.paths(settings));
+        } catch (IllegalArgumentException e) {
+            throw new RpcException(-32602, e.getMessage(), null);
+        }
     }
 }

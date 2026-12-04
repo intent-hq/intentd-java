@@ -1645,6 +1645,17 @@ public final class AgentService {
     /** agent.completeOnce (§5.32). */
     public void useCompleteOnce(Router router) {
         completeOnce = new CompleteOnce(store, this);
+        router.register("host.providerTestPrompt",
+                (p, c) -> {
+                    if (!(p.raw().get("providerId") instanceof String id) || id.isEmpty()) {
+                        throw new RpcException(-32602, "Missing required parameter: providerId", null);
+                    }
+                    Object m = p.raw().get("model");
+                    if (m != null && !(m instanceof String ms && !ms.isEmpty())) {
+                        throw new RpcException(-32602, "Invalid parameter: model must be a non-empty string", null);
+                    }
+                    return completeOnce.testPrompt(id, (String) m);
+                });
         completeOnce.register(router);
     }
 

@@ -231,6 +231,60 @@ final class CompleteOnce {
         }
     }
 
+    static final String TEST_PROMPT = "say hello";
+    static final Duration TEST_PROMPT_TIMEOUT = Duration.ofSeconds(90);
+
+    /**
+     * {@code host.providerTestPrompt} ({@code provider_test_prompt.rs}): one
+     * live ACP turn; {@code { ok: true }} for any completed turn (no text
+     * included), else {@code { ok: false, reason, message }}. A pass promotes
+     * the cached sign-in verdict, an auth error demotes it. Port differences:
+     * auggie is not ported (not-installed); a named profile or a Default with
+     * saved environment runs as the bare provider.
+     */
+    Map<String, Object> testPrompt(String providerId, String model) {
+        Map<String, Object> provider = ProviderService.provider(providerId);
+        if (provider == null) {
+            throw new RpcException(-32602, "Unknown providerId: " + providerId, null);
+        }
+        if (!Boolean.TRUE.equals(provider.get("supportsTestPrompt"))) {
+            return testFailure("unsupported", "provider \"" + providerId + "\" does not support the live test prompt");
+        }
+        if (providerId.equals("auggie")) {
+            return testFailure("not-installed", "auggie: not supported by this daemon");
+        }
+        try {
+            run(providerId, model, null, TEST_PROMPT, null, TEST_PROMPT_TIMEOUT);
+        } catch (Unavailable u) {
+            return testFailure("not-installed", u.getMessage());
+        } catch (OneShotFailure f) {
+            if (!"empty".equals(f.kind)) {
+                String reason = switch (f.kind) {
+                    case "spawn" -> "spawn-failed";
+                    case "timeout" -> "timeout";
+                    case "rpc" -> f.rpcCode != null && ProviderModelParse.isAuthRequiredError(f.rpcCode, f.rpcMessage)
+                            ? "auth-required"
+                            : "error";
+                    default -> "error";
+                };
+                if (reason.equals("auth-required")) {
+                    ProviderAuth.demote(providerId);
+                }
+                return testFailure(reason, f.getMessage());
+            }
+        }
+        ProviderAuth.promote(providerId);
+        return Map.of("ok", true);
+    }
+
+    private static Map<String, Object> testFailure(String reason, String message) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("ok", false);
+        m.put("reason", reason);
+        m.put("message", message);
+        return m;
+    }
+
     static String base(String selection) {
         int at = selection.indexOf('@');
         return at > 0 && at < selection.length() - 1
@@ -283,8 +337,29 @@ final class CompleteOnce {
     }
 
     static final class OneShotFailure extends Exception {
+        /** spawn, timeout, rpc, empty or error ({@code OneShotError}'s variant). */
+        final String kind;
+
+        final Long rpcCode;
+        final String rpcMessage;
+
         OneShotFailure(String message) {
+            this("error", message, null, null);
+        }
+
+        OneShotFailure(String kind, String message, Long rpcCode,
+                       String rpcMessage) {
             super(message, null, false, false);
+            this.kind = kind;
+            this.rpcCode = rpcCode;
+            this.rpcMessage = rpcMessage;
+        }
+
+        static OneShotFailure of(AcpConnection.Failure f, Process proc, String timeoutText) {
+            if ("timeout".equals(f.kind)) {
+                return new OneShotFailure("timeout", timeoutText, null, null);
+            }
+            return "rpc".equals(f.kind) ? new OneShotFailure("rpc", failureText(f, proc), f.rpcCode, f.rpcMessage) : new OneShotFailure("error", failureText(f, proc), null, null);
         }
     }
 
@@ -319,7 +394,8 @@ final class CompleteOnce {
             proc = pb.start();
         } catch (IOException e) {
             launch.release();
-            throw new OneShotFailure("failed to spawn adapter: " + launch.argv.getFirst() + ": " + FileService.ioText(e));
+            throw new OneShotFailure("spawn", "failed to spawn adapter: " + launch.argv.getFirst() + ": " + FileService.ioText(e),
+                    null, null);
         }
         var text = new StringBuilder();
         var conn = new AcpConnection(proc.getOutputStream(), proc.getInputStream(), proc.getErrorStream(),
@@ -363,7 +439,7 @@ final class CompleteOnce {
                 var created = AcpSession.newSession(conn, dir.toString(), List.of(), meta);
                 sessionId = (String) created.get("sessionId");
             } catch (AcpConnection.Failure f) {
-                throw new OneShotFailure("timeout".equals(f.kind) ? "one-shot session setup timed out" : failureText(f, proc));
+                throw OneShotFailure.of(f, proc, "one-shot session setup timed out");
             }
             var params = new LinkedHashMap<String, Object>();
             params.put("sessionId", sessionId);
@@ -374,14 +450,14 @@ final class CompleteOnce {
             try {
                 conn.request("session/prompt", params, timeout);
             } catch (AcpConnection.Failure f) {
-                throw new OneShotFailure("timeout".equals(f.kind) ? "one-shot prompt timed out" : failureText(f, proc));
+                throw OneShotFailure.of(f, proc, "one-shot prompt timed out");
             }
             String out;
             synchronized (text) {
                 out = text.toString();
             }
             if (out.isBlank()) {
-                throw new OneShotFailure("adapter returned no text");
+                throw new OneShotFailure("empty", "adapter returned no text", null, null);
             }
             return out;
         } finally {

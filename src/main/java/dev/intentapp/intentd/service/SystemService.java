@@ -111,7 +111,7 @@ public final class SystemService {
         // Not advertised (not ported or not complete): desktopControl, liveState,
         // eventStreamRecovery, the multiplayer and pairing flags, repositoryContext,
         // repositorySelection, nativeReview*, repositoryResource*, gitlab*,
-        // submissionCorrelation, agentWorkers and remoteAgentSkills.
+        // submissionCorrelation and remoteAgentSkills.
         var capabilities = new LinkedHashMap<String, Object>();
         for (String k : List.of(
                 "discussionConversations",
@@ -121,6 +121,7 @@ public final class SystemService {
                 "discussionAgentActivity",
                 "discussionPrincipalMentions",
                 "discussionManagement",
+                "collaborationIdentity",
                 "agentRetire",
                 "scriptLifecycle")) {
             capabilities.put(k, 1L);
@@ -130,6 +131,7 @@ public final class SystemService {
                 "scriptActiveLists",
                 "scriptAutoStartInPlace",
                 "prWorkspaceLookup",
+                "agentWorkers",
                 "noteTruncatedRead",
                 "workspaceLabels",
                 "secretRequests",
