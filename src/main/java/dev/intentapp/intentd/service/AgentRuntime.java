@@ -2664,7 +2664,15 @@ final class AgentRuntime {
     void shutdown() {
         shuttingDown = true;
         String now = Ids.now();
+        // §5.5b: the teardown kills each provider and its workers, so their
+        // completion reports never arrive; the restart resume tells the agent.
+        List<String[]> withWorkers = workers.runningWorkerAgents();
+        var workerIds = new HashSet<String>();
+        withWorkers.forEach(w -> workerIds.add(w[0]));
+        var capturedMidTurn = new HashSet<String>();
         for (String id : List.copyOf(busy)) {
+            capturedMidTurn.add(id);
+            String reason = workerIds.contains(id) ? AgentWorkers.INTERRUPTED_WITH_WORKERS_REASON : null;
             try {
                 store.tx(db -> {
                     var rows = store.rows(db, "SELECT workspace_id, status FROM agent_session WHERE id = ?", id);
@@ -2673,16 +2681,48 @@ final class AgentRuntime {
                         String prev = List.of("pending", "idle", "Idle", "error", "deleted").contains(st) ? "active" : String.valueOf(st);
                         store.exec(
                                 db,
-                                "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                                "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, ?) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
                                 id,
                                 rows.getFirst().get("workspace_id"),
                                 prev,
-                                now);
+                                now,
+                                reason);
                     }
                     return null;
                 });
             } catch (RuntimeException e) {
                 LOG.warning("graceful shutdown: failed to record interrupted agent " + id + ": " + e.getMessage());
+            }
+        }
+        // Idle agents whose provider still ran a worker: recorded with the
+        // background_workers reason; finished agents are left alone.
+        for (String[] w : withWorkers) {
+            if (capturedMidTurn.contains(w[0])) {
+                continue;
+            }
+            try {
+                store.tx(
+                        db -> {
+                            var rows = store.rows(db, "SELECT status, retired_at, parent_agent_id, completion_report FROM agent_session WHERE id = ?", w[0]);
+                            if (rows.isEmpty()) {
+                                return null;
+                            }
+                            var r = rows.getFirst();
+                            Object st = r.get("status");
+                            boolean finished = "deleted".equals(st)
+                                    || "Completed".equals(st)
+                                    || r.get("retired_at") != null
+                                    || (r.get("parent_agent_id") != null && r.get("completion_report") != null);
+                            if (finished) {
+                                return null;
+                            }
+                            String prev = List.of("active", "Processing", "Waiting").contains(st) ? "idle" : String.valueOf(st);
+                            store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, ?) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                                    w[0], w[1], prev, now, AgentWorkers.INTERRUPTED_WITH_WORKERS_REASON);
+                            return null;
+                        });
+            } catch (RuntimeException e) {
+                LOG.warning("graceful shutdown: failed to record interrupted agent " + w[0] + ": " + e.getMessage());
             }
         }
         for (var l : live.values()) {

@@ -25,20 +25,25 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.event.EventBus.Subscription;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Caller;
+import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Failure;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -1892,6 +1897,7 @@ public final class AgentService {
         router.register("agent.sendQueuedMessageNow", (p, c) -> sendQueuedMessageNow(p.raw()));
         router.register("agent.workers.list", (p, c) -> workersList(p.raw()));
         router.register("agent.workers.stop", (p, c) -> workersStop(p.raw()));
+        router.register("agent.workers.subscribe", this::workersSubscribe);
         router.register("agent.stop",
                 (p, c) -> {
                     runtime.interrupt(requireAgentId(p.raw()));
@@ -1923,6 +1929,71 @@ public final class AgentService {
         String provider = authorizeWorkers(ws, agent);
         Map<String, Object> snapshot = runtime.workers.snapshot(agent);
         return snapshot != null ? snapshot : Projection.noSession(ws, agent, provider).snapshot(AgentWorkers.nowMs());
+    }
+
+    static final int MAX_WORKER_SUBSCRIPTIONS = 8;
+
+    private final Map<Connection, List<Subscription>> workerSubscriptions = Collections.synchronizedMap(new WeakHashMap<>());
+
+    /**
+     * {@code agent.workers.subscribe}: ack, the seq-0 snapshot, then one
+     * complete snapshot per change of the agent's projection; a failed re-read
+     * (agent gone, access lost) ends the stream.
+     */
+    private Map<String, Object> workersSubscribe(Params p, Connection connection) {
+        Map<String, Object> raw = p.raw();
+        String ws = raw.get("workspaceId") instanceof String s && AgentWorkers.wireId(s)
+                ? s
+                : null;
+        String agent = raw.get("agentId") instanceof String s && AgentWorkers.wireId(s)
+                ? s
+                : null;
+        if (ws == null || agent == null) {
+            throw RpcException.invalidParams("workspaceId and agentId must be nonempty strings of at most 256 bytes without control characters");
+        }
+        Map<String, Object> first;
+        try {
+            first = workersList(Map.of("workspaceId", ws, "agentId", agent));
+        } catch (RpcException e) {
+            throw "not-found".equals(e.data() instanceof Map<?, ?> d ? d.get("code") : null) ? RpcException.notFound("Agent not found") : e;
+        }
+        List<Subscription> mine;
+        synchronized (workerSubscriptions) {
+            mine = workerSubscriptions.computeIfAbsent(connection, k -> new ArrayList<>());
+            mine.removeIf(sub -> !sub.live());
+            if (mine.size() >= MAX_WORKER_SUBSCRIPTIONS) {
+                throw new RpcException(RpcException.INVALID_PARAMS, "Too many agent.workers subscriptions on this connection",
+                        Map.of("code", "capacity"));
+            }
+        }
+        String[] id = new String[1];
+        var seq = new AtomicLong(1);
+        var subscription = events.subscribeChannel(
+                connection,
+                List.of("agent:workers-changed", "workspace:updated"),
+                ws,
+                null,
+                () -> NoteService.subscriptionPush(id[0], "snapshot", 0, "snapshot", first, false,
+                        null),
+                event -> {
+                    boolean changed = "agent:workers-changed".equals(event.get("type")) && event.get("data") instanceof Map<?, ?> d && agent.equals(d.get("agentId"));
+                    Map<String, Object> snapshot;
+                    try {
+                        snapshot = workersList(Map.of("workspaceId", ws, "agentId", agent));
+                    } catch (RpcException e) {
+                        events.unsubscribe(connection, id[0]);
+                        return null;
+                    }
+                    return changed ? NoteService.subscriptionPush(id[0], "snapshot", seq.getAndIncrement(), "snapshot", snapshot,
+                            false, null)
+                            : null;
+                });
+        id[0] = subscription.id();
+        synchronized (workerSubscriptions) {
+            mine.add(subscription);
+        }
+        Router.afterReply(subscription::start);
+        return Map.of("subscriptionId", subscription.id());
     }
 
     private static RpcException providerError(String detail) {

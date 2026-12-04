@@ -242,6 +242,7 @@ public final class Main {
             new WorkspaceStats(store).register(router);
             var hostExec = new HostExec(store);
             hostExec.register(router);
+            Runtime.getRuntime().addShutdownHook(new Thread(hostExec.registerStreams(router, events)));
             agents.useHostExec(hostExec);
             agents.usePrimitives(primitives);
             var scriptMonitors = new ScriptMonitors(store, events, agents, router);

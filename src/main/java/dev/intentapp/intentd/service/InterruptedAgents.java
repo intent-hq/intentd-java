@@ -36,6 +36,50 @@ public final class InterruptedAgents {
     static final String RESUME_CONTINUATION_FALLBACK_TEXT = "You were interrupted due to a harness shutdown and restart. You can now continue your work and pick up where you left off.";
     static final String RESUME_MARKER_TEXT = "The previous turn was interrupted because the harness shut down. Continuing below.";
     static final String ABANDON_NOTICE_TEXT = "This conversation was interrupted because intentd restarted. The agent's in-flight work was terminated.";
+    static final String RESUME_WORKERS_MID_TURN_MARKER_TEXT = "The previous turn was interrupted because the harness shut down, which also stopped running background tasks. Continuing below.";
+    static final String RESUME_WORKERS_MARKER_TEXT = "The harness shut down while background tasks were running, which stopped them. Continuing below.";
+    static final String RESUME_WORKERS_LOST_NOTE = "Background tasks you started before the shutdown (such as commands run in the background) were stopped by it and will not report back. Check what they completed, and restart any you still need.";
+    static final String ABANDON_WORKERS_MID_TURN_NOTICE_TEXT = "This conversation was interrupted because intentd restarted. The agent's in-flight work and running background tasks were terminated.";
+    static final String ABANDON_WORKERS_NOTICE_TEXT = "intentd restarted, which terminated the agent's running background tasks.";
+
+    /** {@code InterruptedCapture}: how a claimed row was captured. */
+    enum Capture {
+        MID_TURN,
+        MID_TURN_WITH_WORKERS,
+        IDLE_WITH_WORKERS;
+
+        static Capture of(Object reason, Object prevStatus) {
+            if (!AgentWorkers.INTERRUPTED_WITH_WORKERS_REASON.equals(reason)) {
+                return MID_TURN;
+            }
+            return List.of("active", "Processing", "Waiting").contains(prevStatus) ? MID_TURN_WITH_WORKERS : IDLE_WITH_WORKERS;
+        }
+
+        String abandonNotice() {
+            return switch (this) {
+                case MID_TURN -> ABANDON_NOTICE_TEXT;
+                case MID_TURN_WITH_WORKERS -> ABANDON_WORKERS_MID_TURN_NOTICE_TEXT;
+                case IDLE_WITH_WORKERS -> ABANDON_WORKERS_NOTICE_TEXT;
+            };
+        }
+
+        String marker() {
+            return switch (this) {
+                case MID_TURN -> RESUME_MARKER_TEXT;
+                case MID_TURN_WITH_WORKERS -> RESUME_WORKERS_MID_TURN_MARKER_TEXT;
+                case IDLE_WITH_WORKERS -> RESUME_WORKERS_MARKER_TEXT;
+            };
+        }
+
+        String continuation(String base) {
+            return this == MID_TURN ? base : base + " " + RESUME_WORKERS_LOST_NOTE;
+        }
+
+        boolean replaysTail() {
+            return this != IDLE_WITH_WORKERS;
+        }
+    }
+
     static final int RESUME_RECAP_SEGMENT_MAX_CHARS = 8_000;
     static final int RESUME_RECAP_MAX_SEGMENTS = 8;
     static final int TRUNCATION_MARKER_RESERVE_CHARS = 60;
@@ -88,8 +132,13 @@ public final class InterruptedAgents {
             String id = (String) r.get("id");
             String prev = (String) r.get("status");
             store.tx(db -> {
-                store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
-                        id, r.get("workspace_id"), prev, now);
+                // A row graceful shutdown tagged with lost background workers
+                // is the better record of this interruption: keep its tag.
+                boolean tagged = !store.rows(db, "SELECT 1 FROM interrupted_agent WHERE agent_id = ? AND reason = ?", id, AgentWorkers.INTERRUPTED_WITH_WORKERS_REASON).isEmpty();
+                if (!tagged) {
+                    store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                            id, r.get("workspace_id"), prev, now);
+                }
                 store.exec(db, "UPDATE agent_session SET status = 'idle', is_active = 0, updated_at = ?, stop_reason = ?, stop_reason_timestamp = ? WHERE id = ?",
                         now, "daemon restarted while the agent was responding (previous status: " + prev + ")", now, id);
                 return null;
@@ -240,7 +289,7 @@ public final class InterruptedAgents {
 
     /** {@code abandon_interrupted_agent}: the system notice, no new turn. */
     void abandon(String id) {
-        pendingRow(id);
+        var row = pendingRow(id);
         if (!claim(id, "abandoned")) {
             throw RpcException.invalidParams("invalid params: Agent " + id + " is not in pending interrupted state (already resolved)");
         }
@@ -249,7 +298,8 @@ public final class InterruptedAgents {
             resetToPending(id);
             throw RpcException.notFound("not found: agent session " + id);
         }
-        appendSystem(s, ABANDON_NOTICE_TEXT);
+        appendSystem(s, Capture.of(row.get("reason"), row.get("prev_status"))
+                .abandonNotice());
     }
 
     /**
@@ -271,13 +321,14 @@ public final class InterruptedAgents {
             throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before resuming");
         }
         var messages = store.tx(db -> store.rows(db, "SELECT role, content, metadata FROM agent_message WHERE agent_id = ? ORDER BY seq", id));
-        String marker = RESUME_MARKER_TEXT;
+        Capture capture = Capture.of(row.get("reason"), row.get("prev_status"));
+        String marker = capture.marker();
         boolean alreadyMarked = !messages.isEmpty() && "system".equals(messages.getLast().get("role")) && Json.write(Json.parse((String) messages.getLast().get("content"))).equals(Json.write(textContent(marker)));
         if (!alreadyMarked) {
             appendSystem(s, marker);
         }
-        String continuation = continuationText((String) row.get("interrupted_at"), Instant.now());
-        String recap = tailRecap(messages);
+        String continuation = capture.continuation(continuationText((String) row.get("interrupted_at"), Instant.now()));
+        String recap = capture.replaysTail() ? tailRecap(messages) : null;
         var metadata = new LinkedHashMap<String, Object>();
         metadata.put("type", RESUME_CONTINUATION_METADATA_TYPE);
         metadata.put("source", "system");

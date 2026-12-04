@@ -18,6 +18,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
@@ -46,6 +47,13 @@ public final class HostExec {
     public void register(Router router) {
         router.register("host.exec",
                 (p, c) -> run(parseArgs(p.raw())));
+    }
+
+    /** {@code host.execStream*}; returns the shutdown fence. */
+    public Runnable registerStreams(Router router, EventBus events) {
+        var streams = new HostExecStream(this, events);
+        streams.register(router);
+        return streams::shutdown;
     }
 
     /** {@code HostExecArgs}. */
@@ -139,7 +147,7 @@ public final class HostExec {
     }
 
     /** {@code prepare}: the resolved working directory, or null for the daemon's. */
-    private Path prepare(Args a) {
+    Path prepare(Args a) {
         if (a.workspaceId() == null) {
             return null;
         }
@@ -197,8 +205,8 @@ public final class HostExec {
     }
 
     /** {@code run}. */
-    Map<String, Object> run(Args a) {
-        Path cwd = prepare(a);
+    /** {@code build_command}: argv only, the enriched PATH and the caller's env. */
+    static ProcessBuilder command(Args a, Path cwd) {
         var argv = new ArrayList<String>();
         argv.add(a.command());
         argv.addAll(a.args());
@@ -215,6 +223,12 @@ public final class HostExec {
             env.put(e.getKey(), e.getValue());
         }
         env.putAll(a.env());
+        return pb;
+    }
+
+    Map<String, Object> run(Args a) {
+        Path cwd = prepare(a);
+        var pb = command(a, cwd);
         pb.redirectInput(Redirect.from(new File("/dev/null")));
         Process proc;
         try {
@@ -291,7 +305,7 @@ public final class HostExec {
     }
 
     /** SIGTERM to the process and its descendants, then SIGKILL after the grace. */
-    private static void kill(Process proc) {
+    static void kill(Process proc) {
         List<ProcessHandle> family = new ArrayList<>(proc.descendants().toList());
         proc.destroy();
         family.forEach(ProcessHandle::destroy);

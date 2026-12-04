@@ -365,6 +365,11 @@ public final class EventBus {
             return id;
         }
 
+        /** Whether the subscription is still registered on its connection. */
+        public boolean live() {
+            return subscriber.subscriptions.contains(this);
+        }
+
         /**
          * Queues the initial frame, if any, then the held events, and delivers
          * later ones as published.

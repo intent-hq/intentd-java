@@ -2,6 +2,7 @@ package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -23,6 +24,13 @@ final class AgentWorkers {
     static final int MAX_SEEN = 1024;
     static final long MAX_SAFE_INTEGER = (1L << 53) - 1;
     static final String STOP_METHOD = "_session/async_task/stop";
+
+    /**
+     * {@code interrupted_agent.reason} of an agent shut down with running
+     * workers.
+     */
+    static final String INTERRUPTED_WITH_WORKERS_REASON = "background_workers";
+
     static final List<String> TERMINAL = List.of("completed", "failed", "stopped");
     static final List<String> WORKER_UPDATES = List.of("async_task_spawned", "async_task_state_update", "async_task_progress");
     static final List<String> GENUINE_TOOL_FIELDS = List.of("status", "title", "kind", "rawInput", "rawOutput", "content",
@@ -595,6 +603,25 @@ final class AgentWorkers {
         return entries.values()
                       .stream()
                       .anyMatch(e -> e.projection.scope.workspaceId.equals(workspaceId) && e.projection.hasRunningWorkers());
+    }
+
+    /**
+     * {@code running_worker_agents}: (agent, workspace) of every generation
+     * that vouches for a running worker, sorted by agent id.
+     */
+    synchronized List<String[]> runningWorkerAgents() {
+        var out = new ArrayList<String[]>();
+        for (var e : entries.entrySet()) {
+            if (e.getValue().projection.hasRunningWorkers()) {
+                out.add(new String[] {e.getKey(), e.getValue().projection.scope.workspaceId});
+            }
+        }
+        out.sort((a, b) -> AgentWorkers.byteOrder(a[0], b[0]));
+        return out;
+    }
+
+    static int byteOrder(String a, String b) {
+        return Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
     }
 
     /** What {@link #stopTarget} resolved. */
