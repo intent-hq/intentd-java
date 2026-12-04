@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -93,6 +94,27 @@ public final class WorkspaceApiDocs {
                     f.test("taskGraph"),
                     f.test("peerAgents"),
                     f.test("mcpTools"));
+        }
+
+        /** Every feature by name, as {@code agentFeatures} carries them. */
+        public Map<String, Object> toMap() {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("backgroundHooks", backgroundHooks);
+            out.put("hostExec", hostExec);
+            out.put("scripts", scripts);
+            out.put("terminalAccess", terminalAccess);
+            out.put("browserAutomation", browserAutomation);
+            out.put("desktopControl", desktopControl);
+            out.put("richChatBlocks", richChatBlocks);
+            out.put("structuredQuestions", structuredQuestions);
+            out.put("secretRequests", secretRequests);
+            out.put("attentionRequests", attentionRequests);
+            out.put("stateSnapshot", stateSnapshot);
+            out.put("prMonitor", prMonitor);
+            out.put("taskGraph", taskGraph);
+            out.put("peerAgents", peerAgents);
+            out.put("mcpTools", mcpTools);
+            return out;
         }
 
         Features withSecretRequests(boolean v) {

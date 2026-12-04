@@ -52,6 +52,13 @@ public final class FileService {
     private final GitService git;
     private final Path chiefRoot;
 
+    /**
+     * A remote agent's checkout on this machine: while bound, the file methods
+     * work in it instead of a workspace's worktree (the machine has no
+     * workspace row for a remote agent).
+     */
+    static final ScopedValue<String> CHECKOUT_ROOT = ScopedValue.newInstance();
+
     public FileService(Store store, GitService git, Path dataDir) {
         this.store = store;
         this.git = git;
@@ -131,6 +138,9 @@ public final class FileService {
      * "" (no access).
      */
     String root(String workspaceId) {
+        if (CHECKOUT_ROOT.isBound()) {
+            return CHECKOUT_ROOT.get();
+        }
         if (WorkspaceService.CHIEF_ID.equals(workspaceId)) {
             try {
                 Files.createDirectories(chiefRoot);
@@ -259,6 +269,9 @@ public final class FileService {
     }
 
     void refuseIfRetired(String id) {
+        if (CHECKOUT_ROOT.isBound()) {
+            return;
+        }
         store.tx(db -> store.findWorkspace(db, id))
              .filter(w -> "Retired".equals(w.str("status")))
              .ifPresent(w -> {

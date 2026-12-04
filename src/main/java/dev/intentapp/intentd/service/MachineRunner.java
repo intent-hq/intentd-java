@@ -14,22 +14,34 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.mcp.McpBridge;
+import dev.intentapp.intentd.mcp.McpConfig;
+import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
+import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.NodeGit.Sessions;
+import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 
 /**
@@ -43,8 +55,8 @@ import dev.intentapp.intentd.service.ProviderLaunch.Launch;
  * stops with their acknowledgements, and the {@code head} / {@code wip}
  * pushes after each turn.
  *
- * <p>Remote agents create no workspace or agent rows here. The agent's
- * workspace API is not served yet (no MCP bridge on the machine).
+ * <p>Remote agents create no workspace or agent rows here. Each agent gets
+ * its own workspace MCP server ({@link NodeWorkspaceApi}).
  */
 final class MachineRunner {
     static final String NOT_RUNNING = "node-agent-not-running";
@@ -61,6 +73,12 @@ final class MachineRunner {
     final Sessions git = new Sessions();
     private final Function<String, Object> setting;
     private final Predicate<String> providerDisabled;
+    private final AgentRuntime runtime;
+    private final String binary;
+
+    /** The machine's forwarded calls waiting for the backend's {@code response}. */
+    private final Map<String, CompletableFuture<Map<?, ?>>> calls = new ConcurrentHashMap<>();
+
     private volatile NodeLink link;
     private long seq;
     private final List<Map<String, Object>> pending = new ArrayList<>();
@@ -77,6 +95,14 @@ final class MachineRunner {
         volatile boolean turnRunning;
         volatile boolean stopping;
         volatile String turnId;
+
+        /** The launch's {@code agentFeatures} snapshot, gating its workspace API. */
+        volatile Map<?, ?> agentFeatures = Map.of();
+
+        volatile boolean isSubAgent;
+        volatile boolean compactToolDescriptions;
+        volatile String harnessVersion;
+        volatile McpBridge bridge;
 
         Hosted(String agentId, String workspaceId) {
             this.agentId = agentId;
@@ -147,8 +173,10 @@ final class MachineRunner {
     }
 
     MachineRunner(Path dataDir, String credentialId, Function<String, Object> setting,
-                  Predicate<String> providerDisabled, String binary)
+                  Predicate<String> providerDisabled, String binary, AgentRuntime runtime)
             throws IOException {
+        this.runtime = runtime;
+        this.binary = binary;
         this.credentialId = credentialId;
         this.dir = dataDir.resolve("executor").resolve(credentialId);
         this.setting = setting;
@@ -244,6 +272,83 @@ final class MachineRunner {
                 link = null;
             }
         }
+        for (var id : List.copyOf(calls.keySet())) {
+            var f = calls.remove(id);
+            if (f != null) {
+                f.complete(Map.of("lost", true));
+            }
+        }
+    }
+
+    /** The backend's answer to a forwarded call. */
+    private void response(Map<String, Object> f) {
+        if (f.get("requestId") instanceof String id && f.get("outcome") instanceof Map<?, ?> outcome) {
+            var pending = calls.remove(id);
+            if (pending != null) {
+                pending.complete(outcome);
+            }
+        }
+    }
+
+    /**
+     * Forwards one {@code workspace_api} frame of {@code agentId} to the backend
+     * as a {@code workspace.call} link request and waits for its answer within
+     * the call's budget.
+     */
+    Object forward(String agentId, String method, Object args) {
+        NodeLink l = link;
+        if (l == null) {
+            throw new HostError("node-link-unavailable: head is not connected to this node; try again shortly");
+        }
+        Duration left = WorkspaceMcpServer.remainingBudget();
+        long timeoutMs = Math.max(1000, (left != null ? left : WorkspaceMcpServer.defaultTimeout()).toMillis());
+        String id = UUID.randomUUID().toString();
+        var answer = new CompletableFuture<Map<?, ?>>();
+        calls.put(id, answer);
+        var params = new LinkedHashMap<String, Object>();
+        params.put("method", method);
+        params.put("args", args);
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "request");
+        frame.put("requestId", id);
+        frame.put("agentId", agentId);
+        frame.put("method", RemoteRouting.CALL_METHOD);
+        frame.put("params", params);
+        frame.put("timeoutMs", timeoutMs);
+        try {
+            if (!l.send(frame)) {
+                throw new HostError("the call did not reach head: node-link-frame-too-large or the link closed");
+            }
+            Map<?, ?> outcome;
+            try {
+                outcome = answer.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                var cancel = new LinkedHashMap<String, Object>();
+                cancel.put("type", "cancelRequest");
+                cancel.put("requestId", id);
+                l.send(cancel);
+                throw new HostError("the call did not reach head: timed out");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new HostError("the call did not reach head: interrupted");
+            } catch (ExecutionException e) {
+                throw new HostError("the call did not reach head: " + e.getCause());
+            }
+            if (outcome.containsKey("ok")) {
+                return outcome.get("ok");
+            }
+            if (outcome.get("err") instanceof Map<?, ?> err && err.get("message") instanceof String message) {
+                throw new HostError(message);
+            }
+            throw new HostError("the call did not reach head: the link closed");
+        } finally {
+            calls.remove(id);
+        }
+    }
+
+    int protocol() {
+        NodeLink l = link;
+        return l == null ? 0 : l.protocol;
     }
 
     List<String> running() {
@@ -273,6 +378,7 @@ final class MachineRunner {
             }
             case "stop" -> stop(l, frame);
             case "ack" -> ack(Executor.counter(frame.get("seq")));
+            case "response" -> response(frame);
             default -> {
                 return false;
             }
@@ -314,6 +420,10 @@ final class MachineRunner {
             old.process.destroyForcibly();
         }
         var a = new Hosted(agentId, ws);
+        a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
+        a.isSubAgent = Boolean.TRUE.equals(f.get("isSubAgent"));
+        a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
+        a.harnessVersion = f.get("harnessVersion") instanceof String hv ? hv : null;
         agents.put(agentId, a);
         String model = f.get("model") instanceof String m ? m : null;
         String effort = f.get("reasoningEffort") instanceof String e ? e : null;
@@ -469,14 +579,65 @@ final class MachineRunner {
         } catch (AcpConnection.Failure ignored) {
             // Providers without authenticate.
         }
-        var created = AcpSession.newSession(a.conn, a.checkout.toString(), List.of(), null);
+        var created = AcpSession.newSession(a.conn, a.checkout.toString(), startMcp(a), null);
         a.sessionId = (String) created.get("sessionId");
         Process p = a.process;
         p.onExit().thenRun(() -> {
+            var bridge = a.bridge;
+            if (bridge != null && a.process == p) {
+                a.bridge = null;
+                bridge.close();
+            }
             if (!a.stopping && a.process == p) {
                 exited(a, p.exitValue(), null);
             }
         });
+    }
+
+    /**
+     * The agent's workspace MCP server over its checkout and the link, gated
+     * like a local agent's by the launch's feature snapshot (no secrets below
+     * nodeProtocol 14), and the {@code session/new} entries pointing at it.
+     */
+    private List<Object> startMcp(Hosted a) {
+        Map<?, ?> af = a.agentFeatures;
+        var features = Features.of(k -> k.equals("secretRequests") ? Boolean.FALSE : af.get(k));
+        var bindings = new NodeWorkspaceApi(a.workspaceId, a.checkout, new Forwarder() {
+            @Override
+            public Object call(String method, Object args) {
+                return forward(a.agentId, method, args);
+            }
+
+            @Override
+            public int protocol() {
+                return MachineRunner.this.protocol();
+            }
+        },
+                        runtime,
+                        () -> push(a));
+        var server = new WorkspaceMcpServer(
+                Version.DAEMON,
+                false,
+                features,
+                a.isSubAgent,
+                List.of(),
+                false,
+                a.compactToolDescriptions,
+                AgentRuntime.v310Docs(a.harnessVersion),
+                WorkspaceMcpServer.defaultTimeout(),
+                () -> bindings);
+        McpBridge bridge;
+        try {
+            bridge = McpBridge.serve(server::handle, McpBridge.effectiveDispatchTimeout(server.timeout()));
+        } catch (IOException e) {
+            throw new IllegalStateException("mcp bridge bind failed: " + FileService.ioText(e));
+        }
+        var old = a.bridge;
+        a.bridge = bridge;
+        if (old != null) {
+            old.close();
+        }
+        return McpConfig.toAcpSession(McpConfig.workspaceServers(binary, bridge.connectAddr(), bridge.authToken()));
     }
 
     /**
@@ -596,9 +757,9 @@ final class MachineRunner {
      * After a turn: push {@code head} (the checkout's HEAD) and a {@code wip}
      * commit of its tree.
      */
-    void push(Hosted a) {
+    boolean push(Hosted a) {
         if (a.checkout == null) {
-            return;
+            return false;
         }
         String prefix = "refs/intent/ws/" + a.workspaceId + "/agents/" + a.agentId + "/";
         String url = new Remote(a.workspaceId, a.agentId).url();
@@ -622,8 +783,10 @@ final class MachineRunner {
                             commit.strip() + ":" + prefix + "wip");
                 }
             }
+            return true;
         } catch (IOException ignored) {
             // The next turn pushes again.
+            return false;
         }
     }
 

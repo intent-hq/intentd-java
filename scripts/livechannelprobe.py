@@ -68,6 +68,10 @@ def main():
     call("agent.rename", agentId=agent, workspaceId=w, name="Renamed agent")
     call("agent.delete", agentId=agent, workspaceId=w)
     call("workspace.update", workspaceId=w, title="Channel probe 2")
+    # Deltas re-read the list row when they are written (as intentd does); let the update's delta go
+    # out before the archive, so it cannot already read the archived row.
+    drain(ws_conn, ws_pushes, 0.3)
+    drain(retired_conn, retired_pushes, 0.3)
     call("workspace.archive", workspaceId=w)
     drain(ws_conn, ws_pushes, 1.5)
     drain(retired_conn, retired_pushes, 0.5)

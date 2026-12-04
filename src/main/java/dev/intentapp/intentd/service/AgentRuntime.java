@@ -858,6 +858,28 @@ final class AgentRuntime {
      * The executable that runs {@code mcp-bridge} (this daemon;
      * INTENTD_MCP_BRIDGE_EXE overrides).
      */
+    /**
+     * The session's effective agent features: its harness snapshot, else the
+     * settings.
+     */
+    @SuppressWarnings("unchecked")
+    Features sessionFeatures(Session s) {
+        Map<String, Object> hf = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        return Features.of(k -> hf != null && hf.containsKey(k)
+                ? hf.get(k)
+                : setting.apply("agentFeatures." + k));
+    }
+
+    /**
+     * Whether {@code harnessVersion} gets the harness 3.10 {@code
+     * workspace_api} description.
+     */
+    static boolean v310Docs(String harnessVersion) {
+        return List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
+                "3.17", "3.18", "3.19", "3.20")
+                .contains(harnessVersion);
+    }
+
     static String bridgeExe() {
         String env = System.getenv("INTENTD_MCP_BRIDGE_EXE");
         if (env != null && !env.isEmpty()) {
@@ -878,15 +900,10 @@ final class AgentRuntime {
     @SuppressWarnings("unchecked")
     AgentMcp startMcp(Session s, Map<String, Object> cfg, boolean mcpConfigFile,
                       boolean sessionServers) {
-        Map<String, Object> hf = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
-        var features = Features.of(k -> hf != null && hf.containsKey(k)
-                ? hf.get(k)
-                : setting.apply("agentFeatures." + k));
+        var features = sessionFeatures(s);
         boolean sub = s.parentAgentId != null || s.isBackground;
         boolean chief = SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId);
-        boolean v310 = List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
-                "3.17", "3.18", "3.19", "3.20")
-                .contains(s.harnessVersion);
+        boolean v310 = v310Docs(s.harnessVersion);
         var bindings = new AgentBindings(this, s).features(features);
         var server = new WorkspaceMcpServer(
                 Version.DAEMON,

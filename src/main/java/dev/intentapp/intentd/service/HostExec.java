@@ -143,6 +143,9 @@ public final class HostExec {
     }
 
     private String workspaceRoot(String workspaceId) {
+        if (FileService.CHECKOUT_ROOT.isBound()) {
+            return FileService.CHECKOUT_ROOT.get();
+        }
         WorkspaceRow w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
         if (w == null) {
             return null;

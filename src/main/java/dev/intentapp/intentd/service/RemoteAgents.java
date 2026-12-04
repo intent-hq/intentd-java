@@ -27,6 +27,7 @@ import java.util.stream.Stream;
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -35,6 +36,7 @@ import dev.intentapp.intentd.service.NodeGit.Refused;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
 import dev.intentapp.intentd.service.RemoteMachines.Linked;
+import dev.intentapp.intentd.service.RemoteRouting.Route;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
@@ -59,6 +61,7 @@ public final class RemoteAgents implements RemoteHost {
     private final SecretStore secrets;
     private final RemoteMachines machines;
     private final WorkspaceService workspaces;
+    private final AgentService agents;
     private final Map<String, Connector> connectors = new ConcurrentHashMap<>();
     private final Map<String, Proxy> proxies = new ConcurrentHashMap<>();
 
@@ -69,6 +72,7 @@ public final class RemoteAgents implements RemoteHost {
         this.secrets = secrets;
         this.machines = machines;
         this.workspaces = workspaces;
+        this.agents = agents;
         agents.runtime.remoteHost = this;
         agents.remoteAgents = this;
     }
@@ -277,7 +281,11 @@ public final class RemoteAgents implements RemoteHost {
         }
         launch.put("baseCommit", r.get("base_commit"));
         launch.put("repoKey", repoKey(s.workspaceId));
-        launch.put("agentFeatures", new LinkedHashMap<String, Object>());
+        launch.put("agentFeatures", agents.runtime.sessionFeatures(s)
+                .toMap());
+        if (s.harnessVersion != null) {
+            launch.put("harnessVersion", s.harnessVersion);
+        }
         launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
         launch.put("agentName", label(s.name));
         if (r.get("ws_title") instanceof String t && label(t) != null) {
@@ -341,12 +349,34 @@ public final class RemoteAgents implements RemoteHost {
         agentUpdated(ws, agentId);
     }
 
+    // ---- forwarded calls --------------------------------------------------------------------------
+
+    static final long METHOD_NOT_FOUND = -32601;
+    static final long INVALID_PARAMS = -32602;
+
+    /** The frame was refused: not this lease's agent, or not forwarded. */
+    static final long FORBIDDEN = -32003;
+
+    /** The frame ran and failed; the message is the {@code ws.*} error. */
+    static final long CALL_FAILED = -32000;
+
+    static Map<String, Object> refusal(long code, String message) {
+        var err = new LinkedHashMap<String, Object>();
+        err.put("code", code);
+        err.put("message", message);
+        return Map.of("err", err);
+    }
+
     // ---- connector ----------------------------------------------------------------------------------
 
     /** One machine's link: bound on demand, journal ingested in sequence. */
     final class Connector {
         final String machineId;
         private volatile NodeLink link;
+
+        /** The lease of the current link's binding. */
+        private volatile String lease;
+
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
 
         Connector(String machineId) {
@@ -407,6 +437,7 @@ public final class RemoteAgents implements RemoteHost {
                 }
             });
             link = l;
+            lease = leaseId;
             l.start();
             store.tx(db -> store.exec(db, "UPDATE exposed_machine SET last_connected_at = ? WHERE id = ?",
                     Ids.now(), machineId));
@@ -466,7 +497,98 @@ public final class RemoteAgents implements RemoteHost {
                         f.complete(String.valueOf(frame.get("outcome")));
                     }
                 }
+                case "request" -> Thread.ofVirtual()
+                        .name("node-call-" + machineId)
+                        .start(() -> answer(l, frame));
+                case "cancelRequest" -> {
+                    // A forwarded call runs to its end; its late answer is dropped by the machine.
+                }
                 default -> l.close(1008, "node-link-protocol");
+            }
+        }
+
+        /** Answers one of the machine's forwarded {@code workspace_api} calls. */
+        private void answer(NodeLink l, Map<String, Object> frame) {
+            if (!(frame.get("requestId") instanceof String requestId)) {
+                return;
+            }
+            Map<String, Object> outcome;
+            try {
+                outcome = outcome(l, frame);
+            } catch (RuntimeException e) {
+                outcome = refusal(CALL_FAILED, "internal error: " + e.getMessage());
+            }
+            var response = new LinkedHashMap<String, Object>();
+            response.put("type", "response");
+            response.put("requestId", requestId);
+            response.put("outcome", outcome);
+            if (!l.send(response) && !l.isClosed()) {
+                response.put("outcome", refusal(CALL_FAILED, "node-link-frame-too-large: the call's result does not fit one link frame"));
+                l.send(response);
+            }
+        }
+
+        private Map<String, Object> outcome(NodeLink l, Map<String, Object> frame) {
+            if (!RemoteRouting.CALL_METHOD.equals(frame.get("method"))) {
+                return refusal(METHOD_NOT_FOUND, "remote-request-unsupported: head does not serve `" + frame.get("method") + "`");
+            }
+            if (l != link) {
+                return refusal(FORBIDDEN, "node-link-stale: the link was replaced");
+            }
+            if (!(frame.get("params") instanceof Map<?, ?> params) || !(params.get("method") instanceof String method)) {
+                return refusal(INVALID_PARAMS, "workspace.call needs a string `method`");
+            }
+            boolean internal = RemoteRouting.INTERNAL_METHODS.contains(method);
+            if (!internal && RemoteRouting.route(method) != Route.FORWARD) {
+                return refusal(FORBIDDEN, RemoteRouting.unsupportedMessage(method));
+            }
+            if (!internal && l.protocol < RemoteRouting.forwardMinProtocol(method)) {
+                return refusal(FORBIDDEN, RemoteRouting.forwardRefusal(method));
+            }
+            String agentId = frame.get("agentId") instanceof String a ? a : "";
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", agentId));
+            if (rows.isEmpty() || !machineId.equals(rows.getFirst().get("node_id")) || !String.valueOf(lease).equals(rows.getFirst()
+                    .get("lease_id"))) {
+                return refusal(FORBIDDEN, "node-agent-denied: the agent is not running on this node's lease");
+            }
+            Session session = agents.load(agentId);
+            if (session == null) {
+                return refusal(FORBIDDEN, "node-agent-denied: the agent no longer exists");
+            }
+            Object args = params.get("args");
+            switch (method) {
+                case RemoteRouting.COMMIT_POLICY_METHOD -> {
+                    return Map.of("ok", Map.of("autoCommit", agents.git == null || agents.git.effectiveAutoCommit(session.workspaceId)));
+                }
+                case RemoteRouting.PLACEMENT_HELP_METHOD -> {
+                    var help = new LinkedHashMap<String, Object>();
+                    help.put("help", null);
+                    return Map.of("ok", help);
+                }
+                case RemoteRouting.ATTACHMENTS_METHOD -> {
+                    // Forwarded calls register their cards here already (the bindings run on this daemon).
+                    return Map.of("ok", new LinkedHashMap<String, Object>());
+                }
+                default -> {
+                    if (internal) {
+                        return refusal(METHOD_NOT_FOUND, "remote-request-unsupported: head does not serve `" + method + "` yet");
+                    }
+                }
+            }
+            var bindings = new AgentBindings(agents.runtime, session).features(agents.runtime.sessionFeatures(session));
+            try {
+                Object value = CallerAgent.runAs(session.id, () -> bindings.dispatch(method, args));
+                if (method.equals(RemoteRouting.GIT_ROOTS_METHOD) && value instanceof List<?>) {
+                    // Only submodules carried in the agent's pins exist on its machine; pins are not ported, so none.
+                    value = new ArrayList<>();
+                }
+                var ok = new LinkedHashMap<String, Object>();
+                ok.put("ok", value);
+                return ok;
+            } catch (HostError e) {
+                return refusal(CALL_FAILED, e.getMessage());
+            } catch (RpcException e) {
+                return refusal(CALL_FAILED, AgentBindings.errorText(e));
             }
         }
 

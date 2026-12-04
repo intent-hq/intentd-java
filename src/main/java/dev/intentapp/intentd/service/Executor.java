@@ -79,7 +79,7 @@ public final class Executor implements NodeEndpoints {
         return runners.computeIfAbsent(credentialId, id -> {
             try {
                 return new MachineRunner(dataDir, id, settings::effective, agents::providerDisabled,
-                        AgentRuntime.bridgeExe());
+                        AgentRuntime.bridgeExe(), agents.runtime);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

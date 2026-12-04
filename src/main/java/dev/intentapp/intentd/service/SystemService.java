@@ -283,6 +283,10 @@ public final class SystemService {
         capabilities.put("repoCreate", 1L);
         capabilities.put("workspaceLineage", 1L);
         capabilities.put("startupStatus", 1L);
+        // Daemon-to-daemon remote agents (nodeProtocol 7) and node invite claims. remoteInitialAgent stays off:
+        // workspace.create does not start an initial agent in this port.
+        capabilities.put("remoteMachines", 1L);
+        capabilities.put("remoteMachineClaim", 1L);
         server.put("capabilities", capabilities);
         return server;
     }
