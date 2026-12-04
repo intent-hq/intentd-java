@@ -468,6 +468,98 @@ final class AgentRuntime {
         return at != null && (System.nanoTime() - at) / 1_000_000 <= STALE_CANCEL_WINDOW_MS;
     }
 
+    // ---- steering a running turn (PROTOCOL §5.5; intentd agent_manager/steer.rs) -------------
+
+    static final String STEERING_METHOD = "_session/steering";
+    static final Duration STEERING_TIMEOUT = Duration.ofSeconds(15);
+
+    /**
+     * The last published steer support per agent ({@code agent:updated {
+     * steerable }}).
+     */
+    private final Map<String, Boolean> steerables = new ConcurrentHashMap<>();
+
+    /**
+     * {@code install_steer_route}: the session steers when initialize's {@code
+     * _meta.steering.supported} is true; a change publishes {@code
+     * agent:updated { agentId, steerable }}.
+     */
+    private void installSteerRoute(Session s, Live l, Map<String, Object> init) {
+        boolean advertised = init != null
+                && init.get("_meta") instanceof Map<?, ?> meta
+                && meta.get("steering") instanceof Map<?, ?> st
+                && Boolean.TRUE.equals(st.get("supported"));
+        l.steerable = advertised;
+        Boolean prev = steerables.put(s.id, advertised);
+        if (prev == null ? advertised : prev != advertised) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", s.id);
+            data.put("steerable", advertised);
+            events.publishAgent("agent:updated", s.workspaceId, s.id, data);
+        }
+    }
+
+    /**
+     * The live session's steer support ({@code agent.getSession}'s {@code
+     * steerable}).
+     */
+    boolean steerable(String agentId) {
+        Live l = live.get(agentId);
+        return l != null
+                && l.steerable
+                && l.process != null
+                && l.process.isAlive();
+    }
+
+    /**
+     * {@code SteerTarget}: idle, queue (no turn can take it yet), unsupported,
+     * live.
+     */
+    String steerTarget(String agentId) {
+        if (!isBusy(agentId)) {
+            return "idle";
+        }
+        Live l = live.get(agentId);
+        if (l == null || !l.steerable) {
+            return "unsupported";
+        }
+        if (l.transcript == null || l.acpSessionId == null) {
+            return "queue";
+        }
+        return "live";
+    }
+
+    /**
+     * {@code deliver_steer} ({@code _session/steering}): true when the adapter
+     * injected the content into the running turn; false means the caller
+     * falls back to an ordinary (queued) send. Port difference: the running
+     * turn is not split, so its assistant row lands after the steered row.
+     */
+    boolean deliverSteer(String agentId, String text) {
+        Live l = live.get(agentId);
+        if (l == null || l.acpSessionId == null) {
+            return false;
+        }
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", text);
+        var params = new LinkedHashMap<String, Object>();
+        params.put("sessionId", l.acpSessionId);
+        params.put("prompt", List.of(block));
+        params.put("_meta", Map.of("steering", Map.of("idleBehavior", "promptRequired")));
+        try {
+            Object r = l.conn.request(STEERING_METHOD, params, STEERING_TIMEOUT);
+            boolean injected = r instanceof Map<?, ?> m && "injected".equals(m.get("outcome"));
+            if (!injected) {
+                LOG.fine("steer not injected; delivering as an ordinary send: " + agentId);
+            }
+            return injected;
+        } catch (AcpConnection.Failure f) {
+            LOG.warning("steer request failed; delivering as an ordinary send: " + agentId + ": " + f.getMessage());
+            return false;
+        }
+    }
+
     /** Agents whose current turn already used its one silent redrive. */
     private final Set<String> silentRedrives = ConcurrentHashMap.newKeySet();
 
@@ -1048,6 +1140,9 @@ final class AgentRuntime {
          * harness wake (the cancelled prompt's response is the boundary).
          */
         volatile boolean settling;
+
+        /** The adapter advertised {@code _session/steering} at initialize. */
+        volatile boolean steerable;
     }
 
     static final class Failure extends RuntimeException {
@@ -1353,6 +1448,7 @@ final class AgentRuntime {
             try {
                 init = initialize(l.conn, requestsWorkers);
                 negotiateWorkers(s, l, init, requestsWorkers);
+                installSteerRoute(s, l, init);
                 if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
                     var auth = new LinkedHashMap<String, Object>();
                     auth.put("methodId", "none");

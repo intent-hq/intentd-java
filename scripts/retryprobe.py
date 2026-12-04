@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""agent.retry (lift a failed agent's park, redrive its queue) and agent.editAndRegenerate (cut the
-transcript at a user message and send the edited one). Args: sock, scratch dir."""
+"""agent.retry (lift a failed agent's park, redrive its queue: a failed turn's message is requeued at the front) and
+agent.editAndRegenerate (cut the transcript at a user message and send the edited one). Args: sock, scratch dir."""
 import json
 import os
 import sys
@@ -34,11 +34,22 @@ def main():
     call("agent.sendMessage", agentId=agent, workspaceId=ws, content="please fail-turn now")
     wait("agent:failed")
     out["afterFail"] = status()
-    call("agent.queueMessage", agentId=agent, workspaceId=ws, content="quick hello while failed")
-    time.sleep(1)
-    out["parked"] = {"status": status(), "queued": len(call("agent.getQueue", agentId=agent, workspaceId=ws)["queue"])}
+    time.sleep(0.5)
+    q = call("agent.getQueue", agentId=agent, workspaceId=ws)["queue"]
+    # The failed message is requeued at the front for agent.retry.
+    out["parked"] = {"status": status(), "queued": len(q), "front": [q[0].get("content"), q[0].get("requeuedAfterFailure")]}
     r = call("agent.retry", agentId=agent, workspaceId=ws)
     out["retry"] = {"ok": r.get("ok"), "redriven": r.get("redriven"), "turnId": bool(r.get("turnId"))}
+    wait("agent:failed")
+    time.sleep(0.5)
+    q = call("agent.getQueue", agentId=agent, workspaceId=ws)["queue"]
+    out["retryFailedAgain"] = {"status": status(), "queued": len(q), "front": q[0].get("content")}
+    # Dropping the failing entry; a message queued while failed waits for the next retry.
+    call("agent.removeQueuedMessage", agentId=agent, workspaceId=ws, messageId=q[0]["id"])
+    call("agent.queueMessage", agentId=agent, workspaceId=ws, content="quick hello while failed")
+    time.sleep(1)
+    out["waiting"] = {"status": status(), "queued": len(call("agent.getQueue", agentId=agent, workspaceId=ws)["queue"])}
+    call("agent.retry", agentId=agent, workspaceId=ws)
     wait("agent:idle")
     out["afterRetry"] = status()
     out["retryMissing"] = call("agent.retry", agentId="agent-nope", workspaceId=ws)

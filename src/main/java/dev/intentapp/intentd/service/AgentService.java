@@ -57,6 +57,7 @@ import dev.intentapp.intentd.service.AgentRuntime.QuotaFailover;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
+import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.service.ProviderReturn.State;
 import dev.intentapp.intentd.service.WorkspaceService.InitialAgents;
@@ -1051,7 +1052,7 @@ public final class AgentService {
         if (priority != null && !List.of("normal", "interrupt", "steer").contains(priority)) {
             throw RpcException.invalidParams("invalid params: priority must be \"normal\", \"interrupt\" or \"steer\"");
         }
-        if ("steer".equals(priority) && runtime.isBusy(target)) {
+        if ("steer".equals(priority) && runtime.steerTarget(target).equals("unsupported")) {
             throw RpcException.invalidParams("invalid params: agent " + target + " cannot be steered: its provider does not support steering a running turn");
         }
         Map<String, Object> metadata = explicitMetadata instanceof Map<?, ?> em ? new LinkedHashMap<>((Map<String, Object>) em) : new LinkedHashMap<>(Map.of("type", "agent_message"));
@@ -1064,6 +1065,9 @@ public final class AgentService {
             metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
         }
         message = annotateSender(message, metadata);
+        if ("steer".equals(priority) && runtime.steerTarget(target).equals("live") && runtime.deliverSteer(target, steerPrompt(s.workspaceId, message, null))) {
+            return persistSteerRow(s, messageId, message, null, null, metadata);
+        }
         boolean interrupt = "interrupt".equals(priority);
         if (interrupt && runtime.isBusy(target)) {
             var by = new LinkedHashMap<String, Object>();
@@ -3933,7 +3937,7 @@ public final class AgentService {
         var page = new Conversation(store, runtime).page(s, id, 50L, null, null, null,
                 false);
         var out = AgentModel.sessionWire(s);
-        out.put("steerable", false);
+        out.put("steerable", runtime.steerable(id));
         Object breakdown;
         if (!List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
                 "3.17", "3.18", "3.19", "3.20")
@@ -5423,6 +5427,53 @@ public final class AgentService {
 
     // ---- sendMessage ----------------------------------------------------------------------------
 
+    /**
+     * {@code Error::SteerUnsupported}: -32602 with {@code { code:
+     * "steer-unsupported", agentId }}.
+     */
+    static RpcException steerUnsupported(String agentId) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "steer-unsupported");
+        data.put("agentId", agentId);
+        return new RpcException(-32602, "agent " + agentId + " cannot be steered: its provider does not support steering a running turn", data);
+    }
+
+    /**
+     * {@code steer_prompt}: the content inside the same {@code Context:} block
+     * an ordinary turn gives its hints; per-turn decorations are not repeated.
+     */
+    static String steerPrompt(String workspaceId, String content, Map<String, Object> hints) {
+        String ctx = TurnContext.stdinContext(workspaceId, hints);
+        return Harness.latest().composeTurnPrompt(new TurnEnvelope(null, null, null, ctx, null, null,
+                null, null, content));
+    }
+
+    /**
+     * {@code persist_steer_row}: the steered user row ({@code
+     * messageMetadata.delivery: "steer"}) with its {@code agent:message},
+     * correlated to the running turn; no new turn starts.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> persistSteerRow(Session s, String messageId, String content,
+            Object imageBlocks, Object fileBlocks, Object metadata) {
+        var md = metadata instanceof Map<?, ?> m ? new LinkedHashMap<String, Object>((Map<String, Object>) m) : new LinkedHashMap<String, Object>();
+        md.put("delivery", "steer");
+        var blocks = Attachments.userBlocks(content, imageBlocks, fileBlocks);
+        String turnId = runtime.currentTurnId(s.id);
+        var message = runtime.appendMessage(s.id, messageId, "user", blocks, md,
+                Ids.now());
+        runtime.publishMessageEvents(s.workspaceId, s.id, message, turnId);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("queued", false);
+        out.put("messageId", messageId);
+        out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        if (turnId != null) {
+            out.put("turnId", turnId);
+        }
+        return out;
+    }
+
     /** The newest interrupt messageId per agent (interrupt_ids). */
     private final Map<String, String> interruptIds = new ConcurrentHashMap<>();
 
@@ -5457,15 +5508,30 @@ public final class AgentService {
         Attachments.validate("agent.sendMessage", imageBlocks, fileBlocks);
         var blocks = Attachments.userBlocks(content, imageBlocks, fileBlocks);
         // priority (PROTOCOL §5.5): "interrupt" preempts a running turn and streams at once (queued
-        // at the front when the slot is lost); "steer" on a busy agent is refused because steering
-        // is not ported; anything else is a normal send.
+        // at the front when the slot is lost); "steer" joins a running turn the adapter can steer
+        // (refused on a busy session that cannot); anything else is a normal send.
         Object priority = p.get("priority");
         boolean interrupt = "interrupt".equals(priority);
-        if ("steer".equals(priority) && runtime.isBusy(id)) {
-            var data = new LinkedHashMap<String, Object>();
-            data.put("code", "steer-unsupported");
-            data.put("agentId", id);
-            throw new RpcException(-32602, "agent " + id + " cannot be steered: its provider does not support steering a running turn", data);
+        if ("steer".equals(priority)) {
+            // steer_send_message: a busy session that cannot steer refuses; a running turn the
+            // adapter steers takes the content; anything else is an ordinary send.
+            String target = runtime.steerTarget(id);
+            if (target.equals("unsupported")) {
+                throw steerUnsupported(id);
+            }
+            if (target.equals("live")) {
+                var hints = new LinkedHashMap<String, Object>();
+                if (p.get("stdinContext") instanceof String ctx) {
+                    hints.put("stdinContext", ctx);
+                }
+                if (p.get("contextReferences") != null) {
+                    hints.put("contextReferences", p.get("contextReferences"));
+                }
+                String steerText = steerPrompt(s.workspaceId, content, hints);
+                if (runtime.deliverSteer(id, steerText)) {
+                    return persistSteerRow(s, messageId, content, imageBlocks, fileBlocks, metadata);
+                }
+            }
         }
         if (interrupt) {
             // The duplicate-delivery guard: the same interrupt messageId preempts once.
@@ -5825,8 +5891,9 @@ public final class AgentService {
      * busy turn is preempted ({@code preempted_by_message}, by the user); the
      * entry's row keeps its id and is stored before {@code
      * agent:queue:processing}. When the slot is lost to a racing send the
-     * entry goes back to the head of the queue. Steering ({@code mode:
-     * "steer"}) is not ported and delivers like {@code "interrupt"}.
+     * entry goes back to the head of the queue. With {@code mode: "steer"} a
+     * running turn the adapter steers takes the entry ({@code
+     * steer_queued_message_now}).
      */
     /**
      * {@code send_queued_messages_now}: deliver the selected queued entries
@@ -5912,6 +5979,48 @@ public final class AgentService {
         }
         if (s.retiredAt != null) {
             throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before interacting");
+        }
+        if ("steer".equals(mode)) {
+            // steer_queued_message_now: idle takes the ordinary send-now path; a session that cannot
+            // steer refuses (the entry stays); no turn to take it keeps it queued; a running turn the
+            // adapter steers takes it, else it goes back to the queue front.
+            String target = runtime.steerTarget(id);
+            if (target.equals("unsupported")) {
+                throw steerUnsupported(id);
+            }
+            if (target.equals("queue")) {
+                for (var m : queue.snapshot(id)) {
+                    if (messageId.equals(m.get("id"))) {
+                        var out = new LinkedHashMap<String, Object>();
+                        out.put("success", true);
+                        out.put("queued", true);
+                        out.put("queuedMessage", m);
+                        return out;
+                    }
+                }
+                throw RpcException.invalidParams("invalid params: queued message not found: " + messageId);
+            }
+            if (target.equals("live")) {
+                var steered = queue.take(id, messageId);
+                if (steered == null) {
+                    throw RpcException.invalidParams("invalid params: queued message not found: " + messageId);
+                }
+                if (!steered.persisted && runtime.deliverSteer(id, steerPrompt(s.workspaceId, steered.content, null))) {
+                    queue.finishDraining(id);
+                    queue.persistAndPublish(id, s.workspaceId);
+                    return persistSteerRow(s, steered.id, steered.content, steered.imageBlocks, steered.fileBlocks, steered.messageMetadata);
+                }
+                steered.userOrigin = true;
+                int position = queue.requeueFront(id, steered);
+                var restored = steered.copy().toValue(position);
+                queue.finishDraining(id);
+                queue.persistAndPublish(id, s.workspaceId);
+                var out = new LinkedHashMap<String, Object>();
+                out.put("success", true);
+                out.put("queued", true);
+                out.put("queuedMessage", restored);
+                return out;
+            }
         }
         var entry = queue.take(id, messageId);
         if (entry == null) {
