@@ -44,7 +44,8 @@ import dev.intentapp.intentd.store.Store.KeyBinding;
  * file_ops::place_attachment} and {@code attachment_upload.rs}: placement into
  * {@code .intent/attachments/} under a collision-safe name, the attachment
  * registry, idempotency keys (7-day bindings), and the staged chunked upload.
- * Not ported yet: app-package uploads (they come with {@code app.*}) and
+ * App-package uploads ({@code purpose: "app-package"}) have no workspace
+ * and are consumed by {@code app.install { uploadId }}. Not ported yet:
  * placement on a remote home.
  */
 public final class AttachmentService {
@@ -576,7 +577,7 @@ public final class AttachmentService {
         Object purpose = p.raw().get("purpose");
         if (purpose != null && !"attachment".equals(purpose)) {
             if ("app-package".equals(purpose)) {
-                throw RpcException.unsupported("app-package uploads are not available in this daemon yet");
+                return beginPackage(p);
             }
             throw RpcException.invalidParams("purpose must be \"attachment\" or \"app-package\"");
         }
@@ -694,6 +695,165 @@ public final class AttachmentService {
         return m;
     }
 
+    /** Largest app package a begin accepts: the 64 MiB bundle plus zip headers. */
+    static final long MAX_PACKAGE_BYTES = 80L * 1024 * 1024;
+
+    /** Live app-package uploads per daemon. */
+    static final int APP_PACKAGE_MAX_SESSIONS = 2;
+
+    /**
+     * {@code file.attachmentUpload.begin { purpose: "app-package" }} (§5.60
+     * "Package upload"): no workspace, the package size cap, at most two
+     * live, never an agent.
+     */
+    private Map<String, Object> beginPackage(Params p) {
+        if (p.raw().containsKey("workspaceId")) {
+            throw RpcException.invalidParams("an app-package upload has no workspaceId");
+        }
+        if (p.raw().containsKey("idempotencyKey")) {
+            throw RpcException.invalidParams("an app-package upload takes no idempotencyKey");
+        }
+        String fileName = GitService.requireStr(p, "fileName");
+        long sizeBytes = FileService.requireU64(p, "sizeBytes");
+        String sha256 = GitService.requireStr(p, "sha256");
+        if (CallerAgent.id() != null) {
+            throw RpcException.forbidden("user-only");
+        }
+        if (SetContentRules.trimUnicode(fileName).isEmpty()) {
+            throw invalid("fileName must not be empty");
+        }
+        if (sanitizeName(fileName) == null) {
+            throw invalid("invalid app package fileName: " + Toml.rustDebug(fileName));
+        }
+        if (sizeBytes == 0) {
+            throw invalid("sizeBytes must be positive");
+        }
+        if (Long.compareUnsigned(sizeBytes, MAX_PACKAGE_BYTES) > 0) {
+            throw invalid("sizeBytes " + Long.toUnsignedString(sizeBytes) + " exceeds the " + MAX_PACKAGE_BYTES + " byte app package cap");
+        }
+        String sha = SetContentRules.trimUnicode(sha256).toLowerCase(Locale.ROOT);
+        if (sha.length() != 64 || !sha.chars().allMatch(ch -> (ch >= '0' && ch <= '9')
+                || (ch >= 'a' && ch <= 'f'))) {
+            throw invalid("sha256 must be 64 hex characters");
+        }
+        String uploadId = "upload-" + UUID.randomUUID();
+        Path stagingDir = stagingRoot().resolve(uploadId);
+        List<Path> expired;
+        long live;
+        synchronized (this) {
+            expired = drainExpired();
+            live = uploads.values()
+                          .stream()
+                          .filter(x -> x.workspaceId == null)
+                          .count();
+            if (live < APP_PACKAGE_MAX_SESSIONS) {
+                uploads.put(
+                        uploadId,
+                        new Session(null, fileName, null, stagingDir, sizeBytes, sha,
+                                null));
+            }
+        }
+        expired.forEach(AttachmentService::removeTree);
+        if (live >= APP_PACKAGE_MAX_SESSIONS) {
+            throw invalid(live + " app package uploads are in progress (max " + APP_PACKAGE_MAX_SESSIONS + ") \u2014 install or abort one before beginning another");
+        }
+        sweepOrphanedStaging();
+        try {
+            Files.createDirectories(stagingDir);
+        } catch (IOException e) {
+            synchronized (this) {
+                uploads.remove(uploadId);
+            }
+            throw RpcException.internal("create app package staging dir failed: " + FileService.ioText(e));
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("uploadId", uploadId);
+        m.put("maxChunkBytes", (long) MAX_CHUNK_BYTES);
+        return m;
+    }
+
+    /**
+     * An app-package upload is open to the user only: any other caller sees
+     * it as unknown ({@code require_upload_member}).
+     */
+    private synchronized boolean hiddenPackage(String uploadId) {
+        Session s = uploads.get(uploadId);
+        return s != null && s.workspaceId == null && CallerAgent.id() != null;
+    }
+
+    /** A claimed, verified app package: the assembled file. */
+    record PackageClaim(String uploadId, Path pkg) {}
+
+    /**
+     * {@code app_package_upload_claim}: the commit checks, with the session
+     * flagged committing until {@link #releasePackage} or
+     * {@link #finishPackage}. Throws the {@code upload-invalid} detail as an
+     * {@link IllegalStateException}.
+     */
+    PackageClaim claimPackage(String uploadId) {
+        try {
+            reclaimIfExpired(uploadId);
+        } catch (RpcException e) {
+            throw new IllegalStateException(e.getMessage());
+        }
+        Session s;
+        long[] seqs;
+        synchronized (this) {
+            s = uploads.get(uploadId);
+            if (s == null) {
+                throw new IllegalStateException("no app package upload in progress: " + uploadId);
+            }
+            if (s.workspaceId != null) {
+                throw new IllegalStateException("upload " + uploadId + " is not an app-package upload");
+            }
+            if (s.committing) {
+                throw new IllegalStateException("upload " + uploadId + " is busy with another install \u2014 retry when it returns");
+            }
+            s.lastActivity = System.nanoTime();
+            long received = s.received();
+            if (received != s.declaredSize) {
+                throw new IllegalStateException("upload incomplete: received " + received + " of " + s.declaredSize + " declared bytes");
+            }
+            seqs = s.chunkSizes.keySet()
+                    .stream()
+                    .mapToLong(Long::longValue)
+                    .sorted()
+                    .toArray();
+            if (seqs.length == 0 || seqs[0] != 0 || seqs[seqs.length - 1] != seqs.length - 1) {
+                throw new IllegalStateException("chunk sequence has gaps: got seqs " + Arrays.toString(seqs) + ", expected contiguous from 0");
+            }
+            s.committing = true;
+        }
+        Path assembled = s.stagingDir.resolve("assembled");
+        try {
+            assemble(s.stagingDir, seqs, s.declaredSize, s.declaredSha256, assembled);
+        } catch (RpcException e) {
+            releasePackage(uploadId);
+            throw new IllegalStateException(e.getMessage());
+        }
+        return new PackageClaim(uploadId, assembled);
+    }
+
+    /** End a claim without installing: the upload stays for a retry or an abort. */
+    synchronized void releasePackage(String uploadId) {
+        Session s = uploads.get(uploadId);
+        if (s != null) {
+            s.committing = false;
+            s.lastActivity = System.nanoTime();
+        }
+    }
+
+    /** End the upload after a successful install. */
+    void finishPackage(String uploadId) {
+        Session s;
+        synchronized (this) {
+            s = uploads.remove(uploadId);
+        }
+        if (s != null) {
+            removeTree(s.stagingDir);
+        }
+    }
+
     /** Remove staging dirs no live session owns (left by a crash or restart). */
     private void sweepOrphanedStaging() {
         List<Path> dirs;
@@ -737,6 +897,9 @@ public final class AttachmentService {
         String uploadId = GitService.requireStr(p, "uploadId");
         long seq = FileService.requireU64(p, "seq");
         String data = GitService.requireStr(p, "data");
+        if (hiddenPackage(uploadId)) {
+            throw RpcException.notFound("not found: no attachment upload in progress: " + uploadId);
+        }
         String ws = uploadWorkspace(uploadId);
         if (ws != null) {
             files.refuseIfRetired(ws);
@@ -800,6 +963,12 @@ public final class AttachmentService {
 
     private Map<String, Object> abort(Params p) {
         String uploadId = GitService.requireStr(p, "uploadId");
+        if (hiddenPackage(uploadId)) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("uploadId", uploadId);
+            m.put("aborted", false);
+            return m;
+        }
         Session s;
         synchronized (this) {
             Session live = uploads.get(uploadId);
@@ -834,6 +1003,9 @@ public final class AttachmentService {
 
     private Map<String, Object> commit(Params p) {
         String uploadId = GitService.requireStr(p, "uploadId");
+        if (hiddenPackage(uploadId)) {
+            throw RpcException.notFound("not found: no attachment upload in progress: " + uploadId);
+        }
         String ws = uploadWorkspace(uploadId);
         if (ws != null) {
             files.refuseIfRetired(ws);
@@ -845,6 +1017,9 @@ public final class AttachmentService {
             s = uploads.get(uploadId);
             if (s == null) {
                 throw RpcException.notFound("not found: no attachment upload in progress: " + uploadId);
+            }
+            if (s.workspaceId == null) {
+                throw invalid("upload " + uploadId + " is an app-package upload: use app.install");
             }
             if (s.committing) {
                 throw invalid("upload " + uploadId + " is already committing");

@@ -1654,8 +1654,9 @@ public final class AgentService {
      * Intent apps (phase 1): the library under {@code <dataDir>/apps}, sessions
      * and app principals.
      */
-    public void useApps(Path dataDir, Router router) {
-        new AppLibrary(store, events, dataDir).register(router);
+    public void useApps(Path dataDir, ProviderService providers, AttachmentService attachments,
+                        Router router) {
+        new AppLibrary(store, events, dataDir, this, providers, attachments).register(router);
     }
 
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */
@@ -2876,6 +2877,11 @@ public final class AgentService {
         this.models = models;
     }
 
+    /** The model catalog (null until wired). */
+    ModelCatalog modelCatalog() {
+        return models;
+    }
+
     /**
      * {@code ensure_bare_model_matches_provider}: reject a bare model id that
      * another provider's cached catalog claims while the requested provider's
@@ -2915,7 +2921,7 @@ public final class AgentService {
      * an npx fallback with npx present). Sign-in verdicts are not cached yet.
      */
     void ensureProviderAvailable(String method, String providerId) {
-        var cfg = provider(providerId);
+        var cfg = provider(CompleteOnce.base(providerId));
         String display = cfg == null ? providerId : (String) cfg.get("displayName");
         if (providerDisabled(providerId)) {
             throw RpcException.invalidParams("invalid params: "

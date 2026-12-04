@@ -438,6 +438,13 @@ public final class ProviderService {
         return RpcException.invalidParams("invalid params: " + message);
     }
 
+    /** The named profiles in order; empty when the file is unreadable. */
+    List<Meta> profilesOrEmpty() {
+        synchronized (mutation) {
+            return profiles == null ? List.of() : List.copyOf(profiles);
+        }
+    }
+
     private List<Meta> profilesOrThrow() {
         if (profiles == null) {
             throw unreadable();

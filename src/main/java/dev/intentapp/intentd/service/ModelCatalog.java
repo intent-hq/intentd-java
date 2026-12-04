@@ -361,6 +361,32 @@ public final class ModelCatalog {
         return cachedRowId(provider, true);
     }
 
+    /**
+     * {@code cached_catalog_rows} for a bare provider: the last-good rows
+     * under the current version key, or null. Profile slots are not cached
+     * by this port.
+     */
+    List<Map<String, Object>> cachedCatalogRows(String provider) {
+        Source source = source(provider);
+        if (source == null) {
+            return null;
+        }
+        List<Object> rows = lastGood(provider, versionKey(source));
+        if (rows == null) {
+            return null;
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        for (Object row : rows) {
+            if (row instanceof Map<?, ?> m && m.get("id") instanceof String id) {
+                var r = new LinkedHashMap<String, Object>();
+                r.put("id", id);
+                r.put("displayName", m.get("name") instanceof String n ? n : id);
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
     /** {@code cached_default_or_first_model}. */
     String cachedDefaultOrFirstModel(String provider) {
         String d = cachedRowId(provider, true);

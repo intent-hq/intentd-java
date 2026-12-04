@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
@@ -156,20 +157,44 @@ final class CompleteOnce {
             runProvider = pair[0];
             runModel = pair[1];
         }
+        long timeout = Math.min(timeoutMs == null ? DEFAULT_TIMEOUT_MS : timeoutMs, MAX_TIMEOUT_MS);
+        return onRoute(
+                runProvider,
+                runModel,
+                () -> {
+                    if (ws == null) {
+                        return null;
+                    }
+                    var w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("Workspace not found: " + ws));
+                    return GitService.worktreePath(w);
+                },
+                prompt,
+                system,
+                timeout,
+                effort);
+    }
+
+    /**
+     * {@code complete_once_on_route} (local ACP route): the enablement gate,
+     * then one run of {@code runProvider} / {@code runModel} in {@code cwd}.
+     */
+    Map<String, Object> onRoute(
+            String runProvider,
+            String runModel,
+            Supplier<Path> cwdOf,
+            String prompt,
+            String system,
+            long timeout,
+            String effort) {
         if (agents.providerDisabled(runProvider)) {
             var cfg = AgentService.provider(base(runProvider));
             String display = cfg == null ? runProvider : (String) cfg.get("displayName");
             return unavailable("invalid params: agent.completeOnce: provider \"" + runProvider + "\" (" + display + ") is not enabled — enable it in Settings > Providers, or choose an enabled provider or model.");
         }
-        Path cwd = null;
-        if (ws != null) {
-            var w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("Workspace not found: " + ws));
-            cwd = GitService.worktreePath(w);
-        }
+        Path cwd = cwdOf.get();
         String trimmedSystem = system == null || SkillService.rustTrim(system).isEmpty()
                 ? null
                 : SkillService.rustTrim(system);
-        long timeout = Math.min(timeoutMs == null ? DEFAULT_TIMEOUT_MS : timeoutMs, MAX_TIMEOUT_MS);
         String providerId = base(runProvider);
         if (!ACP_ONE_SHOT_PROVIDERS.contains(providerId)) {
             return unavailable("completeOnce is not supported for the resolved provider: " + providerId);
@@ -206,7 +231,7 @@ final class CompleteOnce {
         }
     }
 
-    private static String base(String selection) {
+    static String base(String selection) {
         int at = selection.indexOf('@');
         return at > 0 && at < selection.length() - 1
                 ? selection.substring(0, at)

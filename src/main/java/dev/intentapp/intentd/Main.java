@@ -169,7 +169,8 @@ public final class Main {
             git.register(router);
             var files = new FileService(store, git, dataDir);
             files.register(router);
-            new AttachmentService(store, files, workspaces).register(router);
+            var attachments = new AttachmentService(store, files, workspaces);
+            attachments.register(router);
             var pty = new PtyHost();
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
@@ -253,7 +254,7 @@ public final class Main {
             agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
-            agents.useApps(dataDir, router);
+            agents.useApps(dataDir, providers, attachments, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);
             agents.useDiscussions(router);

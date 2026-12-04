@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -19,6 +20,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.Toml;
@@ -31,6 +36,7 @@ import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AppBundle.Bundle;
 import dev.intentapp.intentd.service.AppBundle.Manifest;
+import dev.intentapp.intentd.service.AttachmentService.PackageClaim;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -68,9 +74,21 @@ final class AppLibrary implements AppGate {
 
     static final ScopedValue<Principal> APP = ScopedValue.newInstance();
 
+    static final String FEATURE_MODELS = "models";
+    static final List<String> ONE_SHOT_PROVIDERS = List.of("auggie", "claude-code", "codex", "pi");
+    static final int COMPLETE_MAX_IN_FLIGHT = 2;
+    static final long COMPLETE_DEFAULT_TIMEOUT_MS = 120_000;
+
     private final Store store;
     private final EventBus events;
     private final Path root;
+    private final AgentService agents;
+    private final ProviderService providers;
+    private final AttachmentService attachments;
+
+    /** App id → running {@code app.complete} calls; guarded by itself. */
+    private final Map<String, Integer> inFlight = new HashMap<>();
+
     private final Object library = new Object();
     private final SecureRandom random = new SecureRandom();
 
@@ -85,9 +103,13 @@ final class AppLibrary implements AppGate {
     record Session(Principal principal, String tokenHash, Map<String, Object> result,
                    List<Connection> connections) {}
 
-    AppLibrary(Store store, EventBus events, Path dataDir) {
+    AppLibrary(Store store, EventBus events, Path dataDir,
+               AgentService agents, ProviderService providers, AttachmentService attachments) {
         this.store = store;
         this.events = events;
+        this.agents = agents;
+        this.providers = providers;
+        this.attachments = attachments;
         this.root = dataDir.resolve("apps");
     }
 
@@ -308,6 +330,8 @@ final class AppLibrary implements AppGate {
         router.register("app.storage.delete", (p, c) -> storageDelete(p));
         router.register("app.storage.list", (p, c) -> storageList(p));
         router.register("app.notify", (p, c) -> notify(p));
+        router.register("app.models.list", (p, c) -> modelsList());
+        router.register("app.complete", (p, c) -> complete(p));
         router.useAppGate(this);
     }
 
@@ -380,9 +404,9 @@ final class AppLibrary implements AppGate {
             if (p.raw().get("workspaceId") != null || p.raw().get("path") != null) {
                 throw invalidParams("give exactly one source: workspaceId and path, or uploadId");
             }
-            reqStr(p, "uploadId");
-            throw AppBundle.appError("upload-invalid", "upload invalid: app packages are not supported by intentd-java yet",
-                    Map.of("detail", "app packages are not supported by intentd-java yet"));
+            String uploadId = reqStr(p, "uploadId");
+            return installPackage(uploadId, replace, dryRun,
+                    preview instanceof Map<?, ?> m ? m : null);
         }
         if (p.raw().get("path") != null && p.raw().get("workspaceId") == null) {
             throw invalidParams("path needs workspaceId");
@@ -398,6 +422,59 @@ final class AppLibrary implements AppGate {
         source.put("path", path);
         return installBundle(bundle, manifest, signature, source, replace, dryRun,
                 preview instanceof Map<?, ?> m ? m : null);
+    }
+
+    static RpcException uploadInvalid(String detail) {
+        return AppBundle.appError("upload-invalid", "upload invalid: " + detail, Map.of("detail", detail));
+    }
+
+    /**
+     * {@code app.install { uploadId }} (§5.60 "App packages"): user-only.
+     * Claims and verifies the app-package upload, unpacks it into a private
+     * scratch directory and installs it as a workspace source would be. A
+     * successful install that is not a dry run ends the upload; a dry run
+     * and every failure keep it.
+     */
+    private Map<String, Object> installPackage(String uploadId, boolean replace, boolean dryRun,
+            Map<?, ?> preview) {
+        requireUser();
+        PackageClaim claim;
+        try {
+            claim = attachments.claimPackage(uploadId);
+        } catch (IllegalStateException e) {
+            throw uploadInvalid(e.getMessage());
+        }
+        Map<String, Object> result;
+        try {
+            Path scratch;
+            try {
+                scratch = Files.createTempDirectory("intent-app-package-", PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+            } catch (IOException e) {
+                throw RpcException.internal("app package scratch dir failed: " + FileService.ioText(e));
+            }
+            Bundle bundle;
+            Manifest manifest;
+            Map<String, Object> signature;
+            try {
+                AppPackage.unpack(claim.pkg(), scratch);
+                bundle = AppBundle.read(scratch);
+                manifest = AppBundle.parseManifest(bundle);
+                signature = bundle.signature() == null ? null : AppBundle.parseSignature(bundle.signature());
+            } finally {
+                AppBundle.deleteTree(scratch);
+            }
+            result = installBundle(bundle, manifest, signature, null, replace, dryRun,
+                    preview);
+        } catch (RuntimeException e) {
+            attachments.releasePackage(uploadId);
+            throw e;
+        }
+        if (dryRun) {
+            attachments.releasePackage(uploadId);
+        } else {
+            attachments.finishPackage(uploadId);
+        }
+        return result;
     }
 
     @SuppressWarnings("unchecked")
@@ -1120,5 +1197,250 @@ final class AppLibrary implements AppGate {
         return Map.of("notificationId", "an_" + UUID.randomUUID()
                 .toString()
                 .replace("-", ""));
+    }
+
+    // ---- models ----------------------------------------------------------------------------
+
+    static RpcException serviceError(String code, String message, Map<String, Object> extra) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", code);
+        if (extra != null) {
+            data.putAll(extra);
+        }
+        return new RpcException(RpcException.INTERNAL, message, data);
+    }
+
+    private static void requireModels(Principal app) {
+        if (!app.hasFeature(FEATURE_MODELS)) {
+            throw RpcException.forbidden("feature " + FEATURE_MODELS + " not approved");
+        }
+    }
+
+    /** The provider rows and the effective default ({@code app_model_providers}). */
+    private Map<String, Object> modelProviders() {
+        var refs = new ArrayList<String[]>();
+        for (String id : ONE_SHOT_PROVIDERS) {
+            var cfg = AgentService.provider(id);
+            if (cfg != null) {
+                refs.add(new String[] {id, (String) cfg.get("displayName")});
+            }
+        }
+        if (providers != null) {
+            for (var meta : providers.profilesOrEmpty()) {
+                var cfg = AgentService.provider(meta.baseProvider());
+                if (ONE_SHOT_PROVIDERS.contains(meta.baseProvider()) && cfg != null) {
+                    refs.add(new String[] {meta.ref(), cfg.get("displayName") + " (" + meta.name() + ")"});
+                }
+            }
+        }
+        var catalog = agents.modelCatalog();
+        var rows = new ArrayList<Object>();
+        for (String[] ref : refs) {
+            String providerRef = ref[0];
+            String reason = null;
+            try {
+                if (CompleteOnce.base(providerRef).equals("auggie")) {
+                    if (agents.providerDisabled(providerRef)) {
+                        agents.ensureProviderAvailable("app.complete", providerRef);
+                    }
+                    reason = "auggie one-shot completions run auggie --print, which intentd-java does not port";
+                } else {
+                    agents.ensureProviderAvailable("app.complete", providerRef);
+                }
+            } catch (RpcException e) {
+                reason = e.getMessage();
+            }
+            boolean profile = providerRef.contains("@");
+            List<Map<String, Object>> models = profile || catalog == null
+                    ? null
+                    : catalog.cachedCatalogRows(providerRef);
+            var row = new LinkedHashMap<String, Object>();
+            row.put("providerId", providerRef);
+            row.put("displayName", ref[1]);
+            row.put("available", reason == null);
+            row.put("reason", reason);
+            row.put("defaultModel",
+                    profile || catalog == null
+                            ? null
+                            : catalog.cachedDefaultModel(providerRef));
+            row.put("models", models == null ? List.of() : models);
+            row.put("webTools", false);
+            rows.add(row);
+        }
+        String derived = agents.derivedDefaultProvider();
+        String def = derived != null && refs.stream().anyMatch(r -> r[0].equals(derived))
+                ? derived
+                : null;
+        var out = new LinkedHashMap<String, Object>();
+        out.put("defaultProvider", def);
+        out.put("providers", rows);
+        return out;
+    }
+
+    private Object modelsList() {
+        requireModels(liveApp());
+        return modelProviders();
+    }
+
+    private static Long optU64(Params p, String key) {
+        Object v = p.raw().get(key);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof Long l && l >= 0) {
+            return l;
+        }
+        throw invalidParams(key + " must be a non-negative integer");
+    }
+
+    /** {@code opt_complete_tools}: null when absent, else whether web was asked. */
+    private static Boolean optTools(Params p) {
+        Object v = p.raw().get("tools");
+        if (v == null) {
+            return null;
+        }
+        if (!(v instanceof List<?> items) || items.size() > 8) {
+            throw invalidParams("tools must be an array of tool names (\"web\")");
+        }
+        boolean web = false;
+        for (Object item : items) {
+            if (!(item instanceof String name)) {
+                throw invalidParams("tools must be an array of strings");
+            }
+            if (!name.equals("web")) {
+                throw invalidParams("unknown tool: " + name);
+            }
+            web = true;
+        }
+        return web;
+    }
+
+    /**
+     * {@code app.complete}: one stateless completion on the shared one-shot
+     * route, in a private temporary directory. Web tools are not ported, so a
+     * call that asks for them runs without tools and says so.
+     */
+    @SuppressWarnings("unchecked")
+    private Object complete(Params p) {
+        var app = liveApp();
+        requireModels(app);
+        String prompt = reqStr(p, "prompt");
+        int promptLen = prompt.codePointCount(0, prompt.length());
+        if (promptLen == 0 || promptLen > 200_000) {
+            throw invalidParams("prompt must be 1\u2013200000 chars");
+        }
+        String system = optStr(p, "system");
+        if (system != null && system.codePointCount(0, system.length()) > 50_000) {
+            throw invalidParams("system must be at most 50000 chars");
+        }
+        String effort = optStr(p, "reasoningEffort");
+        Boolean requestedTools = optTools(p);
+        Long requestedTimeout = optU64(p, "timeoutMs");
+        if (requestedTimeout != null && (requestedTimeout < 1000 || requestedTimeout > 300_000)) {
+            throw invalidParams("timeoutMs must be 1000\u2013300000");
+        }
+        String provider = optStr(p, "provider");
+        String model = optStr(p, "model");
+        var listed = modelProviders();
+        var rows = (List<Map<String, Object>>) listed.get("providers");
+        String providerId = provider != null ? provider : (String) listed.get("defaultProvider");
+        if (providerId == null) {
+            return CompleteOnce.unavailable("No default model provider is set.");
+        }
+        Map<String, Object> row = rows.stream()
+                .filter(r -> providerId.equals(r.get("providerId")))
+                .findFirst()
+                .orElseThrow(() -> refusal("provider-unknown", "unknown provider"));
+        String runModel;
+        if (model != null) {
+            boolean known = ((List<Map<String, Object>>) row.get("models"))
+                    .stream()
+                    .anyMatch(m -> model.equals(m.get("id")));
+            if (!known) {
+                throw refusal("model-unknown", "unknown model");
+            }
+            runModel = model;
+        } else {
+            runModel = (String) row.get("defaultModel");
+        }
+        if (Boolean.FALSE.equals(row.get("available"))) {
+            return CompleteOnce.unavailable(row.get("reason") instanceof String r ? r : "The provider is not available.");
+        }
+        long timeoutMs = requestedTimeout != null ? requestedTimeout : COMPLETE_DEFAULT_TIMEOUT_MS;
+        var runner = agents.completeOnce;
+        if (runner == null) {
+            throw RpcException.internal("app.complete: the one-shot runner is not wired");
+        }
+        synchronized (inFlight) {
+            int n = inFlight.getOrDefault(app.appId(), 0);
+            if (n >= COMPLETE_MAX_IN_FLIGHT) {
+                throw serviceError("rate-limited", "rate limited", Map.of("retryAfterMs", 1000L));
+            }
+            inFlight.put(app.appId(), n + 1);
+        }
+        try {
+            Path cwd;
+            try {
+                cwd = Files.createTempDirectory("intent-app-");
+            } catch (IOException e) {
+                throw RpcException.internal("app.complete temp dir failed: " + FileService.ioText(e));
+            }
+            long inner = timeoutMs + 5_000;
+            var task = new FutureTask<Map<String, Object>>(() -> {
+                try {
+                    return runner.onRoute(providerId, runModel, () -> cwd, prompt, system,
+                            inner, effort);
+                } finally {
+                    AppBundle.deleteTree(cwd);
+                }
+            });
+            Thread.ofVirtual()
+                    .name("app-complete")
+                    .start(task);
+            Map<String, Object> result;
+            try {
+                result = task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                task.cancel(true);
+                throw serviceError("timeout", "the model call timed out", null);
+            } catch (InterruptedException e) {
+                task.cancel(true);
+                Thread.currentThread().interrupt();
+                throw RpcException.internal("app.complete interrupted");
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof RpcException r) {
+                    if (r.getMessage() != null && r.getMessage().contains("timed out")) {
+                        throw serviceError("timeout", "the model call timed out", null);
+                    }
+                    throw r;
+                }
+                throw RpcException.internal("app.complete task failed: " + e.getCause());
+            }
+            if (Boolean.FALSE.equals(result.get("available"))) {
+                return CompleteOnce.unavailable((String) result.get("reason"));
+            }
+            var reply = new LinkedHashMap<String, Object>();
+            reply.put("available", true);
+            reply.put("text", result.get("text") instanceof String t ? t : "");
+            reply.put("provider", providerId);
+            reply.put("model",
+                    result.get("model") instanceof String m
+                            ? m
+                            : runModel == null ? "" : runModel);
+            if (requestedTools != null) {
+                reply.put("tools", List.of());
+                reply.put("toolUses", List.of());
+            }
+            return reply;
+        } finally {
+            synchronized (inFlight) {
+                int n = inFlight.getOrDefault(app.appId(), 1) - 1;
+                if (n <= 0) {
+                    inFlight.remove(app.appId());
+                } else {
+                    inFlight.put(app.appId(), n);
+                }
+            }
+        }
     }
 }
