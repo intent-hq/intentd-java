@@ -842,6 +842,20 @@ final class Homes {
         frame.put("method", method);
         var sent = new LinkedHashMap<String, Object>(params);
         sent.remove("gitIdentity");
+        // Point 7: a registered git root inside the workspace checkout runs on the home, by its relative path.
+        sent.remove("gitRootPath");
+        if (sent.get("gitRootId") instanceof String rootId && !rootId.isBlank()) {
+            var w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("not found: workspace " + ws));
+            Path rootPath = remote.gitService().readRoot(w, rootId);
+            Path checkout = GitService.worktreePath(w);
+            Path base = checkout == null ? null : checkout.toAbsolutePath().normalize();
+            Path root = rootPath == null ? null : rootPath.toAbsolutePath().normalize();
+            if (base == null || root == null || !root.startsWith(base)) {
+                throw new RpcException(RpcException.INVALID_PARAMS, "home-root-outside-checkout: the git root is not inside the workspace checkout, so the home does not have it",
+                        new LinkedHashMap<>(Map.of("code", "home-root-outside-checkout")));
+            }
+            sent.put("gitRootPath", base.relativize(root).toString());
+        }
         if (method.equals("git.agentCommit")) {
             // The workspace checkout's identity; the machine commits with it in memory.
             var identity = RemoteAgents.gitIdentity(workspaces.repositoryPath(ws));
@@ -865,6 +879,11 @@ final class Homes {
         var err = reply.get("error") instanceof Map<?, ?> m ? m : Map.of();
         long code = err.get("code") instanceof Long c ? c : RpcException.INTERNAL;
         String message = err.get("message") instanceof String s ? s : "home call failed";
+        if (sent.containsKey("gitRootPath") && message.contains("Unknown git root")) {
+            // A machine that does not read gitRootPath refuses the backend's gitRootId.
+            throw new RpcException(RpcException.INVALID_PARAMS, "home-root-unsupported: the home's machine needs an Intent update to work in this git root",
+                    new LinkedHashMap<>(Map.of("code", "home-root-unsupported")));
+        }
         @SuppressWarnings("unchecked")
         var data = err.get("data") instanceof Map<?, ?> dm ? (Map<String, Object>) dm : null;
         throw new RpcException((int) code, message, data);

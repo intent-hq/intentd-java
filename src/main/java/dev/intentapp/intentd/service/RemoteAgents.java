@@ -1760,6 +1760,11 @@ public final class RemoteAgents implements RemoteHost {
         agentUpdated(ws, agentId);
     }
 
+    /** The backend's git service (resolves a workspace's registered git roots). */
+    GitService gitService() {
+        return agents.git;
+    }
+
     Homes homesOf() {
         return homes;
     }

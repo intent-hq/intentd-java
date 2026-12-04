@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -107,10 +108,20 @@ public final class GitService {
                 : Path.of(wt);
     }
 
+    /**
+     * A home call's git root (node-link.md "Files and git on the home" point
+     * 7): the backend's gitRootId and the root's path in the home checkout,
+     * bound for one call on the machine.
+     */
+    static final ScopedValue<String[]> HOME_GIT_ROOT = ScopedValue.newInstance();
+
     /** {@code resolve_git_read_root}: the registered root, else the worktree. */
     Path readRoot(WorkspaceRow w, String gitRootId) {
         if (gitRootId == null) {
             return worktreePath(w);
+        }
+        if (HOME_GIT_ROOT.isBound() && gitRootId.equals(HOME_GIT_ROOT.get()[0])) {
+            return Path.of(HOME_GIT_ROOT.get()[1]);
         }
         // An unknown id and another workspace's root fail identically.
         GitRootRow root = store.tx(db -> store.findGitRoot(db, gitRootId))
@@ -1481,6 +1492,156 @@ public final class GitService {
             m.put("branch", branch);
         }
         return m;
+    }
+
+    /**
+     * {@code git_root_register} ({@code ws.git.registerRoot}): a secondary git
+     * root of the workspace, idempotent by canonical path. A relative path
+     * resolves against the worktree; the root needs a {@code .git} entry and is
+     * not the workspace's own primary root. Emits {@code gitRoot:registered}
+     * for a new row, {@code gitRoot:updated} when the caller is merged into an
+     * existing one.
+     */
+    Map<String, Object> registerRoot(String ws, String path, String agentId) {
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("not found: workspace " + ws));
+        if (w.flag("plain_folder")) {
+            throw RpcException.invalidParams("Registering a git root needs a git repository; this workspace is a plain folder");
+        }
+        String trimmed = path == null ? "" : path.strip();
+        if (trimmed.isEmpty()) {
+            throw RpcException.invalidParams("path is required");
+        }
+        Path requested;
+        if (Path.of(trimmed).isAbsolute()) {
+            requested = Path.of(trimmed);
+        } else {
+            Path worktree = worktreePath(w);
+            if (worktree == null) {
+                throw RpcException.invalidParams("Relative path requires a workspace worktree to resolve against: " + trimmed);
+            }
+            requested = worktree.resolve(trimmed);
+        }
+        Path canonical;
+        try {
+            canonical = requested.toRealPath();
+        } catch (IOException e) {
+            throw RpcException.invalidParams("Path does not exist: " + trimmed);
+        }
+        if (!Files.exists(canonical.resolve(".git"))) {
+            throw RpcException.invalidParams("Not a git repository root (no .git entry): " + canonical);
+        }
+        Path primary = worktreePath(w);
+        try {
+            if (primary != null && primary.toRealPath().equals(canonical)) {
+                throw RpcException.invalidParams("The workspace's primary git root is tracked implicitly; only secondary roots can be registered");
+            }
+        } catch (IOException ignored) {
+            // No primary on disk.
+        }
+        String owner = null;
+        String name = null;
+        var origin = GitCli.run(canonical, "config", "--get", "remote.origin.url");
+        if (origin.ok()) {
+            var m = Pattern.compile("github\\.com[:/]+([^/]+)/([^/]+?)(?:\\.git)?/?$").matcher(origin.out()
+                    .strip());
+            if (m.find()) {
+                owner = m.group(1);
+                name = m.group(2);
+            }
+        }
+        var head = GitCli.run(canonical, "rev-parse", "--verify", "-q", "HEAD");
+        String sha = head.ok() && !head.out().isBlank()
+                ? head.out().strip()
+                : null;
+        String canonicalPath = canonical.toString();
+        String repoOwner = owner;
+        String repoName = name;
+        String now = Ids.now();
+        boolean[] inserted = {false};
+        String id = store.tx(
+                db -> {
+                    var existing = store.rows(db, "SELECT id, registered_by_agent_ids FROM workspace_git_root WHERE workspace_id = ? AND path = ?", ws, canonicalPath);
+                    if (existing.isEmpty()) {
+                        String fresh = UUID.randomUUID().toString();
+                        store.exec(
+                                db,
+                                "INSERT INTO workspace_git_root (id, workspace_id, path, source, repo_owner, repo_name, registered_by_agent_ids, created_at, updated_at, registered_commit_sha) " + "VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?)",
+                                fresh,
+                                ws,
+                                canonicalPath,
+                                repoOwner,
+                                repoName,
+                                Json.write(List.of(agentId)),
+                                now,
+                                now,
+                                sha);
+                        inserted[0] = true;
+                        return fresh;
+                    }
+                    var row = existing.getFirst();
+                    var agents = new ArrayList<Object>();
+                    if (Json.parse((String) row.get("registered_by_agent_ids")) instanceof List<?> l) {
+                        agents.addAll(l);
+                    }
+                    if (!agents.contains(agentId)) {
+                        agents.add(agentId);
+                    }
+                    store.exec(db, "UPDATE workspace_git_root SET registered_by_agent_ids = ?, source = 'agent', repo_owner = COALESCE(?, repo_owner), repo_name = COALESCE(?, repo_name), updated_at = ? WHERE id = ?",
+                            Json.write(agents), repoOwner, repoName, now, row.get("id"));
+                    return (String) row.get("id");
+                });
+        GitRootRow stored = store.tx(db -> store.findGitRoot(db, id)).orElseThrow();
+        if (events != null) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", ws);
+            var root = gitRootWire(stored);
+            root.remove("branch");
+            data.put("gitRoot", root);
+            events.publish(inserted[0] ? "gitRoot:registered" : "gitRoot:updated", ws, data);
+        }
+        return gitRootWire(stored);
+    }
+
+    /**
+     * {@code git_root_unregister} ({@code ws.git.unregisterRoot}): by the
+     * spelling that registered it.
+     */
+    Map<String, Object> unregisterRoot(String ws, String path) {
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("not found: workspace " + ws));
+        String trimmed = path == null ? "" : path.strip();
+        if (trimmed.isEmpty()) {
+            throw RpcException.invalidParams("path is required");
+        }
+        Path worktree = worktreePath(w);
+        Path requested = worktree != null && !Path.of(trimmed).isAbsolute()
+                ? worktree.resolve(trimmed)
+                : Path.of(trimmed);
+        String lookup;
+        try {
+            lookup = requested.toRealPath().toString();
+        } catch (IOException e) {
+            lookup = trimmed;
+        }
+        String key = lookup;
+        var rows = store.tx(db -> store.rows(db, "SELECT id, path FROM workspace_git_root WHERE workspace_id = ? AND path = ?",
+                ws, key));
+        if (rows.isEmpty()) {
+            throw RpcException.notFound("No git root registered for path: " + lookup);
+        }
+        String id = (String) rows.getFirst().get("id");
+        store.tx(db -> store.exec(db, "DELETE FROM workspace_git_root WHERE id = ?", id));
+        if (events != null) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", ws);
+            data.put("gitRootId", id);
+            data.put("path", key);
+            events.publish("gitRoot:unregistered", ws, data);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("gitRootId", id);
+        out.put("path", key);
+        return out;
     }
 
     private Map<String, Object> gitRootList(Params p) {

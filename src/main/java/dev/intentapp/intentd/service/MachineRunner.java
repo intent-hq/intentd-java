@@ -447,6 +447,43 @@ final class MachineRunner {
         }
         var params = new LinkedHashMap<String, Object>((Map<String, Object>) f.get("params"));
         params.put("workspaceId", h.workspaceId);
+        // Point 7: a git root of the home, by its path in the home checkout.
+        String[] gitRoot = null;
+        if (params.containsKey("gitRootPath")) {
+            Object rel = params.remove("gitRootPath");
+            if (!(params.get("gitRootId") instanceof String rootId) || rootId.isBlank() || !(rel instanceof String relPath)) {
+                reply.put("outcome", "err");
+                reply.put("error", Map.of("code", (long) RpcException.INVALID_PARAMS, "message", "invalid params: gitRootPath needs a gitRootId"));
+                l.send(reply);
+                return;
+            }
+            Path base = safeReal(h.checkout.toAbsolutePath().normalize());
+            Path root = base.resolve(relPath).normalize();
+            boolean dotGit = false;
+            for (Path part : Path.of(relPath)) {
+                dotGit |= part.toString().equals(".git");
+            }
+            if (Path.of(relPath).isAbsolute()
+                    || dotGit
+                    || !root.startsWith(base)
+                    || !safeReal(root).startsWith(base)) {
+                reply.put("outcome", "err");
+                reply.put("error", Map.of("code", (long) RpcException.INVALID_PARAMS, "message", "invalid params: gitRootPath is outside the home checkout"));
+                l.send(reply);
+                return;
+            }
+            if (!Files.exists(root.resolve(".git"))) {
+                reply.put("outcome", "err");
+                reply.put(
+                        "error",
+                        Map.of("code", (long) RpcException.INVALID_PARAMS, "message", "home-root-missing: the home checkout has no git repository at " + (relPath.isEmpty() ? "its root" : relPath),
+                                "data", Map.of("code", "home-root-missing")));
+                l.send(reply);
+                return;
+            }
+            gitRoot = new String[] {rootId, root.toString()};
+        }
+        String[] boundRoot = gitRoot;
         String[] identity = identityOf(params.remove("gitIdentity"));
         var cols = new LinkedHashMap<String, Object>();
         cols.put("id", h.workspaceId);
@@ -457,10 +494,13 @@ final class MachineRunner {
         cols.put("plain_folder", 0L);
         var row = new WorkspaceRow(cols);
         try {
-            Object result = ScopedValue.where(Store.HOME_ROW, row)
+            var scope = ScopedValue.where(Store.HOME_ROW, row)
                     .where(FileService.CHECKOUT_ROOT, h.checkout.toString())
-                    .where(GitCommit.IDENTITY, identity)
-                    .call(() -> runtime.router.call(method, params, null));
+                    .where(GitCommit.IDENTITY, identity);
+            if (boundRoot != null) {
+                scope = scope.where(GitService.HOME_GIT_ROOT, boundRoot);
+            }
+            Object result = scope.call(() -> runtime.router.call(method, params, null));
             if (method.equals("git.agentCommit")) {
                 // The commit is pushed before the reply; a failed push still answers, with backupPending.
                 boolean pushed = push(h);
@@ -3722,6 +3762,14 @@ final class MachineRunner {
     }
 
     private final Map<String, ScriptRun> scripts = new ConcurrentHashMap<>();
+
+    private static Path safeReal(Path p) {
+        try {
+            return p.toRealPath();
+        } catch (IOException e) {
+            return p;
+        }
+    }
 
     /**
      * The owner key of a home run (nodeProtocol 19): it never collides with an

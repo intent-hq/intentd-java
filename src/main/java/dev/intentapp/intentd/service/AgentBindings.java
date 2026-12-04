@@ -3810,7 +3810,7 @@ final class AgentBindings implements Bindings {
     /**
      * {@code ws.git.commit} and {@code listRoots}. Not ported: committing the
      * agent's own attributed paths without a {@code files} list (intentd's
-     * auto-commit attribution), {@code registerRoot} / {@code unregisterRoot}.
+     * auto-commit attribution).
      */
     @SuppressWarnings("unchecked")
     private Object git(String method, Map<?, ?> a) {
@@ -3844,6 +3844,22 @@ final class AgentBindings implements Bindings {
             case "listRoots" -> {
                 var r = (Map<String, Object>) rpc("gitRoot.list", wsParams());
                 return r.get("gitRoots") != null ? r.get("gitRoots") : new ArrayList<>();
+            }
+            case "registerRoot" -> {
+                String path = reqStr(a, "path", "path is required");
+                var g = runtime.service == null ? null : runtime.service.git;
+                if (g == null) {
+                    throw new HostError("git roots are not available");
+                }
+                return g.registerRoot(session.workspaceId, path, session.id);
+            }
+            case "unregisterRoot" -> {
+                String path = reqStr(a, "path", "path is required");
+                var g = runtime.service == null ? null : runtime.service.git;
+                if (g == null) {
+                    throw new HostError("git roots are not available");
+                }
+                return g.unregisterRoot(session.workspaceId, path);
             }
             default -> throw new HostError("host: unknown method `git." + method + "`");
         }
