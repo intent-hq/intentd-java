@@ -385,6 +385,56 @@ final class GitHub {
         };
     }
 
+    /**
+     * One GraphQL request ({@code octocrab::graphql}): the {@code data}
+     * payload; an {@code errors} array is a rate limit when a message names
+     * one, else an API error (without octocrab's backtrace); null data is
+     * {@code graphql_data}'s error.
+     */
+    Object graphql(String query, Map<String, Object> variables) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("query", query);
+        payload.put("variables", variables);
+        Object resp = post("/graphql", payload);
+        if (resp instanceof Map<?, ?> m && m.get("errors") instanceof List<?> errs && !errs.isEmpty()) {
+            var messages = new ArrayList<String>();
+            for (Object e : errs) {
+                messages.add(e instanceof Map<?, ?> em && em.get("message") instanceof String s
+                        ? s
+                        : "");
+            }
+            if (messages.stream().anyMatch(x -> x.toLowerCase(Locale.ROOT).contains("rate limit"))) {
+                throw new ScError(Kind.RATE_LIMITED, String.join("; ", messages));
+            }
+            var text = new StringBuilder("GraphQL Error: ")
+                    .append(messages.size())
+                    .append(" GraphQL Error");
+            for (int i = 0; i < messages.size(); i++) {
+                text.append('\n')
+                    .append(i + 1)
+                    .append(": ")
+                    .append(messages.get(i));
+            }
+            throw new ScError(Kind.API, text.toString());
+        }
+        Object data = resp instanceof Map<?, ?> m ? m.get("data") : null;
+        if (data == null) {
+            throw new ScError(Kind.API, "graphql response returned no data");
+        }
+        return data;
+    }
+
+    /** {@code json pointer} over parsed JSON. */
+    static Object at(Object v, String... path) {
+        for (String k : path) {
+            if (!(v instanceof Map<?, ?> m)) {
+                return null;
+            }
+            v = m.get(k);
+        }
+        return v;
+    }
+
     // ---- paging ----------------------------------------------------------------------------
 
     /** {@code rest_page}. */

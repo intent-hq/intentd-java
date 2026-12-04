@@ -250,7 +250,7 @@ public final class Main {
             new PrincipalService(store).register(router);
             agents.useFileTracking(new FileTracking(store, events, agents), router);
             agents.useUsageStats(router);
-            agents.useAcceptChanges(router);
+            agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);

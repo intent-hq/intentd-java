@@ -67,6 +67,16 @@ final class GitHubMethods {
         router.register("github.pulls.updateBranch", (p, c) -> pullsUpdateBranch(p));
         router.register("github.issues.get", (p, c) -> issuesGet(p));
         router.register("github.issues.list", (p, c) -> issuesList(p));
+        router.register("github.pulls.search", (p, c) -> pullsSearch(p));
+        router.register("github.issues.search", (p, c) -> issuesSearch(p));
+        router.register("github.pulls.checks", (p, c) -> pullsChecks(p));
+        router.register("github.pulls.reviews", (p, c) -> pullsReviews(p));
+        router.register("github.pulls.files", (p, c) -> pullsFiles(p));
+        router.register("github.listReviewComments", (p, c) -> listReviewComments(p));
+        router.register("github.replyReviewComment", (p, c) -> replyReviewComment(p));
+        router.register("github.getReviewThreads", (p, c) -> getReviewThreads(p));
+        router.register("github.resolveThread", (p, c) -> setThreadResolution(p, true));
+        router.register("github.unresolveThread", (p, c) -> setThreadResolution(p, false));
     }
 
     // ---- params ----------------------------------------------------------------------------
@@ -722,6 +732,744 @@ final class GitHubMethods {
                             continue;
                         }
                         issues.add(issueJson(GitHub.mapIssue(i), owner, repo));
+                    }
+                    var page = req.finish(issues, next);
+                    return page("issues", page.items(), page.nextToken());
+                });
+    }
+
+    // ---- checks, reviews, files ------------------------------------------------------------
+
+    /** {@code require_repo_slug}: both halves present and valid. */
+    static String[] requireRepoSlug(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        validateSlugPart("owner", owner, true);
+        validateSlugPart("repo", repo, false);
+        return new String[] {owner, repo};
+    }
+
+    private static String headSha(GitHub gh, String owner, String repo,
+            long number) {
+        String sha = gh.getPr(owner, repo, number).headSha();
+        if (sha == null || sha.isEmpty()) {
+            throw RpcException.internal("Pull request head SHA unavailable");
+        }
+        return sha;
+    }
+
+    /** {@code derive_check_state}. */
+    static String checkState(String status, String conclusion) {
+        if (!"completed".equals(status)) {
+            return "pending";
+        }
+        if (conclusion == null) {
+            return "failure";
+        }
+        return switch (conclusion) {
+            case "success", "neutral", "skipped", "cancelled" -> conclusion;
+            default -> "failure";
+        };
+    }
+
+    /**
+     * {@code check_runs} ({@code rest_collect_all} with a required complete
+     * read): up to 10 pages of 100.
+     */
+    static List<Object> checkRuns(GitHub gh, String owner, String repo,
+            String ref) {
+        var out = new ArrayList<Object>();
+        for (int page = 1; ; page++) {
+            var params = new ArrayList<String[]>();
+            params.add(new String[] {"per_page", "100"});
+            params.add(new String[] {"page", Integer.toString(page)});
+            Object v = gh.get(GitHub.repoPath(owner, repo, "/commits/" + ref + "/check-runs"), params);
+            var items = GitHub.array(GitHub.at(v, "check_runs"));
+            for (Object item : items) {
+                var c = GitHub.obj(item);
+                var m = new LinkedHashMap<String, Object>();
+                m.put("name", GitHub.orEmpty(GitHub.str(c, "name")));
+                m.put("state",
+                        checkState(GitHub.orEmpty(GitHub.str(c, "status")), GitHub.str(c, "conclusion")));
+                String url = GitHub.str(c, "html_url");
+                m.put("url", url != null ? url : GitHub.str(c, "details_url"));
+                out.add(m);
+            }
+            boolean full = items.size() == 100;
+            if (!(page < 10 && full)) {
+                if (full) {
+                    throw new ScError(Kind.DECODE, "incomplete check-runs observation: page limit exceeded");
+                }
+                return out;
+            }
+        }
+    }
+
+    Map<String, Object> pullsChecks(Params p) {
+        String[] slug = requireRepoSlug(p);
+        long number = requireU64(p, "number");
+        return call(
+                gh -> {
+                    String sha = headSha(gh, slug[0], slug[1], number);
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("headSha", sha);
+                    out.put("checks", checkRuns(gh, slug[0], slug[1], sha));
+                    return out;
+                });
+    }
+
+    private static List<String[]> pageParams(int perPage, long pageNo) {
+        var params = new ArrayList<String[]>();
+        params.add(new String[] {"per_page", Integer.toString(perPage)});
+        params.add(new String[] {"page", Long.toString(pageNo)});
+        return params;
+    }
+
+    private static Object required(Map<?, ?> m, String key) {
+        Object v = m.get(key);
+        if (v == null) {
+            throw new ScError(Kind.DECODE, (m.containsKey(key) ? "invalid type: null, expected " : "missing field `")
+                    + key
+                    + (m.containsKey(key) ? "" : "`"));
+        }
+        return v;
+    }
+
+    Map<String, Object> pullsReviews(Params p) {
+        String[] slug = requireRepoSlug(p);
+        long number = requireU64(p, "number");
+        var req = ProxyPage.request(limitParam(p), optStr(p, "nextToken"));
+        int perPage = GitHub.restPerPage(req.limit);
+        long pageNo = GitHub.restPage(req.cursor);
+        return call(
+                gh -> {
+                    var rows = GitHub.array(gh.get(GitHub.repoPath(slug[0], slug[1], "/pulls/" + number + "/reviews"), pageParams(perPage, pageNo)));
+                    var items = new ArrayList<Object>();
+                    for (Object row : rows) {
+                        var r = GitHub.obj(row);
+                        var m = new LinkedHashMap<String, Object>();
+                        if (!(required(r, "id") instanceof Long id) || id < 0) {
+                            throw new ScError(Kind.DECODE, "invalid type: expected u64");
+                        }
+                        m.put("id", r.get("id"));
+                        m.put("author", GitHub.at(r, "user", "login") instanceof String s ? s : "");
+                        if (!(required(r, "state") instanceof String state)) {
+                            throw new ScError(Kind.DECODE, "invalid type: expected a string");
+                        }
+                        m.put("state", state);
+                        m.put("body", GitHub.str(r, "body"));
+                        m.put("submittedAt", GitHub.str(r, "submitted_at"));
+                        m.put("url", GitHub.str(r, "html_url"));
+                        items.add(m);
+                    }
+                    var page = req.finish(items, GitHub.restNextCursor(pageNo, rows.size(), perPage));
+                    return page("reviews", page.items(), page.nextToken());
+                });
+    }
+
+    /** {@code PullRequestFile} from a REST file row. */
+    static Map<String, Object> fileRow(Object row) {
+        var f = GitHub.obj(row);
+        var m = new LinkedHashMap<String, Object>();
+        if (!(required(f, "filename") instanceof String name)) {
+            throw new ScError(Kind.DECODE, "invalid type: expected a string");
+        }
+        m.put("filename", name);
+        Object prev = f.containsKey("previousFilename") ? f.get("previousFilename") : f.get("previous_filename");
+        m.put("previousFilename", prev instanceof String s ? s : null);
+        if (!(required(f, "status") instanceof String status)) {
+            throw new ScError(Kind.DECODE, "invalid type: expected a string");
+        }
+        m.put("status", status);
+        for (String k : List.of("additions", "deletions", "changes")) {
+            if (!(required(f, k) instanceof Long n) || n < 0) {
+                throw new ScError(Kind.DECODE, "invalid type: expected u64");
+            }
+            m.put(k, f.get(k));
+        }
+        m.put("patch", GitHub.str(f, "patch"));
+        Object url = f.containsKey("url") ? f.get("url") : f.get("blob_url");
+        m.put("url", url instanceof String s ? s : null);
+        return m;
+    }
+
+    Map<String, Object> pullsFiles(Params p) {
+        String[] slug = requireRepoSlug(p);
+        long number = requireU64(p, "number");
+        Long limit = limitParam(p);
+        String nextToken = optStr(p, "nextToken");
+        String expected = optStr(p, "expectedHeadSha");
+        return call(
+                gh -> {
+                    String sha = headSha(gh, slug[0], slug[1], number);
+                    if (expected != null && !expected.equals(sha)) {
+                        var cur = new LinkedHashMap<String, Object>();
+                        cur.put("headSha", sha);
+                        throw RpcException.conflict(cur);
+                    }
+                    var req = ProxyPage.request(limit, nextToken);
+                    int perPage = GitHub.restPerPage(req.limit);
+                    long pageNo = GitHub.restPage(req.cursor);
+                    var rows = GitHub.array(gh.get(GitHub.repoPath(slug[0], slug[1], "/pulls/" + number + "/files"), pageParams(perPage, pageNo)));
+                    var files = rows.stream()
+                                    .map(r -> (Object) fileRow(r))
+                                    .toList();
+                    boolean truncated = (pageNo - 1) * perPage + rows.size() >= 3_000;
+                    String next = truncated ? null : GitHub.restNextCursor(pageNo, rows.size(), perPage);
+                    String after = gh.getPr(slug[0], slug[1], number).headSha();
+                    if (!sha.equals(after)) {
+                        var cur = new LinkedHashMap<String, Object>();
+                        cur.put("headSha", after);
+                        throw RpcException.conflict(cur);
+                    }
+                    var page = req.finish(files, next);
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("headSha", sha);
+                    out.put("truncated", truncated);
+                    out.put("files", page.items());
+                    out.put("nextToken", page.nextToken());
+                    return out;
+                });
+    }
+
+    // ---- review comments and threads -------------------------------------------------------
+
+    /** {@code map_review_comment} rendered by {@code review_comment_to_json}. */
+    static Map<String, Object> reviewCommentJson(Object value) {
+        var c = GitHub.obj(value);
+        if (!(required(c, "id") instanceof Long id) || id < 0) {
+            throw new ScError(Kind.DECODE, "invalid type: expected u64");
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", id);
+        m.put("body", GitHub.orEmpty(GitHub.str(c, "body")));
+        m.put("path", GitHub.orEmpty(GitHub.str(c, "path")));
+        m.put("line",
+                c.get("line") instanceof Long l && l >= 0
+                        ? l
+                        : null);
+        var user = new LinkedHashMap<String, Object>();
+        user.put("login", GitHub.loginOf(c.get("user")));
+        m.put("user", user);
+        m.put("createdAt", GitHub.orEmpty(GitHub.str(c, "created_at")));
+        m.put("updatedAt", GitHub.orEmpty(GitHub.str(c, "updated_at")));
+        m.put("inReplyToId",
+                c.get("in_reply_to_id") instanceof Long l && l >= 0
+                        ? l
+                        : null);
+        m.put("htmlUrl", GitHub.orEmpty(GitHub.str(c, "html_url")));
+        return m;
+    }
+
+    Map<String, Object> listReviewComments(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        long number = requireU64(p, "number");
+        var req = ProxyPage.request(limitParam(p), optStr(p, "nextToken"));
+        int perPage = GitHub.restPerPage(req.limit);
+        long pageNo = GitHub.restPage(req.cursor);
+        return call(
+                gh -> {
+                    var params = pageParams(perPage, pageNo);
+                    params.add(new String[] {"sort", "created"});
+                    params.add(new String[] {"direction", "desc"});
+                    var rows = GitHub.array(gh.get(GitHub.repoPath(owner, repo, "/pulls/" + number + "/comments"), params));
+                    var items = rows.stream()
+                                    .map(r -> (Object) reviewCommentJson(r))
+                                    .toList();
+                    var page = req.finish(items, GitHub.restNextCursor(pageNo, rows.size(), perPage));
+                    return page("comments", page.items(), page.nextToken());
+                });
+    }
+
+    Map<String, Object> replyReviewComment(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        long number = requireU64(p, "number");
+        long commentId = requireU64(p, "commentId");
+        String body = requireStr(p, "body");
+        return call(gh -> {
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put("body", body);
+            payload.put("in_reply_to", commentId);
+            return Map.of("comment", reviewCommentJson(gh.post(GitHub.repoPath(owner, repo, "/pulls/" + number + "/comments"), payload)));
+        });
+    }
+
+    static final String REVIEW_THREADS_QUERY =
+            """
+
+            query GetReviewThreads($owner: String!, $repo: String!, $prNumber: Int!, $first: Int!, $after: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $prNumber) {
+                  reviewThreads(first: $first, after: $after) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      id
+                      isResolved
+                      comments(first: 100) {
+                        nodes { id body author { login } path line createdAt }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """;
+
+    /** {@code map_review_thread} rendered by {@code review_thread_to_json}. */
+    static Map<String, Object> threadJson(Object value) {
+        var t = GitHub.obj(value);
+        var comments = new ArrayList<Object>();
+        if (GitHub.at(t, "comments", "nodes") instanceof List<?> nodes) {
+            for (Object n : nodes) {
+                var c = GitHub.obj(n);
+                var m = new LinkedHashMap<String, Object>();
+                m.put("id", GitHub.orEmpty(GitHub.str(c, "id")));
+                m.put("body", GitHub.orEmpty(GitHub.str(c, "body")));
+                var author = new LinkedHashMap<String, Object>();
+                author.put("login", GitHub.loginOf(c.get("author")));
+                m.put("author", author);
+                m.put("path", GitHub.orEmpty(GitHub.str(c, "path")));
+                m.put("line",
+                        c.get("line") instanceof Long l && l >= 0
+                                ? l
+                                : null);
+                m.put("createdAt", GitHub.orEmpty(GitHub.str(c, "createdAt")));
+                comments.add(m);
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("id", GitHub.orEmpty(GitHub.str(t, "id")));
+        out.put("isResolved", Boolean.TRUE.equals(t.get("isResolved")));
+        out.put("comments", comments);
+        return out;
+    }
+
+    Map<String, Object> getReviewThreads(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        long number = requireU64(p, "number");
+        var req = ProxyPage.request(limitParam(p), optStr(p, "nextToken"));
+        return call(
+                gh -> {
+                    var vars = new LinkedHashMap<String, Object>();
+                    vars.put("owner", owner);
+                    vars.put("repo", repo);
+                    vars.put("prNumber", number);
+                    vars.put("first", (long) Math.clamp(req.limit, 1, 100));
+                    vars.put("after", req.cursor);
+                    Object threads = GitHub.at(gh.graphql(REVIEW_THREADS_QUERY, vars), "repository", "pullRequest", "reviewThreads");
+                    Object nodes = GitHub.at(threads, "nodes");
+                    var items = nodes == null ? List.of() : GitHub.array(nodes);
+                    boolean hasNext = Boolean.TRUE.equals(GitHub.at(threads, "pageInfo", "hasNextPage"));
+                    String end = GitHub.at(threads, "pageInfo", "endCursor") instanceof String s ? s : null;
+                    var mapped = items.stream()
+                                      .map(t -> (Object) threadJson(t))
+                                      .toList();
+                    var page = req.finish(mapped, hasNext ? end : null);
+                    return page("threads", page.items(), page.nextToken());
+                });
+    }
+
+    /** {@code set_thread_resolution}. */
+    Map<String, Object> setThreadResolution(Params p, boolean resolve) {
+        String threadId = requireStr(p, "threadId");
+        String field = resolve ? "resolveReviewThread" : "unresolveReviewThread";
+        String mutation = "mutation($id: ID!) { " + field + "(input: { threadId: $id }) { thread { id isResolved } } }";
+        return call(
+                gh -> {
+                    var vars = new LinkedHashMap<String, Object>();
+                    vars.put("id", threadId);
+                    Object data = gh.graphql(mutation, vars);
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("isResolved", Boolean.TRUE.equals(GitHub.at(data, field, "thread", "isResolved")));
+                    return out;
+                });
+    }
+
+    // ---- search ----------------------------------------------------------------------------
+
+    static final int MAX_SEARCH_REPOS = 6;
+
+    /** {@code opt_repo_refs}: the {@code repos} extras. */
+    static List<String[]> optRepoRefs(Params p, String name) {
+        Object v = p.raw().get(name);
+        if (v == null) {
+            return List.of();
+        }
+        if (!(v instanceof List<?> entries)) {
+            throw RpcException.invalidParams(name + " must be an array of { owner, repo } objects");
+        }
+        var out = new ArrayList<String[]>();
+        for (int idx = 0; idx < entries.size(); idx++) {
+            Object entry = entries.get(idx);
+            String[] pair = new String[2];
+            String[] keys = {"owner", "repo"};
+            for (int k = 0; k < 2; k++) {
+                String label = name + "[" + idx + "]." + keys[k];
+                Object f = entry instanceof Map<?, ?> m ? m.get(keys[k]) : null;
+                if (!(f instanceof String fs) || SkillService.rustTrim(fs).isEmpty()) {
+                    throw RpcException.invalidParams(label + " must be a non-empty string");
+                }
+                validateSlugPart(label, fs, k == 0);
+                pair[k] = fs;
+            }
+            out.add(pair);
+        }
+        return out;
+    }
+
+    static boolean sameRepo(String[] a, String[] b) {
+        return a[0].equalsIgnoreCase(b[0]) && a[1].equalsIgnoreCase(b[1]);
+    }
+
+    /**
+     * {@code normalize_extra_repos}: drop the primary and duplicates; at most 6
+     * in all.
+     */
+    static List<String[]> normalizeExtraRepos(String[] primary, List<String[]> repos) {
+        var extras = new ArrayList<String[]>();
+        for (String[] r : repos) {
+            if (sameRepo(r, primary) || extras.stream().anyMatch(e -> sameRepo(e, r))) {
+                continue;
+            }
+            extras.add(r);
+        }
+        if (1 + extras.size() > MAX_SEARCH_REPOS) {
+            // Error::InvalidParams from the service layer: -32602 without data.
+            throw new RpcException(RpcException.INVALID_PARAMS, "invalid params: repos: a search may span at most "
+                    + MAX_SEARCH_REPOS
+                    + " repositories (the addressed repo plus "
+                    + (MAX_SEARCH_REPOS - 1)
+                    + " extras); got "
+                    + (1 + extras.size()),
+                    null);
+        }
+        return extras;
+    }
+
+    /** {@code repo_from_html_url}. */
+    static String[] repoFromHtmlUrl(String url) {
+        int scheme = url.indexOf("://");
+        String rest = scheme < 0 ? url : url.substring(scheme + 3);
+        var segs = new ArrayList<String>();
+        String[] parts = rest.split("/", -1);
+        for (int i = 1; i < parts.length; i++) {
+            if (!parts[i].isEmpty()) {
+                segs.add(parts[i]);
+            }
+        }
+        return segs.size() < 2 ? null : new String[] {segs.get(0), segs.get(1)};
+    }
+
+    /** {@code hit_repo}: the scope entry a search hit belongs to. */
+    static String[] hitRepo(List<String[]> scope, String url) {
+        String[] primary = scope.getFirst();
+        if (scope.size() <= 1) {
+            return primary;
+        }
+        String[] parsed = repoFromHtmlUrl(url);
+        if (parsed == null) {
+            return primary;
+        }
+        return scope.stream()
+                    .filter(r -> sameRepo(r, parsed))
+                    .findFirst()
+                    .orElse(parsed);
+    }
+
+    /** {@code parse_pr_involvement}. */
+    static String involvement(String filter) {
+        if (filter == null || filter.equals("all")) {
+            return null;
+        }
+        return switch (filter) {
+            case "assigned" -> "assignee:@me";
+            case "created" -> "author:@me";
+            case "review-requested" -> "review-requested:@me";
+            case "involves" -> "involves:@me";
+            default -> throw RpcException.internal("filter must be one of: all, assigned, created, review-requested, involves");
+        };
+    }
+
+    /** {@code normalize_search_query}. */
+    static String normalizeQuery(String q) {
+        if (q == null) {
+            return null;
+        }
+        String t = SkillService.rustTrim(q);
+        return t.isEmpty() ? null : t;
+    }
+
+    /** {@code sanitize_search_text}. */
+    static String sanitize(String text) {
+        var out = new ArrayList<String>();
+        for (String token : text.split("[\\s\\u0085\\u2028\\u2029\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]+")) {
+            if (token.isEmpty()) {
+                continue;
+            }
+            String t = token.replace("\"", "");
+            if (t.contains(":")
+                    || t.equals("OR")
+                    || t.equals("AND")
+                    || t.equals("NOT")) {
+                t = "\"" + t + "\"";
+            }
+            if (!t.isEmpty() && !t.equals("\"\"")) {
+                out.add(t);
+            }
+        }
+        return String.join(" ", out);
+    }
+
+    static String repoQualifiers(List<String[]> repos) {
+        return String.join(" ",
+                repos.stream()
+                     .map(r -> "repo:" + r[0] + "/" + r[1])
+                     .toList());
+    }
+
+    /** {@code build_pr_search_with_scope}. */
+    static String prSearchQuery(String scope, String state, String involve,
+            String search) {
+        var q = new StringBuilder("is:pr ").append(scope);
+        if (!state.equals("all")) {
+            q.append(" is:").append(state);
+        }
+        if (involve != null) {
+            q.append(' ').append(involve);
+        }
+        String term = normalizeQuery(search);
+        if (term != null) {
+            String text = sanitize(term);
+            if (!text.isEmpty()) {
+                q.append(' ').append(text);
+            }
+        }
+        return q.toString();
+    }
+
+    /** {@code build_issue_search_query}. */
+    static String issueSearchQuery(List<String[]> repos, String state, String labels,
+            String search) {
+        var q = new StringBuilder("is:issue ").append(repoQualifiers(repos));
+        if (state.equals("open") || state.equals("closed")) {
+            q.append(" state:").append(state);
+        }
+        if (labels != null) {
+            for (String l : labels.split(",")) {
+                String label = SkillService.rustTrim(l);
+                if (!label.isEmpty()) {
+                    q.append(" label:\"")
+                     .append(label.replace("\"", ""))
+                     .append('"');
+                }
+            }
+        }
+        String text = sanitize(search);
+        if (!text.isEmpty()) {
+            q.append(' ').append(text);
+        }
+        return q.toString();
+    }
+
+    private static Object searchPage(GitHub gh, String q, int perPage,
+            long pageNo) {
+        var params = new ArrayList<String[]>();
+        params.add(new String[] {"q", q});
+        params.add(new String[] {"sort", "updated"});
+        params.add(new String[] {"order", "desc"});
+        params.add(new String[] {"per_page", Integer.toString(perPage)});
+        params.add(new String[] {"page", Long.toString(pageNo)});
+        return gh.get("/search/issues", params);
+    }
+
+    /**
+     * {@code search_issues_scoped}: when GitHub refuses a multi-repo scope as
+     * unsearchable, retry without the repos this token cannot read.
+     */
+    static List<Object> searchScoped(GitHub gh, List<String[]> scope, Function<List<String[]>, String> build,
+            int perPage, long pageNo) {
+        ScError err;
+        try {
+            return GitHub.items(searchPage(gh, build.apply(scope), perPage, pageNo));
+        } catch (ScError e) {
+            if (!(e.kind == Kind.CONFLICT && scope.size() > 1 && e.detail.contains("cannot be searched"))) {
+                throw e;
+            }
+            err = e;
+        }
+        var readable = new ArrayList<String[]>();
+        for (String[] r : scope) {
+            try {
+                gh.get(GitHub.repoPath(r[0], r[1], ""), null);
+                readable.add(r);
+            } catch (ScError e) {
+                if (e.kind != Kind.NOT_FOUND && e.kind != Kind.AUTH) {
+                    readable.add(r);
+                }
+            }
+        }
+        if (readable.isEmpty() || readable.size() == scope.size()) {
+            throw err;
+        }
+        return GitHub.items(searchPage(gh, build.apply(readable), perPage, pageNo));
+    }
+
+    static Map<String, Object> pullJsonWithRepo(Pull pr, String[] repo) {
+        var m = pullJson(pr);
+        m.put("owner", repo[0]);
+        m.put("repo", repo[1]);
+        return m;
+    }
+
+    Map<String, Object> pullsSearch(Params p) {
+        String filter = optStr(p, "filter");
+        String state = optStr(p, "state");
+        String query = optStr(p, "query");
+        Long limit = limitParam(p);
+        String nextToken = optStr(p, "nextToken");
+        if (p.raw().containsKey("org")) {
+            String org = requireStr(p, "org");
+            validateSlugPart("org", org, true);
+            if (List.of("owner", "repo", "repos")
+                    .stream()
+                    .anyMatch(k -> p.raw().containsKey(k))) {
+                throw RpcException.invalidParams("org cannot be combined with owner, repo, or repos");
+            }
+            return orgPullsSearch(org, filter, state, query, limit, nextToken);
+        }
+        String[] slug = requireRepoSlug(p);
+        List<String[]> repos = optRepoRefs(p, "repos");
+        String involve = involvement(filter);
+        String search = normalizeQuery(query);
+        String prState = state == null ? "open" : parsePrState(state);
+        var req = ProxyPage.request(limit, nextToken);
+        var extras = normalizeExtraRepos(slug, repos);
+        int perPage = GitHub.restPerPage(req.limit);
+        long pageNo = GitHub.restPage(req.cursor);
+        return call(
+                gh -> {
+                    var scope = new ArrayList<String[]>();
+                    scope.add(slug);
+                    scope.addAll(extras);
+                    List<Object> pulls;
+                    String next;
+                    if (involve != null || search != null || !extras.isEmpty()) {
+                        // The original searches open PRs for state "all" here (bugs note #43).
+                        String searchState = prState == null ? "all" : prState;
+                        var items = searchScoped(gh, scope, r -> prSearchQuery(repoQualifiers(r), searchState, involve, search),
+                                perPage, pageNo);
+                        next = GitHub.restNextCursor(pageNo, items.size(), perPage);
+                        pulls = items.stream()
+                                     .map(GitHub::mapPull)
+                                     .map(pr -> (Object) pullJsonWithRepo(pr, hitRepo(scope, pr.url())))
+                                     .toList();
+                    } else {
+                        var params = new ArrayList<String[]>();
+                        params.add(new String[] {"state",
+                                "open".equals(prState)
+                                ? "open"
+                                : "closed".equals(prState) ? "closed" : "all"});
+                        params.add(new String[] {"per_page", Integer.toString(perPage)});
+                        params.add(new String[] {"page", Long.toString(pageNo)});
+                        var resp = gh.getPage(GitHub.repoPath(slug[0], slug[1], "/pulls"), params);
+                        var raw = GitHub.array(resp.body());
+                        next = linkNextCursor(resp.headers(), pageNo, raw.size(), perPage);
+                        pulls = raw.stream()
+                                   .map(GitHub::mapPull)
+                                   .map(pr -> (Object) pullJsonWithRepo(pr, slug))
+                                   .toList();
+                    }
+                    var page = req.finish(pulls, next);
+                    return page("pulls", page.items(), page.nextToken());
+                });
+    }
+
+    Map<String, Object> orgPullsSearch(String org, String filter, String state,
+            String query, Long limit, String nextToken) {
+        String involve = involvement(filter);
+        String prState = parsePrState(state == null ? "open" : state);
+        var req = ProxyPage.request(limit, nextToken);
+        int perPage = GitHub.restPerPage(req.limit);
+        long pageNo = GitHub.restPage(req.cursor);
+        return call(
+                gh -> {
+                    String q = prSearchQuery("user:" + org, prState == null ? "all" : prState,
+                            involve, normalizeQuery(query));
+                    Object resp = searchPage(gh, q, perPage, pageNo);
+                    if (Boolean.TRUE.equals(GitHub.at(resp, "incomplete_results"))) {
+                        throw new ScError(Kind.API, "GitHub organization search returned incomplete results; retry or narrow the query");
+                    }
+                    var items = GitHub.items(resp);
+                    String next = GitHub.restNextCursor(pageNo, items.size(), perPage);
+                    var pulls = new ArrayList<Object>();
+                    for (Object item : items) {
+                        var pr = GitHub.mapPull(item);
+                        String[] repo = repoFromHtmlUrl(pr.url());
+                        if (repo == null || !repo[0].equalsIgnoreCase(org)) {
+                            throw RpcException.internal("organization PR search returned an invalid repository URL");
+                        }
+                        pulls.add(pullJsonWithRepo(pr, repo));
+                    }
+                    var page = req.finish(pulls, next);
+                    return page("pulls", page.items(), page.nextToken());
+                });
+    }
+
+    /** {@code parse_issue_filter}. */
+    static void issueFilter(String filter) {
+        if (filter != null && !List.of("all", "assigned", "created", "involves").contains(filter)) {
+            throw RpcException.internal("filter must be one of: all, assigned, created, involves");
+        }
+    }
+
+    Map<String, Object> issuesSearch(Params p) {
+        String[] slug = requireRepoSlug(p);
+        String filter = optStr(p, "filter");
+        String state = optStr(p, "state");
+        String query = optStr(p, "query");
+        List<String[]> repos = optRepoRefs(p, "repos");
+        Long limit = limitParam(p);
+        String nextToken = optStr(p, "nextToken");
+        issueFilter(filter);
+        String search = normalizeQuery(query);
+        String issueState = state == null ? "open" : parseIssueState(state);
+        var req = ProxyPage.request(limit, nextToken);
+        var extras = normalizeExtraRepos(slug, repos);
+        int perPage = GitHub.restPerPage(req.limit);
+        long pageNo = GitHub.restPage(req.cursor);
+        return call(
+                gh -> {
+                    var scope = new ArrayList<String[]>();
+                    scope.add(slug);
+                    scope.addAll(extras);
+                    List<Object> raw;
+                    if (search != null || !extras.isEmpty()) {
+                        raw = searchScoped(
+                                gh,
+                                scope,
+                                r -> issueSearchQuery(r, issueState, null,
+                                        search == null ? "" : search),
+                                perPage,
+                                pageNo);
+                    } else {
+                        var params = new ArrayList<String[]>();
+                        params.add(new String[] {"state", issueState});
+                        params.add(new String[] {"per_page", Integer.toString(perPage)});
+                        params.add(new String[] {"page", Long.toString(pageNo)});
+                        raw = GitHub.array(gh.get(GitHub.repoPath(slug[0], slug[1], "/issues"), params));
+                    }
+                    String next = GitHub.restNextCursor(pageNo, raw.size(), perPage);
+                    var issues = new ArrayList<Object>();
+                    for (Object i : raw) {
+                        if (i instanceof Map<?, ?> m && m.containsKey("pull_request")) {
+                            continue;
+                        }
+                        var issue = GitHub.mapIssue(i);
+                        String[] hit = hitRepo(scope, issue.url());
+                        issues.add(issueJson(issue, hit[0], hit[1]));
                     }
                     var page = req.finish(issues, next);
                     return page("issues", page.items(), page.nextToken());

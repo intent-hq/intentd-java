@@ -76,7 +76,7 @@ def route(method, path, q, body):
         if body.get("head") == "dup":
             return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}, {}
         return 201, pull(7, title=body["title"], body=body["body"], draft=body["draft"],
-                         head={"ref": body["head"], "sha": "abc"}), {}
+                         head={"ref": body["head"], "sha": "abc"}, base={"ref": body["base"]}), {}
     if path == "/repos/o/r/pulls" and method == "GET":
         page = int(q.get("page", "1"))
         if page == 1:
@@ -93,6 +93,10 @@ def route(method, path, q, body):
         return 403, {"message": "API rate limit exceeded for user"}, {}
     if path == "/repos/o/r/pulls/9":
         return 401, {"message": "Bad credentials"}, {}
+    if path == "/repos/o/r/pulls/99/merge":
+        return 405, {"message": "Pull Request is not mergeable"}, {}
+    if path.startswith("/repos/o/r/pulls/") and path.endswith("/merge") and path != "/repos/o/r/pulls/7/merge":
+        return 200, {"merged": True, "message": "Merged other", "sha": "m2"}, {}
     if path == "/repos/o/r/pulls/7/merge":
         return 200, {"merged": True, "message": "Pull Request successfully merged", "sha": "m1"}, {}
     if path == "/repos/o/r/pulls/7/update-branch":

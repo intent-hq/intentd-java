@@ -13,12 +13,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitCli.Result;
+import dev.intentapp.intentd.service.GitHub.Pull;
+import dev.intentapp.intentd.service.GitHub.ScError;
 import dev.intentapp.intentd.service.GitStatus.FileStatus;
 import dev.intentapp.intentd.service.GitStatus.Status;
 import dev.intentapp.intentd.store.Store;
@@ -29,23 +32,25 @@ import dev.intentapp.intentd.store.Store.WorkspaceRow;
  * flow, the prepare stats, and the execute pipeline (commit, push, merge to
  * trunk, undo, reset, rebase) plus addRemote. Ports {@code accept_changes.rs}
  * and the {@code ac_*} handlers of intentd's {@code lib.rs}. The forge steps
- * (create-pr, mergePR) need a GitHub client this port does not have yet.
+ * (create-pr, mergePR) go through {@link GitHub}.
  */
 final class AcceptChanges {
     static final List<String> ACTIONS = List.of("commit", "push", "create-pr", "merge", "export", "undo-push",
             "undo-commit", "reset-to-trunk", "rebase-onto-trunk");
-    static final String NO_FORGE = "GitHub pull requests are not supported by intentd-java yet";
     private static final String STASH_MESSAGE = "Intent: auto-stash before merge rebase";
 
     private final Store store;
     private final EventBus events;
     private final AgentService agents;
+    private final SecretStore secrets;
     private final Map<Path, Object> locks = new ConcurrentHashMap<>();
 
-    AcceptChanges(Store store, EventBus events, AgentService agents) {
+    AcceptChanges(Store store, EventBus events, AgentService agents,
+                  SecretStore secrets) {
         this.store = store;
         this.events = events;
         this.agents = agents;
+        this.secrets = secrets;
     }
 
     void register(Router router) {
@@ -76,7 +81,8 @@ final class AcceptChanges {
                     if (!(p.raw().get("prNumber") instanceof Long n) || n < 0) {
                         throw RpcException.invalidParams("Missing required parameter: prNumber");
                     }
-                    return mergePr(ws, p.raw().get("mergeMethod") instanceof String s ? s : null);
+                    return mergePr(ws, n, GitHubMethods.optStr(p, "mergeMethod"), GitHubMethods.optStr(p, "commitTitle"),
+                            GitHubMethods.optStr(p, "commitMessage"));
                 });
         router.register("accept-changes.addRemote",
                 (p, c) -> addRemote(requireWs(p), GitService.requireStr(p, "remoteUrl")));
@@ -616,6 +622,8 @@ final class AcceptChanges {
         List<String> files = strArray(params.get("files"));
         String commitMessage = params.get("commitMessage") instanceof String s ? s : null;
         String targetBranch = params.get("targetBranch") instanceof String s ? s : null;
+        String prTitle = params.get("prTitle") instanceof String s ? s : null;
+        String prBody = params.get("prBody") instanceof String s ? s : null;
         var options = params.get("options") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.<String, Object>of();
         boolean stageUnstaged = Boolean.TRUE.equals(options.get("stageUnstaged"));
         boolean pushAfter = Boolean.TRUE.equals(options.get("pushAfterCommit"));
@@ -676,7 +684,7 @@ final class AcceptChanges {
                         }
                         if (createPrAfter) {
                             try {
-                                createPr(w, res);
+                                createPr(wsId, res, prTitle, prBody, targetBranch);
                                 steps.add(step("create-pr", "Create pull request", "completed", null, null));
                             } catch (RpcException e) {
                                 return failStep("create-pr", "Create pull request", steps, res, e);
@@ -693,7 +701,7 @@ final class AcceptChanges {
                     }
                     case "create-pr" -> {
                         try {
-                            createPr(w, res);
+                            createPr(wsId, res, prTitle, prBody, targetBranch);
                             steps.add(step("create-pr", "Create pull request", "completed", null, null));
                         } catch (RpcException e) {
                             return failStep("create-pr", "Create pull request", steps, res, e);
@@ -720,20 +728,161 @@ final class AcceptChanges {
     }
 
     /**
-     * {@code ac_create_pr}: an already-linked PR is reused; opening one needs
-     * the forge.
+     * {@code ac_create_pr}: an already-linked PR is reused; otherwise the
+     * forge opens one from the workspace branch, the link is saved, {@code
+     * pr:linked} goes out and pushed attribution moves to the PR stage.
      */
-    private void createPr(WorkspaceRow w, Map<String, Object> res) {
-        Object number = w.cols().get("pr_number");
-        if (number instanceof Long n) {
+    private void createPr(String wsId, Map<String, Object> res, String title,
+                          String body, String target) {
+        var w = workspace(wsId);
+        if (w == null) {
+            throw RpcException.internal("Workspace not found: " + wsId);
+        }
+        if (w.cols().get("pr_number") instanceof Long n) {
             res.put("prNumber", n);
             res.put("prUrl", w.str("pr_url") == null ? "" : w.str("pr_url"));
             return;
         }
-        if (w.str("repository_owner") == null || w.str("repository_name") == null) {
+        String owner = w.str("repository_owner");
+        String name = w.str("repository_name");
+        if (owner == null || name == null) {
             throw RpcException.internal("No remote configured for this repository");
         }
-        throw RpcException.internal(NO_FORGE);
+        String branch = w.str("branch");
+        String base = target != null && !target.isEmpty()
+                ? target
+                : trunkBranch(w);
+        String prTitle = title != null && !title.isEmpty()
+                ? title
+                : branch;
+        Pull pr;
+        try {
+            pr = GitHub.open(secrets).createPr(owner, name, prTitle, body, branch, base,
+                    false);
+        } catch (ScError e) {
+            throw GitHub.toRpc(e);
+        }
+        var info = prInfo(pr);
+        var data = store.tx(
+                db -> {
+                    var cur = store.findWorkspace(db, wsId).orElseThrow();
+                    var list = upsertPrInfo(cur.str("pull_requests"), info);
+                    store.exec(
+                            db,
+                            "UPDATE workspace SET pr_number = ?, pr_url = ?, pr_status = ?, active_pull_request = ?, pull_requests = ?, updated_at = ? WHERE id = ?",
+                            pr.number(),
+                            pr.url(),
+                            info.get("status"),
+                            Json.write(info),
+                            Json.write(list),
+                            Ids.now(),
+                            wsId);
+                    var d = new LinkedHashMap<String, Object>();
+                    d.put("workspaceId", wsId);
+                    d.put("prNumber", pr.number());
+                    d.put("prUrl", pr.url());
+                    d.put("prStatus", info.get("status"));
+                    d.put("activePullRequest", info);
+                    d.put("pullRequests", list);
+                    return d;
+                });
+        events.publish("pr:linked", wsId, data);
+        moveStage(wsId, "pushed", "pull_request");
+        res.put("prNumber", pr.number());
+        res.put("prUrl", pr.url());
+    }
+
+    /** {@code derive_pr_status}: merged, closed, then draft before open. */
+    static String prStatus(Pull pr) {
+        return switch (pr.state()) {
+            case "merged" -> "Merged";
+            case "closed" -> "Closed";
+            default -> pr.draft() ? "Draft" : "Open";
+        };
+    }
+
+    /** {@code build_pr_info}: the persisted {@code PullRequestInfo}. */
+    static Map<String, Object> prInfo(Pull pr) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", Long.toString(pr.number()));
+        m.put("number", pr.number());
+        m.put("url", pr.url());
+        m.put("title", pr.title());
+        m.put("status", prStatus(pr));
+        m.put("createdAt", pr.createdAt());
+        m.put("updatedAt", pr.updatedAt());
+        if (!pr.targetBranch().isEmpty()) {
+            m.put("baseRef", pr.targetBranch());
+        }
+        if (!pr.sourceBranch().isEmpty()) {
+            m.put("headRef", pr.sourceBranch());
+        }
+        if (pr.headSha() != null && !pr.headSha().isEmpty()) {
+            m.put("headSha", pr.headSha());
+        }
+        if (!pr.author().isEmpty()) {
+            m.put("author", pr.author());
+        }
+        if (pr.mergeable() != null) {
+            m.put("mergeable", pr.mergeable());
+        }
+        if (pr.mergeableState() != null) {
+            m.put("mergeableState", pr.mergeableState());
+        }
+        m.put("isDraft", pr.draft());
+        return m;
+    }
+
+    /**
+     * {@code upsert_pr_info}: replace the entry with the same number (merging
+     * duplicates at the first one's place) or append; a queued entry with the
+     * same URL and head lends an open snapshot its merge-queue flag.
+     */
+    @SuppressWarnings("unchecked")
+    static List<Object> upsertPrInfo(String raw, Map<String, Object> info) {
+        var items = new ArrayList<Object>();
+        if (raw != null && safeParse(raw) instanceof List<?> l) {
+            items.addAll(l);
+        }
+        Object number = info.get("number");
+        int first = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (items.get(i) instanceof Map<?, ?> m && number.equals(m.get("number"))) {
+                if (first < 0) {
+                    first = i;
+                    carryMergeQueue(info, (Map<String, Object>) m);
+                }
+            }
+        }
+        if (first < 0) {
+            items.add(info);
+            return items;
+        }
+        int at = first;
+        var out = new ArrayList<Object>();
+        for (int i = 0; i < items.size(); i++) {
+            if (i == at) {
+                out.add(info);
+            } else if (!(items.get(i) instanceof Map<?, ?> m && number.equals(m.get("number")))) {
+                out.add(items.get(i));
+            }
+        }
+        return out;
+    }
+
+    /** {@code carry_merge_queue_signal}. */
+    static void carryMergeQueue(Map<String, Object> fresh, Map<String, Object> previous) {
+        if (fresh.get("isInMergeQueue") != null
+                || !Boolean.TRUE.equals(previous.get("isInMergeQueue"))
+                || !(previous.get("url") instanceof String pu)
+                || !ModelNames.asciiLower(pu).equals(ModelNames.asciiLower((String) fresh.get("url")))) {
+            return;
+        }
+        boolean open = "Open".equals(fresh.get("status")) && !Boolean.TRUE.equals(fresh.get("isDraft"));
+        Object a = fresh.get("headSha");
+        if (open && a != null && a.equals(previous.get("headSha"))) {
+            fresh.put("isInMergeQueue", true);
+        }
     }
 
     /** {@code ac_commit}: stage the requested (or every changed) path and commit. */
@@ -1134,19 +1283,111 @@ final class AcceptChanges {
         }
     }
 
-    /** {@code ac_merge_pr}: needs the forge. */
-    Map<String, Object> mergePr(String wsId, String method) {
-        if (method != null && !List.of("merge", "squash", "rebase").contains(method)) {
+    /**
+     * {@code ac_merge_pr}: merge through the forge; a forge refusal is a
+     * failed step, success marks the PR merged and emits {@code pr:updated}.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> mergePr(String wsId, long prNumber, String method,
+            String commitTitle, String commitMessage) {
+        String m = method == null ? "merge" : method;
+        if (!List.of("merge", "squash", "rebase").contains(m)) {
             throw RpcException.internal("mergeMethod must be one of: merge, squash, rebase");
         }
         var w = workspace(wsId);
         if (w == null) {
             throw RpcException.internal("Workspace not found: " + wsId);
         }
-        if (w.str("repository_owner") == null || w.str("repository_name") == null) {
+        String owner = w.str("repository_owner");
+        String name = w.str("repository_name");
+        if (owner == null || name == null) {
             throw RpcException.internal("No active PR");
         }
-        throw RpcException.internal(NO_FORGE);
+        GitHub gh;
+        try {
+            gh = GitHub.open(secrets);
+        } catch (ScError e) {
+            throw GitHub.toRpc(e);
+        }
+        Object outcome;
+        try {
+            var body = new LinkedHashMap<String, Object>();
+            body.put("merge_method", m);
+            if (commitTitle != null) {
+                body.put("commit_title", commitTitle);
+            }
+            if (commitMessage != null) {
+                body.put("commit_message", commitMessage);
+            }
+            outcome = gh.put(GitHub.repoPath(owner, name, "/pulls/" + prNumber + "/merge"), body);
+        } catch (ScError e) {
+            String msg = e.getMessage();
+            return result(false, List.of(step("merge", "Merge PR", "failed", null, msg)), null, msg);
+        }
+        var o = outcome instanceof Map<?, ?> om ? om : Map.of();
+        var data = store.tx(
+                db -> {
+                    var cur = store.findWorkspace(db, wsId).orElse(null);
+                    if (cur == null) {
+                        return null;
+                    }
+                    Map<String, Object> active = cur.str("active_pull_request") != null && safeParse(cur.str("active_pull_request")) instanceof Map<?, ?> am
+                            ? new LinkedHashMap<>((Map<String, Object>) am)
+                            : null;
+                    String list = cur.str("pull_requests");
+                    // The original marks the active PR merged whatever number was merged
+                    // (bugs note #42): only the merged number changes here.
+                    Long merged = prNumber;
+                    boolean activeMerged = active != null ? merged.equals(active.get("number")) : merged.equals(cur.cols().get("pr_number"));
+                    if (active != null && activeMerged) {
+                        active.put("status", "Merged");
+                        active.remove("isInMergeQueue");
+                        list = Json.write(upsertPrInfo(list, active));
+                    } else if (list != null && safeParse(list) instanceof List<?> prs) {
+                        var next = new ArrayList<Object>();
+                        for (Object e : prs) {
+                            if (e instanceof Map<?, ?> em && merged.equals(em.get("number"))) {
+                                var copy = new LinkedHashMap<>((Map<String, Object>) em);
+                                copy.put("status", "Merged");
+                                copy.remove("isInMergeQueue");
+                                next.add(copy);
+                            } else {
+                                next.add(e);
+                            }
+                        }
+                        list = Json.write(next);
+                    }
+                    String status = activeMerged ? "Merged" : cur.str("pr_status");
+                    store.exec(
+                            db,
+                            "UPDATE workspace SET pr_status = ?, active_pull_request = ?, pull_requests = ?, updated_at = ? WHERE id = ?",
+                            status,
+                            active == null ? cur.str("active_pull_request") : Json.write(active),
+                            list,
+                            Ids.now(),
+                            wsId);
+                    var d = new LinkedHashMap<String, Object>();
+                    d.put("workspaceId", wsId);
+                    d.put("prNumber", cur.cols().get("pr_number"));
+                    d.put("prStatus", status);
+                    d.put("activePullRequest", active);
+                    d.put("pullRequests",
+                            list == null ? List.of() : safeParse(list));
+                    d.put("\0activeMerged", activeMerged);
+                    return d;
+                });
+        if (data != null) {
+            boolean activeMerged = Boolean.TRUE.equals(data.remove("\0activeMerged"));
+            events.publish("pr:updated", wsId, data);
+            if (activeMerged) {
+                moveStage(wsId, "pull_request", "merged");
+            }
+        }
+        var res = new LinkedHashMap<String, Object>();
+        res.put("prNumber", prNumber);
+        res.put("mergeCommitHash", o.get("sha") instanceof String s ? s : null);
+        String message = o.get("message") instanceof String s ? s : "";
+        return result(true, List.of(step("merge", "Merge PR", "completed", message, null)), res, null);
     }
 
     /** {@code ac_add_remote}. */
