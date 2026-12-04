@@ -47,6 +47,7 @@ final class HostMethods {
                     }
                     throw new RpcException(-32602, "This backend doesn't keep workspace homes.", Map.of("code", "homes-unsupported"));
                 });
+        new GitHubMethods(secrets).register(router);
         var autocomplete = new Autocomplete(settings, secrets);
         router.register("input.autocomplete", (p, c) -> autocomplete.complete(p.raw()));
         router.register(
