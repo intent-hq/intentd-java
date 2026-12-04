@@ -53,6 +53,8 @@ import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.CheckoutTransfer.PieceRequest;
 import dev.intentapp.intentd.service.CheckoutTransfer.PieceSource;
+import dev.intentapp.intentd.service.CompleteOnce.OneShotFailure;
+import dev.intentapp.intentd.service.CompleteOnce.Unavailable;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.NodeGit.Sessions;
 import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
@@ -127,6 +129,183 @@ final class MachineRunner {
      * none is held.
      */
     private volatile String forgeToken;
+
+    // ---- quick actions on the machine (nodeProtocol 18) ----
+    static final int QUICK_ACTIONS_PROTOCOL = 18;
+
+    /** A running one-shot: its process once spawned, and whether it was cancelled. */
+    private static final class OneShotRun {
+        volatile Process process;
+        volatile boolean cancelled;
+        volatile NodeLink link;
+    }
+
+    private final Map<String, OneShotRun> oneShots = new ConcurrentHashMap<>();
+
+    static boolean validOneShot(Map<String, Object> f) {
+        if (!Set.of("type", "requestId", "operation", "input", "profileEnv", "timeoutMs").containsAll(f.keySet())
+                || !(f.get("requestId") instanceof String)
+                || !(f.get("operation") instanceof String op)
+                || !(f.get("input") instanceof Map<?, ?> in)
+                || !(f.get("timeoutMs") instanceof Number t)
+                || t.longValue() <= 0
+                || t.doubleValue() != Math.floor(t.doubleValue())) {
+            return false;
+        }
+        if (f.get("profileEnv") != null) {
+            if (!(f.get("profileEnv") instanceof Map<?, ?> pe)
+                    || !Set.of("providerRef", "fingerprint", "env").equals(pe.keySet())
+                    || !(pe.get("providerRef") instanceof String)
+                    || !(pe.get("fingerprint") instanceof String)
+                    || !(pe.get("env") instanceof List<?> env)) {
+                return false;
+            }
+            for (Object e : env) {
+                if (!(e instanceof Map<?, ?> em)
+                        || !Set.of("key", "value").equals(em.keySet())
+                        || !(em.get("key") instanceof String)
+                        || em.get("value") != null && !(em.get("value") instanceof String)) {
+                    return false;
+                }
+            }
+        }
+        switch (op) {
+            case "complete" -> {
+                if (!Set.of("providerId", "prompt", "systemPrompt", "model", "effort").containsAll(in.keySet())
+                        || !(in.get("providerId") instanceof String)
+                        || !(in.get("prompt") instanceof String)
+                        || in.get("systemPrompt") != null && !(in.get("systemPrompt") instanceof String)
+                        || in.get("model") != null && !(in.get("model") instanceof String)) {
+                    return false;
+                }
+                if (in.get("effort") != null) {
+                    if (!(in.get("effort") instanceof Map<?, ?> ef)
+                            || !Set.of("requested", "saved").containsAll(ef.keySet())
+                            || !(ef.get("saved") instanceof List<?> saved)
+                            || !saved.stream().allMatch(String.class::isInstance)
+                            || ef.get("requested") != null && !(ef.get("requested") instanceof String)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            case "enhance" -> {
+                return Set.of("prompt", "mode", "model").containsAll(in.keySet())
+                        && in.get("prompt") instanceof String
+                        && (in.get("mode") instanceof String mode && (mode.equals("enhance") || mode.equals("layout")))
+                        && (in.get("model") == null || in.get("model") instanceof String);
+            }
+            default -> {
+                return false;
+            }
+        }
+    }
+
+    private static Map<String, Object> oneShotReply(String requestId, String outcome, String code,
+            String message) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "oneShotReply");
+        reply.put("requestId", requestId);
+        reply.put("outcome", outcome);
+        if (code != null) {
+            reply.put("error", Map.of("code", code, "message", message));
+        }
+        return reply;
+    }
+
+    /**
+     * {@code oneShot}: this machine's own one-shot route for the provider, no
+     * agent, session or journal record; one {@code oneShotReply}.
+     */
+    private void oneShot(NodeLink l, Map<String, Object> f) {
+        String requestId = (String) f.get("requestId");
+        @SuppressWarnings("unchecked")
+        var in = (Map<String, Object>) f.get("input");
+        long timeoutMs = Math.min(((Number) f.get("timeoutMs")).longValue(), CompleteOnce.MAX_TIMEOUT_MS);
+        var run = new OneShotRun();
+        run.link = l;
+        long cap = setting.apply("agents.maxConcurrentAdapters") instanceof Number n ? Math.max(1, n.longValue()) : 4;
+        synchronized (oneShots) {
+            if (oneShots.size() >= cap) {
+                l.send(oneShotReply(requestId, "unavailable", "no-capacity", "this machine is running " + cap + " provider adapters; try again later"));
+                return;
+            }
+            oneShots.put(requestId, run);
+        }
+        Map<String, Object> reply;
+        try {
+            reply = runOneShot(requestId, f, in, timeoutMs, run);
+        } finally {
+            oneShots.remove(requestId);
+        }
+        if (run.cancelled) {
+            reply = oneShotReply(requestId, "cancelled", null, null);
+        }
+        if (!l.isClosed()) {
+            l.send(reply);
+        }
+    }
+
+    private Map<String, Object> runOneShot(String requestId, Map<String, Object> f, Map<String, Object> in,
+            long timeoutMs, OneShotRun run) {
+        var service = runtime.service;
+        var once = service == null ? null : service.completeOnce;
+        if (f.get("operation").equals("enhance")) {
+            return oneShotReply(requestId, "unavailable", "cli-missing", "auggie --print is not available on this machine");
+        }
+        String providerId = (String) in.get("providerId");
+        if (once == null || !CompleteOnce.ACP_ONE_SHOT_PROVIDERS.contains(providerId)) {
+            return oneShotReply(requestId, "unavailable", "cli-missing", "completeOnce is not supported for the resolved provider: " + providerId);
+        }
+        if (providerDisabled.test(providerId)) {
+            return oneShotReply(requestId, "unavailable", "provider-disabled", "provider \"" + providerId + "\" is not enabled on this machine");
+        }
+        if (in.get("effort") instanceof Map<?, ?> effort && effort.get("requested") instanceof String requested && !SkillService.rustTrim(requested).isEmpty()) {
+            // This port's one-shot route sets no effort; saved values are skipped as unsupported.
+            return oneShotReply(requestId, "failed", "effort-unsupported", "invalid params: reasoningEffort " + Json.write(requested) + " is not supported by this machine's one-shot path");
+        }
+        try {
+            String text = once.machineRun(
+                    providerId,
+                    (String) in.get("model"),
+                    (String) in.get("prompt"),
+                    (String) in.get("systemPrompt"),
+                    timeoutMs,
+                    p -> {
+                        run.process = p;
+                        if (run.cancelled) {
+                            p.destroyForcibly();
+                        }
+                    });
+            var reply = oneShotReply(requestId, "ok", null, null);
+            reply.put("text", text);
+            return reply;
+        } catch (Unavailable u) {
+            return oneShotReply(requestId, "unavailable", "cli-missing", u.getMessage());
+        } catch (OneShotFailure e) {
+            if ("timeout".equals(e.kind)) {
+                return oneShotReply(requestId, "failed", "timeout", "timed out after " + timeoutMs + "ms");
+            }
+            return oneShotReply(requestId, "failed", "adapter-failed", String.valueOf(e.getMessage()));
+        } catch (RuntimeException e) {
+            return oneShotReply(requestId, "failed", "adapter-failed", String.valueOf(e.getMessage()));
+        }
+    }
+
+    /**
+     * {@code oneShotCancel}: ends the run, which answers cancelled; unknown ids
+     * are ignored.
+     */
+    private void cancelOneShot(String requestId) {
+        var run = oneShots.get(requestId);
+        if (run != null) {
+            run.cancelled = true;
+            var p = run.process;
+            if (p != null) {
+                p.destroyForcibly();
+            }
+        }
+    }
 
     // ---- checkout files (nodeProtocol 16) ----
     static final int CHECKOUT_FILES_PROTOCOL = 16;
@@ -628,6 +807,16 @@ final class MachineRunner {
     }
 
     void detach(NodeLink l) {
+        // A one-shot of a lost link is reaped; its reply has nowhere to go.
+        for (var run : oneShots.values()) {
+            if (run.link == l) {
+                run.cancelled = true;
+                var p = run.process;
+                if (p != null) {
+                    p.destroyForcibly();
+                }
+            }
+        }
         synchronized (this) {
             if (link == l) {
                 link = null;
@@ -755,6 +944,20 @@ final class MachineRunner {
                 }
             }
             case "stop" -> stop(l, frame);
+            case "oneShot" -> {
+                if (l.protocol < QUICK_ACTIONS_PROTOCOL || !validOneShot(frame)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("one-shot")
+                        .start(() -> oneShot(l, frame));
+            }
+            case "oneShotCancel" -> {
+                if (l.protocol < QUICK_ACTIONS_PROTOCOL || frame.size() != 2 || !(frame.get("requestId") instanceof String requestId)) {
+                    return false;
+                }
+                cancelOneShot(requestId);
+            }
             case "checkoutRead" -> {
                 if (l.protocol < CHECKOUT_FILES_PROTOCOL || !validCheckoutRead(frame)) {
                     return false;

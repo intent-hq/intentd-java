@@ -88,6 +88,7 @@ public final class RemoteAgents implements RemoteHost {
         this.machines = machines;
         this.workspaces = workspaces;
         this.agents = agents;
+        CompleteOnce.machines = this::quickComplete;
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
@@ -1209,6 +1210,138 @@ public final class RemoteAgents implements RemoteHost {
         return forge;
     }
 
+    // ---- quick actions on a machine (nodeProtocol 18) ------------------------------------------------
+
+    static final int QUICK_ACTIONS_PROTOCOL = 18;
+
+    /**
+     * {@code agent.completeOnce} on an orchestrator: the first listed machine
+     * that is online, on protocol 18 or later and lists the provider runs it
+     * with one {@code oneShot}; never a second machine, never here.
+     */
+    Map<String, Object> quickComplete(String providerId, String model, String prompt,
+            String system, String requestedEffort, long timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        boolean anyMachine = false;
+        String older = null;
+        Connector chosen = null;
+        NodeLink link = null;
+        String name = null;
+        for (var key : walkOrder()) {
+            if (!"machine".equals(key.get("kind"))) {
+                continue;
+            }
+            String nodeId = String.valueOf(key.get("nodeId"));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')", nodeId));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            anyMachine = true;
+            var c = connectors.computeIfAbsent(nodeId, Connector::new);
+            try {
+                c.ensure();
+            } catch (RuntimeException e) {
+                continue;
+            }
+            var l = c.link;
+            if (l == null) {
+                continue;
+            }
+            String machineName = String.valueOf(rows.getFirst().get("name"));
+            if (l.protocol < QUICK_ACTIONS_PROTOCOL) {
+                if (older == null) {
+                    older = machineName;
+                }
+                continue;
+            }
+            boolean lists = false;
+            if (rows.getFirst().get("capabilities_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> caps && caps.get("providers") instanceof List<?> ps) {
+                lists = ps.stream().anyMatch(p -> p instanceof Map<?, ?> pm && providerId.equals(pm.get("id")));
+            }
+            if (!lists) {
+                continue;
+            }
+            chosen = c;
+            link = l;
+            name = machineName;
+            break;
+        }
+        if (chosen == null) {
+            return CompleteOnce.unavailable(!anyMachine
+                    ? CompleteOnce.NO_MACHINE
+                    : older != null ? "update Intent on " + older + " to run quick actions there" : "no machine for quick actions is online");
+        }
+        String requestId = UUID.randomUUID().toString();
+        var input = new LinkedHashMap<String, Object>();
+        input.put("providerId", providerId);
+        input.put("prompt", prompt);
+        if (system != null) {
+            input.put("systemPrompt", system);
+        }
+        if (model != null) {
+            input.put("model", model);
+        }
+        var effort = new LinkedHashMap<String, Object>();
+        if (requestedEffort != null) {
+            effort.put("requested", requestedEffort);
+        }
+        effort.put("saved", List.of());
+        input.put("effort", effort);
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "oneShot");
+        frame.put("requestId", requestId);
+        frame.put("operation", "complete");
+        frame.put("input", input);
+        frame.put("timeoutMs", Math.max(1, timeoutMs));
+        var reply = new CompletableFuture<Map<String, Object>>();
+        chosen.oneShotReplies.put(requestId, reply);
+        Map<String, Object> got = null;
+        boolean timedOut = false;
+        try {
+            if (link.send(frame)) {
+                got = reply.get(Math.max(1, deadline - System.nanoTime()) + TimeUnit.SECONDS.toNanos(5), TimeUnit.NANOSECONDS);
+            }
+        } catch (TimeoutException e) {
+            timedOut = true;
+        } catch (Exception e) {
+            got = null;
+        } finally {
+            chosen.oneShotReplies.remove(requestId);
+        }
+        if (timedOut) {
+            var cancel = new LinkedHashMap<String, Object>();
+            cancel.put("type", "oneShotCancel");
+            cancel.put("requestId", requestId);
+            link.send(cancel);
+            throw RpcException.internal(providerId + ": timed out after " + timeoutMs + "ms");
+        }
+        if (got == null) {
+            return CompleteOnce.unavailable(name + ": the link to the machine closed before it answered");
+        }
+        String outcome = String.valueOf(got.get("outcome"));
+        String code = got.get("error") instanceof Map<?, ?> em && em.get("code") instanceof String x
+                ? x
+                : "";
+        String message = got.get("error") instanceof Map<?, ?> em && em.get("message") instanceof String x
+                ? x
+                : "";
+        return switch (outcome) {
+            case "ok" -> {
+                var out = new LinkedHashMap<String, Object>();
+                out.put("text", got.get("text") instanceof String t ? t : "");
+                yield out;
+            }
+            case "unavailable" -> CompleteOnce.unavailable(name + ": " + message);
+            case "failed" -> {
+                if (code.equals("effort-unsupported")) {
+                    throw RpcException.invalidParams(message);
+                }
+                throw RpcException.internal(providerId + ": " + message);
+            }
+            default -> CompleteOnce.unavailable(name + ": the quick action was cancelled");
+        };
+    }
+
     // ---- sub-agent fetch through the backend (nodeProtocol 17) ----------------------------------------
 
     static final int SUB_AGENT_FETCH_PROTOCOL = 17;
@@ -1632,6 +1765,7 @@ public final class RemoteAgents implements RemoteHost {
         private final Map<String, CompletableFuture<Map<String, Object>>> secretReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> forgeReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> checkoutReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> oneShotReplies = new ConcurrentHashMap<>();
 
         /**
          * The SHA-256 of the token the machine last confirmed ("" for none), or
@@ -1765,6 +1899,9 @@ public final class RemoteAgents implements RemoteHost {
                     }
                 }
                 for (var f : checkoutReplies.values()) {
+                    f.complete(null);
+                }
+                for (var f : oneShotReplies.values()) {
                     f.complete(null);
                 }
                 var ms = machineScripts;
@@ -1986,6 +2123,16 @@ public final class RemoteAgents implements RemoteHost {
                     var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                case "oneShotReply" -> {
+                    if (l.protocol < QUICK_ACTIONS_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = oneShotReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
                     }
                 }
                 case "checkoutReadReply" -> {

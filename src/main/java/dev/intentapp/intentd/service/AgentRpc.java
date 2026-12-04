@@ -22,6 +22,7 @@ import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.BackendReports.Known;
 
 /**
  * The Assistant's generic daemon RPC ({@code ws.rpc.*}): method classes from
@@ -352,11 +353,35 @@ final class AgentRpc {
     }
 
     private RpcError resolveBackend(Object backend) {
+        return target(backend).error();
+    }
+
+    /**
+     * Where a {@code ws.rpc} call goes: here ({@code remote} null), a reported
+     * backend, or an error.
+     */
+    record Target(Known remote, RpcError error) {
+        String id() {
+            return remote == null ? LOCAL : remote.id();
+        }
+    }
+
+    /** {@code resolve_backend}: null, {@code "local"} or a {@code backends()} id. */
+    Target target(Object backend) {
         String id = backend instanceof String s ? s.strip() : "";
         if (id.isEmpty() || id.equals(LOCAL)) {
-            return null;
+            return new Target(null, null);
         }
-        return RpcError.coded(-32602, "unknown-backend", "unknown backend `" + id + "`: list the reachable ones with ws.rpc.backends()");
+        String fp = Clients.localFingerprint.get();
+        if (fp != null && !fp.isBlank() && BackendReports.normalizedFingerprint(fp).equals(id)) {
+            return new Target(null, null);
+        }
+        for (var known : BackendReports.INSTANCE.merged(fp)) {
+            if (known.id().equals(id)) {
+                return new Target(known, null);
+            }
+        }
+        return new Target(null, RpcError.coded(-32602, "unknown-backend", "unknown backend `" + id + "`: list the reachable ones with ws.rpc.backends()"));
     }
 
     private static Map<String, Object> localBackend() {
@@ -376,18 +401,17 @@ final class AgentRpc {
             throw assistantOnly();
         }
         if (what.equals("backends")) {
-            var row = localBackend();
-            row.put("daemonVersion", Version.DAEMON);
-            var out = new LinkedHashMap<String, Object>();
-            out.put("backends", new ArrayList<Object>(List.of(row)));
-            return out;
+            return BackendReports.INSTANCE.view(Clients.current, Clients.localFingerprint.get(), HostService.prettyHostname());
         }
-        var bad = resolveBackend(args.get("backend"));
-        if (bad != null) {
+        var target = target(args.get("backend"));
+        if (target.error() != null) {
             var out = new LinkedHashMap<String, Object>();
             out.put("ok", false);
-            out.put("error", bad.toValue());
+            out.put("error", target.error().toValue());
             return out;
+        }
+        if (target.remote() != null && (what.equals("info") || what.equals("methods"))) {
+            return describeRemote(what, target.remote(), args);
         }
         return switch (what) {
             case "info" -> {
@@ -419,6 +443,86 @@ final class AgentRpc {
             }
             default -> throw RpcException.invalidParams("invalid params: unknown ws.rpc view `" + what + "`");
         };
+    }
+
+    /** {@code info} / {@code methods} of a reported backend, relayed. */
+    private Map<String, Object> describeRemote(String what, Known backend, Map<String, Object> args) {
+        long budgetMs = args.get("budgetMs") instanceof Long b && b >= 0
+                ? b
+                : 25_000;
+        Duration budget = Duration.ofMillis(budgetMs).minus(BUDGET_MARGIN);
+        if (budget.isNegative()) {
+            budget = Duration.ZERO;
+        }
+        try {
+            if (what.equals("info")) {
+                Object status = BackendReports.relay(Clients.current, backend, "system.status", new LinkedHashMap<String, Object>(), budget);
+                var b = new LinkedHashMap<String, Object>();
+                b.put("id", backend.id());
+                b.put("name", backend.name());
+                b.put("local", false);
+                var out = new LinkedHashMap<String, Object>();
+                out.put("backend", b);
+                out.put("daemonVersion",
+                        status instanceof Map<?, ?> m && m.get("version") instanceof String v
+                                ? v
+                                : "");
+                out.put("protocolVersion",
+                        status instanceof Map<?, ?> m && m.get("protocolVersion") instanceof String v
+                                ? v
+                                : "");
+                String version = (String) out.get("daemonVersion");
+                out.put("source", "https://github.com/intent-hq/intentd/tree/v" + version);
+                out.put("protocolDocs", "https://github.com/intent-hq/intent/tree/main/docs/protocol");
+                out.put("docsNote", "The protocol docs track the monorepo's intentd pin, not this exact release; the intentd source at v<daemonVersion> is the exact match.");
+                out.put("cli", "intentd call <method> --params '<json>' is the equivalent CLI form used in docs. Do not run it; use ws.rpc.call.");
+                return out;
+            }
+            Object reply = BackendReports.relay(Clients.current, backend, "agent.rpcMethods", new LinkedHashMap<String, Object>(), budget);
+            String prefix = args.get("prefix") instanceof String s ? s : "";
+            String cls = args.get("class") instanceof String s ? s : null;
+            var rows = new ArrayList<Object>();
+            if (reply instanceof Map<?, ?> m && m.get("methods") instanceof List<?> all) {
+                for (Object o : all) {
+                    if (o instanceof Map<?, ?> r
+                            && r.get("method") instanceof String name
+                            && name.startsWith(prefix)
+                            && (cls == null || cls.equals(r.get("class")))) {
+                        rows.add(r);
+                    }
+                }
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("backend", backend.id());
+            out.put("count", (long) rows.size());
+            out.put("methods", rows);
+            return out;
+        } catch (RpcErrorException e) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("ok", false);
+            out.put("backend", backend.id());
+            out.put("error", e.error.toValue());
+            return out;
+        }
+    }
+
+    /**
+     * One call where its backend is: relayed for a reported backend, here
+     * otherwise.
+     */
+    Object run(HeldCall c, Duration wait) throws RpcErrorException {
+        if (c.backend().equals(LOCAL)) {
+            return callLocal(c.method(), c.params(), wait);
+        }
+        var target = target(c.backend());
+        if (target.error() != null) {
+            throw new RpcErrorException(target.error());
+        }
+        if (target.remote() == null) {
+            return callLocal(c.method(), c.params(), wait);
+        }
+        return BackendReports.relay(Clients.current, target.remote(), c.method(),
+                c.params(), wait);
     }
 
     // ---- call ----------------------------------------------------------------------------------
@@ -458,6 +562,8 @@ final class AgentRpc {
             throw RpcException.invalidParams("invalid params: a batch holds at most " + MAX_BATCH_CALLS + " calls");
         }
         long started = System.nanoTime();
+        long classDeadline = started + budget.minus(BUDGET_MARGIN).toNanos();
+        var remoteClasses = new HashMap<String, Object>();
         var holding = new ArrayList<HeldCall>();
         var classes = new ArrayList<String>();
         for (int i = 0; i < calls.size(); i++) {
@@ -466,9 +572,10 @@ final class AgentRpc {
             if (method.isEmpty()) {
                 throw RpcException.invalidParams("invalid params: call " + i + ": method is required");
             }
-            var bad = resolveBackend(spec.backend());
-            if (bad != null) {
-                return failure(i, spec.backend(), method, null, bad);
+            var target = target(spec.backend());
+            if (target.error() != null) {
+                return failure(i, spec.backend(), method, null,
+                        target.error());
             }
             Object params = spec.params();
             if (params == null) {
@@ -476,12 +583,26 @@ final class AgentRpc {
             } else if (!(params instanceof Map<?, ?>)) {
                 throw RpcException.invalidParams("invalid params: call " + i + ": params must be an object");
             }
-            String cls = classify(method);
+            String cls = BackendReports.classFor(this, Clients.current, target.remote(), method, classDeadline,
+                    remoteClasses);
             var refusal = refusal(method, cls);
             if (refusal != null) {
-                return failure(i, LOCAL, method, cls, refusal);
+                return failure(i, target.id(), method, cls, refusal);
             }
-            holding.add(new HeldCall(LOCAL, HostService.prettyHostname(), method, params));
+            if (target.remote() != null) {
+                // A remote call needs an online relay before a card is shown.
+                try {
+                    BackendReports.pickRelay(Clients.current, target.remote());
+                } catch (RpcErrorException e) {
+                    return failure(i, target.id(), method, null, e.error);
+                }
+            }
+            holding.add(
+                    new HeldCall(
+                            target.id(),
+                            target.remote() == null ? HostService.prettyHostname() : target.remote().name(),
+                            method,
+                            params));
             classes.add(cls);
         }
         if (!batch && classes.getFirst().equals("read")) {
@@ -494,7 +615,7 @@ final class AgentRpc {
                 if (remaining.isNegative() || remaining.isZero()) {
                     throw new RpcErrorException(timeoutError(c.method(), Duration.ZERO));
                 }
-                Object result = callLocal(c.method(), c.params(), remaining);
+                Object result = run(c, remaining);
                 out.put("ok", true);
                 out.put("result", result);
             } catch (RpcErrorException e) {
@@ -733,16 +854,18 @@ final class AgentRpc {
                 items.add(item);
                 continue;
             }
-            var refusal = refusal(c.method(), classify(c.method()));
+            var refusal = c.backend().equals(LOCAL) ? refusal(c.method(), classify(c.method())) : null;
             try {
                 if (refusal != null) {
                     throw new RpcErrorException(refusal);
                 }
                 item.put("status", "done");
-                item.put("result",
-                        callLocal(c.method(), c.params(), wait));
+                item.put("result", run(c, wait));
             } catch (RpcErrorException e) {
-                item.put("status", "agent-rpc-timeout".equals(e.error.dataCode()) ? "unknown" : "failed");
+                item.put("status",
+                        "agent-rpc-timeout".equals(e.error.dataCode()) || BackendReports.outcomeUnknown(e.error)
+                                ? "unknown"
+                                : "failed");
                 item.remove("result");
                 item.put("error", e.error.toValue());
                 stopped = true;

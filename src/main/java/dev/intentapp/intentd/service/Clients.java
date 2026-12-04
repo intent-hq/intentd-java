@@ -18,11 +18,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.Desktop.Failure;
 import dev.intentapp.intentd.store.Store;
 
@@ -219,6 +221,28 @@ public final class Clients {
         boolean browserNavigation() {
             return capabilities instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("browserNavigation"));
         }
+
+        /** {@code capabilities.backendRelay}: true, or a number of at least 1. */
+        boolean backendRelay() {
+            if (!(capabilities instanceof Map<?, ?> m)) {
+                return false;
+            }
+            Object v = m.get("backendRelay");
+            return Boolean.TRUE.equals(v) || v instanceof Long n && n >= 1;
+        }
+
+        /**
+         * The machine name shown for this client: pretty hostname, hostname,
+         * name, else the client id.
+         */
+        String deviceName() {
+            for (String n : new String[] {prettyHostname, hostname, name}) {
+                if (n != null && !n.isBlank()) {
+                    return n;
+                }
+            }
+            return clientId;
+        }
     }
 
     private static final class Entry {
@@ -264,6 +288,51 @@ public final class Clients {
     public Clients(Store store, EventBus events) {
         this.store = store;
         this.events = events;
+        current = this;
+    }
+
+    /** The daemon's registry, for the Assistant's backend relay. */
+    static volatile Clients current;
+
+    /**
+     * This daemon's certificate fingerprint: the reported entry that is the
+     * local backend.
+     */
+    static volatile Supplier<String> localFingerprint = () -> null;
+
+    /** Startup wiring from {@code Main}. */
+    public void useFingerprint(Supplier<String> fingerprint) {
+        localFingerprint = fingerprint;
+    }
+
+    /**
+     * {@code relay_channel}: the newest hello'd owner connection of {@code
+     * clientId} that advertised {@code backendRelay}; null when none is online.
+     */
+    Channel relayChannel(String clientId) {
+        synchronized (entries) {
+            Entry best = null;
+            for (Entry e : entries) {
+                if (e.hasClient(clientId)
+                        && e.connection.principalId() == null
+                        && e.identity.backendRelay()
+                        && (best == null || e.helloSeq > best.helloSeq)) {
+                    best = e;
+                }
+            }
+            return best == null ? null : best.channel;
+        }
+    }
+
+    private Identity identityOf(Connection connection) {
+        synchronized (entries) {
+            for (Entry e : entries) {
+                if (e.connection == connection && e.identity != null) {
+                    return e.identity;
+                }
+            }
+            return null;
+        }
     }
 
     public void register(Router router) {
@@ -272,6 +341,20 @@ public final class Clients {
             return ch != null && ch.route(envelope);
         });
         router.register("client.list", (p, c) -> Map.of("clients", list()));
+        router.register("backends.report",
+                (p, c) -> {
+                    // Owner only; the report is keyed by the connection's hello identity.
+                    if (c != null && c.principalId() != null) {
+                        throw new RpcException(-32003, "Forbidden", null);
+                    }
+                    Identity identity = c == null ? null : identityOf(c);
+                    if (identity == null) {
+                        var data = new LinkedHashMap<String, Object>();
+                        data.put("code", "hello-required");
+                        throw new RpcException(RpcException.INVALID_PARAMS, "backends.report needs a prior client.hello", data);
+                    }
+                    return BackendReports.INSTANCE.report(identity.clientId(), identity.deviceName(), p.raw());
+                });
         HostEditors.clients = this;
     }
 

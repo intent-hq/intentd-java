@@ -229,6 +229,7 @@ public final class Main {
             system.register(router);
             var clients = new Clients(store, events);
             clients.register(router);
+            clients.useFingerprint(cert::fingerprint);
             var browserTabs = new BrowserTabs(store, events, clients);
             browserTabs.register(router);
             system.useClients(clients, browserTabs);

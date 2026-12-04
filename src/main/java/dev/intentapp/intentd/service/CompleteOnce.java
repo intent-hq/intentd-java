@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
@@ -37,6 +38,22 @@ final class CompleteOnce {
 
     private final Store store;
     private final AgentService agents;
+
+    /** Quick actions on a machine (an orchestrator's route, nodeProtocol 18). */
+    interface MachineQuickActions {
+        Map<String, Object> complete(String providerId, String model, String prompt,
+                String system, String requestedEffort, long timeoutMs);
+    }
+
+    /** Wired when remote machines are on. */
+    static volatile MachineQuickActions machines;
+
+    static final String NO_MACHINE = "no machine can run quick actions; add one under Settings \u2192 Machines";
+
+    /** Whether this daemon is an orchestrator: it never spawns a provider itself. */
+    boolean orchestrator() {
+        return "orchestrator".equals(agents.settingValue("daemon.mode"));
+    }
 
     CompleteOnce(Store store, AgentService agents) {
         this.store = store;
@@ -158,6 +175,20 @@ final class CompleteOnce {
             runModel = pair[1];
         }
         long timeout = Math.min(timeoutMs == null ? DEFAULT_TIMEOUT_MS : timeoutMs, MAX_TIMEOUT_MS);
+        if (orchestrator()) {
+            // Nothing runs here: one machine runs it, or the action is unavailable.
+            if (agents.providerDisabled(runProvider)) {
+                var cfg = AgentService.provider(base(runProvider));
+                String display = cfg == null ? runProvider : (String) cfg.get("displayName");
+                return unavailable("invalid params: agent.completeOnce: provider \"" + runProvider + "\" (" + display + ") is not enabled — enable it in Settings > Providers, or choose an enabled provider or model.");
+            }
+            var m = machines;
+            if (m == null) {
+                return unavailable(NO_MACHINE);
+            }
+            return m.complete(base(runProvider), runModel, prompt, system, effort,
+                    timeout);
+        }
         return onRoute(
                 runProvider,
                 runModel,
@@ -229,6 +260,37 @@ final class CompleteOnce {
         } catch (OneShotFailure f) {
             throw RpcException.internal(providerId + ": " + f.getMessage());
         }
+    }
+
+    /**
+     * The machine's own one-shot run for a {@code oneShot} frame (nodeProtocol
+     * 18): the same turn as {@link #onRoute} with no cwd; {@code spawned} gets
+     * the process so a cancel can end it. The cleaned text.
+     */
+    String machineRun(String providerId, String model, String prompt,
+                      String system, long timeoutMs, Consumer<Process> spawned)
+            throws OneShotFailure, Unavailable {
+        String trimmedSystem = system == null || SkillService.rustTrim(system).isEmpty()
+                ? null
+                : SkillService.rustTrim(system);
+        String turnPrompt;
+        Map<String, Object> meta = null;
+        if (providerId.equals("claude-code")) {
+            turnPrompt = prompt;
+            var options = new LinkedHashMap<String, Object>();
+            options.put("tools", List.of());
+            options.put("settingSources", List.of("user"));
+            options.put("strictMcpConfig", true);
+            var cc = new LinkedHashMap<String, Object>();
+            cc.put("options", options);
+            meta = new LinkedHashMap<>();
+            meta.put("systemPrompt", trimmedSystem != null ? trimmedSystem : CLAUDE_CODE_UTILITY_SYSTEM_PROMPT);
+            meta.put("claudeCode", cc);
+        } else {
+            turnPrompt = trimmedSystem == null ? prompt : "System: " + trimmedSystem + "\n\n" + prompt;
+        }
+        return cleanAgentMessage(run(providerId, model, null, turnPrompt, meta,
+                Duration.ofMillis(timeoutMs), spawned));
     }
 
     static final String TEST_PROMPT = "say hello";
@@ -370,6 +432,19 @@ final class CompleteOnce {
     String run(String selection, String model, Path cwd,
                String prompt, Map<String, Object> meta, Duration timeout)
             throws OneShotFailure, Unavailable {
+        return run(selection, model, cwd, prompt, meta, timeout,
+                p -> {});
+    }
+
+    String run(
+            String selection,
+            String model,
+            Path cwd,
+            String prompt,
+            Map<String, Object> meta,
+            Duration timeout,
+            Consumer<Process> spawned)
+            throws OneShotFailure, Unavailable {
         Path dir = cwd != null ? cwd : Path.of(System.getProperty("user.home"));
         Launch launch;
         try {
@@ -397,6 +472,7 @@ final class CompleteOnce {
             throw new OneShotFailure("spawn", "failed to spawn adapter: " + launch.argv.getFirst() + ": " + FileService.ioText(e),
                     null, null);
         }
+        spawned.accept(proc);
         var text = new StringBuilder();
         var conn = new AcpConnection(proc.getOutputStream(), proc.getInputStream(), proc.getErrorStream(),
                 List.of());
