@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -37,13 +38,15 @@ import javax.net.ssl.SSLSocket;
 import dev.intentapp.intentd.config.TokenStore;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.tls.SelfSignedCert;
+import dev.intentapp.intentd.transport.TunnelConnection.Limits;
 
 /**
  * The WSS listener (protocol §1.1, §2): one TLS listener per bind address on a
  * shared port, serving {@code GET /health} and the bearer-authenticated
- * JSON-RPC WebSocket at {@code /ws}, and the unauthenticated invitation
- * redemption WebSocket at {@code /invite}. Every other path, including the
- * unported {@code /tunnel} and {@code /node/*}, is 404.
+ * JSON-RPC WebSocket at {@code /ws}, the loopback port-forwarding WebSocket
+ * at {@code /tunnel} (same gate, binary frames; {@link TunnelConnection}),
+ * the unauthenticated invitation redemption WebSocket at {@code /invite},
+ * and the executor link at {@code /node/*}. Every other path is 404.
  */
 public final class WsServer {
     public static final int FIRST_AUTO_PORT = 5181;
@@ -60,6 +63,8 @@ public final class WsServer {
     private final Options options;
     private final List<ServerSocket> listeners = new ArrayList<>();
     private final Set<WsConnection> connections = ConcurrentHashMap.newKeySet();
+    private final Set<TunnelConnection> tunnels = ConcurrentHashMap.newKeySet();
+    private final Limits tunnelLimits = Limits.fromEnv();
     private final String hostname = HostAddresses.hostname().toLowerCase(Locale.ROOT);
     private volatile int port = -1;
     private volatile List<String> binds = List.of();
@@ -85,7 +90,7 @@ public final class WsServer {
     }
 
     public int clientCount() {
-        return connections.size();
+        return connections.size() + tunnels.size();
     }
 
     /**
@@ -180,6 +185,10 @@ public final class WsServer {
             c.close(code, reason);
         }
         connections.clear();
+        for (TunnelConnection t : tunnels) {
+            t.close(code, reason);
+        }
+        tunnels.clear();
         port = -1;
     }
 
@@ -237,11 +246,11 @@ public final class WsServer {
             }
             switch (request.path()) {
                 case "/health" -> {
-                    String body = "{\"status\":\"ok\",\"clients\":" + connections.size() + "}";
+                    String body = "{\"status\":\"ok\",\"clients\":" + clientCount() + "}";
                     respond(out, 200, "OK", "application/json", body);
                     socket.close();
                 }
-                case "/ws" -> upgrade(socket, in, out, request);
+                case "/ws", "/tunnel" -> upgrade(socket, in, out, request);
                 case "/invite" -> {
                     if (inviteEndpoint == null) {
                         respond(out, 404, "Not Found", "text/plain", "not found");
@@ -291,6 +300,14 @@ public final class WsServer {
                 }
             }
         }
+        // Members have the owner's loopback preview reach; workspace guests are
+        // refused.
+        boolean tunnel = request.path().equals("/tunnel");
+        if (tunnel && guest != null && !tunnelMember(guest)) {
+            respond(out, 403, "Forbidden", "text/plain", "forbidden");
+            socket.close();
+            return;
+        }
         String key = request.header("sec-websocket-key");
         boolean isUpgrade = "GET".equals(request.method())
                 && "websocket".equalsIgnoreCase(request.header("upgrade"))
@@ -316,6 +333,23 @@ public final class WsServer {
         out.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
         out.flush();
         socket.setSoTimeout(0);
+        if (tunnel) {
+            var t = new TunnelConnection(socket, new NodeSocket(socket, in, out, false, TunnelConnection.MAX_TUNNEL_MESSAGE_BYTES), tunnelLimits, guest,
+                    this::tunnelMember, options.heartbeatInterval(), options.heartbeatTimeout());
+            synchronized (this) {
+                if (!isRunning()) {
+                    t.close(WsConnection.GOING_AWAY, "Server shutting down");
+                    return;
+                }
+                tunnels.add(t);
+            }
+            try {
+                t.run();
+            } finally {
+                tunnels.remove(t);
+            }
+            return;
+        }
 
         var connection = new WsConnection(socket, in, out, router, options.heartbeatInterval(),
                 options.heartbeatTimeout());
@@ -336,6 +370,20 @@ public final class WsServer {
     }
 
     private volatile Function<String, String> credentials;
+    private volatile Predicate<String> hostMember;
+
+    /**
+     * Whether a non-owner principal is a host member ({@code /tunnel}
+     * admission and every {@code OPEN}).
+     */
+    public void useHostMembership(Predicate<String> member) {
+        this.hostMember = member;
+    }
+
+    private boolean tunnelMember(String principalId) {
+        var m = hostMember;
+        return m != null && m.test(principalId);
+    }
 
     /**
      * Multiplayer credential admission: a bearer that is not the owner's
@@ -367,6 +415,11 @@ public final class WsServer {
         for (var c : List.copyOf(connections)) {
             if (principalId.equals(c.principalId())) {
                 c.close(1008, "credential revoked");
+            }
+        }
+        for (var t : List.copyOf(tunnels)) {
+            if (principalId.equals(t.principalId())) {
+                t.close(1008, "credential revoked");
             }
         }
     }

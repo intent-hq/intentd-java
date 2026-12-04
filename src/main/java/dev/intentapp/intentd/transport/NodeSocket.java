@@ -71,6 +71,7 @@ public final class NodeSocket implements AutoCloseable {
     private volatile boolean closed;
     private volatile int closeCode = -1;
     private volatile String closeReason = "";
+    private volatile long lastPongNanos = System.nanoTime();
 
     public NodeSocket(Socket socket, InputStream in, OutputStream out,
                       boolean client, int maxMessage) {
@@ -87,6 +88,11 @@ public final class NodeSocket implements AutoCloseable {
 
     public String closeReason() {
         return closeReason;
+    }
+
+    /** {@link System#nanoTime()} of the last pong (or of creation). */
+    public long lastPongNanos() {
+        return lastPongNanos;
     }
 
     public boolean isClosed() {
@@ -144,9 +150,7 @@ public final class NodeSocket implements AutoCloseable {
             }
             switch (opcode) {
                 case OP_PING -> send(OP_PONG, payload);
-                case OP_PONG -> {
-                    // Liveness only.
-                }
+                case OP_PONG -> lastPongNanos = System.nanoTime();
                 case OP_CLOSE -> {
                     closeCode = payload.length >= 2 ? ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF) : 1005;
                     closeReason = payload.length > 2 ? new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8) : "";

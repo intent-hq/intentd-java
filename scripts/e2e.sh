@@ -64,8 +64,21 @@ trap cleanup EXIT
 
 # Per-probe wall time: each probe run is recorded, and the slowest are listed at the end of the report.
 timings="$data/timings.tsv"
+# E2E_CHANGED=1: skip the standalone probes (their own scratch daemon, "$bin" as the first argument) that nothing
+# changed since the last fully green run can affect (scripts/e2e-select.py); the shared-daemon checks always run.
+skipped=0
+e2e_skip=""
+# The commit under test when the tree is clean at the start (the native build ran just before).
+green_head="$([[ -z "$(git -C "$root" status --porcelain 2>/dev/null)" ]] && git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+if [[ "${E2E_CHANGED:-}" == 1 ]]; then
+  e2e_skip="$(python3 -I "$root/scripts/e2e-select.py" "$root")"
+fi
 timed() {
   local t0 status=0
+  if [[ -n "$e2e_skip" && "${4:-}" == "$bin" ]] && grep -qxF "$(basename "$3")" <<<"$e2e_skip"; then
+    printf '__E2E_SKIPPED__'
+    return 0
+  fi
   t0=$(date +%s%N)
   "$@" || status=$?
   printf '%s\t%s\n' "$(( ($(date +%s%N) - t0) / 1000000 ))" "$(basename "$3")" >>"$timings"
@@ -75,6 +88,11 @@ timed() {
 check() {
   local name="$1" expect="$2" actual="$3"
   local evidence
+  if [[ "$actual" == __E2E_SKIPPED__ ]]; then
+    echo "| $name | skipped (E2E_CHANGED) | |" >>"$report"
+    skipped=$((skipped + 1))
+    return 0
+  fi
   evidence="$(printf '%s' "$actual" | head -c 160 | tr '\n|' ' /')"
   if [[ "$actual" == *"$expect"* ]]; then
     echo "| $name | pass | \`$evidence\` |" >>"$report"
@@ -1950,6 +1968,17 @@ check 'a model setting change publishes host:execution-context-changed with the 
 isp="$(timed python3 -I "$root/scripts/idlestampprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
 check 'an ordinary agent:idle carries no archive or monitor stamps' '"plain": ["stream_complete", []]' "$isp"
 check 'an agent:idle after the workspace was archived carries workspaceArchived' '"archived": ["interrupted", true]' "$isp"
+rvg="$(timed python3 -I "$root/scripts/reviewgateprobe.py" "$sock" "$data/reviewgateprobe" 2>&1 || true)"
+check 'client.hello does not advertise reviewMonitoring' '"advertised": false' "$rvg"
+check 'a hello asking for a review-monitor attachment is refused (production admits none)' '"review-monitor": [-32602, "monitor attachment requires a current acknowledged source connection"]' "$rvg"
+check 'any other connectionRole, even null, is refused the same way' '"other": [-32602, "monitor attachment requires a current acknowledged source connection"], "None": [-32602, "monitor attachment requires a current acknowledged source connection"]' "$rvg"
+tlc="$(timed python3 -I "$root/scripts/tailcatprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
+check 'server.tunnel.enabled without the WSS listener fails with the listener hint' '"noListener": [-32603, "failed to start tailcat tunnel: invalid params: tunnel requires the WSS listener: enable server.wsApi.enabled first"]' "$tlc"
+check 'the tailcat sidecar'"'"'s tc address shows in system.status, server.pairingInfo and pairing.getInfo (a loopback-only listener pairs through tc= alone)' '"before": [null, false], "up": {"status": "tc-key", "pairingInfo": "tc-key", "getInfo": [[], "tc-key", "tc-key"]}' "$tlc"
+check 'a killed tailcat child is restarted on the same key and address; tunnel off kills it and drops the address' '"restarted": [true, "tc-key", true], "off": [null, false]' "$tlc"
+check 'a self-hosted relay is checked (DERP map, /derp/probe) and gets its own key; an unreachable relay map fails the start' '"relay": ["tc-keyx", ["/derp/probe"]], "badRelay": [-32603, "failed to restart tailcat tunnel: the self-hosted relay is unreachable (http://127.0.0.1:DEAD/derpmap)"]' "$tlc"
+check 'the default relay comes back on its own key, and a daemon restart with the tunnel on reports the same address' '"defaultAgain": "tc-key", "afterRestart": "tc-key"' "$tlc"
+check 'tailcat genkey --fixed-region (--derpmap-url --embed-derp-map for a relay) and serve --json --key=<data>/tunnel/... <wss-port>' '"argv": ["genkey --key=DATA/tunnel/tailcat-relay-HASH.private.json --derpmap-url=http://127.0.0.1:RELAY/derpmap --embed-derp-map --fixed-region", "genkey --key=DATA/tunnel/tailcat.private.json --fixed-region", "serve --json --key=DATA/tunnel/tailcat-relay-HASH.private.json --derpmap-url=http://127.0.0.1:RELAY/derpmap PORT", "serve --json --key=DATA/tunnel/tailcat.private.json PORT"]' "$tlc"
 cxo="$(timed python3 -I "$root/scripts/crossprobe.py" "$sock" "$data/crossprobe" 2>&1 || true)"
 check 'ws.crossWorkspace.listNotes: the parent'"'"'s notes with links' 'notes[2]:\n  - [2]: Spec,\"[Spec](intent://local/PARENT/note/spec)\"\n  - [2]: Plan,\"[Plan](intent://local/PARENT/note/NOTE)\"' "$cxo"
 check 'ws.crossWorkspace.readNote: a line window with numbered lines and the next line; the whole-note shape' 'part:\n  content: line2\n  numbered: \"   2 | line2\"\n  start: 2\n  end: 2\n  truncated: true\n  next: 3\n  lineCount: 3\nwhole[8]: id,title,content,numberedContent,sourceWorkspaceId,sourceWorkspaceTitle,branch,lineCount' "$cxo"
@@ -2134,7 +2163,13 @@ check "cross-origin upgrade is 403" '403' "$(probe "${p[@]}" status header https
 check "Origin: null is 403" '403' "$(probe "${p[@]}" status header null)"
 check "loopback origin is allowed" '101' "$(probe "${p[@]}" status header http://localhost:5173)"
 check "file:// origin is allowed" '101' "$(probe "${p[@]}" status header file://)"
-check "/tunnel (not ported) is 404" '404' "$(probe "${p[@]}" status header - /tunnel)"
+tnl="$(timed python3 -I "$root/scripts/tunnelprobe.py" "${p[@]}" 2>&1 || true)"
+check '/tunnel shares the /ws gate: no token is 401, a foreign origin 403, the owner token upgrades' '"noToken": 401, "foreignOrigin": 403, "upgrade": 101' "$tnl"
+check '/tunnel OPEN to a loopback port: OPEN_OK, DATA both ways, client EOF half-closes, the peer EOF comes back, then the final CLOSE' '"echo": [["OPEN_OK", 7], ["DATA", 7, "hello tunnel"], ["EOF", 7], ["CLOSE", 7]]' "$tnl"
+check '/tunnel OPEN to a closed loopback port is OPEN_ERR with the connect error' '"refused": ["OPEN_ERR", 9, "connect 127.0.0.1:PORT: Connection refused (os error 111)"]' "$tnl"
+check '/tunnel: a duplicate stream id is OPEN_ERR; client CLOSE is confirmed' '"dupAndClose": [["OPEN_OK", 10], ["OPEN_ERR", 10, "duplicate stream id"], ["CLOSE", 10]]' "$tnl"
+check '/tunnel daemon->client DATA stops at the 1 MiB initial credit until a CREDIT grant' '"credit": {"open": ["OPEN_OK", 11], "beforeGrant": 1048576, "afterGrant": 1572864, "tail": [["EOF", 11], ["CLOSE", 11]]}' "$tnl"
+check '/tunnel: a daemon-only opcode, a text frame, a zero CREDIT and a short frame close with 1002 and the reason' '"daemonOnly": ["closed", 1002, "unexpected daemon-only opcode from client"], "text": ["closed", 1002, "text frames not allowed on /tunnel"], "zeroCredit": ["closed", 1002, "malformed tunnel frame: CREDIT must grant at least one byte"], "short": ["closed", 1002, "malformed tunnel frame: frame shorter than the 5-byte header"]' "$tnl"
 
 check "JSON-RPC over WSS" '"transports":["uds","wss"]' "$(probe "${p[@]}" call system.status)"
 check "notes are shared across transports" '"java-port"' "$(probe "${p[@]}" call workspace.list)"
@@ -2219,11 +2254,16 @@ if [[ -s "$timings" ]]; then
 fi
 {
   echo
-  echo "**$pass checks passed.** Startup to socket: ${ready_ms} ms. Daemon RSS after the run: ${rss_kb} KiB."
+  echo "**$pass checks passed$( ((skipped > 0)) && echo ", $skipped skipped (E2E_CHANGED)").** Startup to socket: ${ready_ms} ms. Daemon RSS after the run: ${rss_kb} KiB."
   echo "Binary size: $(du -h "$bin" | cut -f1)."
 } >>"$report"
 if ((failed > 0)); then
   echo "E2E: $failed checks failed, $pass passed. Report: $report" >&2
   exit 1
 fi
-echo "E2E passed ($pass checks). Report: $report"
+# A full green run of a clean tree is the base the next E2E_CHANGED run selects against.
+if ((skipped == 0)) && [[ -n "$green_head" ]]; then
+  printf '%s
+' "$green_head" >"$root/target/e2e-green.sha"
+fi
+echo "E2E passed ($pass checks$( ((skipped > 0)) && echo ", $skipped skipped")). Report: $report"

@@ -19,6 +19,7 @@ public final class WssController {
     private final WsServer server;
     private final Config config;
     private final Integer portOverride;
+    private volatile TailcatSupervisor tunnel;
 
     /**
      * {@code portOverride} is {@code INTENTD_TCP_PORT}: nonzero binds exactly,
@@ -28,6 +29,57 @@ public final class WssController {
         this.server = server;
         this.config = config;
         this.portOverride = portOverride;
+    }
+
+    /**
+     * Wires the Tailcat sidecar supervisor ({@code server.tunnel.*}); without
+     * it the tunnel cannot start.
+     */
+    public void useTunnel(TailcatSupervisor supervisor) {
+        this.tunnel = supervisor;
+    }
+
+    /** The live {@code tc…} address, or null when the tunnel is off or down. */
+    public String tcAddress() {
+        var t = tunnel;
+        return t == null ? null : t.address();
+    }
+
+    public boolean tunnelRunning() {
+        var t = tunnel;
+        return t != null && t.isRunning();
+    }
+
+    /**
+     * {@code start_tunnel}: forwards to the WSS port, so the listener must be
+     * up; {@code server.tunnel.derpUrl} names an optional self-hosted relay.
+     */
+    public String startTunnel() throws IOException {
+        if (System.getenv("INTENTD_PRIVATE_TEST_PROFILE") != null && !System.getenv("INTENTD_PRIVATE_TEST_PROFILE").isEmpty()) {
+            throw new IllegalArgumentException("INTENTD_PRIVATE_TEST_PROFILE forbids tunnels");
+        }
+        int port;
+        synchronized (this) {
+            if (!server.isRunning()) {
+                throw new IllegalArgumentException("tunnel requires the WSS listener: enable server.wsApi.enabled first");
+            }
+            port = server.port();
+        }
+        var t = tunnel;
+        if (t == null) {
+            throw new IOException("the tunnel is not available in this daemon");
+        }
+        String derp = config.get("server.tunnel.derpUrl") instanceof String d && !d.isEmpty()
+                ? d
+                : null;
+        return t.start(port, derp);
+    }
+
+    public void stopTunnel() {
+        var t = tunnel;
+        if (t != null) {
+            t.stop();
+        }
     }
 
     public WsServer server() {
@@ -46,7 +98,9 @@ public final class WssController {
         if (server.isRunning()) {
             return;
         }
-        List<String> binds = HostAddresses.effectiveBinds(config.bindAddresses());
+        // Tunnel-only mode: accept tunnel-forwarded traffic only, so bind
+        // loopback whatever server.bindAddress says.
+        List<String> binds = HostAddresses.effectiveBinds(Boolean.TRUE.equals(config.get("server.tunnel.only")) ? List.of("127.0.0.1") : config.bindAddresses());
         Integer fixed = portOverride != null ? portOverride : config.wsPort();
         int bound = server.start(binds, fixed);
         if (fixed == null) {
@@ -60,7 +114,9 @@ public final class WssController {
         }
     }
 
+    /** Stops the listener and the tunnel that forwards to it. */
     public synchronized void stop() {
+        stopTunnel();
         if (server.isRunning()) {
             server.stop();
         }
@@ -74,7 +130,19 @@ public final class WssController {
         if (!server.isRunning()) {
             return;
         }
+        int before = server.port();
         server.stop();
         start();
+        // The tunnel forwards to the WSS port: a running sidecar restarts on a
+        // new one.
+        if (server.port() != before && tunnelRunning()) {
+            LOG.log(Level.INFO, "server.wsApi.port changed: restarting tailcat tunnel on the new port");
+            stopTunnel();
+            try {
+                startTunnel();
+            } catch (IllegalArgumentException e) {
+                throw new IOException(e.getMessage(), e);
+            }
+        }
     }
 }

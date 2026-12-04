@@ -30,6 +30,7 @@ import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -480,6 +481,13 @@ public final class Sharing {
         if (wss != null) {
             wss.server().useInviteEndpoint(this::inviteFrame);
             wss.server().useCredentials(this::resolveCredential);
+            wss.server().useHostMembership(pid -> {
+                try {
+                    return !hostRole(pid).equals("guest");
+                } catch (Fail f) {
+                    return false;
+                }
+            });
         }
         router.useAccessGate(this::check);
         Handler list = router.handler("workspace.list");
@@ -1182,14 +1190,22 @@ public final class Sharing {
 
     // ---- invitation links -------------------------------------------------------------------
 
+    private static volatile Supplier<String> tunnelRoute = () -> null;
+
+    /** Wires the live Tailcat address (the WSS controller's supervisor). */
+    public static void useTunnelRoute(Supplier<String> route) {
+        tunnelRoute = route;
+    }
+
     /**
-     * The tunnel address invite links route through (Java seam; the tunnel is
-     * not ported).
+     * The live tunnel address invite links and pairing route through, or null
+     * while the tunnel is off or down ({@code INTENTD_TEST_INVITE_TC_ADDRESS}
+     * is a test seam that stands in for it).
      */
     static String tcAddress() {
         String tc = System.getenv(TC_SEAM_ENV);
         return tc == null || tc.isBlank()
-                ? null
+                ? tunnelRoute.get()
                 : tc;
     }
 

@@ -79,6 +79,7 @@ import dev.intentapp.intentd.service.WorkspaceTransfer;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.HostAddresses;
+import dev.intentapp.intentd.transport.TailcatSupervisor;
 import dev.intentapp.intentd.transport.UdsClient;
 import dev.intentapp.intentd.transport.UdsServer;
 import dev.intentapp.intentd.transport.WsServer;
@@ -412,12 +413,21 @@ public final class Main {
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
             }
+            wss.useTunnel(new TailcatSupervisor(TailcatSupervisor.resolveBin(), dataDir.resolve("tunnel")));
+            Sharing.useTunnelRoute(wss::tcAddress);
             if (config.wsEnabled()) {
                 try {
                     wss.start();
                 } catch (IOException e) {
                     System.err.println("cannot start the WSS listener: " + e.getMessage());
                     System.exit(1);
+                }
+                if (Boolean.TRUE.equals(config.get("server.tunnel.enabled"))) {
+                    try {
+                        System.err.println("tailcat tunnel serving at " + wss.startTunnel());
+                    } catch (IOException | IllegalArgumentException e) {
+                        System.err.println("Tailcat startup failed; configured route unavailable: " + e.getMessage());
+                    }
                 }
             }
             uds.start();

@@ -1,6 +1,8 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.net.InetAddress;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +26,8 @@ import dev.intentapp.intentd.transport.WssController;
  * listener side of {@code settings.update} ({@link #check}, {@link #apply}).
  */
 public final class ServerService {
+    private static final Logger LOG = System.getLogger("intentd.server");
+
     private final Config config;
     private final TokenStore tokens;
     private final SelfSignedCert cert;
@@ -124,7 +128,9 @@ public final class ServerService {
             throw new RpcException(RpcException.INTERNAL, "WSS listener is not running", Map.of("code", "listener-down"));
         }
         List<String> hosts = HostAddresses.pairingHosts(wss.server().binds());
-        if (hosts.isEmpty()) {
+        // With the tunnel up an empty host list still pairs: tc= carries it.
+        String tc = Sharing.tcAddress();
+        if (hosts.isEmpty() && tc == null) {
             boolean loopbackOnly = wss.server()
                     .binds()
                     .stream()
@@ -142,7 +148,8 @@ public final class ServerService {
                 + "&fp="
                 + enc(fp)
                 + "&token="
-                + enc(token);
+                + enc(token)
+                + (tc == null ? "" : "&tc=" + Sharing.encodeQuery(tc));
         var m = new LinkedHashMap<String, Object>();
         m.put("uri", uri);
         m.put("hosts", hosts);
@@ -151,6 +158,9 @@ public final class ServerService {
         m.put("token", token);
         m.put("version", 1);
         m.put("daemonMode", "regular");
+        if (tc != null) {
+            m.put("tcAddress", tc);
+        }
         return m;
     }
 
@@ -169,6 +179,10 @@ public final class ServerService {
         m.put("availableIps", available);
         m.put("hostname", HostAddresses.hostname());
         m.put("prettyHostname", HostAddresses.hostname());
+        String tc = Sharing.tcAddress();
+        if (tc != null) {
+            m.put("tcAddress", tc);
+        }
         return m;
     }
 
@@ -199,6 +213,12 @@ public final class ServerService {
                     && wss.isRunning()) {
                 throw RpcException.invalidParams("disabling server.wsApi.enabled from a WSS connection would drop this connection; use UDS");
             }
+            if ("server.tunnel.only".equals(path)
+                    && Boolean.TRUE.equals(value)
+                    && !c.isLocal()
+                    && wss.isRunning()) {
+                throw RpcException.invalidParams("cannot enable server.tunnel.only from a TCP connection (loopback rebind would self-terminate)");
+            }
         }
     }
 
@@ -206,12 +226,18 @@ public final class ServerService {
     public void apply(List<Map<String, Object>> applied, Connection c) {
         boolean listener = false;
         boolean enabledChanged = false;
+        Boolean tunnelEnabled = null;
+        boolean relayChanged = false;
         for (var entry : applied) {
             String path = (String) entry.get("path");
             if (Config.WS_ENABLED.equals(path)) {
                 enabledChanged = true;
-            } else if (Config.WS_PORT.equals(path) || Config.BIND_ADDRESS.equals(path)) {
+            } else if (Config.WS_PORT.equals(path) || Config.BIND_ADDRESS.equals(path) || "server.tunnel.only".equals(path)) {
                 listener = true;
+            } else if ("server.tunnel.enabled".equals(path) && entry.get("value") instanceof Boolean b) {
+                tunnelEnabled = b;
+            } else if ("server.tunnel.derpUrl".equals(path)) {
+                relayChanged = true;
             }
         }
         try {
@@ -219,6 +245,16 @@ public final class ServerService {
                 if (config.wsEnabled()) {
                     if (!wss.isRunning()) {
                         wss.start();
+                        // Disabling the listener stopped the tunnel without
+                        // touching server.tunnel.enabled: bring it back (a batch
+                        // with its own toggle decides). Non-fatal.
+                        if (tunnelEnabled == null && Boolean.TRUE.equals(config.get("server.tunnel.enabled")) && !wss.tunnelRunning()) {
+                            try {
+                                LOG.log(Level.INFO, "server.wsApi.enabled → true: restarted tailcat tunnel at " + wss.startTunnel());
+                            } catch (IOException | IllegalArgumentException e) {
+                                LOG.log(Level.WARNING, "server.wsApi.enabled → true: failed to restart tailcat tunnel (persisted server.tunnel.enabled=true); toggle it OFF→ON to retry: " + e.getMessage());
+                            }
+                        }
                     } else if (listener) {
                         wss.restartIfRunning();
                     }
@@ -230,6 +266,26 @@ public final class ServerService {
             }
         } catch (IOException e) {
             throw RpcException.internal("cannot apply settings: " + e.getMessage());
+        }
+        if (Boolean.TRUE.equals(tunnelEnabled)) {
+            try {
+                LOG.log(Level.INFO, "server.tunnel.enabled → true: started tailcat tunnel at " + wss.startTunnel());
+            } catch (IOException e) {
+                throw new RpcException(RpcException.INTERNAL, "failed to start tailcat tunnel: " + e.getMessage(), null);
+            } catch (IllegalArgumentException e) {
+                throw new RpcException(RpcException.INTERNAL, "failed to start tailcat tunnel: invalid params: " + e.getMessage(), null);
+            }
+        } else if (Boolean.FALSE.equals(tunnelEnabled)) {
+            wss.stopTunnel();
+        } else if (relayChanged && wss.tunnelRunning()) {
+            wss.stopTunnel();
+            try {
+                wss.startTunnel();
+            } catch (IOException e) {
+                throw new RpcException(RpcException.INTERNAL, "failed to restart tailcat tunnel: " + e.getMessage(), null);
+            } catch (IllegalArgumentException e) {
+                throw new RpcException(RpcException.INTERNAL, "failed to restart tailcat tunnel: invalid params: " + e.getMessage(), null);
+            }
         }
     }
 

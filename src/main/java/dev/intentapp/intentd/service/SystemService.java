@@ -112,6 +112,12 @@ public final class SystemService {
      */
     private Map<String, Object> hello(Params p, Connection connection) {
         Map<String, Object> raw = p.raw();
+        // Qualified review monitoring is planned and not advertised (PROTOCOL client.hello,
+        // "qualified monitor attachment"): any connectionRole asks for a monitor attachment, which
+        // production never admits, so the hello is refused as intentd refuses it.
+        if (raw.containsKey("connectionRole")) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "monitor attachment requires a current acknowledged source connection", null);
+        }
         Object presented = raw.get("clientId");
         if (presented != null && !(presented instanceof String)) {
             throw new RpcException(RpcException.INVALID_PARAMS, "clientId must be a string", Map.of("code", "invalid-params"));
@@ -313,6 +319,10 @@ public final class SystemService {
         m.put("clients", clientCount.getAsInt() + wss.server().clientCount());
         m.put("fingerprint", cert.fingerprint());
         m.put("localIps", wssUp ? wss.server().binds() : List.of());
+        String tc = wss.tcAddress();
+        if (tc != null) {
+            m.put("tcAddress", tc);
+        }
         m.put("agents", 0);
         m.put("version", Version.DAEMON);
         m.put("implementation", "intentd-java");
