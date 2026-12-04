@@ -422,6 +422,16 @@ public final class RemoteMachines {
             m.put("name", row.get("name"));
             pending.add(m);
         }
+        // The cloud entries, after the machines (a removed entry's retired key is none).
+        for (var row : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
+            if (Json.parse((String) row.get("json")) instanceof Map<?, ?> entry && !entry.containsKey("retiredFrom")) {
+                var m = new LinkedHashMap<String, Object>();
+                m.put("kind", "cloud");
+                m.put("cloudMachineId", row.get("id"));
+                m.put("name", entry.get("name"));
+                pending.add(m);
+            }
+        }
         var saved = savedOrder();
         var out = new ArrayList<Map<String, Object>>();
         if (!orchestrator && saved.stream().noneMatch(k -> "local".equals(k.get("kind")))) {
@@ -658,6 +668,17 @@ public final class RemoteMachines {
      * Announces the list after a machine was added; after a removal its key
      * leaves the saved order first.
      */
+    /** {@code order::forget} of a removed cloud entry, then the list. */
+    void forgetCloudEntry(String cloudMachineId) {
+        synchronized (orderLock) {
+            var saved = savedOrder();
+            if (saved.removeIf(k -> "cloud".equals(k.get("kind")) && cloudMachineId.equals(k.get("cloudMachineId")))) {
+                saveSetting(ORDER_KEY, Json.write(saved));
+            }
+            publish(orderResult(currentOrder(), strategy()));
+        }
+    }
+
     void announceOrder(String removedNodeId) {
         synchronized (orderLock) {
             if (removedNodeId != null) {

@@ -2952,13 +2952,24 @@ public final class AgentService {
                 && parentAgentId != null
                 && p.get("placement") == null
                 && remote.cloudAgent(parentAgentId);
-        Map<String, Object> machine = remote == null || cloudEntry != null
-                ? null
-                : cloudChild
-                        ? remote.admitCloudChild(ws, parentAgentId, effective)
-                        : parentAgentId != null && remote.placed(parentAgentId)
-                                ? remote.admitChild(ws, p.get("placement"), parentAgentId)
-                                : remote.admit(ws, p.get("placement"));
+        Map<String, Object> machine;
+        RemoteAgents.WALK_PROVIDER.set(effective);
+        try {
+            machine = remote == null || cloudEntry != null
+                    ? null
+                    : cloudChild
+                            ? remote.admitCloudChild(ws, parentAgentId, effective)
+                            : parentAgentId != null && remote.placed(parentAgentId)
+                                    ? remote.admitChild(ws, p.get("placement"), parentAgentId)
+                                    : remote.admit(ws, p.get("placement"));
+        } finally {
+            RemoteAgents.WALK_PROVIDER.remove();
+        }
+        if (machine != null && machine.get("cloudAdmitted") instanceof Admitted walked) {
+            // The walk admitted a cloud entry row: a new sandbox there.
+            cloudEntry = walked;
+            machine = null;
+        }
         if (machine != null && providers != null && !cloudChild) {
             // remote_launch_needs: the launch rules for the selected configuration on a machine.
             providers.remoteLaunchPlan(effective, false);

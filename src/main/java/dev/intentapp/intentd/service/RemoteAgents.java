@@ -630,6 +630,7 @@ public final class RemoteAgents implements RemoteHost {
     private Map<String, Object> walk(String ws, String os, String arch,
             boolean remoteOnly) {
         RpcException first = null;
+        boolean sawMachine = false;
         var localPlatform = Executor.platform();
         for (var key : walkOrder()) {
             if ("local".equals(key.get("kind"))) {
@@ -640,9 +641,34 @@ public final class RemoteAgents implements RemoteHost {
                 }
                 return null;
             }
+            if ("cloud".equals(key.get("kind"))) {
+                // A cloud entry row admits a new sandbox there (target cloud); a sandbox reports its
+                // platform only once it starts, so a platform constraint passes it over.
+                var c = cloudStarts;
+                String provider = WALK_PROVIDER.get();
+                if (c == null
+                        || provider == null
+                        || os != null
+                        || arch != null) {
+                    continue;
+                }
+                try {
+                    requireRepository(ws);
+                    var placement = new LinkedHashMap<String, Object>();
+                    placement.put("target", "cloud");
+                    placement.put("cloudMachineId", key.get("cloudMachineId"));
+                    return Map.of("cloudAdmitted", c.admit(placement, provider, agents.providers));
+                } catch (RpcException e) {
+                    if (first == null) {
+                        first = e;
+                    }
+                    continue;
+                }
+            }
             if (!"machine".equals(key.get("kind"))) {
                 continue;
             }
+            sawMachine = true;
             var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')",
                     key.get("nodeId")));
             if (rows.isEmpty() || !platformMatches(rows.getFirst(), os, arch)) {
@@ -658,9 +684,11 @@ public final class RemoteAgents implements RemoteHost {
             }
             return rows.getFirst();
         }
-        if (first == null && DaemonMode.orchestrator() && walkOrder()
-                .stream()
-                .noneMatch(k -> "machine".equals(k.get("kind")))) {
+        if (first == null
+                && (!sawMachine || DaemonMode.orchestrator() && walkOrder()
+                        .stream()
+                        .noneMatch(k -> "machine".equals(k.get("kind")) || "cloud".equals(k.get("kind"))))) {
+            // No row refused and no machine to run on (a constrained walk passes cloud rows over).
             // An orchestrator with no machine added: nowhere to run an agent.
             var data = new LinkedHashMap<String, Object>();
             data.put("code", "placement-unavailable");
@@ -1494,8 +1522,15 @@ public final class RemoteAgents implements RemoteHost {
         cloud.register(router);
         this.cloudStarts = new CloudStarts(store, cloud, machines, this);
         cloud.starts = cloudStarts;
+        cloud.machines = machines;
         cloudStarts.startSupervisor();
     }
+
+    /**
+     * The provider selection a placement walk admits on a cloud row with (set
+     * around agent.create's admission).
+     */
+    static final ThreadLocal<String> WALK_PROVIDER = new ThreadLocal<>();
 
     /** E2B sandbox starts (set by {@link #useCloudMachines}). */
     volatile CloudStarts cloudStarts;

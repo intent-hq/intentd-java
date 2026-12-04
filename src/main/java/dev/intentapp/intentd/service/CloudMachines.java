@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.logging.Logger;
 
@@ -599,9 +600,15 @@ final class CloudMachines {
                 throw RpcException.internal("could not save the entry's key: " + e.getMessage());
             }
         }
+        boolean renamed = !creating && saved != null && !Objects.equals(saved.get("name"), next.get("name"));
         save(newId, next);
         var wire = toWire(newId, next);
         changed(new LinkedHashMap<>(Map.of("provider", wire)));
+        var m = machines;
+        if (m != null && (creating || renamed)) {
+            // A new or renamed entry changes the machine list.
+            m.announceOrder(null);
+        }
         return Map.of("provider", wire);
     }
 
@@ -699,6 +706,10 @@ final class CloudMachines {
             throw RpcException.internal("could not forget the entry's key: " + e.getMessage());
         }
         changed(new LinkedHashMap<>(Map.of("providerId", id, "removed", true)));
+        var m = machines;
+        if (m != null) {
+            m.forgetCloudEntry(id);
+        }
         return out;
     }
 
@@ -714,6 +725,9 @@ final class CloudMachines {
         }
         return what.equals("pause") ? s.pause(id) : s.kill(id);
     }
+
+    /** The machine list (set by RemoteAgents.useCloudMachines). */
+    volatile RemoteMachines machines;
 
     /** The sandbox lifecycle (set by RemoteAgents.useCloudMachines). */
     volatile CloudStarts starts;

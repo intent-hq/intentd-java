@@ -149,7 +149,7 @@ final class CloudStarts {
     record Admitted(String entryId, String entryName) {}
 
     static boolean isCloud(Object placement) {
-        return placement instanceof Map<?, ?> m && "e2b".equals(m.get("target"));
+        return placement instanceof Map<?, ?> m && ("e2b".equals(m.get("target")) || "cloud".equals(m.get("target")));
     }
 
     /**
