@@ -331,7 +331,7 @@ check "a task line over the budget is split and resumed by textOffset" \
 
 # ---- Tasks: model, reads, status and relations (§5.4) ----
 tp="$(timed python3 -I "$root/scripts/taskprobe.py" "$sock" 2>&1 || true)"
-check "task.markAsTask answers ok and emits note:updated then task:created" '"mark": {"ok": true, "noteId": "A", "status": "not_started"}, "markEvents": ["note:created", "note:created", "note:updated", "task:created",' "$tp"
+check "task.markAsTask answers ok and emits note:updated, task:updated, then task:created" '"mark": {"ok": true, "noteId": "A", "status": "not_started"}, "markEvents": ["note:created", "note:created", "note:updated", "task:updated", "task:created",' "$tp"
 check "task.get serves the WorkspaceTask projection" '"get": {"id": "A", "title": "Task A", "status": "not_started", "updatedAt": "' "$tp"
 check "metadata.task keeps intentd's field order (acceptance criteria from a JSON string)" '"meta": {"status": "not_started", "acceptanceCriteria": ["one", "two"], "estimatedEffort": "small"}' "$tp"
 check "dependsOn may not name the task itself or a non-task" '"relErrors": ["dependsOn cannot reference the task itself (A)", "dependsOn references nope which is not a task note in this workspace"]' "$tp"
@@ -339,12 +339,12 @@ check "task.setRelations dedups and echoes the relations" '"rel": {"ok": true, "
 check "a dependency cycle is refused with its path" '"cycle": "dependsOn would create a cycle: B -> A -> B"' "$tp"
 check "note.get projects the computed unmetDependsOn" '"unmetGet": ["B"]' "$tp"
 check "task.list rows carry dependsOn and unmetDependsOn" '"specLinked": false, "dependsOn": ["B"], "unmetDependsOn": ["B"]}' "$tp"
-check "a dependsOn change emits task:ready-tasks-changed with reason relations-changed" '"relEvents": [["note:updated", null], ["task:ready-tasks-changed", "relations-changed"]]' "$tp"
-check "task.createPrerequisite strips markdown from the title and emits note:created and task:created" '"pre": {"title": "Bold pre", "dependent": "spec"}, "preEvents": ["note:created", "task:created"]' "$tp"
+check "a dependsOn change emits task:ready-tasks-changed with reason relations-changed" '"relEvents": [["note:updated", null], ["task:updated", null], ["task:ready-tasks-changed", "relations-changed"]]' "$tp"
+check "task.createPrerequisite strips markdown from the title and emits note:created and task:created" '"pre": {"title": "Bold pre", "dependent": "spec"}, "preEvents": ["note:created", "task:updated", "task:created"]' "$tp"
 check "task stats count the spec's linked children" '"stats": {"total": 1, "completed": 1, "inProgress": 0}, "linked": [false, true]' "$tp"
 check "task.updateNoteStatus returns the note with its new rev (intentd returns the old one) and completedAt" '"done": {"status": "complete", "rev": true, "completedAt": true}' "$tp"
 check "a status change emits status-changed, ready-tasks, the dependent's note:updated, then materializes linked checkboxes" \
-  '"statusEvents": [["task:status-changed", "complete"], ["task:ready-tasks-changed", ["A"]], ["note:updated", "A"], ["note:updated", "spec"], ["note:updated", "C"]]' "$tp"
+  '"statusEvents": [["task:status-changed", "complete"], ["task:updated", null], ["task:ready-tasks-changed", ["A"]], ["note:updated", "A"], ["note:updated", "spec"], ["note:updated", "C"]]' "$tp"
 check "linked checkboxes follow the task status, written by the system author" '"cContent": "- [x] [B](intent://local/task/B)\n- [ ] other", "cAuthor": "system", "unmetAfter": null' "$tp"
 check "task.getMyTask serves status, subtasks and agents" '"mine": {"noteId": "B", "status": "complete", "subtasks": [], "assignedAgents": []}' "$tp"
 check "task.list pages with limit and nextToken, rows stamped with workspaceId" '"paged": {"rows": 1, "workspaceId": true, "next": true, "page2": 1}' "$tp"
@@ -354,9 +354,9 @@ check "task.updateStatus sets a plain checkbox by its text and emits note:update
 check "task.update rewrites one line's text and status, guarded by expected" \
   '"lineUpd": {"ok": true, "noteId": "D", "lineNumber": 2, "previousText": "beta", "newText": "gamma", "status": "in-progress"}, "lineUpdEvents": [["note:updated", "D"]], "plainContent": "- [x] alpha\n  - [/] gamma\n\nplain text"' "$tp"
 check "task.updateStatus on a linked line moves the task, then materializes the line" \
-  '"redirect": {"ok": true, "noteId": "E", "taskText": "A link", "status": "in-progress"}, "redirectEvents": [["task:status-changed", "A"], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "aStatus": "in_progress", "eAfter": "- [/] [A link](intent://local/task/A)"' "$tp"
+  '"redirect": {"ok": true, "noteId": "E", "taskText": "A link", "status": "in-progress"}, "redirectEvents": [["task:status-changed", "A"], ["task:updated", null], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "aStatus": "in_progress", "eAfter": "- [/] [A link](intent://local/task/A)"' "$tp"
 check "task.update with only a status on a linked line writes the task, not the parent" \
-  '"lineRedirect": {"ok": true, "noteId": "E", "lineNumber": 1, "previousText": "[A link](intent://local/task/A)", "newText": "[A link](intent://local/task/A)", "status": "done"}, "lineRedirectEvents": [["task:status-changed", "A"], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "eDone": "- [x] [A link](intent://local/task/A)"' "$tp"
+  '"lineRedirect": {"ok": true, "noteId": "E", "lineNumber": 1, "previousText": "[A link](intent://local/task/A)", "newText": "[A link](intent://local/task/A)", "status": "done"}, "lineRedirectEvents": [["task:status-changed", "A"], ["task:updated", null], ["task:ready-tasks-changed", null], ["note:updated", "E"]], "eDone": "- [x] [A link](intent://local/task/A)"' "$tp"
 check "note.listTasks mirrors the linked task's dependsOn" '"rows": [{"lineNumber": 1, "text": "A link", "status": "done", "taskNoteId": "A", "linkedTaskNoteId": "A", "dependsOn": ["B"]}]' "$tp"
 check "checkbox write errors follow intentd" \
   '"checkboxErrors": {"noText": "Task text is required to identify the task", "badWord": "Status must be '"'"'done'"'"', '"'"'todo'"'"', or '"'"'in-progress'"'"'", "missingText": "Task not found: \"zzz\". Make sure the task text matches exactly.", "noLine": "Missing required parameter: line", "neither": "Either text or status (or both) must be provided", "zero": "Line number must be a positive integer", "past": "Line 9 does not exist. Note has 4 lines.", "notTask": "Line 4 is not a task. Expected format: \"- [ ] task text\". Found: \"plain text\""' "$tp"
@@ -1934,6 +1934,16 @@ irp="$(timed python3 -I "$root/scripts/idlereapprobe.py" "$bin" "$(mktemp -d)/sc
 check 'a provider process idle past the TTL is evicted with agent:process:evicted reason idle-ttl' '"evicted": [true, "idle-ttl", true, true]' "$irp"
 check 'a busy agent is not reaped mid-turn; the next turn runs on a fresh process' '"busyKept": [0, 2]' "$irp"
 check 'both turns answered' '"rows": [["user", "first"], ["assistant", "Done."], ["user", "LONG second"], ["assistant", "Long done."]]' "$irp"
+scp="$(timed python3 -I "$root/scripts/slotcapprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
+check 'a spawn under the process cap needs no eviction' '"firstSpawn": []' "$scp"
+check 'at the cap a spawn evicts the least recently used idle process (reason slots)' '"evictForSpawn": [["evicted", "ALPHA", "slots", 1]]' "$scp"
+check 'with the only slot busy a spawn is queued, then admitted when the turn ends' '"queuedThenResumed": [["evicted", "BETA", "slots", 1], ["queued", "BETA", "slots", 1], ["evicted", "ALPHA", "slots", 1], ["resumed", "BETA", "slots", 1]]' "$scp"
+tpp="$(timed python3 -I "$root/scripts/taskpushprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
+check 'note events carry data.note without content; a plain note projects no task update' '"plain": [["note:created", [false, {}, "Plain note"]]]' "$tpp"
+check 'marking a task publishes the note and task events with data.note, then task:updated and the statistics' '"markTask": [["note:created", [false, {}, "Do it"]], ["note:updated", [false, {"task": {"status": "not_started", "unmetDependsOn": []}}, "Do it"]], ["task:updated", [["TASK", "not_started", "spec"]], []], ["stats", {"total": 1, "completed": 0, "inProgress": 0}], ["task:created", [false, {"task": {"status": "not_started", "unmetDependsOn": []}}, "Do it"]]]' "$tpp"
+check 'a status change publishes the changed task row and the new statistics' '"status": "not_started", "unmetDependsOn": []}}, "Do it"]], ["task:updated", [["TASK", "not_started", "spec"]], []], ["stats", {"total": 1, "completed": 0, "inProgress": 0}], ["task:created", [false, {"task": {"status": "not_started", "unmetDependsOn": []}}, "Do it"]]], "status": [["task:status-changed", [false, {"task": {"status": "in_progress", "unmetDependsOn": []}}, "Do it"]], ["task:updated", [["TASK", "in_progress", "spec"]], []], ["stats", {"total": 1, "completed": 0, "inProgress": 1}]]' "$tpp"
+check 'editing a plain note publishes no task projection' '"plainEdit": [["note:updated", [false, {}, "Plain note"]]]' "$tpp"
+check 'deleting a task lists it in removedIds and updates the statistics' '"deleted": [["note:deleted", null], ["task:updated", [], ["TASK"]], ["stats", {"total": 0, "completed": 0, "inProgress": 0}]]' "$tpp"
 cxo="$(timed python3 -I "$root/scripts/crossprobe.py" "$sock" "$data/crossprobe" 2>&1 || true)"
 check 'ws.crossWorkspace.listNotes: the parent'"'"'s notes with links' 'notes[2]:\n  - [2]: Spec,\"[Spec](intent://local/PARENT/note/spec)\"\n  - [2]: Plan,\"[Plan](intent://local/PARENT/note/NOTE)\"' "$cxo"
 check 'ws.crossWorkspace.readNote: a line window with numbered lines and the next line; the whole-note shape' 'part:\n  content: line2\n  numbered: \"   2 | line2\"\n  start: 2\n  end: 2\n  truncated: true\n  next: 3\n  lineCount: 3\nwhole[8]: id,title,content,numberedContent,sourceWorkspaceId,sourceWorkspaceTitle,branch,lineCount' "$cxo"

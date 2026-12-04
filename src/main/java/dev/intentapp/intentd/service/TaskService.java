@@ -134,6 +134,14 @@ public final class TaskService {
      * {@code task.list}: {@code { tasks, stats }}, or one page plus {@code
      * nextToken} with {@code limit} / {@code nextToken}.
      */
+    /**
+     * The unpaged {@code task.list} ({@code { tasks, stats }}) for the task
+     * projection.
+     */
+    Map<String, Object> listAll(Params p) {
+        return list(p);
+    }
+
     private Map<String, Object> list(Params p) {
         String workspaceId = requireWorkspace(p);
         String status = p.raw().get("status") instanceof String s ? s : null;

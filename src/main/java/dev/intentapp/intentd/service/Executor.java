@@ -832,10 +832,8 @@ public final class Executor implements NodeEndpoints {
         caps.put("intentdVersion", Version.DAEMON);
         var capacity = new LinkedHashMap<String, Object>();
         capacity.put("runningAgents", (long) agents.runtime.liveCount());
-        long cap = settings.effective("agents.maxConcurrent") instanceof Long n && n > 0
-                ? n
-                : 0xFFFFFFFFL;
-        capacity.put("agentCap", cap);
+        // The process registry's cap: agents.maxConcurrent, else the RAM-based default.
+        capacity.put("agentCap", (long) agents.runtime.processCap());
         capacity.put("chargedMemoryBytes", 0L);
         if (settings.effective("agents.memoryBudgetMb") instanceof Long mb && mb > 0) {
             capacity.put("memoryBudgetBytes", mb * 1024 * 1024);

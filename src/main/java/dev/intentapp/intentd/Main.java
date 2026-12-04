@@ -69,6 +69,7 @@ import dev.intentapp.intentd.service.Sharing;
 import dev.intentapp.intentd.service.SkillService;
 import dev.intentapp.intentd.service.SpecialistService;
 import dev.intentapp.intentd.service.SystemService;
+import dev.intentapp.intentd.service.TaskPush;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
 import dev.intentapp.intentd.service.TerminalService;
@@ -216,7 +217,9 @@ public final class Main {
             notes.register(router);
             // intentd's assets root: <data-dir>/assets.
             new AssetService(dataDir.resolve("assets")).register(router);
-            new TaskService(store, events).register(router);
+            var taskService = new TaskService(store, events);
+            taskService.register(router);
+            events.useNoteEventHook(new TaskPush(store, taskService));
             new TaskWriteService(store, events, notes).register(router);
             var comments = new CommentService(store, events, notes);
             comments.register(router);

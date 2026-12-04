@@ -1744,6 +1744,19 @@ public final class Store implements AutoCloseable {
         T run(Connection db) throws SQLException;
     }
 
+    /**
+     * Runs {@code work} under the store lock without opening a transaction
+     * (the same lock order as {@link #tx}, so it cannot deadlock with it).
+     */
+    public void locked(Runnable work) {
+        lock.lock();
+        try {
+            work.run();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Runs {@code work} in one transaction under the store lock. */
     public <T> T tx(Work<T> work) {
         lock.lock();

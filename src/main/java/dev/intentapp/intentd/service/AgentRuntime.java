@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
@@ -568,6 +569,95 @@ final class AgentRuntime {
                         }
                     }
                 });
+    }
+
+    private void publishProcessEvent(String type, String agentId, String workspaceId,
+            int used, int cap, String reason) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", agentId);
+        data.put("used", (long) used);
+        data.put("cap", (long) cap);
+        data.put("reason", reason);
+        events.publishAgent(type, workspaceId, agentId, data);
+    }
+
+    /**
+     * {@code acquire} (slot cap only): a local provider spawn proceeds under
+     * the process cap; at the cap the least recently used idle process is
+     * evicted ({@code agent:process:evicted} reason {@code slots}; agents with
+     * running workers last); with none to evict the spawn waits ({@code
+     * agent:process:queued}, then {@code agent:process:resumed} when
+     * admitted). Claim-before-kill as in the TTL sweep. Port difference: no
+     * memory-budget admission.
+     */
+    private void admitSpawn(Session s) {
+        boolean queued = false;
+        while (!shuttingDown) {
+            int cap = processCap();
+            var others = new ArrayList<Entry<String, Live>>();
+            for (var e : live.entrySet()) {
+                if (e.getValue().provider != null && !e.getKey().equals(s.id)) {
+                    others.add(e);
+                }
+            }
+            if (others.size() < cap) {
+                if (queued) {
+                    publishProcessEvent("agent:process:resumed", s.id, s.workspaceId, others.size(), cap,
+                            "slots");
+                }
+                return;
+            }
+            others.sort((a, b) -> {
+                boolean wa = workers.hasRunningWorkers(a.getKey());
+                boolean wb = workers.hasRunningWorkers(b.getKey());
+                if (wa != wb) {
+                    return wa ? 1 : -1;
+                }
+                return Long.compare(b.getValue().activity.idleMs(),
+                        a.getValue().activity.idleMs());
+            });
+            boolean evicted = false;
+            for (var e : others) {
+                String id = e.getKey();
+                Live l = e.getValue();
+                if (l.transcript != null || isBusy(id) || !tryBegin(id)) {
+                    continue;
+                }
+                try {
+                    if (live.get(id) != l || l.transcript != null) {
+                        continue;
+                    }
+                    Session victim = l.session;
+                    LOG.info("process registry: idle process evicted (slot cap): " + id);
+                    if (victim != null) {
+                        publishProcessEvent("agent:process:evicted", id, victim.workspaceId, others.size(), cap,
+                                "slots");
+                    }
+                    McpService.reapProcess(l.process);
+                    l.cleanup.run();
+                    live.remove(id, l);
+                    evicted = true;
+                } finally {
+                    busy.remove(id);
+                }
+                break;
+            }
+            if (evicted) {
+                continue;
+            }
+            if (!queued) {
+                queued = true;
+                LOG.info("process registry: at the cap, spawn queued: " + s.id);
+                publishProcessEvent("agent:process:queued", s.id, s.workspaceId, others.size(), cap,
+                        "slots");
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     /**
@@ -1554,6 +1644,7 @@ final class AgentRuntime {
      */
     @SuppressWarnings("unchecked")
     private Live launchProvider(Session s) {
+        admitSpawn(s);
         Path cwd = cwd(s.workspaceId);
         String prompt = assembleSystemPrompt(s, cwd);
         Map<String, Object> cfg = ProviderService.provider(s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider);

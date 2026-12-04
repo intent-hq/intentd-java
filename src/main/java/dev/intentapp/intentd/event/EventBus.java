@@ -154,7 +154,51 @@ public final class EventBus {
                 false);
     }
 
+    /** The note / task event projection ({@code publish_note_and_task_changes}). */
+    public interface NoteEventHook {
+        boolean handles(String type);
+
+        void forget(String workspaceId);
+
+        void publish(String type, String workspaceId, Map<String, Object> data,
+                     Runnable source, EventBus bus);
+    }
+
+    private volatile NoteEventHook noteHook;
+
+    public void useNoteEventHook(NoteEventHook hook) {
+        this.noteHook = hook;
+    }
+
     private void publishAttributed(
+            String type,
+            String workspaceId,
+            Map<String, Object> actor,
+            String sessionId,
+            Map<String, Object> metadata,
+            Map<String, Object> data,
+            boolean transientOnly) {
+        var hook = noteHook;
+        if (hook != null && workspaceId != null && !transientOnly) {
+            if (type.equals("workspace:deleted")) {
+                hook.forget(workspaceId);
+            } else if (hook.handles(type)) {
+                var copy = new LinkedHashMap<String, Object>(data);
+                hook.publish(
+                        type,
+                        workspaceId,
+                        copy,
+                        () -> publishAttributedRaw(type, workspaceId, actor, sessionId, metadata, copy,
+                                transientOnly),
+                        this);
+                return;
+            }
+        }
+        publishAttributedRaw(type, workspaceId, actor, sessionId, metadata, data,
+                transientOnly);
+    }
+
+    private void publishAttributedRaw(
             String type,
             String workspaceId,
             Map<String, Object> actor,
