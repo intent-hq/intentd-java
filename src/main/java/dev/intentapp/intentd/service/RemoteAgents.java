@@ -1083,6 +1083,16 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("harnessVersion", s.harnessVersion);
         }
         launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
+        // node-link.md "New machine notice" and "Cloud machines": a launch on another machine than the
+        // last journaled start names this one; a machine that kept only its disk says so once.
+        String nodeId = (String) r.get("node_id");
+        if (r.get("launched_on") instanceof String last && !last.isEmpty() && !last.equals(nodeId)) {
+            launch.put("newMachine", machineName(nodeId));
+        }
+        boolean resumedFromDisk = diskResumed.remove(s.id) && !launch.containsKey("newMachine");
+        if (resumedFromDisk) {
+            launch.put("resumedFromDisk", true);
+        }
         var providers = agents.providers;
         if (providers != null) {
             // Resolved at every start, so the machine runs with the configuration's current values;
@@ -1107,7 +1117,8 @@ public final class RemoteAgents implements RemoteHost {
             boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
             var meta = ProviderLaunch.sessionMeta(base, s.systemPrompt, s.name, orchestrator);
             if (meta != null && s.systemPrompt != null) {
-                launch.put("sessionMeta", Map.of("new", meta, "load", meta));
+                // The machine loads a recorded session only after a disk resume, so load rides only then.
+                launch.put("sessionMeta", resumedFromDisk ? Map.of("new", meta, "load", meta) : Map.of("new", meta));
                 metaLaunches.add(s.id);
             } else {
                 metaLaunches.remove(s.id);
@@ -3350,7 +3361,7 @@ public final class RemoteAgents implements RemoteHost {
                 if (record.get("agentId") == null && record.get("homeId") != null) {
                     homes.ingest(machineId, record);
                 } else {
-                    deliver(record);
+                    deliver(machineId, record);
                 }
                 store.tx(db -> store.exec(db, "UPDATE exposed_machine SET acked_seq = ? WHERE id = ?",
                         Long.toString(seq), machineId));
@@ -3382,8 +3393,30 @@ public final class RemoteAgents implements RemoteHost {
         }
     }
 
+    /** Agents whose machine started again from its disk since they last ran there. */
+    private final Set<String> diskResumed = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code disk_resumed}: machine {@code machineId} started again from its
+     * disk, so each agent placed on it gets {@code resumedFromDisk} at its next
+     * launch there.
+     */
+    void markDiskResumed(String machineId) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+            diskResumed.add((String) row.get("agent_id"));
+        }
+    }
+
+    /** The machine's display name for {@code newMachine}, or its id. */
+    private String machineName(String nodeId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT name FROM exposed_machine WHERE id = ?", nodeId));
+        return !rows.isEmpty() && rows.getFirst().get("name") instanceof String n && !n.isBlank()
+                ? n
+                : nodeId;
+    }
+
     @SuppressWarnings("unchecked")
-    private void deliver(Map<String, Object> record) {
+    private void deliver(String machineId, Map<String, Object> record) {
         String agentId = String.valueOf(record.get("agentId"));
         String ws = String.valueOf(record.get("workspaceId"));
         if (!(record.get("body") instanceof Map<?, ?> b)) {
@@ -3430,7 +3463,10 @@ public final class RemoteAgents implements RemoteHost {
                 setSetup(ws, agentId, setup);
             }
             case "started" -> {
-                store.tx(db -> store.exec(db, "UPDATE remote_agent SET effective_isolation = 'isolated', placement_error_json = NULL WHERE agent_id = ?", agentId));
+                // The machine of the last start, only for the one the agent is placed on now: a record
+                // replayed by a machine it left never points back (node-link.md "New machine notice").
+                store.tx(db -> store.exec(db, "UPDATE remote_agent SET effective_isolation = 'isolated', placement_error_json = NULL, launched_on = CASE WHEN node_id <> '' AND node_id = ? THEN node_id ELSE launched_on END WHERE agent_id = ?",
+                        machineId, agentId));
                 agentUpdated(ws, agentId);
                 if (proxy != null) {
                     proxy.started.complete(null);

@@ -12,6 +12,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wsprobe import close_code, recv_frame, send_frame, upgrade  # noqa: E402
@@ -57,9 +58,13 @@ def serve(kind):
 
 
 def mux(sock, timeout=10):
-    """The next tunnel frame as [opcode, streamId, payload]; pings are answered."""
-    sock.settimeout(timeout)
+    """The next tunnel frame as [opcode, streamId, payload] within timeout seconds; pings are answered."""
+    deadline = time.time() + timeout
     while True:
+        left = deadline - time.time()
+        if left <= 0:
+            raise socket.timeout("no tunnel frame")
+        sock.settimeout(left)
         op, payload = recv_frame(sock)
         if op == 0x9:
             send_frame(sock, 0xA, payload)

@@ -448,7 +448,8 @@ final class TunnelConnection {
      * credit-starved streams.
      */
     private void watchdog() {
-        long tick = Math.max(50, Math.min(1000, limits.idleTimeout().toMillis() / 4));
+        long tick = Math.max(50,
+                Math.min(Math.min(1000, limits.idleTimeout().toMillis() / 4), heartbeatInterval.toMillis()));
         long nextPing = System.nanoTime() + heartbeatInterval.toNanos();
         try {
             while (!ended) {

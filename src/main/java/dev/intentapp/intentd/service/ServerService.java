@@ -129,7 +129,7 @@ public final class ServerService {
         }
         List<String> hosts = HostAddresses.pairingHosts(wss.server().binds());
         // With the tunnel up an empty host list still pairs: tc= carries it.
-        String tc = Sharing.tcAddress();
+        String tc = Sharing.liveTcAddress();
         if (hosts.isEmpty() && tc == null) {
             boolean loopbackOnly = wss.server()
                     .binds()
@@ -179,7 +179,7 @@ public final class ServerService {
         m.put("availableIps", available);
         m.put("hostname", HostAddresses.hostname());
         m.put("prettyHostname", HostAddresses.hostname());
-        String tc = Sharing.tcAddress();
+        String tc = Sharing.liveTcAddress();
         if (tc != null) {
             m.put("tcAddress", tc);
         }

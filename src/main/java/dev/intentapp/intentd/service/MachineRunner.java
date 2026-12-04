@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -44,6 +45,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.js.JsEngine.HostError;
@@ -1290,8 +1292,20 @@ final class MachineRunner {
         /** {@code launch.forge}: remoteUrl and branch (nodeProtocol 15), or null. */
         volatile Map<String, String> forge;
 
-        /** The first turn's note on the GitHub branch, or null. */
+        /**
+         * The first turn's notice block (the remote preamble, then the checkout
+         * and GitHub branch notes), or null once taken.
+         */
         volatile String forgeNote;
+
+        /**
+         * {@code launch.newMachine}: the machine name when the last run was
+         * elsewhere.
+         */
+        volatile String newMachine;
+
+        /** {@code launch.resumedFromDisk}: the machine started again from its disk. */
+        volatile boolean resumedFromDisk;
 
         /**
          * A workspace home (nodeProtocol 19): {@code agentId} is the homeId,
@@ -2241,6 +2255,11 @@ final class MachineRunner {
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
         a.harnessVersion = f.get("harnessVersion") instanceof String hv ? hv : null;
         a.gitIdentity = identityOf(f.get("gitIdentity"));
+        // Any protocol: a launch on another machine than the last, or after a disk resume.
+        a.newMachine = f.get("newMachine") instanceof String nm && !nm.isEmpty()
+                ? nm
+                : null;
+        a.resumedFromDisk = Boolean.TRUE.equals(f.get("resumedFromDisk"));
         if (f.containsKey("sessionMeta")) {
             // nodeProtocol 21: passed unchanged as _meta on session/new.
             if (protocol() < 21
@@ -2320,31 +2339,33 @@ final class MachineRunner {
             a.checkout = home.checkout;
             Thread.ofVirtual()
                     .name("machine-launch-" + agentId)
-                    .start(() -> {
-                        // A launch that arrives while the home's setup runs waits for setupFinished.
-                        while (home.setupProcess != null) {
-                            try {
-                                Thread.sleep(200);
-                            } catch (InterruptedException e) {
-                                return;
-                            }
-                        }
-                        if (a.forge != null) {
-                            applyHomeForge(a, home);
-                        }
-                        try {
-                            spawn(a, provider, model, effort);
-                        } catch (RuntimeException | AcpConnection.Failure e) {
-                            if (a.process != null) {
-                                a.process.destroyForcibly();
-                            }
-                            exited(a, null, START + ": " + e.getMessage());
-                            return;
-                        }
-                        var started = body("started");
-                        started.put("baseCommit", base);
-                        journal(a, null, started);
-                    });
+                    .start(
+                            () -> {
+                                // A launch that arrives while the home's setup runs waits for setupFinished.
+                                while (home.setupProcess != null) {
+                                    try {
+                                        Thread.sleep(200);
+                                    } catch (InterruptedException e) {
+                                        return;
+                                    }
+                                }
+                                if (a.forge != null) {
+                                    applyHomeForge(a, home);
+                                }
+                                firstTurnNotice(a, false);
+                                try {
+                                    spawn(a, provider, model, effort);
+                                } catch (RuntimeException | AcpConnection.Failure e) {
+                                    if (a.process != null) {
+                                        a.process.destroyForcibly();
+                                    }
+                                    exited(a, null, START + ": " + e.getMessage());
+                                    return;
+                                }
+                                var started = body("started");
+                                started.put("baseCommit", base);
+                                journal(a, null, started);
+                            });
             return;
         }
         if (f.containsKey("checkoutOf")) {
@@ -2442,6 +2463,7 @@ final class MachineRunner {
                             if (a.forge != null) {
                                 applyForge(a);
                             }
+                            firstTurnNotice(a, spec != null && spec.get("setup") instanceof Map<?, ?>);
                             if (a.forgeFetch != null) {
                                 applyForgeFetch(a);
                             }
@@ -2569,6 +2591,39 @@ final class MachineRunner {
                           + branch
                           + " to gh pr create.";
         }
+    }
+
+    /** intentd's {@code REMOTE_LONG_COMMANDS_HINT}. */
+    static final String REMOTE_LONG_COMMANDS_HINT = "On a remote machine, run anything over 30 s with `ws.script.start`; shell background jobs never wake you.";
+
+    /**
+     * {@code first_turn_notice}: what the first turn is told about its
+     * checkout, as one notice, or null.
+     */
+    static String checkoutNotice(String newMachine, boolean resumedFromDisk, boolean setup) {
+        var parts = new ArrayList<String>();
+        if (resumedFromDisk && newMachine == null) {
+            parts.add("This machine was stopped and started again from its disk. Your checkout, its uncommitted changes and your home folder were kept. Running processes, terminals and scripts stopped: start again the ones you still need. Software installed outside your home folder may be gone.");
+        }
+        if (newMachine != null) {
+            parts.add("You're on a new machine (" + newMachine + "). Your conversation and your saved work (commits and uncommitted changes from your last push) were restored. Anything else from your previous machine is gone: installed tools, caches, running processes, and files outside your checkout. " + (setup ? "The workspace setup script ran again here; redo only the setup you did yourself." : "Re-run any setup you need."));
+        }
+        return parts.isEmpty() ? null : "Note from Intent: " + String.join("\n\n", parts);
+    }
+
+    /**
+     * The first turn's notice block ({@code first_turn_preamble}): the remote
+     * long-commands hint, then the checkout notice and the branch note.
+     */
+    private static void firstTurnNotice(Hosted a, boolean setup) {
+        String notices = Stream.of(checkoutNotice(a.newMachine, a.resumedFromDisk, setup), a.forgeNote)
+                .filter(Objects::nonNull)
+                .reduce((x, y) -> x + "\n\n" + y)
+                .orElse(null);
+        a.forgeNote = "<system>"
+                      + REMOTE_LONG_COMMANDS_HINT
+                      + "</system>"
+                      + (notices == null ? "" : "\n\n" + notices);
     }
 
     private void applyForge(Hosted a) {

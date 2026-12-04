@@ -1064,6 +1064,8 @@ final class CloudStarts {
                             .lines()
                             .anyMatch(l -> l.strip().equals("started"))) {
                         LOG.info("cloud machine: intentd started again from the machine's disk");
+                        // Each agent that ran there is told what it lost at its next launch there.
+                        agents.markDiskResumed(machineId);
                     }
                 }
                 // The backend's relay setting reaches the sandbox at each resume (a paused one here): its

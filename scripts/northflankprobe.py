@@ -8,7 +8,8 @@ Northflank rules (projectId for a new entry, plans and diskGiB checks, a project
 the size's resources and a missing image refused before anything is saved); the saved entry (region read from the
 project, plans, diskGiB) and list's diskSettings; the agent's turn runs on its own service (team tags, the volume at
 /home/user, the plan, the tags in INTENT_TAGS); the first command hands the home to the user as root; a pause and the
-next message's resume start intentd again from the disk; a kill deletes the service and its volume; the token never
+next message's resume start intentd again from the disk, and that launch carries resumedFromDisk, so the agent's first
+turn there opens with the disk resume notice after the remote preamble; a kill deletes the service and its volume; the token never
 reaches the backend's log or replies. Args: binary, scratch dir."""
 import base64
 import hashlib
@@ -309,7 +310,7 @@ def main():
     sandbox_env = {"PATH": shim + ":/usr/bin:/bin", "INTENTD_MCP_BRIDGE_EXE": binary,
                    "MOCK_AGENT_SCRIPT_PATH": os.environ.get("MOCK_AGENT_SCRIPT_PATH", ""),
                    "MOCK_AGENT_BEHAVIOR": json.dumps({"response": "Northflank reply."}),
-                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "MOCK_AGENT_PROMPT_LOG": os.path.join(scratch, "nf-prompts.log")}
     guard = os.path.join(scratch, "backend-bin")
     os.makedirs(guard, exist_ok=True)
     with open(os.path.join(guard, "npx"), "w") as f:
@@ -427,6 +428,10 @@ def main():
         server.shutdown()
     log.close()
     text = open(log_path, errors="replace").read()
+    # The machine's first prompt of each launch: the remote preamble; after the disk resume, the notice too.
+    prompts = [json.loads(line).get("text", "") for line in open(os.path.join(scratch, "nf-prompts.log"))]
+    out["firstTurnNotices"] = [[p.startswith("<system>On a remote machine, run anything over 30 s with `ws.script.start`"),
+                                "Note from Intent: This machine was stopped and started again from its disk." in p] for p in prompts]
     out["tokenHidden"] = [TOKEN not in text, not any(TOKEN in r for r in replies)]
     text = json.dumps(out)
     for k, v in ids.items():

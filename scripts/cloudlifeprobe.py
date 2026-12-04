@@ -5,9 +5,11 @@ also answers pause and connect: a paused sandbox's daemon is stopped with SIGSTO
 real pause keeps memory. Proves: cloudMachines.pause pauses an idle agent's sandbox (state paused, counting stops);
 the agent's next message resumes it (connect) and its turn runs there; cloudMachines.kill sends the agent's final
 stop, deletes the sandbox and its row and leaves the agent without a machine, so its next message starts a new
-sandbox; a sandbox E2B lost (connect 404) is sandbox-lost: its row goes and the agent's next message starts another;
+sandbox, whose first turn is told it is on a new machine (E2B keeps memory, so its resume carries no disk notice);
+a sandbox E2B lost (connect 404) is sandbox-lost: its row goes and the agent's next message starts another;
 pause / kill of an unknown machine are not-found. Args: binary, scratch dir."""
 import json
+import re
 import os
 import shutil
 import signal
@@ -111,7 +113,7 @@ def main():
     sandbox_env = {"PATH": shim + ":/usr/bin:/bin", "INTENTD_TCP_PORT": "0", "INTENTD_MCP_BRIDGE_EXE": binary,
                    "MOCK_AGENT_SCRIPT_PATH": os.environ.get("MOCK_AGENT_SCRIPT_PATH", ""),
                    "MOCK_AGENT_BEHAVIOR": json.dumps({"response": "Cloud reply."}),
-                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "MOCK_AGENT_PROMPT_LOG": os.path.join(scratch, "cloud-prompts.log")}
     # The backend never installs or runs a provider CLI: the first npx on its PATH is a stand-in that refuses, with no
     # npm next to it (so no bundled CLI install either).
     guard = os.path.join(scratch, "backend-bin")
@@ -211,6 +213,11 @@ def main():
                 os.kill(pid, signal.SIGCONT)
             subprocess.run([binary, "--data-dir", os.path.join(home, ".intent"), "stop"], capture_output=True, timeout=30)
         server.shutdown()
+    # Each prompt on a sandbox: [opens with the remote preamble, carries the disk resume notice, the new machine named].
+    prompts = [json.loads(line).get("text", "") for line in open(os.path.join(scratch, "cloud-prompts.log"))]
+    out["firstTurnNotices"] = [[p.startswith("<system>On a remote machine"), "started again from its disk" in p,
+                                (re.search(r"You're on a new machine \(([^)]*)\)\. Your conversation and your saved work", p) or [None, None])[1]]
+                               for p in prompts[:3]]
     text = json.dumps(out)
     for k, v in ids.items():
         text = text.replace(v, k)

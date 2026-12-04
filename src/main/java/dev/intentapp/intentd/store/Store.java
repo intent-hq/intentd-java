@@ -1635,6 +1635,10 @@ public final class Store implements AutoCloseable {
           PRIMARY KEY (workspace_id, home_id)
         );
 """,
+        // node-link.md "New machine notice": the machine of an agent's last journaled start.
+        """
+        ALTER TABLE remote_agent ADD COLUMN launched_on TEXT;
+""",
     };
 
     /**

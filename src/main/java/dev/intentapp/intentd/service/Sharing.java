@@ -1202,6 +1202,11 @@ public final class Sharing {
      * while the tunnel is off or down ({@code INTENTD_TEST_INVITE_TC_ADDRESS}
      * is a test seam that stands in for it).
      */
+    /** The live Tailcat address only (pairing surfaces; no test seam). */
+    static String liveTcAddress() {
+        return tunnelRoute.get();
+    }
+
     static String tcAddress() {
         String tc = System.getenv(TC_SEAM_ENV);
         return tc == null || tc.isBlank()
