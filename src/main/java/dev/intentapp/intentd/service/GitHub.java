@@ -105,6 +105,11 @@ final class GitHub {
      * the API base from {@link #API_BASE_ENV} when it is https or loopback
      * http.
      */
+    /** {@code GitHubSourceControl::anonymous}: no credential (public reads only). */
+    static GitHub anonymous() {
+        return new GitHub(apiBase(), null);
+    }
+
     static GitHub open(SecretStore secrets) {
         var skipped = new ArrayList<String>();
         String token = resolve("auto", secrets, skipped);
@@ -373,8 +378,10 @@ final class GitHub {
         }
         b.timeout(READ_TIMEOUT)
          .header("Accept", "application/vnd.github+json")
-         .header("User-Agent", "intentd")
-         .header("Authorization", "Bearer " + token);
+         .header("User-Agent", "intentd");
+        if (token != null) {
+            b.header("Authorization", "Bearer " + token);
+        }
         if (body != null) {
             b.header("Content-Type", "application/json");
             b.method(method, BodyPublishers.ofString(Json.write(body)));

@@ -1368,6 +1368,92 @@ public final class Store implements AutoCloseable {
           value TEXT NOT NULL
         );
 """,
+        // intent-store 0125 + 0127-0130 + 0133 + 0204 (multiplayer): guest credentials,
+        // workspace and host invitations, the host membership revision, revocations and
+        // identity-proof nonces. intentd's workspace_sharing_summary projection (0134) is not
+        // kept: the guest counts are read live.
+        """
+        CREATE TABLE principal_credential (
+          token_hash    TEXT PRIMARY KEY,
+          principal_id  TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+          created_at    TEXT NOT NULL,
+          last_used_at  TEXT,
+          revoked_at    TEXT
+        );
+        CREATE INDEX principal_credential_principal_idx ON principal_credential (principal_id);
+        CREATE TABLE workspace_invite (
+          id                        TEXT PRIMARY KEY,
+          workspace_id              TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          secret_hash               TEXT NOT NULL UNIQUE,
+          created_by_principal_id   TEXT NOT NULL REFERENCES principal(id) ON DELETE CASCADE,
+          pin_github_user_id        INTEGER,
+          pin_login                 TEXT,
+          created_at                TEXT NOT NULL,
+          expires_at                TEXT NOT NULL,
+          redeemed_at               TEXT,
+          redeemed_by_principal_id  TEXT REFERENCES principal(id) ON DELETE SET NULL,
+          revoked_at                TEXT,
+          secret                    TEXT,
+          redemption_count          INTEGER NOT NULL DEFAULT 0,
+          pin_identity_provider     TEXT,
+          pin_instance_host         TEXT,
+          pin_external_user_id      TEXT
+        );
+        CREATE INDEX workspace_invite_workspace_idx ON workspace_invite (workspace_id);
+        CREATE INDEX workspace_invite_issuer_idx ON workspace_invite (created_by_principal_id);
+        CREATE TABLE host_membership_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+          member_count INTEGER NOT NULL DEFAULT 0 CHECK (member_count >= 0),
+          authorization_generation INTEGER NOT NULL DEFAULT 0 CHECK (authorization_generation >= 0)
+        );
+        INSERT INTO host_membership_state (id, member_count) SELECT 1, COUNT(*) FROM host_member;
+        CREATE INDEX IF NOT EXISTS host_member_order_idx ON host_member (added_at, principal_id);
+        CREATE TRIGGER host_member_no_primary_bi BEFORE INSERT ON host_member
+        WHEN EXISTS (SELECT 1 FROM principal WHERE id = NEW.principal_id AND is_primary = 1)
+        BEGIN
+          SELECT RAISE(ABORT, 'the primary principal is already the host owner');
+        END;
+        CREATE TRIGGER host_member_added_ai AFTER INSERT ON host_member
+        BEGIN
+          UPDATE host_membership_state SET revision = revision + 1, member_count = member_count + 1 WHERE id = 1;
+        END;
+        CREATE TRIGGER host_member_removed_ad AFTER DELETE ON host_member
+        BEGIN
+          UPDATE host_membership_state SET revision = revision + 1, member_count = member_count - 1 WHERE id = 1;
+        END;
+        CREATE TABLE principal_revocation (
+          principal_id TEXT PRIMARY KEY REFERENCES principal(id) ON DELETE CASCADE,
+          generation INTEGER NOT NULL CHECK (generation > 0)
+        );
+        CREATE TABLE host_invite (
+          id TEXT PRIMARY KEY,
+          secret_hash TEXT NOT NULL UNIQUE,
+          secret TEXT,
+          created_by_principal_id TEXT NOT NULL REFERENCES principal(id),
+          pin_identity_provider TEXT NOT NULL,
+          pin_instance_host TEXT NOT NULL,
+          pin_external_user_id TEXT NOT NULL,
+          pin_login TEXT NOT NULL CHECK (length(trim(pin_login)) > 0),
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          redeemed_at TEXT,
+          redeemed_by_principal_id TEXT REFERENCES principal(id),
+          revoked_at TEXT,
+          redemption_count INTEGER NOT NULL DEFAULT 0 CHECK (redemption_count IN (0, 1))
+        );
+        CREATE INDEX host_invite_order_idx ON host_invite (created_at, id);
+        CREATE TABLE invite_nonce (
+          nonce_hash TEXT PRIMARY KEY NOT NULL,
+          invite_id TEXT NOT NULL,
+          scope TEXT NOT NULL CHECK (scope IN ('workspace', 'host')),
+          authorization_generation INTEGER NOT NULL,
+          issued_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          claimed_at_ms INTEGER
+        ) WITHOUT ROWID;
+        CREATE INDEX invite_nonce_invite_idx ON invite_nonce (invite_id);
+""",
     };
 
     /**

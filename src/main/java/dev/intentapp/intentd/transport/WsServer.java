@@ -27,6 +27,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.function.BiFunction;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -38,8 +40,9 @@ import dev.intentapp.intentd.tls.SelfSignedCert;
 /**
  * The WSS listener (protocol §1.1, §2): one TLS listener per bind address on a
  * shared port, serving {@code GET /health} and the bearer-authenticated
- * JSON-RPC WebSocket at {@code /ws}. Every other path, including the unported
- * {@code /tunnel}, {@code /invite} and {@code /node/*}, is 404.
+ * JSON-RPC WebSocket at {@code /ws}, and the unauthenticated invitation
+ * redemption WebSocket at {@code /invite}. Every other path, including the
+ * unported {@code /tunnel} and {@code /node/*}, is 404.
  */
 public final class WsServer {
     public static final int FIRST_AUTO_PORT = 5181;
@@ -238,6 +241,14 @@ public final class WsServer {
                     socket.close();
                 }
                 case "/ws" -> upgrade(socket, in, out, request);
+                case "/invite" -> {
+                    if (inviteEndpoint == null) {
+                        respond(out, 404, "Not Found", "text/plain", "not found");
+                        socket.close();
+                    } else {
+                        upgradeInvite(socket, in, out, request);
+                    }
+                }
                 default -> {
                     respond(out, 404, "Not Found", "text/plain", "not found");
                     socket.close();
@@ -305,6 +316,80 @@ public final class WsServer {
             connection.run();
         } finally {
             connections.remove(connection);
+        }
+    }
+
+    /** intentd's {@code MAX_INVITE_CONNECTIONS}. */
+    static final int MAX_INVITE_CONNECTIONS = 32;
+
+    /** intentd's {@code MAX_INFLIGHT_INVITE_REQUESTS}. */
+    public static final int MAX_INFLIGHT_INVITE_REQUESTS = 4;
+
+    private final Semaphore invitePermits = new Semaphore(MAX_INVITE_CONNECTIONS);
+    private volatile BiFunction<String, Semaphore, String> inviteEndpoint;
+
+    /**
+     * Serves {@code /invite} (multiplayer): the one unauthenticated endpoint,
+     * given each text frame and its connection's in-flight permits.
+     */
+    public void useInviteEndpoint(BiFunction<String, Semaphore, String> endpoint) {
+        this.inviteEndpoint = endpoint;
+    }
+
+    /**
+     * {@code /invite}: the origin gate, no bearer token, at most 32 open
+     * connections (503 beyond), and a loop that serves only the invite
+     * redemption methods.
+     */
+    private void upgradeInvite(Socket socket, InputStream in, OutputStream out,
+            Request request)
+            throws IOException {
+        if (!originAllowed(request.header("origin"))) {
+            respond(out, 403, "Forbidden", "text/plain", "origin not allowed");
+            socket.close();
+            return;
+        }
+        String key = request.header("sec-websocket-key");
+        if (key == null || key.isBlank()) {
+            respond(out, 400, "Bad Request", "text/plain", "bad request");
+            socket.close();
+            return;
+        }
+        if (!invitePermits.tryAcquire()) {
+            respond(out, 503, "Service Unavailable", "text/plain", "service unavailable");
+            socket.close();
+            return;
+        }
+        try {
+            String accept;
+            try {
+                accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1")
+                        .digest((key.strip() + WS_GUID).getBytes(StandardCharsets.US_ASCII)));
+            } catch (GeneralSecurityException e) {
+                throw new IOException(e);
+            }
+            out.write(("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            socket.setSoTimeout(0);
+            var connection = new WsConnection(socket, in, out, router, options.heartbeatInterval(),
+                    options.heartbeatTimeout());
+            var inflight = new Semaphore(MAX_INFLIGHT_INVITE_REQUESTS);
+            var endpoint = inviteEndpoint;
+            connection.useTextHandler(text -> endpoint.apply(text, inflight));
+            synchronized (this) {
+                if (!isRunning()) {
+                    connection.close(WsConnection.GOING_AWAY, "Server shutting down");
+                    return;
+                }
+                connections.add(connection);
+            }
+            try {
+                connection.run();
+            } finally {
+                connections.remove(connection);
+            }
+        } finally {
+            invitePermits.release();
         }
     }
 

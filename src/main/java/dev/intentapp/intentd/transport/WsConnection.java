@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
@@ -56,6 +57,16 @@ final class WsConnection implements Connection {
     @Override
     public String connectedAt() {
         return connectedAt;
+    }
+
+    /**
+     * {@code /invite}: text frames go here instead of the router (null reply:
+     * none).
+     */
+    private volatile Function<String, String> textHandler;
+
+    void useTextHandler(Function<String, String> handler) {
+        this.textHandler = handler;
     }
 
     private final List<Runnable> closeActions = new ArrayList<>();
@@ -195,7 +206,17 @@ final class WsConnection implements Connection {
                             close(INVALID_PAYLOAD, "invalid UTF-8");
                             return;
                         }
-                        Thread.ofVirtual().start(() -> router.handle(text, this, this::sendText));
+                        var handler = textHandler;
+                        if (handler != null) {
+                            Thread.ofVirtual().start(() -> {
+                                String reply = handler.apply(text);
+                                if (reply != null) {
+                                    sendText(reply);
+                                }
+                            });
+                        } else {
+                            Thread.ofVirtual().start(() -> router.handle(text, this, this::sendText));
+                        }
                     }
                 }
                 case OP_BINARY -> {

@@ -55,6 +55,7 @@ import dev.intentapp.intentd.service.ServerService;
 import dev.intentapp.intentd.service.SettingsService;
 import dev.intentapp.intentd.service.SettingsService.Pin;
 import dev.intentapp.intentd.service.SetupService;
+import dev.intentapp.intentd.service.Sharing;
 import dev.intentapp.intentd.service.SkillService;
 import dev.intentapp.intentd.service.SpecialistService;
 import dev.intentapp.intentd.service.SystemService;
@@ -289,6 +290,7 @@ public final class Main {
             Runtime.getRuntime().addShutdownHook(new Thread(scriptMonitors::close));
             new DraftService(store, events).register(router);
             new PrincipalService(store).register(router);
+            new Sharing(store, events, settings, secrets, cert, wss).register(router);
             agents.useFileTracking(new FileTracking(store, events, agents), router);
             agents.useUsageStats(router);
             agents.useAcceptChanges(secrets, router);
