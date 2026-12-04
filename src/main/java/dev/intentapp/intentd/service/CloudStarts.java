@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -21,6 +22,7 @@ import java.util.logging.Logger;
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.E2bClient.Listed;
 import dev.intentapp.intentd.service.E2bClient.Lost;
 import dev.intentapp.intentd.service.E2bClient.Sandbox;
 import dev.intentapp.intentd.service.RemoteMachines.AddParams;
@@ -749,6 +751,69 @@ final class CloudStarts {
 
     private final Map<String, Activity> activity = new ConcurrentHashMap<>();
 
+    static final int REAP_MINUTES = 10;
+    static final int REAP_GRACE_MINUTES = 15;
+    private volatile long lastReap;
+
+    /**
+     * When the reaper first saw an orphan whose start time it cannot read
+     * (nanoTime).
+     */
+    private final Map<String, Long> firstSeen = new ConcurrentHashMap<>();
+
+    /**
+     * {@code reap}: per entry with a working key, delete every sandbox with
+     * this backend's metadata that no machine row knows and no start in flight
+     * owns, once it is past the reap grace.
+     */
+    void reap(Clock clock) {
+        var known = new HashSet<String>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT cloud_json FROM exposed_machine WHERE cloud_json IS NOT NULL"))) {
+            if (Json.parse((String) r.get("cloud_json")) instanceof Map<?, ?> c && c.get("sandboxId") instanceof String sid) {
+                known.add(sid);
+            }
+        }
+        var keys = new HashSet<String>();
+        for (var e : cloud.entries()) {
+            String key = cloud.savedKey(e.getKey());
+            if (key == null || "key-rejected".equals(e.getValue().get("state")) || !keys.add(key)) {
+                continue;
+            }
+            var client = new E2bClient(key, e.getKey());
+            List<Listed> listed;
+            try {
+                listed = client.list(Map.of("intentBackendId", store.daemonId()));
+            } catch (RpcException ex) {
+                LOG.warning("cloud machines: could not list sandboxes for the reaper");
+                continue;
+            }
+            for (var sb : listed) {
+                if (known.contains(sb.id()) || sb.metadata().get("agentId") instanceof String agent && starts.containsKey(agent)) {
+                    continue;
+                }
+                long ageMs;
+                try {
+                    ageMs = sb.startedAt() == null ? -1 : Duration.between(Instant.parse(sb.startedAt()), Instant.now()).toMillis();
+                } catch (DateTimeParseException ex) {
+                    ageMs = -1;
+                }
+                if (ageMs < 0) {
+                    ageMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstSeen.computeIfAbsent(sb.id(), k -> System.nanoTime()));
+                }
+                if (ageMs < clock.minuteMs() * REAP_GRACE_MINUTES) {
+                    continue;
+                }
+                try {
+                    client.delete(sb.id());
+                    firstSeen.remove(sb.id());
+                    LOG.info("cloud machines: deleted a sandbox no machine knows");
+                } catch (RpcException ex) {
+                    LOG.warning("cloud machines: could not delete an orphan sandbox");
+                }
+            }
+        }
+    }
+
     /**
      * {@code spawn_supervisor}: a check of every cloud machine each half
      * settings minute.
@@ -793,6 +858,11 @@ final class CloudStarts {
     void tick(Clock clock) {
         if (cloud.entries().isEmpty()) {
             return;
+        }
+        long now0 = System.nanoTime();
+        if (lastReap == 0 || now0 - lastReap >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * REAP_MINUTES)) {
+            lastReap = now0;
+            reap(clock);
         }
         for (var r : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NOT NULL"))) {
             String machineId = (String) r.get("id");

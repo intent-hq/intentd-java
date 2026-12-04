@@ -12,11 +12,13 @@ import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -258,6 +260,82 @@ final class E2bClient {
             throw CloudMachines.unavailable("api-error", true, response.statusCode(), "E2B refused the timeout renewal: HTTP " + response.statusCode(),
                     entry);
         }
+    }
+
+    /** One listed sandbox: its id, metadata and start time. */
+    record Listed(String id, Map<String, Object> metadata, String startedAt) {}
+
+    private static String pct(String text) {
+        var out = new StringBuilder();
+        for (byte b : text.getBytes(StandardCharsets.UTF_8)) {
+            int c = b & 0xff;
+            if (Character.isLetterOrDigit(c) && c < 128
+                    || c == '-'
+                    || c == '.'
+                    || c == '_'
+                    || c == '~') {
+                out.append((char) c);
+            } else {
+                out.append(String.format("%%%02X", c));
+            }
+        }
+        return out.toString();
+    }
+
+    /**
+     * {@code list}: the running and paused sandboxes whose metadata has every
+     * pair, following every page ({@code x-next-token}).
+     */
+    @SuppressWarnings("unchecked")
+    List<Listed> list(Map<String, String> metadata) {
+        var inner = new StringBuilder();
+        for (var e : new TreeMap<>(metadata).entrySet()) {
+            if (!inner.isEmpty()) {
+                inner.append('&');
+            }
+            inner.append(pct(e.getKey()))
+                 .append('=')
+                 .append(pct(e.getValue()));
+        }
+        String query = "metadata=" + pct(inner.toString()) + "&state=" + pct("running,paused");
+        var found = new ArrayList<Listed>();
+        String next = null;
+        for (int page = 0; page < 100; page++) {
+            String url = CloudMachines.apiUrl()
+                    + "/v2/sandboxes?"
+                    + query
+                    + (next == null ? "" : "&nextToken=" + pct(next));
+            var request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(60))
+                    .header("X-API-Key", key)
+                    .GET()
+                    .build();
+            var response = send(request, "list");
+            if (response.statusCode() == 401 || response.statusCode() == 403) {
+                throw CloudMachines.keyRejected(response.statusCode(), entry);
+            }
+            if (response.statusCode() / 100 != 2 || !(parseQuiet(response.body()) instanceof List<?> rows)) {
+                throw CloudMachines.unavailable("api-error", true, response.statusCode(), "E2B failed to list the sandboxes: HTTP " + response.statusCode(),
+                        entry);
+            }
+            for (Object o : rows) {
+                if (o instanceof Map<?, ?> m && m.get("sandboxID") instanceof String id) {
+                    found.add(
+                            new Listed(
+                                    id,
+                                    m.get("metadata") instanceof Map<?, ?> md ? (Map<String, Object>) md : Map.of(),
+                                    m.get("startedAt") instanceof String at ? at : null));
+                }
+            }
+            next = response.headers()
+                           .firstValue("x-next-token")
+                           .filter(t -> !t.isEmpty())
+                           .orElse(null);
+            if (next == null) {
+                return found;
+            }
+        }
+        throw CloudMachines.unavailable("api-error", true, null, "E2B failed: the sandbox list did not end", entry);
     }
 
     /** {@code delete}: false when the sandbox was already gone. */
