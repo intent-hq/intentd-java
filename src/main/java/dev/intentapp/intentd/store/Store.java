@@ -1585,6 +1585,10 @@ public final class Store implements AutoCloseable {
 """,
         // Home final stops (node-link.md "Home final stop"): durable until the machine's ack.
         """
+        CREATE TABLE IF NOT EXISTS cloud_provider (
+          id TEXT PRIMARY KEY,
+          json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS home_stop (
           stop_id TEXT PRIMARY KEY,
           workspace_id TEXT NOT NULL,

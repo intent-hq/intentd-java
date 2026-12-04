@@ -53,6 +53,14 @@ final class HostMethods {
                     if (rows.isEmpty() || !ws.equals(rows.getFirst().get("workspace_id"))) {
                         throw RpcException.notFound("not found: agent " + agentId + " not found");
                     }
+                    var remote = agents.remoteAgents;
+                    if (remote != null && remote.placed(agentId)) {
+                        // nodeProtocol 22: run the setup again in the remote agent's kept checkout.
+                        if (caller == null && c != null && c.principalId() != null) {
+                            throw RpcException.forbidden("agent.retrySetup is for the host owner");
+                        }
+                        return remote.retrySetup(ws, agentId, caller != null);
+                    }
                     throw new RpcException(RpcException.INVALID_PARAMS, "Retry setup is for a remote agent's checkout on its machine; this agent has no setup there.", Map.of("code", "setup-retry-not-remote"));
                 });
         // workspace.setHome: homes exist only on an orchestrator, which this port never is.

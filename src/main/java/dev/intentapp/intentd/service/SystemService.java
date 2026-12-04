@@ -293,6 +293,7 @@ public final class SystemService {
         capabilities.put("remoteLinkTraffic", 1L);
         capabilities.put("remoteScripts", 1L);
         capabilities.put("remoteAgentSkills", 1L);
+        capabilities.put("remoteSetupRetry", 1L);
         if (DaemonMode.orchestrator()) {
             // Only an orchestrator keeps workspaces' files on homes.
             capabilities.put("workspaceHomes", 1L);

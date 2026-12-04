@@ -328,6 +328,7 @@ public final class Main {
             var remoteMachines = new RemoteMachines(store, events, secrets, executor);
             remoteMachines.register(router);
             var remoteAgents = new RemoteAgents(store, events, secrets, remoteMachines, workspaces, agents);
+            remoteAgents.useCloudMachines(router);
             workspaces.useInitialAgents(agents.initialAgents());
             var linkTraffic = new LinkTraffic();
             linkTraffic.register(router, events);

@@ -15,6 +15,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
+import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.CheckoutTransfer.Piece;
@@ -35,6 +36,14 @@ final class NodeWorkspaceApi implements Bindings {
 
         /** The negotiated node-link protocol, or 0 without a link. */
         int protocol();
+
+        /**
+         * The agent's setup run once it ends, waiting up to {@code waitMs}
+         * (SetupRetryOutcome).
+         */
+        default Map<String, Object> awaitSetup(long waitMs) {
+            return null;
+        }
     }
 
     private final String workspaceId;
@@ -74,6 +83,12 @@ final class NodeWorkspaceApi implements Bindings {
     /** The launch's commit identity, or null. */
     private final String[] gitIdentity;
 
+    /** {@code ws.workspace.retrySetup} on a link that negotiated nodeProtocol 22. */
+    @Override
+    public boolean offersSetupRetry() {
+        return head.protocol() >= 22;
+    }
+
     @Override
     public String workspacePath() {
         return checkout.toString();
@@ -96,6 +111,15 @@ final class NodeWorkspaceApi implements Bindings {
             throw new HostError(RemoteRouting.forwardRefusal(method));
         }
         Object out = head.call(method, args);
+        if (method.equals(RemoteRouting.RETRY_SETUP_METHOD)) {
+            // The backend started the run; wait for it within the call's budget less 5 s.
+            var left = WorkspaceMcpServer.remainingBudget();
+            long waitMs = left == null ? 25_000 : left.toMillis() - 5_000;
+            var outcome = head.awaitSetup(waitMs);
+            if (outcome != null) {
+                return outcome;
+            }
+        }
         if (method.equals(RemoteRouting.GIT_ROOTS_METHOD)) {
             return resolveRoots(checkout, out);
         }

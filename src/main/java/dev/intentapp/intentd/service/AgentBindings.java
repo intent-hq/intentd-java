@@ -3510,6 +3510,17 @@ final class AgentBindings implements Bindings {
     private Object workspace(String method, Map<?, ?> a) {
         String ws = session.workspaceId;
         switch (method) {
+            case "retrySetup" -> {
+                // A remote agent's own retry, forwarded from its machine (nodeProtocol 22).
+                var p = new LinkedHashMap<String, Object>();
+                p.put("workspaceId", ws);
+                p.put("agentId", session.id);
+                try {
+                    return CallerAgent.runAs(session.id, () -> runtime.router.call("agent.retrySetup", p, null));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+            }
             case "info" -> {
                 var w = workspaceRow(ws);
                 if (w == null && !WorkspaceService.CHIEF_ID.equals(ws)) {

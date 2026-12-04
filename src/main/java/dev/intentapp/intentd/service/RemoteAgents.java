@@ -1055,7 +1055,9 @@ public final class RemoteAgents implements RemoteHost {
                 && l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL
                 && s.parentAgentId == null
                 && !s.isBackground
-                && r.get("checkout_of") == null) {
+                && (r.get("checkout_of") == null
+                        // nodeProtocol 23: a top-level agent in a home checkout gets forge too.
+                        || r.get("checkout_of") instanceof String co && co.startsWith("home:") && l.protocol >= FORGE_IN_HOME_PROTOCOL)) {
             // A top-level agent pushes to the workspace branch on GitHub when the machine holds a token.
             try {
                 connector.forgeBind.get(FORGE_WAIT_MS, TimeUnit.MILLISECONDS);
@@ -1304,6 +1306,98 @@ public final class RemoteAgents implements RemoteHost {
     }
 
     static final int SESSION_META_PROTOCOL = 21;
+    static final int FORGE_IN_HOME_PROTOCOL = 23;
+    static final int SETUP_RETRY_PROTOCOL = 22;
+
+    private static RpcException retryRefusal(String code, String message) {
+        return new RpcException(RpcException.INVALID_PARAMS, message, new LinkedHashMap<String, Object>(Map.of("code", code)));
+    }
+
+    /**
+     * {@code agent.retrySetup} (nodes.md "Retrying a remote agent's setup"):
+     * the checks in order (not remote, shared, state, the turn rule, the link,
+     * the script), then one {@code setupRetry} and its reply within 10 s.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> retrySetup(String ws, String agentId, boolean byAgent) {
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS machine_name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+        if (rows.isEmpty() || !(rows.getFirst().get("setup_json") instanceof String sj) || !(Json.parse(sj) instanceof Map<?, ?> setupNow)) {
+            throw retryRefusal("setup-retry-not-remote", "Retry setup is for a remote agent's checkout on its machine; this agent has no setup there.");
+        }
+        var r = rows.getFirst();
+        if (r.get("checkout_of") != null) {
+            throw retryRefusal("setup-retry-shared-checkout", "setup-retry-shared-checkout: this agent works in another agent's checkout or in a home; retry the setup of the checkout's owner");
+        }
+        String state = String.valueOf(setupNow.get("state"));
+        if (!state.equals("failed") && !state.equals("running")) {
+            throw retryRefusal("setup-retry-not-failed", "setup-retry-not-failed: the agent's setup is " + state);
+        }
+        if (!byAgent && agents.runtime.isBusy(agentId)) {
+            throw retryRefusal("agent-busy", "agent-busy: the agent is running a turn; retry when the turn ends");
+        }
+        String nodeId = (String) r.get("node_id");
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        NodeLink l;
+        try {
+            c.ensure();
+            l = c.link;
+        } catch (RuntimeException e) {
+            l = null;
+        }
+        if (l == null) {
+            throw new RpcException(RpcException.INTERNAL, "machine-unreachable: " + r.get("machine_name") + " could not be reached",
+                    new LinkedHashMap<String, Object>(Map.of("code", "machine-unreachable")));
+        }
+        if (l.protocol < SETUP_RETRY_PROTOCOL) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "machine-update-required");
+            data.put("update", "machine");
+            data.put("reason", "setup-retry");
+            throw new RpcException(RpcException.INVALID_PARAMS, "machine-update-required: update Intent on " + r.get("machine_name") + " to retry its setup", data);
+        }
+        var setupFn = setupSource;
+        var setup = setupFn == null ? null : setupFn.apply(ws);
+        if (setup == null) {
+            throw retryRefusal("setup-retry-no-script", "setup-retry-no-script: the workspace has no setup script now");
+        }
+        String requestId = UUID.randomUUID().toString();
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "setupRetry");
+        frame.put("requestId", requestId);
+        frame.put("agentId", agentId);
+        frame.put("setup", setup);
+        var reply = new CompletableFuture<Map<String, Object>>();
+        c.homeReplies.put(requestId, reply);
+        Map<String, Object> got;
+        try {
+            got = l.send(frame) ? reply.get(10, TimeUnit.SECONDS) : null;
+        } catch (Exception e) {
+            got = null;
+        } finally {
+            c.homeReplies.remove(requestId);
+        }
+        if (got == null) {
+            throw new RpcException(RpcException.INTERNAL, "machine-unreachable: " + r.get("machine_name") + " did not answer the setup retry",
+                    new LinkedHashMap<String, Object>(Map.of("code", "machine-unreachable")));
+        }
+        if (!"started".equals(got.get("outcome"))) {
+            String error = got.get("error") instanceof String e ? e : "node-setup-retry-not-running";
+            String code = error.startsWith("node-setup-retry-shared")
+                    ? "setup-retry-shared-checkout"
+                    : error.startsWith("node-setup-retry-not-failed") ? "setup-retry-not-failed" : "agent-not-running";
+            throw retryRefusal(code, code + ": " + error);
+        }
+        var running = new LinkedHashMap<String, Object>();
+        running.put("state", "running");
+        if (got.get("startedAt") instanceof String at) {
+            running.put("startedAt", at);
+        }
+        setSetup(ws, agentId, running);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", agentId);
+        out.put("setup", running);
+        return out;
+    }
 
     /** Agents whose last launch carried the instructions in sessionMeta. */
     private final Set<String> metaLaunches = ConcurrentHashMap.newKeySet();
@@ -1319,6 +1413,11 @@ public final class RemoteAgents implements RemoteHost {
      */
     public void routeHomes(Router router) {
         homes.route(router);
+    }
+
+    /** Startup wiring: the owner's cloud machine entries (E2B). */
+    public void useCloudMachines(Router router) {
+        new CloudMachines(store, events, secrets).register(router);
     }
 
     /**
@@ -2355,6 +2454,16 @@ public final class RemoteAgents implements RemoteHost {
                         return;
                     }
                     homes.onPty(machineId, frame);
+                }
+                case "setupRetryReply" -> {
+                    if (l.protocol < SETUP_RETRY_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = homeReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
+                    }
                 }
                 case "homeOpenReply", "homePushReply", "homeCallReply" -> {
                     if (l.protocol < Homes.HOMES_PROTOCOL) {

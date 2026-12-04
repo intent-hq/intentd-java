@@ -533,6 +533,16 @@ final class MachineRunner {
                     // deleted below
                 }
             }
+            if (h.cache != null && run(h.cache, gitEnv(), "git", "rev-parse", "--verify",
+                    "-q", "refs/heads/intent/home/" + homeId)
+                    != null) {
+                // The home's GitHub branch goes with its checkout (nodeProtocol 23).
+                try {
+                    git(h.cache, "branch", "-D", "intent/home/" + homeId);
+                } catch (IOException ignored) {
+                    // a stale branch stays in the cache
+                }
+            }
             deleteTree(dir.resolve("homes").resolve(homeId));
         }
         leaseHomes.remove(homeId);
@@ -688,6 +698,98 @@ final class MachineRunner {
         } catch (RuntimeException e) {
             // The terminal is ending; its ptyExited follows.
         }
+    }
+
+    /**
+     * {@code setupRetry}: the setup again in the agent's own kept checkout;
+     * {@code started} once {@code setupStarted} is journaled, or {@code refused}.
+     */
+    @SuppressWarnings("unchecked")
+    private void setupRetry(NodeLink l, Map<String, Object> f) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "setupRetryReply");
+        reply.put("requestId", f.get("requestId"));
+        reply.put("agentId", f.get("agentId"));
+        var a = agents.get(String.valueOf(f.get("agentId")));
+        if (a == null || a.checkout == null || a.setupResult == null) {
+            reply.put("outcome", "refused");
+            reply.put("error", "node-setup-retry-not-running: the agent does not run here, or its launch has not settled its setup");
+            l.send(reply);
+            return;
+        }
+        if (a.owner != null) {
+            reply.put("outcome", "refused");
+            reply.put("error", "node-setup-retry-shared: the agent works in another checkout; only its owner runs the setup");
+            l.send(reply);
+            return;
+        }
+        if ("running".equals(a.setupResult)) {
+            // A retry under way: join it.
+            reply.put("outcome", "started");
+            reply.put("startedAt", a.setupStartedAt);
+            l.send(reply);
+            return;
+        }
+        if (!"failed".equals(a.setupResult)) {
+            reply.put("outcome", "refused");
+            reply.put("error", "node-setup-retry-not-failed: the checkout's setup is " + a.setupResult);
+            l.send(reply);
+            return;
+        }
+        var setup = (Map<String, Object>) f.get("setup");
+        Path state = a.checkout.getParent().resolve("setup.state");
+        a.setupSeq = 0;
+        Thread.ofVirtual()
+                .name("setup-retry-" + a.agentId)
+                .start(() -> runSetup(a, setup, state,
+                        () -> {
+                            reply.put("outcome", "started");
+                            reply.put("startedAt", a.setupStartedAt);
+                            l.send(reply);
+                        }));
+    }
+
+    /**
+     * The agent's own retry waits for the run (SetupRetryOutcome) up to {@code
+     * waitMs}.
+     */
+    Map<String, Object> awaitSetup(String agentId, long waitMs) {
+        var a = agents.get(agentId);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitMs));
+        while (a != null && "running".equals(a.setupResult) && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        if (a == null) {
+            out.put("state", "running");
+            return out;
+        }
+        out.put("state",
+                "running".equals(a.setupResult)
+                        ? "running"
+                        : "completed".equals(a.setupResult) ? "completed" : "failed");
+        if (!"running".equals(a.setupResult)) {
+            if (a.setupExitCode != null) {
+                out.put("exitCode", a.setupExitCode);
+            }
+            if (a.setupError != null) {
+                out.put("error", a.setupError);
+            }
+            if (a.setupFinishedAt != null) {
+                out.put("finishedAt", a.setupFinishedAt);
+            }
+        }
+        if (a.setupStartedAt != null) {
+            out.put("startedAt", a.setupStartedAt);
+        }
+        synchronized (a.setupTail) {
+            out.put("output", a.setupTail.toString());
+        }
+        return out;
     }
 
     /** A debounced home/wip push after a home call that writes. */
@@ -1068,6 +1170,23 @@ final class MachineRunner {
 
         /** A sharing agent's owner is a home ({@code owner} holds the homeId). */
         volatile boolean ownerIsHome;
+
+        /**
+         * The last setup run's result, timing and failure (the retry and its
+         * outcome).
+         */
+        volatile String setupResult;
+
+        volatile String setupStartedAt;
+
+        volatile String setupFinishedAt;
+
+        volatile Long setupExitCode;
+
+        volatile String setupError;
+
+        /** The last 4 KiB of the current setup run's output. */
+        final StringBuilder setupTail = new StringBuilder();
 
         /** {@code launch.sessionMeta.new}: the provider session _meta, or null. */
         volatile Map<String, Object> sessionMeta;
@@ -1602,6 +1721,12 @@ final class MachineRunner {
                 }
                 ptyControl(l, frame);
             }
+            case "setupRetry" -> {
+                if (l.protocol < 22 || !Set.of("type", "requestId", "agentId", "setup").equals(frame.keySet()) || !(frame.get("setup") instanceof Map<?, ?>)) {
+                    return false;
+                }
+                setupRetry(l, frame);
+            }
             case "homeCall" -> {
                 if (l.protocol < HOMES_PROTOCOL
                         || !Set.of("type", "requestId", "workspaceId", "homeId", "method", "params",
@@ -1826,8 +1951,12 @@ final class MachineRunner {
         }
         agents.put(agentId, a);
         if (forge != null) {
+            boolean homeRef = f.get("checkoutOf") instanceof Map<?, ?>;
+            if (homeRef && protocol() < 23) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
             if (a.isSubAgent
-                    || f.get("checkoutOf") != null
+                    || f.get("checkoutOf") != null && !homeRef
                     || !FORGE_REMOTE.matcher(forge.get("remoteUrl")).matches()
                     || !validBranch(forge.get("branch"))) {
                 exited(a, null, CHECKOUT + ": the launch's forge branch or remote is not usable");
@@ -1879,6 +2008,9 @@ final class MachineRunner {
                             } catch (InterruptedException e) {
                                 return;
                             }
+                        }
+                        if (a.forge != null) {
+                            applyHomeForge(a, home);
                         }
                         try {
                             spawn(a, provider, model, effort);
@@ -2047,6 +2179,78 @@ final class MachineRunner {
      * commit, and the worktree-scoped origin and upstream, so a plain {@code
      * git push} updates the workspace branch on GitHub.
      */
+    /**
+     * Forge in a home (nodeProtocol 23): the shared home checkout changes as
+     * little as it can. A detached HEAD with no operation in progress and no
+     * {@code intent/home/<homeId>} branch gets that branch at HEAD (files and
+     * index unchanged); the branch gets the worktree-scoped origin and
+     * upstream. A failure is logged and never fails the launch.
+     */
+    private void applyHomeForge(Hosted a, Hosted home) {
+        String local = "intent/home/" + home.agentId;
+        String remoteUrl = a.forge.get("remoteUrl");
+        String branch = a.forge.get("branch");
+        Path checkout = home.checkout;
+        try {
+            boolean detached = run(checkout, gitEnv(), "git", "symbolic-ref", "-q",
+                    "HEAD")
+                    == null;
+            String gitDir = run(checkout, gitEnv(), "git", "rev-parse", "--absolute-git-dir");
+            boolean busy = false;
+            if (gitDir != null) {
+                Path g = Path.of(gitDir.strip());
+                for (String marker : List.of("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")) {
+                    busy |= Files.exists(g.resolve(marker));
+                }
+            }
+            boolean exists = run(checkout, gitEnv(), "git", "rev-parse", "--verify",
+                    "-q", "refs/heads/" + local)
+                    != null;
+            if (detached && !busy && !exists) {
+                git(checkout, "checkout", "-q", "-b", local);
+            }
+            enableWorktreeConfig(checkout);
+            git(checkout, "config", "--worktree", "remote.origin.url", remoteUrl);
+            git(checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+            git(checkout, "config", "--worktree", "branch." + local + ".remote", "origin");
+            git(checkout, "config", "--worktree", "branch." + local + ".merge",
+                    "refs/heads/" + branch);
+            git(checkout, "config", "--worktree", "push.default", "upstream");
+            String current = run(checkout, gitEnv(), "git", "symbolic-ref", "-q",
+                    "--short", "HEAD");
+            boolean onBranch = current != null && current.strip().equals(local);
+            a.forgeNote = onBranch ? "This home checkout is on the branch "
+                    + local
+                    + ", whose upstream is "
+                    + branch
+                    + " on "
+                    + remoteUrl
+                    + " (origin). A plain git push updates "
+                    + branch
+                    + " on GitHub; pass --head "
+                    + branch
+                    + " to gh pr create."
+                    : "This home checkout is not on "
+                    + local
+                    + ". Push with git push -u origin <name> from your branch, or git push "
+                    + remoteUrl
+                    + " HEAD:"
+                    + branch
+                    + "; pass --head "
+                    + branch
+                    + " to gh pr create.";
+        } catch (IOException e) {
+            System.getLogger("intentd.machine").log(Level.WARNING, "forge in the home failed: " + e.getMessage());
+            a.forgeNote = "To publish your work, push with git push "
+                          + remoteUrl
+                          + " HEAD:"
+                          + branch
+                          + " and pass --head "
+                          + branch
+                          + " to gh pr create.";
+        }
+    }
+
     private void applyForge(Hosted a) {
         String local = forgeBranch(a.agentId);
         String remoteUrl = a.forge.get("remoteUrl");
@@ -2144,7 +2348,7 @@ final class MachineRunner {
         if (token != null) {
             env.put("GH_TOKEN", token);
         }
-        if (a.forge != null && a.owner == null) {
+        if (a.forge != null && (a.owner == null || a.ownerIsHome)) {
             String entry = GitCredential.GITHUB_HELPER_KEY
                     + "=!"
                     + GitCredential.shQuote(binary)
@@ -2487,6 +2691,11 @@ final class MachineRunner {
         writeState(state, "running");
         var started = body("setupStarted");
         started.put("startedAt", Ids.now());
+        a.setupStartedAt = (String) started.get("startedAt");
+        a.setupResult = "running";
+        synchronized (a.setupTail) {
+            a.setupTail.setLength(0);
+        }
         journal(a, null, started);
         afterStarted.run();
         long timeout = setup.get("timeoutSecs") instanceof Long t && t > 0
@@ -2524,7 +2733,14 @@ final class MachineRunner {
             try (var in = new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)) {
                 int n;
                 while ((n = in.read(buf)) > 0) {
-                    setupOutput(a, a.setupSeq++, new String(buf, 0, n));
+                    String chunk = new String(buf, 0, n);
+                    setupOutput(a, a.setupSeq++, chunk);
+                    synchronized (a.setupTail) {
+                        a.setupTail.append(chunk);
+                        if (a.setupTail.length() > 4096) {
+                            a.setupTail.delete(0, a.setupTail.length() - 4096);
+                        }
+                    }
                 }
             } catch (IOException e) {
                 // The process went away.
@@ -2560,6 +2776,10 @@ final class MachineRunner {
 
     private void finishSetup(Hosted a, Path state, String result,
             Long exitCode, String error) {
+        a.setupResult = result;
+        a.setupFinishedAt = Ids.now();
+        a.setupExitCode = exitCode;
+        a.setupError = error;
         var b = body("setupFinished");
         b.put("state", result);
         if (exitCode != null) {
@@ -2790,6 +3010,11 @@ final class MachineRunner {
                     @Override
                     public int protocol() {
                         return MachineRunner.this.protocol();
+                    }
+
+                    @Override
+                    public Map<String, Object> awaitSetup(long waitMs) {
+                        return MachineRunner.this.awaitSetup(a.agentId, waitMs);
                     }
                 },
                 runtime,
