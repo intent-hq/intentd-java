@@ -2334,6 +2334,42 @@ public final class AgentService {
         runtime.startIdleReaper();
     }
 
+    /**
+     * Starts the descendant-tree sampler and installs the aggregate memory
+     * budget ({@code agents.memoryBudgetMb}, read once at boot: absent = auto,
+     * 0 = off).
+     */
+    public void startMemorySampler() {
+        var tree = new TreeMemory(runtime::localRootPids, TreeMemory.resolveBudget(runtime.setting.apply("agents.memoryBudgetMb")));
+        runtime.tree = tree;
+        tree.start();
+        if (tree.budgetBytes > 0) {
+            Logger.getLogger(AgentService.class.getName()).info("aggregate agent memory budget: " + tree.budgetBytes / TreeMemory.MIB + " MB");
+        }
+    }
+
+    /**
+     * The {@code system.status} tree fields (always present, null until the
+     * first sample) and, while the budget is on, its admission state.
+     */
+    public void memoryStatus(Map<String, Object> m) {
+        var tree = runtime.tree;
+        var s = tree == null ? null : tree.last();
+        m.put("childProcesses", s == null ? null : s.processes());
+        m.put("childMemoryBytes", s == null ? null : s.memoryBytes());
+        m.put("childMemoryPeakBytes", s == null ? null : tree.peak());
+        m.put("agentMemoryBytes", s == null ? null : s.agentBytes());
+        m.put("agentProcessCount", s == null ? null : s.agentCount());
+        if (tree != null && tree.budgetBytes > 0) {
+            m.put("agentMemoryBudgetBytes", tree.budgetBytes);
+            Long charged = tree.chargedNow();
+            if (charged != null) {
+                m.put("agentMemoryChargedBytes", charged);
+            }
+            m.put("queuedSpawns", (long) runtime.queuedSpawns.get());
+        }
+    }
+
     /** The provider profiles (set by {@link #useApps}); null in tests. */
     volatile ProviderService providers;
 

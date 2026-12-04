@@ -94,6 +94,13 @@ final class MachineRunner {
     static final String PROVIDER = "node-provider-unavailable";
     static final String CHECKOUT = "node-checkout-failed";
     static final String PROFILE = "node-profile-unavailable";
+
+    /**
+     * {@code codes::CAPACITY}: the machine's process cap or memory budget
+     * refused the launch.
+     */
+    static final String CAPACITY = "node-capacity";
+
     static final String START = "node-agent-start-failed";
 
     final String credentialId;
@@ -2171,7 +2178,15 @@ final class MachineRunner {
         return b;
     }
 
+    /** The shared registry's key of this binding's agent ({@code Scoped::key}). */
+    private String admissionKey(String agentId) {
+        return "executor:" + credentialId + ":" + agentId;
+    }
+
     private void exited(Hosted a, Integer exitCode, String error) {
+        if (runtime != null && agents.get(a.agentId) == a) {
+            runtime.releaseRemote(admissionKey(a.agentId));
+        }
         var b = body("exited");
         if (exitCode != null) {
             b.put("exitCode", (long) exitCode);
@@ -2316,6 +2331,20 @@ final class MachineRunner {
                 exited(a, null, PROFILE + ": " + e.getMessage());
                 return;
             }
+        }
+        // Node capacity: the machine's own limits (process cap and memory budget), shared with its local
+        // agents. Refused at once, never queued; the backend retries at the agent's next prompt.
+        var refusal = runtime == null ? null : runtime.admitRemote(admissionKey(agentId));
+        if (refusal != null) {
+            String detail = "memory".equals(refusal.get("limit")) ? ((Long) refusal.get("chargedMemoryBytes")) / (1024 * 1024) + " of " + ((Long) refusal.get("memoryBudgetBytes")) / (1024 * 1024) + " MiB agent memory in use" : refusal.get("runningAgents") + " of " + refusal.get("agentCap") + " agents running";
+            var b = body("exited");
+            b.put("error", CAPACITY + ": " + detail);
+            if (protocol() >= 6) {
+                b.put("failure", Map.of("code", CAPACITY, "data", refusal));
+            }
+            agents.remove(agentId, a);
+            journal(a, null, b);
+            return;
         }
         if (f.get("checkoutOf") instanceof Map<?, ?> homeRef) {
             // A home-sharing agent (nodeProtocol 19): it works in that home checkout.
@@ -3352,6 +3381,8 @@ final class MachineRunner {
             }
             if (!a.stopping && a.process == p) {
                 exited(a, p.exitValue(), null);
+            } else if (a.process == p && runtime != null && agents.get(a.agentId) == a) {
+                runtime.releaseRemote(admissionKey(a.agentId));
             }
         });
     }

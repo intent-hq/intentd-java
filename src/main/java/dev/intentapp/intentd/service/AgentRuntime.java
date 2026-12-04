@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
@@ -92,6 +93,215 @@ final class AgentRuntime {
     /** Agents with a live provider process. */
     int liveCount() {
         return live.size();
+    }
+
+    /**
+     * Remote (executor) launches admitted against the shared limits, by
+     * registry key; they count with local processes and are never evicted.
+     */
+    final Set<String> remoteAdmitted = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code ProcessRegistry::size}: local provider processes plus admitted
+     * remote launches.
+     */
+    int registrySize() {
+        int local = 0;
+        for (var l : live.values()) {
+            if (l.provider != null) {
+                local++;
+            }
+        }
+        return local + remoteAdmitted.size();
+    }
+
+    /**
+     * {@code reclaim_for_remote} then {@code try_admit}: while a limit would
+     * deny the launch, take back an idle local process (the slot cap's least
+     * recently used; for the budget the largest attributed, and only when the
+     * idle ones together could clear the overshoot); never while a local
+     * spawn waits. Then admit, or return the {@code CapacityRefusal} (the
+     * budget's wins). A key already admitted (a relaunch) stays admitted.
+     */
+    Map<String, Object> admitRemote(String key) {
+        if (remoteAdmitted.contains(key)) {
+            return null;
+        }
+        while (queuedSpawns.get() == 0 && reclaimOneForRemote()) {
+            // Re-evaluate after each eviction.
+        }
+        int used = registrySize();
+        int cap = processCap();
+        var t = tree;
+        long over = t == null ? -1 : t.denies(used);
+        if (over >= 0) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("limit", "memory");
+            m.put("chargedMemoryBytes", over);
+            m.put("memoryBudgetBytes", t.budgetBytes);
+            return m;
+        }
+        if (used >= cap) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("limit", "count");
+            m.put("runningAgents", (long) used);
+            m.put("agentCap", (long) cap);
+            return m;
+        }
+        if (t != null) {
+            t.adjust(1);
+        }
+        remoteAdmitted.add(key);
+        return null;
+    }
+
+    /** {@code deregister} of a remote entry. */
+    void releaseRemote(String key) {
+        var t = tree;
+        if (remoteAdmitted.remove(key) && t != null) {
+            t.adjust(-1);
+        }
+    }
+
+    /**
+     * {@code evict_while_over_budget}: while the charge is over the budget,
+     * evict idle local processes largest attributed first (agents with
+     * running workers last), re-checking before each kill; no TTL and no spawn
+     * needed. Each eviction credits the victim's attributed bytes.
+     */
+    int reapOverBudget() {
+        var t = tree;
+        if (t == null || t.denies(registrySize()) < 0) {
+            return 0;
+        }
+        var idle = new ArrayList<Entry<String, Live>>();
+        for (var e : live.entrySet()) {
+            var l = e.getValue();
+            if (l.provider != null && l.transcript == null && !isBusy(e.getKey())) {
+                idle.add(e);
+            }
+        }
+        idle.sort(
+                (a, b) -> {
+                    boolean wa = workers.hasRunningWorkers(a.getKey());
+                    boolean wb = workers.hasRunningWorkers(b.getKey());
+                    if (wa != wb) {
+                        return wa ? 1 : -1;
+                    }
+                    int c = Long.compare(t.attributed(b.getKey()), t.attributed(a.getKey()));
+                    return c != 0 ? c : Long.compare(b.getValue().activity.idleMs(),
+                            a.getValue().activity.idleMs());
+                });
+        int evicted = 0;
+        for (var e : idle) {
+            if (t.denies(registrySize()) < 0) {
+                break;
+            }
+            String id = e.getKey();
+            Live l = e.getValue();
+            if (!tryBegin(id)) {
+                continue;
+            }
+            try {
+                if (live.get(id) != l || l.transcript != null) {
+                    continue;
+                }
+                int used = registrySize();
+                LOG.info("process registry: over-budget idle process evicted: " + id);
+                Session victim = l.session;
+                if (victim != null) {
+                    publishProcessEvent("agent:process:evicted", id, victim.workspaceId, used, processCap(),
+                            "memory-budget");
+                }
+                long attributed = t.attributed(id);
+                McpService.reapProcess(l.process);
+                l.cleanup.run();
+                live.remove(id, l);
+                t.adjust(-1);
+                t.creditExtra(attributed - TreeMemory.PROVISIONAL_AGENT_BYTES);
+                evicted++;
+            } finally {
+                busy.remove(id);
+            }
+        }
+        return evicted;
+    }
+
+    /** One eviction for a remote launch; false when none is needed or possible. */
+    private boolean reclaimOneForRemote() {
+        int used = registrySize();
+        int cap = processCap();
+        var t = tree;
+        long over = t == null ? -1 : t.denies(used);
+        var idle = new ArrayList<Entry<String, Live>>();
+        for (var e : live.entrySet()) {
+            var l = e.getValue();
+            if (l.provider != null && l.transcript == null && !isBusy(e.getKey())) {
+                idle.add(e);
+            }
+        }
+        String reason;
+        if (over >= 0) {
+            long reclaimable = idle.stream()
+                                   .mapToLong(e -> t.attributed(e.getKey()))
+                                   .sum();
+            if (over - reclaimable >= t.budgetBytes) {
+                return false;
+            }
+            idle.sort((a, b) -> {
+                boolean wa = workers.hasRunningWorkers(a.getKey());
+                boolean wb = workers.hasRunningWorkers(b.getKey());
+                if (wa != wb) {
+                    return wa ? 1 : -1;
+                }
+                return Long.compare(t.attributed(b.getKey()), t.attributed(a.getKey()));
+            });
+            reason = "memory-budget";
+        } else if (used >= cap) {
+            idle.sort((a, b) -> {
+                boolean wa = workers.hasRunningWorkers(a.getKey());
+                boolean wb = workers.hasRunningWorkers(b.getKey());
+                if (wa != wb) {
+                    return wa ? 1 : -1;
+                }
+                return Long.compare(b.getValue().activity.idleMs(),
+                        a.getValue().activity.idleMs());
+            });
+            reason = "slots";
+        } else {
+            return false;
+        }
+        for (var e : idle) {
+            String id = e.getKey();
+            Live l = e.getValue();
+            if (!tryBegin(id)) {
+                continue;
+            }
+            try {
+                if (live.get(id) != l || l.transcript != null) {
+                    continue;
+                }
+                Session victim = l.session;
+                LOG.info("process registry: LRU idle process evicted for a remote launch (" + reason + "): " + id);
+                if (victim != null) {
+                    publishProcessEvent("agent:process:evicted", id, victim.workspaceId, used, cap, reason);
+                }
+                long attributed = t == null ? 0 : t.attributed(id);
+                McpService.reapProcess(l.process);
+                l.cleanup.run();
+                live.remove(id, l);
+                if (t != null) {
+                    t.adjust(-1);
+                    if ("memory-budget".equals(reason)) {
+                        t.creditExtra(attributed - TreeMemory.PROVISIONAL_AGENT_BYTES);
+                    }
+                }
+                return true;
+            } finally {
+                busy.remove(id);
+            }
+        }
+        return false;
     }
 
     /** The send queues, set by {@link AgentService}. */
@@ -545,11 +755,26 @@ final class AgentRuntime {
     /** {@code spawn_idle_reap_loop}: the TTL sweep, off when the TTL is 0. */
     void startIdleReaper() {
         Object m = setting.apply("agents.idleReapMinutes");
-        long[] timings = reapTimings(m instanceof Number n ? n.longValue() : 10);
-        if (timings == null) {
+        long[] ttlTimings = reapTimings(m instanceof Number n ? n.longValue() : 10);
+        var t0 = tree;
+        boolean budget = t0 != null && t0.budgetBytes > 0;
+        if (ttlTimings == null && !budget) {
             LOG.info("idle agent reaping disabled (agents.idleReapMinutes = 0)");
             return;
         }
+        // spawn_idle_reap_loop: with the budget on, the sweep runs at least every 30 s (the budget drain's
+        // reaction time); with TTL reaping off it runs only the drain.
+        long floor = 30_000;
+        String drainSeam = System.getenv("INTENTD_BUDGET_DRAIN_MS");
+        if (budget && drainSeam != null) {
+            // A Java test seam: the budget drain's cadence (intentd's is the fixed 30 s floor).
+            try {
+                floor = Math.max(50, Long.parseLong(drainSeam.strip()));
+            } catch (NumberFormatException ignored) {
+                // The floor.
+            }
+        }
+        long[] timings = ttlTimings == null ? new long[] {-1, floor} : new long[] {ttlTimings[0], budget ? Math.min(ttlTimings[1], floor) : ttlTimings[1]};
         Thread.ofVirtual()
                 .name("idle-reaper")
                 .start(() -> {
@@ -560,9 +785,17 @@ final class AgentRuntime {
                             return;
                         }
                         try {
-                            int reaped = reapIdleOlderThan(timings[0]);
-                            if (reaped > 0) {
-                                LOG.info("idle agent sweep evicted " + reaped + " idle agents");
+                            if (timings[0] > 0) {
+                                int reaped = reapIdleOlderThan(timings[0]);
+                                if (reaped > 0) {
+                                    LOG.info("idle agent sweep evicted " + reaped + " idle agents");
+                                }
+                            }
+                            if (budget) {
+                                int drained = reapOverBudget();
+                                if (drained > 0) {
+                                    LOG.info("over-budget sweep evicted " + drained + " idle agents");
+                                }
                             }
                         } catch (RuntimeException e) {
                             LOG.warning("idle agent sweep failed: " + e.getMessage());
@@ -587,11 +820,36 @@ final class AgentRuntime {
      * evicted ({@code agent:process:evicted} reason {@code slots}; agents with
      * running workers last); with none to evict the spawn waits ({@code
      * agent:process:queued}, then {@code agent:process:resumed} when
-     * admitted). Claim-before-kill as in the TTL sweep. Port difference: no
-     * memory-budget admission.
+     * admitted). Claim-before-kill as in the TTL sweep. The aggregate memory
+     * budget is checked first ({@link TreeMemory#denies}); its refusal wins the
+     * reason ({@code memory-budget}) when both limits bind.
      */
     private void admitSpawn(Session s) {
-        boolean queued = false;
+        try {
+            admitSpawnLoop(s);
+        } finally {
+            if (queuedFlag.remove(s.id)) {
+                queuedSpawns.decrementAndGet();
+            }
+        }
+    }
+
+    /**
+     * The aggregate memory budget's sampler and state, or null before boot
+     * wires it.
+     */
+    volatile TreeMemory tree;
+
+    /**
+     * Spawns waiting at the gate (slot cap or memory budget), for {@code
+     * system.status}.
+     */
+    final AtomicInteger queuedSpawns = new AtomicInteger();
+
+    private final Set<String> queuedFlag = ConcurrentHashMap.newKeySet();
+
+    private void admitSpawnLoop(Session s) {
+        String queued = null;
         while (!shuttingDown) {
             int cap = processCap();
             var others = new ArrayList<Entry<String, Live>>();
@@ -600,10 +858,19 @@ final class AgentRuntime {
                     others.add(e);
                 }
             }
-            if (others.size() < cap) {
-                if (queued) {
+            // The budget wins the label when both limits bind: a freed slot alone cannot clear it.
+            var t = tree;
+            int used = others.size() + remoteAdmitted.size();
+            long over = t == null ? -1 : t.denies(used);
+            String reason = over >= 0 ? "memory-budget" : "slots";
+            if (used < cap && over < 0) {
+                if (t != null) {
+                    // Charged now: the spawn shows in a tree sample only up to a sampling period later.
+                    t.adjust(1);
+                }
+                if (queued != null) {
                     publishProcessEvent("agent:process:resumed", s.id, s.workspaceId, others.size(), cap,
-                            "slots");
+                            queued);
                 }
                 return;
             }
@@ -628,14 +895,17 @@ final class AgentRuntime {
                         continue;
                     }
                     Session victim = l.session;
-                    LOG.info("process registry: idle process evicted (slot cap): " + id);
+                    LOG.info("process registry: idle process evicted (" + reason + "): " + id);
                     if (victim != null) {
                         publishProcessEvent("agent:process:evicted", id, victim.workspaceId, others.size(), cap,
-                                "slots");
+                                reason);
                     }
                     McpService.reapProcess(l.process);
                     l.cleanup.run();
                     live.remove(id, l);
+                    if (t != null) {
+                        t.adjust(-1);
+                    }
                     evicted = true;
                 } finally {
                     busy.remove(id);
@@ -645,11 +915,14 @@ final class AgentRuntime {
             if (evicted) {
                 continue;
             }
-            if (!queued) {
-                queued = true;
-                LOG.info("process registry: at the cap, spawn queued: " + s.id);
+            if (queued == null) {
+                queued = reason;
+                if (queuedFlag.add(s.id)) {
+                    queuedSpawns.incrementAndGet();
+                }
+                LOG.info(over >= 0 ? "process registry: spawn queued (aggregate memory budget): " + s.id + " charged " + over + " of " + t.budgetBytes : "process registry: at the cap, spawn queued: " + s.id);
                 publishProcessEvent("agent:process:queued", s.id, s.workspaceId, others.size(), cap,
-                        "slots");
+                        reason);
             }
             try {
                 Thread.sleep(250);
@@ -1393,6 +1666,35 @@ final class AgentRuntime {
     }
 
     /** The pid of each live agent's provider process. */
+    /**
+     * Idle local provider processes a remote launch could take back; none
+     * while a local spawn waits at the gate.
+     */
+    int idleLocalCount() {
+        if (queuedSpawns.get() > 0) {
+            return 0;
+        }
+        int n = 0;
+        for (var e : live.entrySet()) {
+            var l = e.getValue();
+            if (l.provider != null && l.transcript == null && !isBusy(e.getKey())) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** Live local provider processes by agent (the memory budget's agent roots). */
+    Map<String, Long> localRootPids() {
+        var out = new LinkedHashMap<String, Long>();
+        live.forEach((id, l) -> {
+            if (l.provider != null && l.process != null && l.process.isAlive()) {
+                out.put(id, l.process.pid());
+            }
+        });
+        return out;
+    }
+
     Map<String, Long> livePids() {
         var out = new LinkedHashMap<String, Long>();
         live.forEach((id, l) -> {

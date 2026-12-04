@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.regex.Pattern;
@@ -52,6 +53,13 @@ public final class SystemService {
         this.shutdown = shutdown;
         this.wss = wss;
         this.cert = cert;
+    }
+
+    private volatile Consumer<Map<String, Object>> statusExtras;
+
+    /** Adds fields to {@code system.status} (the agent memory tree and budget). */
+    public void useStatusExtras(Consumer<Map<String, Object>> extras) {
+        this.statusExtras = extras;
     }
 
     public void register(Router router) {
@@ -331,6 +339,10 @@ public final class SystemService {
         m.put("pid", ProcessHandle.current().pid());
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
         m.put("nativeImage", System.getProperty("org.graalvm.nativeimage.imagecode") != null);
+        var extra = statusExtras;
+        if (extra != null) {
+            extra.accept(m);
+        }
         return m;
     }
 

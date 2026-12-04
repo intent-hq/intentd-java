@@ -831,15 +831,29 @@ public final class Executor implements NodeEndpoints {
         caps.put("platform", platform());
         caps.put("intentdVersion", Version.DAEMON);
         var capacity = new LinkedHashMap<String, Object>();
-        capacity.put("runningAgents", (long) agents.runtime.liveCount());
+        capacity.put("runningAgents", (long) agents.runtime.registrySize());
         // The process registry's cap: agents.maxConcurrent, else the RAM-based default.
         capacity.put("agentCap", (long) agents.runtime.processCap());
-        capacity.put("chargedMemoryBytes", 0L);
-        if (settings.effective("agents.memoryBudgetMb") instanceof Long mb && mb > 0) {
-            capacity.put("memoryBudgetBytes", mb * 1024 * 1024);
+        // remote_capacity_facts: the budget's charge and host headroom, and the idle local processes a
+        // launch could take back (none while a local spawn waits).
+        var tree = agents.runtime.tree;
+        Long charged = tree == null || tree.budgetBytes <= 0
+                ? null
+                : tree.chargedNow();
+        capacity.put("chargedMemoryBytes", charged == null ? 0L : charged);
+        if (tree != null && tree.budgetBytes > 0) {
+            capacity.put("memoryBudgetBytes", tree.budgetBytes);
         }
-        capacity.put("reclaimableAgents", 0L);
-        capacity.put("hostMemoryShort", false);
+        int reclaimable = agents.runtime.idleLocalCount();
+        if (reclaimable > 0) {
+            capacity.put("reclaimableAgents", (long) reclaimable);
+        }
+        var sample = tree == null || tree.budgetBytes <= 0
+                ? null
+                : tree.last();
+        if (sample != null) {
+            capacity.put("hostMemoryShort", sample.available() == null || sample.available() < tree.hostReserveBytes);
+        }
         caps.put("capacity", capacity);
         var resources = resources();
         if (resources != null) {

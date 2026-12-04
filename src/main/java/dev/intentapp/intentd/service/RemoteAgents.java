@@ -3568,11 +3568,25 @@ public final class RemoteAgents implements RemoteHost {
                 String error = body.get("error") instanceof String e ? e : null;
                 if (error != null) {
                     int colon = error.indexOf(':');
-                    fail(
-                            ws,
-                            agentId,
-                            colon > 0 ? error.substring(0, colon) : "remote-launch-failed",
-                            colon > 0 ? error.substring(colon + 1).strip() : error);
+                    String code = colon > 0 ? error.substring(0, colon) : "remote-launch-failed";
+                    String detail = colon > 0 ? error.substring(colon + 1).strip() : error;
+                    // node-link.md "Capacity refusal on the wire": a node-capacity failure carries its limit;
+                    // the agent stays unstarted and its next prompt retries the launch.
+                    if ("node-capacity".equals(code)
+                            && body.get("failure") instanceof Map<?, ?> failure
+                            && "node-capacity".equals(failure.get("code"))
+                            && failure.get("data") instanceof Map<?, ?> data) {
+                        var err = new LinkedHashMap<String, Object>();
+                        err.put("code", code);
+                        err.put("detail", detail);
+                        err.put("data", data);
+                        err.put("retryable", true);
+                        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_error_json = ? WHERE agent_id = ?",
+                                Json.write(err), agentId));
+                        agentUpdated(ws, agentId);
+                    } else {
+                        fail(ws, agentId, code, detail);
+                    }
                 }
                 if (proxy != null) {
                     proxy.started.complete(error != null ? error : "remote-launch-failed: the agent exited before it started");

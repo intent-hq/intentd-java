@@ -361,7 +361,9 @@ public final class Main {
             new PushRelay(store, secrets, settings, workspaces, agents).register(router, events);
             new FileWatchers(store, events).start();
             new EventRetention(store, settings).start();
+            agents.startMemorySampler();
             agents.startIdleReaper();
+            system.useStatusExtras(agents::memoryStatus);
             var executor = new Executor(store, agents, settings, cert, wss);
             executor.useDataDir(dataDir.toAbsolutePath());
             executor.register(router);
