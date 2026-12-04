@@ -125,7 +125,7 @@ def main():
         "blankName": f("file.attachmentUpload.begin", fileName=" ", sizeBytes=1, sha256="0" * 64),
         "dotdot": f("file.attachmentUpload.begin", fileName="a/..", sizeBytes=1, sha256="0" * 64),
         "unknownWs": err(c.call("file.attachmentUpload.begin", {"workspaceId": "ghost", "fileName": "a", "sizeBytes": 1, "sha256": "0" * 64})),
-        "appPackage": err(c.call("file.attachmentUpload.begin", {"purpose": "app-package", "fileName": "a", "sizeBytes": 1, "sha256": "0" * 64})),
+        "appPackage": err(c.call("file.attachmentUpload.begin", {"purpose": "app-package", "workspaceId": "ghost", "fileName": "a", "sizeBytes": 1, "sha256": "0" * 64})),
         "badPurpose": f("file.attachmentUpload.begin", purpose="x", fileName="a", sizeBytes=1, sha256="0" * 64),
         "unknownUpload": err(c.call("file.attachmentUpload.chunk", {"uploadId": "upload-x", "seq": 0, "data": "aGk="})),
     }

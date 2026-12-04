@@ -39,9 +39,9 @@ def main():
     os.makedirs(sys.argv[2], exist_ok=True)
     root = tempfile.mkdtemp(dir=sys.argv[2])
     bundle(root, "app", manifest(window={"width": 800, "height": 600}))
-    bundle(root, "lvl3", manifest(id="big-app", permissions={"level": 3, "features": []}))
+    bundle(root, "lvl3", manifest(id="big-app", permissions={"level": 3, "features": ["network"]}))
     bundle(root, "net", manifest(id="net-app", permissions={"level": 2, "features": ["network"]}))
-    bundle(root, "scoped", manifest(id="scoped-app", permissions={"level": 2, "features": [], "scopes": {}}))
+    bundle(root, "scoped", manifest(id="scoped-app", permissions={"level": 2, "features": [], "scopes": {"exec": {"commands": ["git"]}}}))
     bundle(root, "badid", manifest(id="X"))
     ws = call("workspace.create", title="Apps", repositoryPath=root, skipWorktree=True)["workspace"]["id"]
     out = {}

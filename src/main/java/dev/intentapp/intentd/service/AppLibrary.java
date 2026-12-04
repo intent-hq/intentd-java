@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -36,6 +37,11 @@ import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AppBundle.Bundle;
 import dev.intentapp.intentd.service.AppBundle.Manifest;
+import dev.intentapp.intentd.service.AppPaths.Policy;
+import dev.intentapp.intentd.service.AppPaths.Root;
+import dev.intentapp.intentd.service.AppScopes.ExecutionPolicy;
+import dev.intentapp.intentd.service.AppScopes.Risk;
+import dev.intentapp.intentd.service.AppScopes.Scopes;
 import dev.intentapp.intentd.service.AttachmentService.PackageClaim;
 import dev.intentapp.intentd.store.Store;
 
@@ -86,6 +92,9 @@ final class AppLibrary implements AppGate {
     private final ProviderService providers;
     private final AttachmentService attachments;
 
+    /** M3: the blocked and sensitive paths. */
+    final Policy policy;
+
     /** App id → running {@code app.complete} calls; guarded by itself. */
     private final Map<String, Integer> inFlight = new HashMap<>();
 
@@ -100,8 +109,25 @@ final class AppLibrary implements AppGate {
     private final Map<String, ArrayDeque<Long>> notify = new HashMap<>();
     private final Map<Connection, Principal> bound = new ConcurrentHashMap<>();
 
-    record Session(Principal principal, String tokenHash, Map<String, Object> result,
-                   List<Connection> connections) {}
+    /**
+     * A live session: its principal, token hash, {@code AppSession} result
+     * (without the token) and connections, and the M3 state: the approved
+     * grant and execution policy, whether the request has {@code $USER_PICK}
+     * for read / write, the session path grants, the pending secret
+     * requests ({@code [name, requestId]}) and the host's blocked paths.
+     */
+    record Session(
+            Principal principal,
+            String tokenHash,
+            Map<String, Object> result,
+            List<Connection> connections,
+            Scopes grant,
+            ExecutionPolicy execPolicy,
+            boolean pickRead,
+            boolean pickWrite,
+            List<Root> pathGrants,
+            List<String[]> secretRequests,
+            List<Path> hostBlocked) {}
 
     AppLibrary(Store store, EventBus events, Path dataDir,
                AgentService agents, ProviderService providers, AttachmentService attachments) {
@@ -110,6 +136,7 @@ final class AppLibrary implements AppGate {
         this.agents = agents;
         this.providers = providers;
         this.attachments = attachments;
+        this.policy = Policy.forDaemon(dataDir);
         this.root = dataDir.resolve("apps");
     }
 
@@ -258,11 +285,23 @@ final class AppLibrary implements AppGate {
             v.put("source", null);
         }
         v.put("open", open);
-        var risk = new LinkedHashMap<String, Object>();
-        risk.put("tier", "standard");
-        risk.put("flags", List.of());
-        v.put("risk", risk);
-        v.put("secrets", List.of());
+        var perms = (Map<String, Object>) record.get("permissions");
+        var requested = Scopes.fromWire(perms.get("scopes"));
+        v.put("risk", AppScopes.risk((List<String>) perms.get("features"), requested == null ? Scopes.EMPTY : requested, policy)
+                .wire());
+        var grant = Scopes.fromWire(approval(record).get("grantedScopes"));
+        var secrets = new ArrayList<Object>();
+        if (grant != null && grant.secrets() != null) {
+            for (String n : grant.secrets().names()) {
+                var e = new LinkedHashMap<String, Object>();
+                e.put("name", n);
+                e.put("provided", secretProvided(record, n));
+                e.put("persisted", secretPersisted(record, n));
+                e.put("requestId", secretRequestId(record, n));
+                secrets.add(e);
+            }
+        }
+        v.put("secrets", secrets);
         if (v.get("publisher") instanceof Map<?, ?> p) {
             ((Map<String, Object>) p).put("verified", false);
         }
@@ -502,7 +541,7 @@ final class AppLibrary implements AppGate {
             var permissions = new LinkedHashMap<String, Object>();
             permissions.put("level", manifest.level());
             permissions.put("features", manifest.features());
-            permissions.put("scopes", new LinkedHashMap<>());
+            permissions.put("scopes", manifest.scopes().wire());
             var record = new LinkedHashMap<String, Object>();
             record.put("id", manifest.id());
             record.put("name", manifest.name());
@@ -526,7 +565,7 @@ final class AppLibrary implements AppGate {
             if (dryRun) {
                 var out = new LinkedHashMap<String, Object>();
                 if (preview != null) {
-                    var grant = proposedGrant(record, preview);
+                    var grant = proposedGrant(record, preview, policy);
                     var shown = new LinkedHashMap<>(record);
                     shown.put("approval",
                             approvedApproval(manifest.level(), grant, bundle.hash()));
@@ -534,7 +573,7 @@ final class AppLibrary implements AppGate {
                     out.put("replaced", replaced);
                     out.put("approvalReset", reset);
                     out.put("dryRun", true);
-                    out.put("risk", ((Map<String, Object>) wire(shown, false, true)).get("risk"));
+                    out.put("risk", grant.risk(policy).wire());
                     return out;
                 }
                 out.put("app", wire(record, false, true));
@@ -576,25 +615,41 @@ final class AppLibrary implements AppGate {
         }
     }
 
-    static Map<String, Object> approvedApproval(long level, List<String> features, String hash) {
+    /** The would-be grant of {@code app.approve} / a preview. */
+    record Grant(List<String> features, Scopes scopes, ExecutionPolicy policy) {
+        Risk risk(Policy paths) {
+            return AppScopes.risk(features, scopes == null ? Scopes.EMPTY : scopes, paths);
+        }
+
+        Object scopesWire() {
+            return scopes == null ? null : scopes.wire();
+        }
+
+        Object policyWire() {
+            return policy == null ? null : policy.wire();
+        }
+    }
+
+    static Map<String, Object> approvedApproval(long level, Grant grant, String hash) {
         var a = new LinkedHashMap<String, Object>();
         a.put("status", "approved");
         a.put("level", level);
-        a.put("features", features);
+        a.put("features", grant.features());
         a.put("bundleHash", hash);
         a.put("approvedAt", Ids.now());
-        a.put("grantedScopes", null);
-        a.put("executionPolicy", null);
+        a.put("grantedScopes", grant.scopesWire());
+        a.put("executionPolicy", grant.policyWire());
         return a;
     }
 
     /**
-     * {@code proposed_grant} for a non-privileged build: the level must equal
-     * the manifest's, the features are a unique subset, and no scope or
-     * execution policy can be granted.
+     * {@code proposed_grant}: the level must equal the manifest's, the
+     * features are a unique subset, and the scopes and execution policy pass
+     * the grant rules.
      */
     @SuppressWarnings("unchecked")
-    static List<String> proposedGrant(Map<String, Object> record, Map<?, ?> params) {
+    static Grant proposedGrant(Map<String, Object> record, Map<?, ?> params,
+            Policy policy) {
         Object rawLevel = params.get("level");
         if (rawLevel == null) {
             throw invalidParams("level is required");
@@ -633,26 +688,34 @@ final class AppLibrary implements AppGate {
         if (!((List<?>) perms.get("features")).containsAll(features)) {
             throw invalidParams("features must be a subset of permissions.features");
         }
-        Object granted = params.get("grantedScopes");
-        if (granted != null) {
-            if (!(granted instanceof Map<?, ?> g)) {
-                throw invalidParams("grantedScopes must be an object");
-            }
-            for (Object k : g.keySet()) {
-                if (!List.of("network", "exec", "fs", "secrets", "openExternal").contains(k)) {
-                    throw invalidParams("grantedScopes.: unknown key " + Toml.rustDebug((String) k));
-                }
-            }
-            for (String k : List.of("network", "exec", "fs", "secrets", "openExternal")) {
-                if (g.containsKey(k)) {
-                    throw invalidParams("grantedScopes." + k + " names a feature that is not granted");
-                }
-            }
-        }
-        if (params.get("executionPolicy") != null) {
-            throw invalidParams("executionPolicy is only allowed when exec is granted");
-        }
-        return features;
+        var requested = Scopes.fromWire(perms.get("scopes"));
+        var grant = AppScopes.checkGrant(requested == null ? Scopes.EMPTY : requested, features,
+                params.get("grantedScopes"), policy);
+        var execPolicy = AppScopes.checkExecutionPolicy(grant, params.get("executionPolicy"));
+        return new Grant(features, grant, execPolicy);
+    }
+
+    /** {@code -32602 risk-not-acknowledged { flags }}. */
+    static RpcException riskNotAcknowledged(List<String> flags) {
+        return AppBundle.appError("risk-not-acknowledged", "the granted scopes have critical flags: riskAcknowledged must be true",
+                Map.of("flags", flags));
+    }
+
+    static Object norm(Object v) {
+        return v == null ? null : Json.parse(Json.write(v));
+    }
+
+    /** Whether a secret value is provided for the app (secrets are ported later). */
+    boolean secretProvided(Map<String, Object> record, String name) {
+        return false;
+    }
+
+    boolean secretPersisted(Map<String, Object> record, String name) {
+        return false;
+    }
+
+    String secretRequestId(Map<String, Object> record, String name) {
+        return null;
     }
 
     private Map<String, Object> uninstall(Params p) {
@@ -708,26 +771,35 @@ final class AppLibrary implements AppGate {
             if (!hash.equals(record.get("bundleHash"))) {
                 throw hashMismatch((String) record.get("bundleHash"));
             }
-            var features = proposedGrant(record, p.raw());
-            optBool(p, "riskAcknowledged");
+            var grant = proposedGrant(record, p.raw(), policy);
+            var features = grant.features();
+            boolean riskAcknowledged = optBool(p, "riskAcknowledged");
             boolean dryRun = optBool(p, "dryRun");
             long level = ((Number) ((Map<?, ?>) record.get("permissions")).get("level"))
                     .longValue();
             if (dryRun) {
                 var preview = new LinkedHashMap<>(record);
-                preview.put("approval", approvedApproval(level, features, hash));
+                preview.put("approval", approvedApproval(level, grant, hash));
                 var out = new LinkedHashMap<String, Object>();
                 out.put("app", wire(preview));
                 out.put("dryRun", true);
-                out.put("risk", wire(preview).get("risk"));
+                out.put("risk", grant.risk(policy).wire());
                 return out;
             }
+            List<String> flags = grant.scopes() == null ? List.of() : AppScopes.criticalFlags(grant.scopes(), policy);
+            if (!flags.isEmpty() && !riskAcknowledged) {
+                throw riskNotAcknowledged(flags);
+            }
             var a = approval(record);
-            if (approvedForInstalledHash(record) && Long.valueOf(level).equals(a.get("level")) && features.equals(a.get("features"))) {
+            boolean sameScopes = Objects.equals(norm(grant.scopesWire()), norm(a.get("grantedScopes"))) && Objects.equals(norm(grant.policyWire()), norm(a.get("executionPolicy")));
+            if (approvedForInstalledHash(record)
+                    && Long.valueOf(level).equals(a.get("level"))
+                    && features.equals(a.get("features"))
+                    && sameScopes) {
                 return Map.of("app", wire(record));
             }
-            boolean grantChanged = "approved".equals(a.get("status")) && !features.equals(a.get("features"));
-            record.put("approval", approvedApproval(level, features, hash));
+            boolean grantChanged = "approved".equals(a.get("status")) && (!features.equals(a.get("features")) || !sameScopes);
+            record.put("approval", approvedApproval(level, grant, hash));
             record.put("updatedAt", Ids.now());
             save(record);
             if (grantChanged) {
@@ -792,6 +864,7 @@ final class AppLibrary implements AppGate {
         requireUser();
         String appId = reqStr(p, "appId");
         Object blocked = p.raw().get("hostBlockedPaths");
+        var hostBlocked = new ArrayList<Path>();
         if (blocked != null) {
             if (!(blocked instanceof List<?> items)) {
                 throw invalidParams("hostBlockedPaths must be an array");
@@ -801,11 +874,12 @@ final class AppLibrary implements AppGate {
             }
             for (Object it : items) {
                 if (!(it instanceof String s)
-                        || !s.startsWith("/")
-                        || s.length() > 4096
+                        || !AppScopes.isAbsoluteSyntax(s)
+                        || s.getBytes(StandardCharsets.UTF_8).length > AppPaths.MAX_PATH_BYTES
                         || s.contains("\0")) {
                     throw invalidParams("hostBlockedPaths entries must be absolute paths of at most 4096 bytes without NUL");
                 }
+                hostBlocked.add(Path.of(s));
             }
         }
         synchronized (library) {
@@ -844,7 +918,29 @@ final class AppLibrary implements AppGate {
                 String hash = AppBundle.hex(AppBundle.sha256(token.getBytes(StandardCharsets.UTF_8)));
                 tokens.put(hash, sessionId);
                 appsOpen.put(appId, sessionId);
-                sessions.put(sessionId, new Session(principal, hash, result, new ArrayList<>()));
+                var reqFs = Scopes.fromWire(((Map<?, ?>) record.get("permissions"))
+                        .get("scopes"));
+                var fs = reqFs == null ? null : reqFs.fs();
+                boolean pickRead = fs != null && fs.read() != null && fs.read().contains(AppScopes.USER_PICK);
+                boolean pickWrite = fs != null && fs.write() != null && fs.write().contains(AppScopes.USER_PICK);
+                var granted = Scopes.fromWire(a.get("grantedScopes"));
+                var execPolicy = a.get("executionPolicy") instanceof Map<?, ?> ep && ep.get("exec") instanceof String e
+                        ? new ExecutionPolicy(e)
+                        : null;
+                sessions.put(
+                        sessionId,
+                        new Session(
+                                principal,
+                                hash,
+                                result,
+                                new ArrayList<>(),
+                                granted,
+                                execPolicy,
+                                pickRead,
+                                pickWrite,
+                                new ArrayList<>(),
+                                new ArrayList<>(),
+                                hostBlocked));
             }
             var out = new LinkedHashMap<String, Object>(result);
             out.put("token", token);

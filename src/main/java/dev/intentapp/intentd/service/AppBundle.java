@@ -23,13 +23,13 @@ import java.util.regex.Pattern;
 import dev.intentapp.intentd.config.Toml;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AppScopes.Scopes;
 
 /**
  * An Intent app bundle ({@code app_ops/bundle.rs}): the folder read with its
  * limits, the bundle hash, the {@code intent-app.json} manifest (version 1)
- * and the {@code intent-app.sig} signature file. This port is a
- * non-privileged build (intentd without {@code APPS_PRIVILEGED}): the M3
- * features and {@code permissions.scopes} are refused as not available.
+ * and the {@code intent-app.sig} signature file, the M3 features and
+ * {@code permissions.scopes} included ({@link AppScopes}).
  */
 final class AppBundle {
     static final String MANIFEST_FILE = "intent-app.json";
@@ -40,7 +40,7 @@ final class AppBundle {
     static final long MAX_TOTAL_BYTES = 64L * 1024 * 1024;
     static final long MAX_MANIFEST_BYTES = 64 * 1024;
     static final int MAX_PATH_BYTES = 512;
-    static final boolean APPS_PRIVILEGED = false;
+    static final boolean APPS_PRIVILEGED = true;
 
     static final List<String> FEATURES = List.of(
             "alwaysOnTop",
@@ -92,7 +92,8 @@ final class AppBundle {
             List<String> features,
             Map<String, Object> window,
             Map<String, Object> publisher,
-            String updateUrl) {}
+            String updateUrl,
+            Scopes scopes) {}
 
     static RpcException appError(String code, String message, Map<String, Object> extra) {
         var data = new LinkedHashMap<String, Object>();
@@ -513,6 +514,7 @@ final class AppBundle {
         if (!APPS_PRIVILEGED && perms.containsKey("scopes")) {
             throw invalidManifest("scopes are not available on this daemon", "/permissions/scopes");
         }
+        Scopes scopes = AppScopes.parseManifest(perms, level, features);
         var window = new LinkedHashMap<String, Object>();
         if (!top.containsKey("window")) {
             window.put("width", 960L);
@@ -584,8 +586,19 @@ final class AppBundle {
             }
             updateUrl = u;
         }
-        return new Manifest(id, name, version, description, icon, entry,
-                level, features, window, publisher, updateUrl);
+        return new Manifest(
+                id,
+                name,
+                version,
+                description,
+                icon,
+                entry,
+                level,
+                features,
+                window,
+                publisher,
+                updateUrl,
+                scopes);
     }
 
     static final Map<String, String> MIME = new HashMap<>(
