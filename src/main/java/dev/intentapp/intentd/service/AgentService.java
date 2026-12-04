@@ -30,6 +30,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
+import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
@@ -198,7 +199,7 @@ public final class AgentService {
                 || provider(provider) == null) {
             return null;
         }
-        if (setting("providers.enabled") instanceof Map<?, ?> enabled && Boolean.FALSE.equals(enabled.get(provider))) {
+        if (providerDisabled(provider)) {
             return null;
         }
         return provider;
@@ -1565,6 +1566,16 @@ public final class AgentService {
         stats.startReaper();
     }
 
+    /** agent.completeOnce (§5.32). */
+    public void useCompleteOnce(Router router) {
+        new CompleteOnce(store, this).register(router);
+    }
+
+    /** host.executionContext, workspace.findRepositories. */
+    public void useHostMethods(SettingsService settings, SecretStore secrets, Router router) {
+        new HostMethods(settings, this, secrets).register(router);
+    }
+
     /** accept-changes.* (§5.18). */
     public void useAcceptChanges(Router router) {
         new AcceptChanges(store, events, this).register(router);
@@ -2145,6 +2156,11 @@ public final class AgentService {
         throw RpcException.invalidParams("Missing required parameter: agentId");
     }
 
+    /** An effective setting value (null without a settings service). */
+    Object settingValue(String path) {
+        return setting(path);
+    }
+
     private Object setting(String path) {
         return settings == null ? null : settings.effective(path);
     }
@@ -2155,6 +2171,52 @@ public final class AgentService {
      * {@code derived_default_provider}: the trimmed {@code
      * model.defaultProvider} when it names a provider.
      */
+    /**
+     * {@code ProviderEnablement::is_disabled}: a registered, disableable
+     * provider (by base id) is off when a saved {@code providers.enabled} map
+     * says so, or when the map omits it and it is not the default provider.
+     * Without a saved map every provider is on.
+     */
+    boolean providerDisabled(String providerId) {
+        if (providerId == null) {
+            return false;
+        }
+        int at = providerId.indexOf('@');
+        String base = at > 0 && at < providerId.length() - 1
+                ? providerId.substring(0, at)
+                : providerId;
+        var cfg = provider(base);
+        if (cfg == null || !Boolean.TRUE.equals(cfg.get("canBeDisabled"))) {
+            return false;
+        }
+        if (!(setting("providers.enabled") instanceof Map<?, ?> saved)) {
+            return false;
+        }
+        if (saved.get(base) instanceof Boolean b) {
+            return !b;
+        }
+        if (setting("model.defaultProvider") instanceof String def) {
+            String d = SkillService.rustTrim(def);
+            int dat = d.indexOf('@');
+            String dbase = dat > 0 && dat < d.length() - 1
+                    ? d.substring(0, dat)
+                    : d;
+            return !dbase.equals(base);
+        }
+        return true;
+    }
+
+    /** {@code enabled_provider_ids}: sorted registry ids that are not disabled. */
+    List<String> enabledProviderIds() {
+        return ProviderService.PROVIDERS
+                .stream()
+                .map(p -> (String) p.get("id"))
+                .filter(id -> !providerDisabled(id))
+                .sorted()
+                .distinct()
+                .toList();
+    }
+
     String derivedDefaultProvider() {
         if (!(setting("model.defaultProvider") instanceof String raw)) {
             return null;
@@ -2290,7 +2352,7 @@ public final class AgentService {
         if (effective == null) {
             throw RpcException.invalidParams("invalid params: " + method + ": no default provider/model is configured — no explicit provider or model was given and model.defaultProvider is not set. Choose a provider in Settings > Agents, or pass an explicit provider/model.");
         }
-        if (setting("providers.enabled") instanceof Map<?, ?> enabled && Boolean.FALSE.equals(enabled.get(effective))) {
+        if (providerDisabled(effective)) {
             var prov = provider(effective);
             throw RpcException.invalidParams("invalid params: "
                     + method
@@ -2747,7 +2809,7 @@ public final class AgentService {
     void ensureProviderAvailable(String method, String providerId) {
         var cfg = provider(providerId);
         String display = cfg == null ? providerId : (String) cfg.get("displayName");
-        if (setting("providers.enabled") instanceof Map<?, ?> enabled && Boolean.FALSE.equals(enabled.get(providerId))) {
+        if (providerDisabled(providerId)) {
             throw RpcException.invalidParams("invalid params: "
                     + method
                     + ": provider \""

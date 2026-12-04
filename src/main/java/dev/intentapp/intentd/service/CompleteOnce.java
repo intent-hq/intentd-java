@@ -1,0 +1,407 @@
+package dev.intentapp.intentd.service;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ProviderLaunch.Launch;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * {@code agent.completeOnce} (PROTOCOL §5.32): a stateless one-shot
+ * prompt→completion over an ephemeral ACP session ({@code complete_ops.rs} +
+ * {@code one_shot_acp.rs}). The adapter is spawned with no MCP servers,
+ * every agent→client request is answered at once (permissions cancelled,
+ * anything else method-not-found), and the child is reaped on every path.
+ * Providers other than claude-code / codex / pi answer {@code {available:
+ * false, reason}}. Not ported: the auggie print path, quota failover across
+ * profiles, the adapter slot semaphore and web tools.
+ */
+final class CompleteOnce {
+    static final long DEFAULT_TIMEOUT_MS = 30_000;
+    static final long MAX_TIMEOUT_MS = 120_000;
+    static final List<String> ACP_ONE_SHOT_PROVIDERS = List.of("claude-code", "codex", "pi");
+    static final String CLAUDE_CODE_UTILITY_SYSTEM_PROMPT = "You are a text-only utility answering a single request. Reply with the requested output and nothing else.";
+    private static final Duration SETUP_TIMEOUT = Duration.ofSeconds(60);
+
+    private final Store store;
+    private final AgentService agents;
+
+    CompleteOnce(Store store, AgentService agents) {
+        this.store = store;
+        this.agents = agents;
+    }
+
+    void register(Router router) {
+        router.register("agent.completeOnce", (p, c) -> completeOnceRpc(p));
+    }
+
+    private Object completeOnceRpc(Params p) {
+        var raw = p.raw();
+        String prompt = GitService.requireStr(p, "prompt");
+        if (SkillService.rustTrim(prompt).isEmpty()) {
+            throw RpcException.invalidParams("prompt cannot be empty");
+        }
+        String system = raw.get("systemPrompt") instanceof String s ? s : null;
+        String model = raw.get("model") instanceof String s ? s : null;
+        String effort = null;
+        Object e = raw.get("reasoningEffort");
+        if (e != null) {
+            if (!(e instanceof String s)) {
+                throw RpcException.invalidParams("reasoningEffort must be a string or null");
+            }
+            effort = s;
+        }
+        String type = raw.get("type") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        String ws = raw.get("workspaceId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        Long timeout = null;
+        Object t = raw.get("timeoutMs");
+        if (t != null) {
+            if (!(t instanceof Long l) || l <= 0) {
+                throw RpcException.invalidParams("timeoutMs must be a positive integer");
+            }
+            timeout = l;
+        }
+        if (model != null) {
+            SpecialistService.rejectCompoundModel("model", model);
+        }
+        return completeOnce(prompt, system, model, type, ws, timeout,
+                effort);
+    }
+
+    static Map<String, Object> unavailable(String reason) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("available", false);
+        m.put("reason", reason);
+        return m;
+    }
+
+    /** {@code agent_complete_once_op}. */
+    Map<String, Object> completeOnce(
+            String prompt,
+            String system,
+            String model,
+            String type,
+            String ws,
+            Long timeoutMs,
+            String effort) {
+        String effective = agents.derivedDefaultProvider();
+        String runProvider;
+        String runModel;
+        if (model != null && !SkillService.rustTrim(model).isEmpty()) {
+            if (effective == null) {
+                return unavailable("completeOnce requires a decidable effective default provider");
+            }
+            runProvider = effective;
+            runModel = model;
+        } else {
+            String[] pair = quickActionModel(type, effective);
+            if (pair == null) {
+                return unavailable("completeOnce requires a decidable effective default provider");
+            }
+            runProvider = pair[0];
+            runModel = pair[1];
+        }
+        if (agents.providerDisabled(runProvider)) {
+            var cfg = AgentService.provider(base(runProvider));
+            String display = cfg == null ? runProvider : (String) cfg.get("displayName");
+            return unavailable("invalid params: agent.completeOnce: provider \"" + runProvider + "\" (" + display + ") is not enabled — enable it in Settings > Providers, or choose an enabled provider or model.");
+        }
+        Path cwd = null;
+        if (ws != null) {
+            var w = store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("Workspace not found: " + ws));
+            cwd = GitService.worktreePath(w);
+        }
+        String trimmedSystem = system == null || SkillService.rustTrim(system).isEmpty()
+                ? null
+                : SkillService.rustTrim(system);
+        long timeout = Math.min(timeoutMs == null ? DEFAULT_TIMEOUT_MS : timeoutMs, MAX_TIMEOUT_MS);
+        String providerId = base(runProvider);
+        if (!ACP_ONE_SHOT_PROVIDERS.contains(providerId)) {
+            return unavailable("completeOnce is not supported for the resolved provider: " + providerId);
+        }
+        if (effort != null && !SkillService.rustTrim(effort).isEmpty()) {
+            throw RpcException.invalidParams("invalid params: reasoningEffort " + Json.write(effort) + " is not supported by intentd-java's one-shot path yet");
+        }
+        String turnPrompt;
+        Map<String, Object> meta = null;
+        if (providerId.equals("claude-code")) {
+            turnPrompt = prompt;
+            var options = new LinkedHashMap<String, Object>();
+            options.put("tools", List.of());
+            options.put("settingSources", List.of("user"));
+            options.put("strictMcpConfig", true);
+            var cc = new LinkedHashMap<String, Object>();
+            cc.put("options", options);
+            meta = new LinkedHashMap<>();
+            meta.put("systemPrompt", trimmedSystem != null ? trimmedSystem : CLAUDE_CODE_UTILITY_SYSTEM_PROMPT);
+            meta.put("claudeCode", cc);
+        } else {
+            turnPrompt = trimmedSystem == null ? prompt : "System: " + trimmedSystem + "\n\n" + prompt;
+        }
+        try {
+            String text = run(runProvider, runModel, cwd, turnPrompt, meta,
+                    Duration.ofMillis(timeout));
+            var out = new LinkedHashMap<String, Object>();
+            out.put("text", cleanAgentMessage(text));
+            return out;
+        } catch (Unavailable u) {
+            return unavailable(u.getMessage());
+        } catch (OneShotFailure f) {
+            throw RpcException.internal(providerId + ": " + f.getMessage());
+        }
+    }
+
+    private static String base(String selection) {
+        int at = selection.indexOf('@');
+        return at > 0 && at < selection.length() - 1
+                ? selection.substring(0, at)
+                : selection;
+    }
+
+    /**
+     * {@code resolve_quick_action_model}: the type override (vetted), else the
+     * effective provider.
+     */
+    @SuppressWarnings("unchecked")
+    private String[] quickActionModel(String type, String effective) {
+        if (type != null
+                && agents.settingValue("quickActions.typeOverrides") instanceof Map<?, ?> overrides
+                && overrides.get(SkillService.rustTrim(type)) instanceof String configured
+                && !SkillService.rustTrim(configured).isEmpty()) {
+            String c = SkillService.rustTrim(configured);
+            int colon = c.indexOf(':');
+            if (colon >= 0) {
+                String prefix = SkillService.rustTrim(c.substring(0, colon));
+                String bare = SkillService.rustTrim(c.substring(colon + 1));
+                var cfg = AgentService.provider(prefix);
+                if (cfg != null
+                        && !bare.isEmpty()
+                        && !bare.contains(":")
+                        && (cfg.get("id").equals("auggie") || ACP_ONE_SHOT_PROVIDERS.contains((String) cfg.get("id")))) {
+                    return new String[] {(String) cfg.get("id"), bare};
+                }
+            } else if (effective != null) {
+                return new String[] {effective, c};
+            }
+        }
+        return effective == null ? null : new String[] {effective, null};
+    }
+
+    /**
+     * The adapter cannot be resolved: an {@code {available: false}} answer, not
+     * an error.
+     */
+    static final class Unavailable extends Exception {
+        Unavailable(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    /** {@code missing_one_shot_adapter_message}. */
+    static String missingAdapterMessage(String providerId) {
+        return providerId.equals("codex") ? ModelCatalog.missingAdapterMessage("codex") : providerId + ": no adapter could be resolved (binary not found and npx unavailable)";
+    }
+
+    static final class OneShotFailure extends Exception {
+        OneShotFailure(String message) {
+            super(message, null, false, false);
+        }
+    }
+
+    /**
+     * {@code run_one_shot_acp}: spawn, initialize, session/new, one prompt,
+     * collect text, reap.
+     */
+    String run(String selection, String model, Path cwd,
+               String prompt, Map<String, Object> meta, Duration timeout)
+            throws OneShotFailure, Unavailable {
+        Path dir = cwd != null ? cwd : Path.of(System.getProperty("user.home"));
+        Launch launch;
+        try {
+            launch = ProviderLaunch.build(selection, model, null, dir, "ask",
+                    agents::settingValue, null);
+        } catch (ProviderLaunch.Failure f) {
+            String msg = f.getMessage();
+            throw new Unavailable(msg != null && msg.contains("npx not found")
+                    ? missingAdapterMessage(base(selection))
+                    : msg);
+        }
+        var argv = new ArrayList<String>();
+        if (Files.isExecutable(Path.of("/usr/bin/setsid"))) {
+            argv.add("/usr/bin/setsid");
+        }
+        argv.addAll(launch.argv);
+        var pb = new ProcessBuilder(argv).directory(launch.processCwd.toFile());
+        pb.environment().clear();
+        pb.environment().putAll(launch.env);
+        Process proc;
+        try {
+            proc = pb.start();
+        } catch (IOException e) {
+            launch.release();
+            throw new OneShotFailure("failed to spawn adapter: " + launch.argv.getFirst() + ": " + FileService.ioText(e));
+        }
+        var text = new StringBuilder();
+        var conn = new AcpConnection(proc.getOutputStream(), proc.getInputStream(), proc.getErrorStream(),
+                List.of());
+        conn.onNotification(n -> {
+            if (n.get("params") instanceof Map<?, ?> params
+                    && params.get("update") instanceof Map<?, ?> u
+                    && "agent_message_chunk".equals(u.get("sessionUpdate"))
+                    && u.get("content") instanceof Map<?, ?> c
+                    && "text".equals(c.get("type"))
+                    && c.get("text") instanceof String s) {
+                synchronized (text) {
+                    text.append(s);
+                }
+            }
+        });
+        conn.onRequest(r -> {
+            try {
+                if ("session/request_permission".equals(r.method())) {
+                    var outcome = new LinkedHashMap<String, Object>();
+                    outcome.put("outcome", "cancelled");
+                    var result = new LinkedHashMap<String, Object>();
+                    result.put("outcome", outcome);
+                    conn.respondResult(r.id(), result);
+                } else {
+                    conn.respondError(r.id(), -32601, "Method not found", null);
+                }
+            } catch (AcpConnection.Failure ignored) {
+                // the adapter went away
+            }
+        });
+        try {
+            String sessionId;
+            try {
+                AgentRuntime.initialize(conn);
+                if (Boolean.TRUE.equals(launch.config.get("supportsAuthenticate"))) {
+                    var auth = new LinkedHashMap<String, Object>();
+                    auth.put("methodId", "none");
+                    conn.request("authenticate", auth, SETUP_TIMEOUT);
+                }
+                var created = AcpSession.newSession(conn, dir.toString(), List.of(), meta);
+                sessionId = (String) created.get("sessionId");
+            } catch (AcpConnection.Failure f) {
+                throw new OneShotFailure("timeout".equals(f.kind) ? "one-shot session setup timed out" : failureText(f, proc));
+            }
+            var params = new LinkedHashMap<String, Object>();
+            params.put("sessionId", sessionId);
+            var block = new LinkedHashMap<String, Object>();
+            block.put("type", "text");
+            block.put("text", prompt);
+            params.put("prompt", List.of(block));
+            try {
+                conn.request("session/prompt", params, timeout);
+            } catch (AcpConnection.Failure f) {
+                throw new OneShotFailure("timeout".equals(f.kind) ? "one-shot prompt timed out" : failureText(f, proc));
+            }
+            String out;
+            synchronized (text) {
+                out = text.toString();
+            }
+            if (out.isBlank()) {
+                throw new OneShotFailure("adapter returned no text");
+            }
+            return out;
+        } finally {
+            conn.close();
+            McpService.reapProcess(proc);
+            try {
+                proc.waitFor(2, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            launch.release();
+        }
+    }
+
+    private static String failureText(AcpConnection.Failure f, Process proc) {
+        if ("rpc".equals(f.kind)) {
+            return "adapter returned an error: " + f.getMessage();
+        }
+        if (!proc.isAlive()) {
+            return "adapter exited before replying (exit " + proc.exitValue() + ")";
+        }
+        return "one-shot transport failed: " + f.getMessage();
+    }
+
+    private static final List<String> ARTIFACT_PREFIXES = List.of(
+            "Here's the result of running",
+            "Here's the file and directories",
+            "Here's the files and directories",
+            "Here's the content",
+            "Created note:",
+            "Created file:",
+            "Created workspace:",
+            "Updated note:",
+            "Updated file:",
+            "Updated workspace:",
+            "Successfully edited",
+            "Successfully created",
+            "Successfully deleted",
+            "Successfully modified",
+            "Result for ",
+            "Total lines in file:");
+
+    /** {@code clean_agent_message}. */
+    static String cleanAgentMessage(String content) {
+        if (content.isEmpty()) {
+            return "";
+        }
+        String cleaned = TerminalText.stripAnsi(content);
+        int robot = cleaned.lastIndexOf("🤖");
+        if (robot >= 0) {
+            cleaned = SkillService.rustTrim(cleaned.substring(robot + 2));
+        } else {
+            var kept = new ArrayList<String>();
+            boolean inTool = false;
+            for (String line : cleaned.split("\n", -1)) {
+                String trimmed = SkillService.rustTrim(line);
+                if (trimmed.startsWith("🔧 Tool call:")
+                        || trimmed.startsWith("Tool call:")
+                        || trimmed.startsWith("📋 Tool result:")
+                        || trimmed.startsWith("Tool result:")) {
+                    inTool = true;
+                    continue;
+                }
+                if (inTool
+                        && (line.startsWith("   ")
+                                || line.startsWith("\t")
+                                || (trimmed.contains(":") && !trimmed.startsWith("#")))) {
+                    continue;
+                }
+                if (inTool && trimmed.isEmpty()) {
+                    inTool = false;
+                    continue;
+                }
+                if (!inTool) {
+                    kept.add(line);
+                }
+            }
+            cleaned = String.join("\n", kept);
+        }
+        var out = new ArrayList<String>();
+        for (String line : cleaned.split("\n", -1)) {
+            if (ARTIFACT_PREFIXES.stream().noneMatch(line::startsWith)) {
+                out.add(line);
+            }
+        }
+        return SkillService.rustTrim(String.join("\n", out));
+    }
+}

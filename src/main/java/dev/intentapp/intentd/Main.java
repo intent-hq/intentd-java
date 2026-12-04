@@ -251,6 +251,8 @@ public final class Main {
             agents.useFileTracking(new FileTracking(store, events, agents), router);
             agents.useUsageStats(router);
             agents.useAcceptChanges(router);
+            agents.useHostMethods(settings, secrets, router);
+            agents.useCompleteOnce(router);
             var hooks = agents.startHooks();
             hooks.register(router);
             workspaces.onArchive(hooks::cancelWorkspaceHooks);
