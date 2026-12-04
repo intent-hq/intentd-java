@@ -732,10 +732,8 @@ final class AppBindings {
         String messageId = "user-msg-" + UUID.randomUUID();
         Map<String, Object> outcome;
         try {
-            outcome = CallerAgent.runAs(
-                    agentId,
-                    () -> runtime.service.sendFromAgent(targetWs, target, message, messageId, priority, metadata,
-                            agentId));
+            outcome = CallerAgent.runAs(agentId, () -> DaemonOnlyMetadata.composed(() -> runtime.service.sendFromAgent(targetWs, target, message, messageId, priority, metadata,
+                    agentId)));
         } catch (RpcException e) {
             throw new HostError(domainText(e));
         }

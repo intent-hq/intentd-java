@@ -1161,12 +1161,12 @@ final class AgentBindings implements Bindings {
                 + (currentTitle.isEmpty() ? "Untitled" : currentTitle)
                 + "\"");
         metadata.put("fromWorkspaceId", session.workspaceId);
+        // Per-message provenance: only composed sends keep it.
+        metadata.put("senderVerified", true);
         Map<String, Object> outcome;
         try {
-            outcome = CallerAgent.runAs(
-                    session.id,
-                    () -> runtime.service.sendFromAgent(tid, agentId, message, messageId, priority, metadata,
-                            session.id));
+            outcome = CallerAgent.runAs(session.id, () -> DaemonOnlyMetadata.composed(() -> runtime.service.sendFromAgent(tid, agentId, message, messageId, priority, metadata,
+                    session.id)));
         } catch (RpcException e) {
             throw new HostError(errorText(e));
         }

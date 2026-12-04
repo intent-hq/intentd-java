@@ -1120,13 +1120,16 @@ public final class AgentService {
         }
         Map<String, Object> metadata = explicitMetadata instanceof Map<?, ?> em ? new LinkedHashMap<>((Map<String, Object>) em) : new LinkedHashMap<>(Map.of("type", "agent_message"));
         metadata.remove("fromPrincipalId");
-        metadata.put("fromAgentId", caller);
-        // A lineage message (crossWorkspace.send) carries its composed "name, workspace" sender.
-        // So does an Assistant message (app.agents.send: "Assistant" with its source link).
-        if (!(("lineage_message".equals(metadata.get("type")) || "chief_message".equals(metadata.get("type"))) && metadata.get("fromAgentName") instanceof String)) {
+        // Only the composing agent's own send keeps its supplied sender (intentd#4037, #4047): a
+        // lineage message (crossWorkspace.send, "name, workspace") or an Assistant message
+        // (app.agents.send, "Assistant" with its source link) the daemon composed. A caller-supplied
+        // composed type, fromWorkspaceId or senderVerified is dropped.
+        if (!(DaemonOnlyMetadata.inComposedSend() && caller.equals(metadata.get("fromAgentId")))) {
+            DaemonOnlyMetadata.dropComposedSender(metadata, "agent_message");
             var cn = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", caller));
             metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
         }
+        metadata.put("fromAgentId", caller);
         message = annotateSender(message, metadata);
         if ("steer".equals(priority) && runtime.steerTarget(target).equals("live")) {
             runtime.splitTurnForSteer(target);
@@ -3176,6 +3179,7 @@ public final class AgentService {
             var copy = new LinkedHashMap<Object, Object>(m);
             copy.remove("fromAgentId");
             copy.remove("fromAgentName");
+            DaemonOnlyMetadata.dropComposedSender(copy, null);
             if ("script_monitor_wake".equals(copy.get("type"))) {
                 copy.remove("remoteAgentId");
                 copy.remove("nodeId");
@@ -5506,6 +5510,10 @@ public final class AgentService {
         }
         Object rawMetadata = p.get("metadata");
         Object metadata = role.equals("user") ? stampPrincipalAttribution(rawMetadata) : stripPrincipalAttribution(rawMetadata);
+        if (!role.equals("user") && metadata instanceof Map<?, ?> appended) {
+            // strip_appended_attribution: a non-user row carries no sender at all.
+            DaemonOnlyMetadata.stripCaller(appended);
+        }
         var s = load(id);
         if (s == null) {
             throw RpcException.notFound("Agent not found");
@@ -5578,6 +5586,8 @@ public final class AgentService {
             if (metadata instanceof Map<?, ?> md) {
                 var copy = new LinkedHashMap<String, Object>((Map<String, Object>) md);
                 CatalogPage.swapRemove(copy, "humanAuthor");
+                // Stored history keeps its sender, but not the mark that this daemon composed it.
+                DaemonOnlyMetadata.stripHistory(copy);
                 metadata = copy;
             }
             Object ts = obj.containsKey("timestamp") ? obj.get("timestamp") : obj.get("createdAt");
@@ -6008,6 +6018,8 @@ public final class AgentService {
         } else {
             throw RpcException.invalidParams("invalid params: messageMetadata must be an object");
         }
+        // A person's (or nobody's) send cannot name another workspace or the Assistant (intentd#4037).
+        DaemonOnlyMetadata.dropComposedSender(obj, null);
         if (obj.containsKey("mergedMessageMetadata")) {
             if (!(obj.get("mergedMessageMetadata") instanceof List<?> entries)) {
                 throw RpcException.invalidParams("invalid params: mergedMessageMetadata must be an array of objects or null");

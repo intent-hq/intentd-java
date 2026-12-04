@@ -1639,6 +1639,16 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE remote_agent ADD COLUMN launched_on TEXT;
 """,
+        // intentd 0210_reserve_sender_verified: senderVerified marks a lineage message the daemon
+        // composed itself; markers stored before the field was reserved are removed once.
+        """
+        UPDATE agent_message SET metadata = json_remove(metadata, '$.senderVerified')
+        WHERE metadata LIKE '%senderVerified%' AND CASE WHEN json_valid(metadata)
+          THEN json_type(metadata, '$.senderVerified') IS NOT NULL ELSE 0 END;
+        UPDATE agent_queue SET payload = json_remove(payload, '$.messageMetadata.senderVerified')
+        WHERE payload LIKE '%senderVerified%' AND CASE WHEN json_valid(payload)
+          THEN json_type(payload, '$.messageMetadata.senderVerified') IS NOT NULL ELSE 0 END;
+""",
     };
 
     /**
