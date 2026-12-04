@@ -2974,6 +2974,7 @@ final class AgentRuntime {
                     idle.put("waitingOnHooks", waitingOnHooks);
                 }
             }
+            stampIdleWaits(s.id, s.workspaceId, idle);
             events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
         } else {
             drain(s);
@@ -3889,6 +3890,7 @@ final class AgentRuntime {
                 truncationStreak.remove(s.id);
             }
             if (!queue.hasReadyToSend(s.id)) {
+                stampIdleWaits(s.id, s.workspaceId, idle);
                 events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
             }
             return "done";
@@ -4181,6 +4183,7 @@ final class AgentRuntime {
         idle.put("status", "idle");
         stampSessionSummary(s.id, idle);
         if (!queue.hasReadyToSend(s.id)) {
+            stampIdleWaits(s.id, s.workspaceId, idle);
             events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
         }
         queue.persist(s.id);
@@ -4192,6 +4195,48 @@ final class AgentRuntime {
      * The session fields {@code agent:idle} carries: name, background flag,
      * a muted flag and the completion report when set.
      */
+    /**
+     * The idle-visibility stamps after {@code waitingOnHooks}: {@code
+     * waitingOnScriptMonitors} and {@code waitingOnPrMonitors} (the agent's
+     * active monitors, omitted when none) and {@code workspaceArchived} (only
+     * when the workspace is archived).
+     */
+    void stampIdleWaits(String agentId, String workspaceId, Map<String, Object> idle) {
+        try {
+            var scripts = store.tx(db -> store.rows(db, "SELECT json_object('monitorId',id,'scriptId',script_id,'runId',run_id,'scriptName',json_extract(row_json,'$.scriptName'),'expiresAt',json_extract(row_json,'$.expiresAt')) AS j FROM script_monitor WHERE state='active' AND agent_id = ? ORDER BY created_at, id",
+                    agentId));
+            if (!scripts.isEmpty()) {
+                var rows = new ArrayList<Object>();
+                for (var r : scripts) {
+                    rows.add(Json.parse((String) r.get("j")));
+                }
+                idle.put("waitingOnScriptMonitors", rows);
+            }
+            var prs = store.tx(db -> store.rows(db, "SELECT monitor_id, repo_owner, repo_name, pr_number, last_snapshot FROM pr_monitor WHERE agent_id = ? AND state = 'active' ORDER BY created_at, monitor_id",
+                    agentId));
+            if (!prs.isEmpty()) {
+                var rows = new ArrayList<Object>();
+                for (var r : prs) {
+                    var e = new LinkedHashMap<String, Object>();
+                    e.put("monitorId", r.get("monitor_id"));
+                    e.put("repo", r.get("repo_owner") + "/" + r.get("repo_name"));
+                    e.put("prNumber", r.get("pr_number"));
+                    if (r.get("last_snapshot") instanceof String snap && Json.parse(snap) instanceof Map<?, ?> m && m.get("title") instanceof String title) {
+                        e.put("title", title);
+                    }
+                    rows.add(e);
+                }
+                idle.put("waitingOnPrMonitors", rows);
+            }
+            var archived = store.tx(db -> store.rows(db, "SELECT archived FROM workspace WHERE id = ?", workspaceId));
+            if (!archived.isEmpty() && archived.getFirst().get("archived") instanceof Number a && a.longValue() != 0) {
+                idle.put("workspaceArchived", true);
+            }
+        } catch (RuntimeException e) {
+            LOG.fine("idle wait stamps unavailable: " + e.getMessage());
+        }
+    }
+
     private void stampSessionSummary(String agentId, Map<String, Object> idle) {
         var fresh = store.tx(db -> store.rows(db, "SELECT name, is_background, notifications_muted, completion_report FROM agent_session WHERE id = ?", agentId));
         if (fresh.isEmpty()) {

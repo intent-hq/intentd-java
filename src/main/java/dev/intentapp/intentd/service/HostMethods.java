@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.net.URI;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -13,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import dev.intentapp.intentd.config.SecretStore;
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 
@@ -32,6 +34,48 @@ final class HostMethods {
         this.settings = settings;
         this.agents = agents;
         this.secrets = secrets;
+    }
+
+    /**
+     * {@code spawn_execution_context_loop}: a committed settings change under
+     * {@code model.}, {@code providers.}, {@code sourceControl.} or {@code
+     * context.auggiePath}, or a source-control auth change, publishes {@code
+     * host:execution-context-changed} with the snapshot (global, system actor).
+     */
+    void watchExecutionContext(EventBus events) {
+        events.listen(event -> {
+            String type = (String) event.get("type");
+            boolean relevant = "sourceControl:auth-changed".equals(type)
+                    || ("settings:changed".equals(type) && event.get("data") instanceof Map<?, ?> data && executionSettingsChanged(data));
+            if (!relevant) {
+                return;
+            }
+            Thread.ofVirtual().start(() -> {
+                try {
+                    events.publish("host:execution-context-changed", "", executionContext());
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.host").log(Level.WARNING, "safe execution context unavailable during invalidation");
+                }
+            });
+        });
+    }
+
+    /** {@code execution_settings_changed}. */
+    static boolean executionSettingsChanged(Map<?, ?> data) {
+        if (!(data.get("changes") instanceof List<?> changes)) {
+            return false;
+        }
+        for (Object o : changes) {
+            if (o instanceof Map<?, ?> c
+                    && c.get("path") instanceof String path
+                    && (path.startsWith("model.")
+                            || path.startsWith("providers.")
+                            || path.startsWith("sourceControl.")
+                            || path.equals("context.auggiePath"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void register(Router router) {

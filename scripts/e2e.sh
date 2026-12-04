@@ -1944,6 +1944,12 @@ check 'marking a task publishes the note and task events with data.note, then ta
 check 'a status change publishes the changed task row and the new statistics' '"status": "not_started", "unmetDependsOn": []}}, "Do it"]], ["task:updated", [["TASK", "not_started", "spec"]], []], ["stats", {"total": 1, "completed": 0, "inProgress": 0}], ["task:created", [false, {"task": {"status": "not_started", "unmetDependsOn": []}}, "Do it"]]], "status": [["task:status-changed", [false, {"task": {"status": "in_progress", "unmetDependsOn": []}}, "Do it"]], ["task:updated", [["TASK", "in_progress", "spec"]], []], ["stats", {"total": 1, "completed": 0, "inProgress": 1}]]' "$tpp"
 check 'editing a plain note publishes no task projection' '"plainEdit": [["note:updated", [false, {}, "Plain note"]]]' "$tpp"
 check 'deleting a task lists it in removedIds and updates the statistics' '"deleted": [["note:deleted", null], ["task:updated", [], ["TASK"]], ["stats", {"total": 0, "completed": 0, "inProgress": 0}]]' "$tpp"
+ecx="$(timed python3 -I "$root/scripts/execcontextprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
+check 'an unrelated settings change publishes no execution-context event' '"unrelated": 0' "$ecx"
+check 'a model setting change publishes host:execution-context-changed with the snapshot' '"model": [1, ["defaultModelId", "defaultProviderId", "enabledProviderIds", "gitCredentialPolicy", "repositoryConnections"], "probe-model", true]' "$ecx"
+isp="$(timed python3 -I "$root/scripts/idlestampprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
+check 'an ordinary agent:idle carries no archive or monitor stamps' '"plain": ["stream_complete", []]' "$isp"
+check 'an agent:idle after the workspace was archived carries workspaceArchived' '"archived": ["interrupted", true]' "$isp"
 cxo="$(timed python3 -I "$root/scripts/crossprobe.py" "$sock" "$data/crossprobe" 2>&1 || true)"
 check 'ws.crossWorkspace.listNotes: the parent'"'"'s notes with links' 'notes[2]:\n  - [2]: Spec,\"[Spec](intent://local/PARENT/note/spec)\"\n  - [2]: Plan,\"[Plan](intent://local/PARENT/note/NOTE)\"' "$cxo"
 check 'ws.crossWorkspace.readNote: a line window with numbered lines and the next line; the whole-note shape' 'part:\n  content: line2\n  numbered: \"   2 | line2\"\n  start: 2\n  end: 2\n  truncated: true\n  next: 3\n  lineCount: 3\nwhole[8]: id,title,content,numberedContent,sourceWorkspaceId,sourceWorkspaceTitle,branch,lineCount' "$cxo"
@@ -1986,7 +1992,7 @@ check "note.create converts @@@task blocks into child task notes, with header wa
 check "each fence becomes a linked checkbox; a block without a title is removed" \
   '"content": "Intro\n- [ ] [First **task**](intent://local/task/C1)\n- [ ] [Second](intent://local/task/C2)\n<!-- invalid-task-block-removed -->", "rev": 1' "$bp"
 check "conversion events: the parent's note:created first (intentd sent it last), children, seeded relations, then note:updated" \
-  '"events": [["note:created", "P"], ["note:created", "C1"], ["task:created", "C1"], ["note:created", "C2"], ["task:created", "C2"], ["note:updated", "C2"], ["task:ready-tasks-changed", null], ["note:updated", "P"]]' "$bp"
+  '"events": [["note:created", "P"], ["note:created", "C1"], ["task:updated", null], ["task:created", "C1"], ["note:created", "C2"], ["task:created", "C2"], ["note:updated", "C2"], ["task:updated", null], ["task:ready-tasks-changed", null], ["note:updated", "P"]]' "$bp"
 check "an idempotent note.create replays the converted result" '"replay": true' "$bp"
 check "a child is a not_started task under the parent with title stripped, body, effort and peerOrder" \
   '"child": {"title": "First task", "parentId": "P", "content": "# First **task**\n\nDo it.", "task": {"status": "not_started", "estimatedEffort": "small", "peerOrder": 100}}, "second": {"dependsOn": ["C1"], "peerOrder": 200}' "$bp"
