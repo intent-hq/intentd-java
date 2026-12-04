@@ -1647,6 +1647,7 @@ public final class AgentService {
         new AgentMemory(store, runtime).register(router);
         new DebugStacks().register(router);
         new Linear(secrets).register(router);
+        new Sentry(secrets, settings).register(router);
     }
 
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */

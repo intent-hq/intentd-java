@@ -1186,7 +1186,8 @@ public final class Store implements AutoCloseable {
           WHERE state = 'active';
 """,
         // pull_request_workspace (0161): PR <-> workspace links behind workspace.findByPullRequest,
-        // recorded by triggers on every PR snapshot write (no backfill, as intentd).
+        // recorded by triggers on every PR snapshot write (no backfill, as intentd). json_extract
+        // replaces intentd's ->> so SQLite readers older than 3.38 can still open the schema.
         """
         CREATE TABLE IF NOT EXISTS pull_request_workspace (
           pr_key       TEXT NOT NULL,
@@ -1239,9 +1240,9 @@ public final class Store implements AutoCloseable {
             SELECT NEW.pr_url AS u
             UNION ALL
             SELECT CASE WHEN json_valid(NEW.active_pull_request)
-              THEN NEW.active_pull_request ->> '$.url' END
+              THEN json_extract(NEW.active_pull_request, '$.url') END
             UNION ALL
-            SELECT je.value ->> '$.url' FROM json_each(
+            SELECT json_extract(je.value, '$.url') FROM json_each(
               CASE WHEN json_valid(NEW.pull_requests) AND json_type(NEW.pull_requests) = 'array'
                 THEN NEW.pull_requests ELSE '[]' END) AS je
           ) WHERE u IS NOT NULL;
@@ -1259,9 +1260,9 @@ public final class Store implements AutoCloseable {
             SELECT NEW.pr_url AS u
             UNION ALL
             SELECT CASE WHEN json_valid(NEW.active_pull_request)
-              THEN NEW.active_pull_request ->> '$.url' END
+              THEN json_extract(NEW.active_pull_request, '$.url') END
             UNION ALL
-            SELECT je.value ->> '$.url' FROM json_each(
+            SELECT json_extract(je.value, '$.url') FROM json_each(
               CASE WHEN json_valid(NEW.pull_requests) AND json_type(NEW.pull_requests) = 'array'
                 THEN NEW.pull_requests ELSE '[]' END) AS je
           ) WHERE u IS NOT NULL;
@@ -1275,7 +1276,7 @@ public final class Store implements AutoCloseable {
           SELECT u, NEW.workspace_id, 'git_root' FROM (
             SELECT NEW.pr_url AS u
             UNION ALL
-            SELECT je.value ->> '$.url' FROM json_each(
+            SELECT json_extract(je.value, '$.url') FROM json_each(
               CASE WHEN json_valid(NEW.pull_requests) AND json_type(NEW.pull_requests) = 'array'
                 THEN NEW.pull_requests ELSE '[]' END) AS je
           ) WHERE u IS NOT NULL;
@@ -1290,7 +1291,7 @@ public final class Store implements AutoCloseable {
           SELECT u, NEW.workspace_id, 'git_root' FROM (
             SELECT NEW.pr_url AS u
             UNION ALL
-            SELECT je.value ->> '$.url' FROM json_each(
+            SELECT json_extract(je.value, '$.url') FROM json_each(
               CASE WHEN json_valid(NEW.pull_requests) AND json_type(NEW.pull_requests) = 'array'
                 THEN NEW.pull_requests ELSE '[]' END) AS je
           ) WHERE u IS NOT NULL;
