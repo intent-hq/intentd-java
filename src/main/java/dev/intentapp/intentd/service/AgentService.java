@@ -1782,6 +1782,10 @@ public final class AgentService {
         collaboration.register(router);
         new IdentityProofs(secrets, gitlabAuth, collaboration).register(router);
         new GitLabCheckout(store, gitlabAuth, cacheParent).register(router);
+        new RepositoryContextService(store, gitlabAuth).register(router);
+        new RepositorySelectionService(store).register(router);
+        new GitLabChildGit(store, gitlabAuth).register(router);
+        new ResourceRead(store, gitlabAuth).register(router);
         new Voice(store, secrets, settings).register(router);
         new PrRefresh(store, events, secrets).register(router);
         prSnapshot = new PrSnapshot(store, secrets);

@@ -31,9 +31,9 @@ import dev.intentapp.intentd.transport.UdsClient;
  * local connections only), which answers only for https://github.com while
  * {@code sourceControl.github.exposeGitCredentialToChildren} is on
  * ({@code intent-git/src/auth.rs}, {@code intentd/src/git_credential.rs},
- * {@code control.rs}). Port difference: the GitLab child-git branch (path
- * scoped helpers per repository credential) is not ported; such requests get
- * no credential.
+ * {@code control.rs}). While the owner's GitLab child-git policy is on
+ * ({@link GitLabChildGit}), the helper is also configured for the GitLab
+ * instance and answers {@code oauth2} with the stored token.
  */
 public final class GitCredential {
     static final String GIT_CONFIG_PARAMETERS = "GIT_CONFIG_PARAMETERS";
@@ -74,8 +74,13 @@ public final class GitCredential {
      * {@code git_credential_env} / {@code daemon_helper_env}: the {@code
      * GIT_CONFIG_PARAMETERS} pair for a child spawned in {@code cwd}, or none.
      */
+    /** The GitLab child-git policy, when wired. */
+    static volatile GitLabChildGit gitlabChild;
+
     static Map<String, String> childEnv(SettingsService settings, Path cwd) {
-        if (!expose(settings)) {
+        var child = gitlabChild;
+        String gitlabKey = child == null ? null : child.helperKey();
+        if (!expose(settings) && gitlabKey == null) {
             return Map.of();
         }
         String exe = AgentRuntime.bridgeExe();
@@ -89,7 +94,13 @@ public final class GitCredential {
         String command = shQuote(exe)
                 + (dir == null ? "" : " --data-dir " + shQuote(dir.toString()))
                 + " git-credential";
-        var entries = githubHelperEntries(GITHUB_HELPER_KEY + "=!" + command, discoverGithubHelpers(cwd, inherited));
+        var entries = new ArrayList<String>();
+        if (expose(settings)) {
+            entries.addAll(githubHelperEntries(GITHUB_HELPER_KEY + "=!" + command, discoverGithubHelpers(cwd, inherited)));
+        }
+        if (gitlabKey != null) {
+            entries.add(gitlabKey + "=!" + command);
+        }
         return Map.of(GIT_CONFIG_PARAMETERS, configParameters(inherited, entries));
     }
 
@@ -259,6 +270,17 @@ public final class GitCredential {
                                             : "auto",
                                             secrets, new ArrayList<>()))
                             : null;
+                    var child = gitlabChild;
+                    if (!scope
+                            && child != null
+                            && params.get("protocol") instanceof String proto
+                            && proto.equalsIgnoreCase("https")
+                            && params.get("host") instanceof String host
+                            && params.get("path") instanceof String path
+                            && (params.get("username") == null || "oauth2".equals(params.get("username")))) {
+                        out.put("credential", child.credential(host, path));
+                        return out;
+                    }
                     if (token == null) {
                         out.put("credential", null);
                     } else {

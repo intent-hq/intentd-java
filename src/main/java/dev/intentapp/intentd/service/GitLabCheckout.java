@@ -148,6 +148,9 @@ final class GitLabCheckout {
     }
 
     static String expected(Field... fields) {
+        if (fields.length == 0) {
+            return "there are no fields";
+        }
         if (fields.length == 1) {
             return "expected `" + fields[0].name() + "`";
         }
@@ -199,6 +202,9 @@ final class GitLabCheckout {
                     if (!(v instanceof Boolean)) {
                         throw RpcException.invalidParams("invalid type: " + serdeKind(v) + ", expected a boolean");
                     }
+                }
+                case 'o' -> {
+                    // Validated by the caller.
                 }
                 case 'm' -> {
                     if (!(v instanceof String mode)) {

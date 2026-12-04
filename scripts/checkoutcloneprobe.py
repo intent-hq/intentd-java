@@ -224,6 +224,25 @@ def main():
                                call("workspace.create", title="x", repositoryCheckout=rc("direct", commitSha="e" * 40)),
                                call("workspace.create", title="x", repositoryCheckout=rc("direct", extra=1)),
                                call("workspace.create", title="x", repositoryCheckout=rc("direct", revision="stale"))]
+        cg = lambda m, **p: call("sourceControl.gitlab.childGit." + m, **p)
+        cred = lambda host, path: call("system.gitCredential", protocol="https", host=host, path=path).get("credential")
+        pol = cg("get")
+        binding = pol.get("binding") if isinstance(pol, dict) else None
+        stale = json.loads(json.dumps(binding)) if binding else None
+        if stale:
+            stale["revision"] = "stale"
+        before = cred("localhost:%d" % port, "team/app.git")
+        on = cg("set", binding=binding, enabled=True)
+        out["childGit"] = [[pol.get("kind"), pol.get("enabled"), pol.get("effective"),
+                            (binding or {}).get("instanceBaseUrl") == STATE["instance"],
+                            (binding or {}).get("connection", {}).get("accountId")] if isinstance(pol, dict) else pol,
+                           cg("get", extra=1), cg("set", binding=stale, enabled=True), cg("set", binding={"x": 1}, enabled=True),
+                           before, [on.get("enabled"), on.get("effective")] if isinstance(on, dict) else on,
+                           cred("localhost:%d" % port, "team/app.git"), cred("other.example", "team/app.git"),
+                           cg("set", binding=binding, enabled=False)]
+        off = cg("set", binding=on["binding"], enabled=False) if isinstance(on, dict) else None
+        out["childGitOff"] = [[off.get("enabled"), off.get("effective")] if isinstance(off, dict) else off,
+                              cred("localhost:%d" % port, "team/app.git")]
         STATE["token"] = "glpat-rotated"
         shutil.rmtree(cache_root, ignore_errors=True)
         out["refused"] = [ck("warm", **sel("main", mode="cached")),

@@ -248,6 +248,10 @@ public final class SystemService {
                 "gitlabCheckout",
                 "gitlabCheckoutRepoConfig",
                 "gitlabCheckoutOwnerAvatar",
+                "repositoryContext",
+                "repositorySelection",
+                "gitlabChildGitPolicy",
+                "repositoryResourceRead",
                 "agentRetire",
                 "scriptLifecycle")) {
             capabilities.put(k, 1L);

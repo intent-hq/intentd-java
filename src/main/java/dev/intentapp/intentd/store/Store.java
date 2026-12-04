@@ -1454,6 +1454,27 @@ public final class Store implements AutoCloseable {
         ) WITHOUT ROWID;
         CREATE INDEX invite_nonce_invite_idx ON invite_nonce (invite_id);
 """,
+        // Saved review selections per root (workspace.repositorySelection.*): git_root_id '' is
+        // the primary root; selection NULL never saved, 'reset', else the saved choice's JSON.
+        """
+        CREATE TABLE repository_selection (
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          git_root_id TEXT NOT NULL,
+          selection_revision INTEGER NOT NULL DEFAULT 1,
+          selection TEXT,
+          PRIMARY KEY (workspace_id, git_root_id)
+        );
+""",
+        // The GitLab child-git helper policy per (full instance, account): off until chosen.
+        """
+        CREATE TABLE gitlab_child_git_policy (
+          instance TEXT NOT NULL,
+          account_id TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          revision TEXT NOT NULL,
+          PRIMARY KEY (instance, account_id)
+        );
+""",
     };
 
     /**
