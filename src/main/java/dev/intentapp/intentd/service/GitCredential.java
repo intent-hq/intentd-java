@@ -6,6 +6,10 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.lang.ProcessBuilder.Redirect;
+import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -331,6 +335,76 @@ public final class GitCredential {
                 && host.codePoints().noneMatch(Character::isISOControl)
                 && path.codePoints().noneMatch(Character::isISOControl)
                 && (user == null || user.equals("oauth2"));
+    }
+
+    /** The longest token the machine hands out, plus its status byte and newline. */
+    static final int MAX_NODE_REPLY = 16 * 1024 + 2;
+
+    /**
+     * {@code intentd git-credential --node --socket <path> <op>} (nodeProtocol
+     * 15), for a top-level remote agent's git: answers {@code get} for HTTPS
+     * github.com with the backend's live token from the machine's intentd at
+     * {@code socket}. The machine's answer wins, also "none" (revoked, gate
+     * off, dropped); {@code $GH_TOKEN} only when it cannot be reached. Silent
+     * otherwise; the token is never logged.
+     */
+    public static int runNodeHelper(String operation, Path socket) {
+        var attrs = new TreeMap<String, String>();
+        try {
+            var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            String line;
+            while ((line = in.readLine()) != null && !line.isEmpty()) {
+                int eq = line.indexOf('=');
+                if (eq >= 0) {
+                    attrs.put(line.substring(0, eq), line.substring(eq + 1));
+                }
+            }
+        } catch (IOException e) {
+            return 0;
+        }
+        boolean github = operation.equals("get")
+                && attrs.get("protocol") != null
+                && attrs.get("protocol").equalsIgnoreCase("https")
+                && attrs.get("host") != null
+                && attrs.get("host").equalsIgnoreCase("github.com")
+                && (attrs.get("username") == null || attrs.get("username").equals(TOKEN_USERNAME));
+        if (!github || socket == null) {
+            return 0;
+        }
+        String[] answer;
+        try {
+            answer = CompletableFuture.supplyAsync(() -> machineToken(socket)).get(DAEMON_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            answer = null;
+        }
+        String token = answer != null ? answer[0] : System.getenv("GH_TOKEN");
+        if (token == null || !MachineRunner.usableForgeToken(token)) {
+            return 0;
+        }
+        System.out.print("username=" + TOKEN_USERNAME + "\npassword=" + token + "\n");
+        System.out.flush();
+        return 0;
+    }
+
+    /**
+     * The machine's answer: {token} or {null} (it holds none); null when it
+     * cannot be reached.
+     */
+    private static String[] machineToken(Path socket) {
+        try (var ch = SocketChannel.open(UnixDomainSocketAddress.of(socket))) {
+            ch.write(ByteBuffer.wrap((NodeGit.CREDENTIAL_REQUEST + " github.com\n").getBytes(StandardCharsets.UTF_8)));
+            var in = Channels.newInputStream(ch);
+            byte[] reply = in.readNBytes(MAX_NODE_REPLY + 1);
+            if (reply.length > 0 && reply[0] == 1) {
+                return new String[] {null};
+            }
+            if (reply.length < 2 || reply[0] != 0 || reply[reply.length - 1] != '\n') {
+                return null;
+            }
+            return new String[] {new String(reply, 1, reply.length - 2, StandardCharsets.UTF_8)};
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 
     /**

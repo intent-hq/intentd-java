@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.ProcessBuilder.Redirect;
+import java.lang.System.Logger.Level;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.js.JsEngine.HostError;
@@ -111,6 +113,17 @@ final class MachineRunner {
     /** Agents that ended here for good: a later {@code secretPut} is refused. */
     private final Set<String> ended = ConcurrentHashMap.newKeySet();
 
+    // ---- forge token on the machine (nodeProtocol 15) ----
+    static final int FORGE_TOKEN_PROTOCOL = 15;
+    static final String FORGE_TOKEN_INVALID = "forge-token-invalid";
+    static final Pattern FORGE_REMOTE = Pattern.compile("https://github\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\\.git");
+
+    /**
+     * The backend's GitHub token for this credential, in memory only; null when
+     * none is held.
+     */
+    private volatile String forgeToken;
+
     /** Each agent's secret values, in memory only (guarded by itself). */
     private final Map<String, TreeMap<String, String>> held = new HashMap<>();
 
@@ -163,6 +176,12 @@ final class MachineRunner {
          * session, or null.
          */
         volatile String skillCatalog;
+
+        /** {@code launch.forge}: remoteUrl and branch (nodeProtocol 15), or null. */
+        volatile Map<String, String> forge;
+
+        /** The first turn's note on the GitHub branch, or null. */
+        volatile String forgeNote;
 
         final List<McpBridge> proxyBridges = new CopyOnWriteArrayList<>();
 
@@ -251,7 +270,7 @@ final class MachineRunner {
         Files.writeString(helper, "#!/bin/sh\nexec '" + binary.replace("'", "'\\''") + "' git-remote-intent \"$@\"\n");
         helper.toFile().setExecutable(true, true);
         this.gitSocket = gitSocketPath(dataDir.resolve("executor"), credentialId, runtimeBase());
-        NodeGit.serveHelpers(gitSocket, url -> git);
+        NodeGit.serveHelpers(gitSocket, url -> git, this::forgeCredential);
         try {
             seq = Math.max(seq, Long.parseLong(Files.readString(dir.resolve("journal.seq"))
                     .strip()));
@@ -332,11 +351,15 @@ final class MachineRunner {
      * headSession} (the backend restarted, or an older one) drops every secret
      * this credential holds; the hello's lease agents may receive secrets.
      */
-    void adoptHead(Object session, Object lease) {
+    void adoptHead(Object session, Object lease, int protocol) {
         String s = session instanceof String x ? x : null;
+        if (protocol < FORGE_TOKEN_PROTOCOL) {
+            forgeToken = null;
+        }
         synchronized (held) {
             if (s == null || !s.equals(headSession)) {
                 held.clear();
+                forgeToken = null;
             }
             headSession = s;
         }
@@ -352,6 +375,7 @@ final class MachineRunner {
 
     /** The credential became inactive: every secret goes. */
     void dropSecrets() {
+        forgeToken = null;
         synchronized (held) {
             held.clear();
         }
@@ -366,6 +390,44 @@ final class MachineRunner {
         synchronized (held) {
             held.remove(agentId);
         }
+    }
+
+    /**
+     * The held forge token for {@code host}, or null (the helper socket's
+     * answer).
+     */
+    String forgeCredential(String host) {
+        return "github.com".equalsIgnoreCase(host) ? forgeToken : null;
+    }
+
+    /**
+     * {@code forgeToken}: hold the backend's token, or drop it on null; the
+     * reply never carries a value. Null for a malformed frame.
+     */
+    Map<String, Object> forgeFrame(Map<String, Object> f) {
+        if (!Set.of("type", "requestId", "host", "token").containsAll(f.keySet())
+                || !f.containsKey("token")
+                || !(f.get("requestId") instanceof String requestId)
+                || !(f.get("host") instanceof String host)
+                || f.get("token") != null && !(f.get("token") instanceof String)) {
+            return null;
+        }
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "forgeTokenReply");
+        reply.put("requestId", requestId);
+        String token = (String) f.get("token");
+        if (!host.equals("github.com") || token != null && !usableForgeToken(token)) {
+            reply.put("outcome", "failed");
+            reply.put("error", FORGE_TOKEN_INVALID);
+            return reply;
+        }
+        forgeToken = token;
+        reply.put("outcome", "ok");
+        return reply;
+    }
+
+    static boolean usableForgeToken(String token) {
+        return !token.isEmpty() && token.getBytes(StandardCharsets.UTF_8).length <= SecretRequests.MAX_VALUE_BYTES && token.codePoints().noneMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c) || Character.isSpaceChar(c));
     }
 
     /** One of the agent's held values, or null. */
@@ -591,6 +653,17 @@ final class MachineRunner {
                 }
             }
             case "stop" -> stop(l, frame);
+            case "forgeToken" -> {
+                if (l.protocol < FORGE_TOKEN_PROTOCOL) {
+                    return false;
+                }
+                var reply = forgeFrame(frame);
+                if (reply == null) {
+                    l.close(1008, "node-link-frame-invalid");
+                } else {
+                    l.send(reply);
+                }
+            }
             case "secretPut", "secretForget", "secretList" -> {
                 if (l.protocol < SECRETS_PROTOCOL) {
                     return false;
@@ -713,6 +786,17 @@ final class MachineRunner {
             }
             proxies = new ArrayList<>(list);
         }
+        Map<String, String> forge = null;
+        if (f.containsKey("forge")) {
+            if (protocol() < FORGE_TOKEN_PROTOCOL
+                    || !(f.get("forge") instanceof Map<?, ?> fm)
+                    || fm.size() != 2
+                    || !(fm.get("remoteUrl") instanceof String remoteUrl)
+                    || !(fm.get("branch") instanceof String branch)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            forge = Map.of("remoteUrl", remoteUrl, "branch", branch);
+        }
         var a = new Hosted(agentId, ws);
         a.mcpProxies = proxies;
         a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
@@ -720,6 +804,16 @@ final class MachineRunner {
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
         a.harnessVersion = f.get("harnessVersion") instanceof String hv ? hv : null;
         agents.put(agentId, a);
+        if (forge != null) {
+            if (a.isSubAgent
+                    || f.get("checkoutOf") != null
+                    || !FORGE_REMOTE.matcher(forge.get("remoteUrl")).matches()
+                    || !validBranch(forge.get("branch"))) {
+                exited(a, null, CHECKOUT + ": the launch's forge branch or remote is not usable");
+                return;
+            }
+            a.forge = forge;
+        }
         String model = f.get("model") instanceof String m ? m : null;
         String effort = f.get("reasoningEffort") instanceof String e ? e : null;
         boolean known = "mock".equals(provider) || ProviderService.provider(provider) != null;
@@ -816,6 +910,9 @@ final class MachineRunner {
                                     }
                                 }
                             }
+                            if (a.forge != null) {
+                                applyForge(a);
+                            }
                             try {
                                 spawn(a, provider, model, effort);
                             } catch (RuntimeException | AcpConnection.Failure e) {
@@ -839,6 +936,95 @@ final class MachineRunner {
                             started.put("baseCommit", base);
                             journal(a, null, started);
                         });
+    }
+
+    // ---- forge (node-link.md "Forge token on the machine", rule 8) --------------------------------------
+
+    static boolean validBranch(String branch) {
+        if (branch.isEmpty() || branch.startsWith("-")) {
+            return false;
+        }
+        try {
+            var p = new ProcessBuilder("git", "check-ref-format", "--branch", branch)
+                    .redirectErrorStream(true)
+                    .start();
+            p.getInputStream().readAllBytes();
+            return p.waitFor() == 0;
+        } catch (IOException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    static String forgeBranch(String agentId) {
+        return "intent/" + agentId;
+    }
+
+    /**
+     * The agent-local branch {@code intent/<agentId>} at the checked-out
+     * commit, and the worktree-scoped origin and upstream, so a plain {@code
+     * git push} updates the workspace branch on GitHub.
+     */
+    private void applyForge(Hosted a) {
+        String local = forgeBranch(a.agentId);
+        String remoteUrl = a.forge.get("remoteUrl");
+        String branch = a.forge.get("branch");
+        try {
+            git(a.checkout, "checkout", "-q", "-B", local, "HEAD");
+            enableWorktreeConfig(a.checkout);
+            git(a.checkout, "config", "--worktree", "remote.origin.url", remoteUrl);
+            git(a.checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+            git(a.checkout, "config", "--worktree", "branch." + local + ".remote", "origin");
+            git(a.checkout, "config", "--worktree", "branch." + local + ".merge",
+                    "refs/heads/" + branch);
+            git(a.checkout, "config", "--worktree", "push.default", "upstream");
+            a.forgeNote = "This checkout is on the branch "
+                          + local
+                          + ", whose upstream is "
+                          + branch
+                          + " on "
+                          + remoteUrl
+                          + " (origin). A plain git push updates "
+                          + branch
+                          + " on GitHub; pass --head "
+                          + branch
+                          + " to gh pr create. Other agents of this workspace may push to "
+                          + branch
+                          + " too: on a non-fast-forward reject, pull or rebase.";
+        } catch (IOException e) {
+            System.getLogger("intentd.machine").log(Level.WARNING, "forge setup failed for " + a.agentId + ": " + e.getMessage());
+            a.forgeNote = "To publish your work, push with git push "
+                          + remoteUrl
+                          + " HEAD:"
+                          + branch
+                          + " and pass --head "
+                          + branch
+                          + " to gh pr create.";
+        }
+    }
+
+    /**
+     * The spawn environment's forge part: {@code GH_TOKEN} for every agent
+     * while the machine holds a token, and for an agent with {@code forge}
+     * the only github.com credential helper, which asks this intentd for the
+     * live token.
+     */
+    private void forgeEnv(Hosted a, Map<String, String> env) {
+        String token = forgeToken;
+        if (token != null) {
+            env.put("GH_TOKEN", token);
+        }
+        if (a.forge != null && a.owner == null) {
+            String entry = GitCredential.GITHUB_HELPER_KEY
+                    + "=!"
+                    + GitCredential.shQuote(binary)
+                    + " git-credential --node --socket "
+                    + GitCredential.shQuote(gitSocket.toString());
+            env.put(GitCredential.GIT_CONFIG_PARAMETERS,
+                    GitCredential.configParameters(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS), GitCredential.githubHelperEntries(entry, List.of())));
+        }
     }
 
     // ---- skills on the machine (node-link.md "Skills on the machine (nodeProtocol 12)") ------------
@@ -1378,6 +1564,7 @@ final class MachineRunner {
         env.put("TMPDIR", tmp.toString());
         env.put("TMP", tmp.toString());
         env.put("TEMP", tmp.toString());
+        forgeEnv(a, env);
         var pb = new ProcessBuilder(argv).directory(a.checkout.toFile());
         pb.environment().clear();
         pb.environment().putAll(env);
@@ -1588,11 +1775,19 @@ final class MachineRunner {
                     try {
                         List<Object> turnBlocks = prompt;
                         String catalog = a.skillCatalog;
-                        if (catalog != null) {
-                            // The machine's skills catalog rides the first prompt of each provider session.
+                        String forgeNote = a.forgeNote;
+                        if (catalog != null || forgeNote != null) {
+                            // The machine's skills catalog and the GitHub branch note ride the first prompt of each
+                            // provider session.
                             a.skillCatalog = null;
+                            a.forgeNote = null;
                             turnBlocks = new ArrayList<Object>();
-                            turnBlocks.add(Map.of("type", "text", "text", catalog));
+                            if (forgeNote != null) {
+                                turnBlocks.add(Map.of("type", "text", "text", forgeNote));
+                            }
+                            if (catalog != null) {
+                                turnBlocks.add(Map.of("type", "text", "text", catalog));
+                            }
                             turnBlocks.addAll(prompt);
                         }
                         var outcome = AcpSession.prompt(a.conn, a.sessionId, turnBlocks, new Activity());
@@ -1816,6 +2011,16 @@ final class MachineRunner {
                 git(a.cache, "worktree", "remove", "--force", checkout.toString());
             } catch (IOException e) {
                 // Deleted below; the prune drops the stale worktree entry.
+            }
+            try {
+                // The agent-local GitHub branch goes with its checkout (nodeProtocol 15).
+                if (run(a.cache, gitEnv(), "git", "rev-parse", "--verify",
+                        "-q", "refs/heads/" + forgeBranch(a.agentId))
+                        != null) {
+                    git(a.cache, "branch", "-D", forgeBranch(a.agentId));
+                }
+            } catch (IOException e) {
+                // A stale branch stays in the cache.
             }
         }
         Path agentDir = checkout.getParent();

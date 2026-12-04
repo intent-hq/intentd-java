@@ -532,6 +532,21 @@ final class NodeGit {
      * {@code sessions(url)}.
      */
     static void serveHelpers(Path socketPath, Function<String, Sessions> sessions) throws IOException {
+        serveHelpers(socketPath, sessions, host -> null);
+    }
+
+    /**
+     * The request line of {@code git-credential --node}: the token for {@code
+     * <host>} follows.
+     */
+    static final String CREDENTIAL_REQUEST = "credential";
+
+    /**
+     * {@link #serveHelpers(Path, Function)}, also answering {@code credential
+     * <host>} from {@code credential}: byte 0, the token and a newline, or
+     * byte 1 and an error code line (nodeProtocol 15).
+     */
+    static void serveHelpers(Path socketPath, Function<String, Sessions> sessions, Function<String, String> credential) throws IOException {
         Files.deleteIfExists(socketPath);
         var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
         server.bind(UnixDomainSocketAddress.of(socketPath));
@@ -556,6 +571,12 @@ final class NodeGit {
                                     line.append((char) c);
                                 }
                                 String[] parts = line.toString().split(" ", 2);
+                                if (parts.length == 2 && parts[0].equals(CREDENTIAL_REQUEST)) {
+                                    String token = credential.apply(parts[1]);
+                                    out.write(token == null ? ("\u0001node-git-unavailable\n").getBytes(StandardCharsets.UTF_8) : ("\u0000" + token + "\n").getBytes(StandardCharsets.UTF_8));
+                                    out.flush();
+                                    return;
+                                }
                                 Remote remote = parts.length == 2 ? Remote.parse(parts[1]) : null;
                                 Sessions s = remote == null ? null : sessions.apply(parts[1]);
                                 String error = s == null ? "node-git-invalid" : s.relay(parts[0], parts[1], in, out);

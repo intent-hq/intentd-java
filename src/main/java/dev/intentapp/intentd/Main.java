@@ -129,7 +129,16 @@ public final class Main {
             case "version" -> System.out.println("intentd-java " + Version.DAEMON + " (protocol " + Version.PROTOCOL + ")");
             case "plugin-exec" -> System.exit(pluginExec(Arrays.copyOfRange(args, i + 1, args.length)));
             case "git-remote-intent" -> System.exit(NodeGitHelper.run(Arrays.copyOfRange(args, i + 1, args.length)));
-            case "git-credential" -> System.exit(GitCredential.runHelper(i + 1 < args.length ? args[i + 1] : "", socket));
+            case "git-credential" -> {
+                if (i + 1 < args.length && args[i + 1].equals("--node")) {
+                    // git-credential --node --socket <path> <op> (a remote agent's helper on its machine).
+                    if (i + 4 >= args.length || !args[i + 2].equals("--socket")) {
+                        System.exit(0);
+                    }
+                    System.exit(GitCredential.runNodeHelper(args[i + 4], Path.of(args[i + 3])));
+                }
+                System.exit(GitCredential.runHelper(i + 1 < args.length ? args[i + 1] : "", socket));
+            }
             case "mcp-bridge" -> {
                 // stdio <-> TCP proxy to an agent's workspace MCP listener (token in INTENTD_MCP_BRIDGE_TOKEN).
                 if (i + 2 >= args.length || !args[i + 1].equals("--connect")) {

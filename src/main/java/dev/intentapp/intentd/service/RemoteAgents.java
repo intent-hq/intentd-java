@@ -102,6 +102,17 @@ public final class RemoteAgents implements RemoteHost {
                 }
             }
         };
+        // A source-control settings change may change the token the machines hold (nodeProtocol 15).
+        events.listen(e -> {
+            if ("settings:changed".equals(e.get("type"))) {
+                for (var c : connectors.values()) {
+                    var l = c.link;
+                    if (l != null && !l.isClosed() && l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL) {
+                        Thread.ofVirtual().start(() -> c.recheckForge(l));
+                    }
+                }
+            }
+        });
         machines.live = new Live() {
             @Override
             public boolean connected(String machineId) {
@@ -963,6 +974,25 @@ public final class RemoteAgents implements RemoteHost {
                 setSetup(s.workspaceId, s.id, Map.of("state", "pending"));
             }
         }
+        if (l != null
+                && l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL
+                && s.parentAgentId == null
+                && !s.isBackground
+                && r.get("checkout_of") == null) {
+            // A top-level agent pushes to the workspace branch on GitHub when the machine holds a token.
+            try {
+                connector.forgeBind.get(FORGE_WAIT_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                // Goes without forge.
+            }
+            String confirmed = connector.forgeConfirmed;
+            if (confirmed != null && !confirmed.isEmpty()) {
+                var forge = forgeLaunch(s.workspaceId);
+                if (forge != null) {
+                    launch.put("forge", forge);
+                }
+            }
+        }
         var hub = agents.runtime.mcp;
         if (l != null && l.protocol >= MachineRunner.MCP_PROXY_PROTOCOL && hub != null) {
             var proxiesList = hub.proxiesFor(s.workspaceId);
@@ -1081,6 +1111,76 @@ public final class RemoteAgents implements RemoteHost {
         err.put("code", code);
         err.put("message", message);
         return Map.of("err", err);
+    }
+
+    // ---- forge token on the machine (nodeProtocol 15) ------------------------------------------------
+
+    static final long FORGE_RECHECK_MS = 5 * 60_000;
+    static final long FORGE_WAIT_MS = 10_000;
+
+    /**
+     * The GitHub token this backend resolves for its own git (by {@code
+     * sourceControl.github.tokenSource}), or null when none resolves or {@code
+     * exposeGitCredentialToChildren} is off.
+     */
+    private String forgeTokenNow() {
+        var settings = GitCredential.settings;
+        if (!GitCredential.expose(settings)) {
+            return null;
+        }
+        String source = settings != null && settings.effective("sourceControl.github.tokenSource") instanceof String x
+                ? x
+                : "auto";
+        String token = GitHub.usableToken(GitHub.resolve(source, secrets, new ArrayList<>()));
+        return token != null && MachineRunner.usableForgeToken(token)
+                ? token
+                : null;
+    }
+
+    static String forgeHash(String token) {
+        if (token == null) {
+            return "";
+        }
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * {@code launch.forge} for a top-level agent of a workspace whose origin is
+     * on GitHub: the HTTPS remote and the workspace branch; null otherwise.
+     */
+    private Map<String, Object> forgeLaunch(String ws) {
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            return null;
+        }
+        String origin = git(repo, "remote", "get-url", "origin");
+        var ref = origin == null ? null : GitRemoteUrl.github(origin.strip());
+        if (ref == null) {
+            return null;
+        }
+        String branch = store.tx(db -> store.findWorkspace(db, ws))
+                             .map(w -> w.str("branch"))
+                             .orElse(null);
+        if (branch == null || branch.isBlank()) {
+            String head = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD");
+            branch = head == null ? null : head.strip();
+        }
+        if (branch == null || branch.isBlank()) {
+            return null;
+        }
+        var forge = new LinkedHashMap<String, Object>();
+        forge.put("remoteUrl", "https://github.com/"
+                + ref.owner()
+                + "/"
+                + ref.name()
+                + ".git");
+        forge.put("branch", branch);
+        return forge;
     }
 
     // ---- secrets on the machine (nodeProtocol 14) ----------------------------------------------------
@@ -1254,6 +1354,63 @@ public final class RemoteAgents implements RemoteHost {
 
         private final Map<String, CompletableFuture<String>> pushWipReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> secretReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> forgeReplies = new ConcurrentHashMap<>();
+
+        /**
+         * The SHA-256 of the token the machine last confirmed ("" for none), or
+         * null before a confirmation on this bind.
+         */
+        private volatile String forgeConfirmed;
+
+        /** Done when the bind's forgeTokenReply came (or timed out). */
+        private volatile CompletableFuture<Void> forgeBind = CompletableFuture.completedFuture(null);
+
+        /**
+         * Sends the current token (or null) on {@code l}; the reply future, or
+         * null when the send failed.
+         */
+        private CompletableFuture<Map<String, Object>> sendForge(NodeLink l, String[] hash) {
+            String token = forgeTokenNow();
+            hash[0] = forgeHash(token);
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "forgeToken");
+            frame.put("requestId", requestId);
+            frame.put("host", "github.com");
+            frame.put("token", token);
+            var reply = new CompletableFuture<Map<String, Object>>();
+            forgeReplies.put(requestId, reply);
+            if (!l.send(frame)) {
+                forgeReplies.remove(requestId);
+                return null;
+            }
+            return reply.whenComplete((r, e) -> forgeReplies.remove(requestId));
+        }
+
+        private void confirmForge(CompletableFuture<Map<String, Object>> reply, String hash) {
+            if (reply == null) {
+                return;
+            }
+            try {
+                var r = reply.get(FORGE_WAIT_MS, TimeUnit.MILLISECONDS);
+                if ("ok".equals(r.get("outcome"))) {
+                    forgeConfirmed = hash;
+                }
+            } catch (Exception e) {
+                // Unconfirmed: the next check sends again.
+            }
+        }
+
+        /** Sends the token again when it differs from the confirmed one. */
+        synchronized void recheckForge(NodeLink l) {
+            String now = forgeHash(forgeTokenNow());
+            if (l.isClosed() || now.equals(forgeConfirmed)) {
+                return;
+            }
+            String[] hash = new String[1];
+            confirmForge(sendForge(l, hash), hash[0]);
+        }
+
         private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
 
@@ -1338,6 +1495,28 @@ public final class RemoteAgents implements RemoteHost {
             link = l;
             lease = leaseId;
             l.start();
+            if (l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL) {
+                // Right after every bind, before any launch on it: the current token or null.
+                forgeConfirmed = null;
+                var bound = new CompletableFuture<Void>();
+                forgeBind = bound;
+                String[] hash = new String[1];
+                var reply = sendForge(l, hash);
+                Thread.ofVirtual()
+                        .name("forge-token-" + machineId)
+                        .start(() -> {
+                            confirmForge(reply, hash[0]);
+                            bound.complete(null);
+                            while (!l.isClosed()) {
+                                try {
+                                    Thread.sleep(FORGE_RECHECK_MS);
+                                } catch (InterruptedException e) {
+                                    return;
+                                }
+                                recheckForge(l);
+                            }
+                        });
+            }
             if (l.protocol >= RemoteRouting.SECRETS_PROTOCOL && !secretForgets.isEmpty()) {
                 Thread.ofVirtual().start(() -> flushBound(this, l));
             }
@@ -1483,6 +1662,16 @@ public final class RemoteAgents implements RemoteHost {
                     var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                case "forgeTokenReply" -> {
+                    if (l.protocol < MachineRunner.FORGE_TOKEN_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = forgeReplies.get(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
                     }
                 }
                 case "secretReply" -> {
