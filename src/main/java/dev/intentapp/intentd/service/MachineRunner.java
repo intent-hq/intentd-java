@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.ProcessBuilder.Redirect;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -16,6 +17,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -103,6 +105,9 @@ final class MachineRunner {
         volatile boolean compactToolDescriptions;
         volatile String harnessVersion;
         volatile McpBridge bridge;
+
+        /** The bare repository cache the checkout is a worktree of. */
+        volatile Path cache;
 
         Hosted(String agentId, String workspaceId) {
             this.agentId = agentId;
@@ -272,6 +277,7 @@ final class MachineRunner {
                 link = null;
             }
         }
+        stopScripts(l);
         for (var id : List.copyOf(calls.keySet())) {
             var f = calls.remove(id);
             if (f != null) {
@@ -379,6 +385,18 @@ final class MachineRunner {
             case "stop" -> stop(l, frame);
             case "ack" -> ack(Executor.counter(frame.get("seq")));
             case "response" -> response(frame);
+            case "scriptStart" -> {
+                if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL) {
+                    return false;
+                }
+                scriptStart(l, frame);
+            }
+            case "scriptStop" -> {
+                if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL) {
+                    return false;
+                }
+                scriptStop(l, frame);
+            }
             default -> {
                 return false;
             }
@@ -514,6 +532,10 @@ final class MachineRunner {
         Path checkout = dir.resolve("agents")
                            .resolve(agentId)
                            .resolve("checkout");
+        var hosted = agents.get(agentId);
+        if (hosted != null) {
+            hosted.cache = cache;
+        }
         if (Files.isDirectory(checkout.resolve(".git")) || Files.isRegularFile(checkout.resolve(".git"))) {
             return checkout;
         }
@@ -808,9 +830,24 @@ final class MachineRunner {
         }
     }
 
+    /**
+     * Protocol 9: a final stop pushes the agent's work, then removes its
+     * checkout.
+     */
+    static final int FINAL_STOP_PROTOCOL = 9;
+
+    static final long FINAL_PUSH_MS = 60_000;
+
     private void stop(NodeLink l, Map<String, Object> f) {
         String agentId = String.valueOf(f.get("agentId"));
         String stopId = String.valueOf(f.get("stopId"));
+        boolean fin = f.containsKey("final");
+        if (fin && (!Boolean.TRUE.equals(f.get("final")) || l.protocol < FINAL_STOP_PROTOCOL)) {
+            throw new IllegalArgumentException("node-link-protocol");
+        }
+        if (fin) {
+            stopScriptsOf(agentId, l);
+        }
         var a = agents.get(agentId);
         boolean running = a != null && a.process != null && a.process.isAlive();
         if (running) {
@@ -827,12 +864,66 @@ final class MachineRunner {
             exited(a, a.process.isAlive() ? null : a.process.exitValue(),
                     null);
         }
+        String finalPush = null;
+        if (fin) {
+            if (a == null || a.checkout == null) {
+                finalPush = "skipped";
+            } else {
+                var pushed = CompletableFuture.supplyAsync(() -> push(a),
+                        r -> Thread.ofVirtual().start(r));
+                try {
+                    finalPush = pushed.get(FINAL_PUSH_MS, TimeUnit.MILLISECONDS) ? "pushed" : "failed";
+                } catch (Exception e) {
+                    finalPush = "failed";
+                }
+                if (!removeCheckout(a)) {
+                    // No ack: the backend's resend retries the whole final stop.
+                    return;
+                }
+            }
+            agents.remove(agentId);
+        }
         var ack = new LinkedHashMap<String, Object>();
         ack.put("type", "stopAck");
         ack.put("stopId", stopId);
         ack.put("agentId", agentId);
         ack.put("outcome", running ? "stopped" : "not-running");
+        if (finalPush != null) {
+            ack.put("finalPush", finalPush);
+        }
         l.send(ack);
+    }
+
+    /**
+     * Removes the agent's worktree from its cache and deletes its directory;
+     * false when it stays.
+     */
+    private boolean removeCheckout(Hosted a) {
+        Path checkout = a.checkout;
+        if (a.cache != null) {
+            try {
+                git(a.cache, "worktree", "remove", "--force", checkout.toString());
+            } catch (IOException e) {
+                // Deleted below; the prune drops the stale worktree entry.
+            }
+        }
+        Path agentDir = checkout.getParent();
+        try {
+            if (Files.exists(agentDir)) {
+                try (var walk = Files.walk(agentDir)) {
+                    for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(p);
+                    }
+                }
+            }
+            if (a.cache != null) {
+                git(a.cache, "worktree", "prune");
+            }
+        } catch (IOException e) {
+            return !Files.exists(checkout);
+        }
+        a.checkout = null;
+        return true;
     }
 
     /** Revocation: every agent of this credential stops. */
@@ -841,6 +932,242 @@ final class MachineRunner {
             if (a.process != null && a.process.isAlive()) {
                 a.stopping = true;
                 a.process.destroyForcibly();
+            }
+        }
+        stopScripts(null);
+    }
+
+    // ---- saved scripts (node-link.md "Saved scripts (nodeProtocol 8)") ---------------------------
+
+    /** Largest {@code data} of one {@code scriptOutput} frame. */
+    static final int SCRIPT_CHUNK = 64 * 1024;
+
+    /** How long a stopped script's group gets after SIGTERM before SIGKILL. */
+    static final long SCRIPT_GRACE_MS = 5_000;
+
+    /**
+     * One script process: its triple, the link it was started on, and the
+     * process.
+     */
+    private record ScriptRun(String agentId, String scriptId, String spawnId,
+            NodeLink link, Process process) {
+        String key() {
+            return agentId + "\u0000" + scriptId + "\u0000" + spawnId;
+        }
+    }
+
+    private final Map<String, ScriptRun> scripts = new ConcurrentHashMap<>();
+
+    private static Map<String, Object> scriptFrame(String type, String agentId, String scriptId,
+            String spawnId) {
+        var f = new LinkedHashMap<String, Object>();
+        f.put("type", type);
+        f.put("agentId", agentId);
+        f.put("scriptId", scriptId);
+        f.put("spawnId", spawnId);
+        return f;
+    }
+
+    private static void scriptRefused(NodeLink l, String agentId, String scriptId,
+            String spawnId, String error) {
+        var f = scriptFrame("scriptExited", agentId, scriptId, spawnId);
+        f.put("error", error);
+        l.send(f);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void scriptStart(NodeLink l, Map<String, Object> f) {
+        for (Object k : f.keySet()) {
+            if (!List.of("type", "agentId", "scriptId", "spawnId", "command", "mode",
+                    "cwd", "env")
+                    .contains(k)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+        }
+        if (!(f.get("agentId") instanceof String agentId)
+                || !(f.get("scriptId") instanceof String scriptId)
+                || !(f.get("spawnId") instanceof String spawnId)
+                || !(f.get("command") instanceof String command)
+                || !("command".equals(f.get("mode")) || "service".equals(f.get("mode")))
+                || f.get("cwd") != null && !(f.get("cwd") instanceof String)
+                || f.get("env") != null && !(f.get("env") instanceof List<?>)) {
+            throw new IllegalArgumentException("node-link-protocol");
+        }
+        var env = new ArrayList<String[]>();
+        if (f.get("env") instanceof List<?> list) {
+            for (Object o : list) {
+                if (!(o instanceof Map<?, ?> e)
+                        || e.size() != 2
+                        || !(e.get("key") instanceof String k)
+                        || !(e.get("value") instanceof String v)) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+                env.add(new String[] {k, v});
+            }
+        }
+        var a = agents.get(agentId);
+        Path checkout = a == null ? null : a.checkout;
+        if (checkout == null || !Files.isDirectory(checkout)) {
+            scriptRefused(l, agentId, scriptId, spawnId, "node-script-agent-unknown: the agent has no checkout on this machine");
+            return;
+        }
+        Path cwd = checkout;
+        if (f.get("cwd") instanceof String rel && !rel.isEmpty()) {
+            Path r = Path.of(rel);
+            Path full = checkout.resolve(r).normalize();
+            if (r.isAbsolute() || !full.startsWith(checkout)) {
+                scriptRefused(l, agentId, scriptId, spawnId, "node-script-invalid-cwd: " + rel + " is not inside the agent's checkout");
+                return;
+            }
+            cwd = full;
+        }
+        // The shell and environment the daemon gives its own saved scripts, with the frame's env over it in order.
+        String shell = ScriptRuns.defaultShell();
+        var argv = new ArrayList<String>(List.of(shell));
+        argv.addAll(ScriptRuns.shellArgs(shell, command));
+        var scriptEnv = new LinkedHashMap<String, String>();
+        for (var e : env) {
+            scriptEnv.put(e[0], e[1]);
+        }
+        var overlay = ScriptRuns.envOverlay(cwd, scriptEnv);
+        var pb = new ProcessBuilder(argv)
+                .directory(cwd.toFile())
+                .redirectErrorStream(true);
+        ScriptRuns.scrubbedExcept(overlay).forEach(pb.environment()::remove);
+        for (var e : overlay) {
+            pb.environment().put(e.getKey(), e.getValue());
+        }
+        Process process;
+        try {
+            process = pb.start();
+        } catch (IOException e) {
+            scriptRefused(l, agentId, scriptId, spawnId, "node-script-start-failed: " + e.getMessage());
+            return;
+        }
+        try {
+            process.getOutputStream().close();
+        } catch (IOException ignored) {
+            // No stdin for a script.
+        }
+        var run = new ScriptRun(agentId, scriptId, spawnId, l, process);
+        scripts.put(run.key(), run);
+        var started = scriptFrame("scriptStarted", agentId, scriptId, spawnId);
+        started.put("pid", process.pid());
+        l.send(started);
+        Thread.ofVirtual()
+                .name("machine-script-" + scriptId)
+                .start(() -> {
+                    long seq = 0;
+                    // At most 3 bytes per UTF-16 unit here, so a frame's data stays within SCRIPT_CHUNK bytes.
+                    char[] buf = new char[SCRIPT_CHUNK / 3];
+                    try (var in = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            String text = new String(buf, 0, n);
+                            var out = scriptFrame("scriptOutput", agentId, scriptId, spawnId);
+                            out.put("seq", seq++);
+                            out.put("data", text);
+                            l.send(out);
+                        }
+                    } catch (IOException e) {
+                        // The process went away.
+                    }
+                    int code;
+                    try {
+                        code = process.waitFor();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (scripts.remove(run.key(), run)) {
+                        var exited = scriptFrame("scriptExited", agentId, scriptId, spawnId);
+                        exited.put("exitCode", (long) code);
+                        l.send(exited);
+                    }
+                });
+    }
+
+    private void scriptStop(NodeLink l, Map<String, Object> f) {
+        if (f.size() != 4
+                || !(f.get("agentId") instanceof String agentId)
+                || !(f.get("scriptId") instanceof String scriptId)
+                || !(f.get("spawnId") instanceof String spawnId)) {
+            throw new IllegalArgumentException("node-link-protocol");
+        }
+        var run = scripts.remove(agentId + "\u0000" + scriptId + "\u0000" + spawnId);
+        if (run == null) {
+            var exited = scriptFrame("scriptExited", agentId, scriptId, spawnId);
+            exited.put("exitCode", -1L);
+            exited.put("error", "node-script-not-running: no running process of this script run on this machine");
+            l.send(exited);
+            return;
+        }
+        Thread.ofVirtual().start(() -> {
+            Integer code = killScript(run.process());
+            var exited = scriptFrame("scriptExited", agentId, scriptId, spawnId);
+            if (code != null) {
+                exited.put("exitCode", (long) code);
+            } else {
+                exited.put("exitCode", -1L);
+                exited.put("error", "node-script-not-running: the process did not exit after SIGKILL");
+            }
+            l.send(exited);
+        });
+    }
+
+    /**
+     * SIGTERM to the process and its descendants, then SIGKILL after the grace;
+     * the observed exit code.
+     */
+    private static Integer killScript(Process p) {
+        var tree = new ArrayList<ProcessHandle>(p.descendants()
+                .toList());
+        tree.add(p.toHandle());
+        tree.forEach(ProcessHandle::destroy);
+        try {
+            if (!p.waitFor(SCRIPT_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                tree.forEach(ProcessHandle::destroyForcibly);
+                if (!p.waitFor(SCRIPT_GRACE_MS, TimeUnit.MILLISECONDS)) {
+                    return null;
+                }
+            }
+            tree.forEach(ProcessHandle::destroyForcibly);
+            return p.exitValue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    /**
+     * Stops an agent's script runs as by {@code scriptStop}, each with its
+     * {@code scriptExited}.
+     */
+    private void stopScriptsOf(String agentId, NodeLink l) {
+        for (var run : List.copyOf(scripts.values())) {
+            if (run.agentId().equals(agentId) && scripts.remove(run.key(), run)) {
+                Integer code = killScript(run.process());
+                var exited = scriptFrame("scriptExited", run.agentId(), run.scriptId(),
+                        run.spawnId());
+                exited.put("exitCode", code == null ? -1L : (long) code);
+                if (code == null) {
+                    exited.put("error", "node-script-not-running: the process did not exit after SIGKILL");
+                }
+                l.send(exited);
+            }
+        }
+    }
+
+    /**
+     * Stops every script started on {@code link} (null: every script): no
+     * script outlives its link.
+     */
+    void stopScripts(NodeLink link) {
+        for (var run : List.copyOf(scripts.values())) {
+            if (link == null || run.link() == link) {
+                if (scripts.remove(run.key(), run)) {
+                    Thread.ofVirtual().start(() -> killScript(run.process()));
+                }
             }
         }
     }

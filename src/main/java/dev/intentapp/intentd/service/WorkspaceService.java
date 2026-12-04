@@ -1030,8 +1030,21 @@ public final class WorkspaceService {
         createString(raw, "clonePath");
         PlainFolder.validateCreateShape(raw);
         String prompt = null;
-        if (raw.get("initialAgent") instanceof Map<?, ?> agent && agent.get("prompt") instanceof String s) {
-            prompt = s;
+        Object agentPlan = null;
+        Object rawAgent = raw.get("initialAgent");
+        if (rawAgent != null && !(rawAgent instanceof Map<?, ?>)) {
+            throw RpcException.invalidParams("invalid params: initialAgent must be an object");
+        }
+        if (rawAgent instanceof Map<?, ?> agent) {
+            if (agent.get("prompt") instanceof String s && !SetContentRules.trimUnicode(s).isEmpty()) {
+                prompt = SetContentRules.trimUnicode(s);
+            }
+            var planner = initialAgents;
+            if (planner != null) {
+                // Checked before any workspace effect: a bad provider, model or specialist fails the create.
+                agentPlan = planner.plan(agent, repositoryPath == null ? null : expandTilde(repositoryPath),
+                        plainFolder);
+            }
         }
         String parentId = null;
         if (raw.get("parentWorkspaceId") != null) {
@@ -1229,6 +1242,21 @@ public final class WorkspaceService {
                     cacheHydration,
                     hydrationUrl,
                     progress);
+            if (agentPlan != null) {
+                var started = initialAgents.start(id, agentPlan);
+                var withAgent = new LinkedHashMap<String, Object>();
+                for (var e : created.entrySet()) {
+                    withAgent.put(e.getKey(), e.getValue());
+                    if (e.getKey().equals("workspace")) {
+                        withAgent.put("initialAgent", started.get("agent"));
+                    }
+                }
+                withAgent.putIfAbsent("initialAgent", started.get("agent"));
+                if (started.get("notice") != null) {
+                    withAgent.put("notice", started.get("notice"));
+                }
+                created = withAgent;
+            }
             var setup = setupHook;
             if (setup != null) {
                 store.tx(db -> store.findWorkspace(db, id)).ifPresent(row -> setup.accept(row, setupScript));
@@ -1960,6 +1988,31 @@ public final class WorkspaceService {
     }
 
     private volatile BiConsumer<WorkspaceRow, String> setupHook;
+
+    /**
+     * The initial agent of {@code workspace.create} (§5.1 "Initial-agent
+     * orchestration").
+     */
+    public interface InitialAgents {
+        /**
+         * Checks {@code initialAgent} before any workspace effect; returns what
+         * {@link #start} persists.
+         */
+        Object plan(Map<?, ?> initialAgent, String repositoryPath,
+                    boolean plainFolder);
+
+        /**
+         * Creates the agent in the new workspace and starts its first turn when
+         * there is content: {@code { agent, notice? }}.
+         */
+        Map<String, Object> start(String workspaceId, Object plan);
+    }
+
+    volatile InitialAgents initialAgents;
+
+    public void useInitialAgents(InitialAgents agents) {
+        this.initialAgents = agents;
+    }
 
     /**
      * Late wiring: the setup stage, given each created row and the create's

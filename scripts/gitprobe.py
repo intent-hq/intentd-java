@@ -30,7 +30,7 @@ def main():
     err = lambda r: [r["error"]["code"], r["error"]["message"], r["error"].get("data")] if "error" in r else r["result"]
     create = lambda **p: c.call("workspace.create", p)
 
-    w1 = create(title="  Fix it ", repositoryPath=repo, initialAgent={"prompt": "Fix the login bug"})["result"]["workspace"]
+    w1 = create(title="  Fix it ", repositoryPath=repo, initialAgent={"prompt": "Fix the login bug", "provider": "mock"})["result"]["workspace"]
     wt = w1.get("worktreePath", "")
     meta = json.load(open(os.path.join(root, w1["id"], ".workspace", "workspace.json")))
     first = {
@@ -40,7 +40,7 @@ def main():
         "baseIsHead": w1.get("baseCommitSha") == head,
         "meta": [meta["managedBy"], meta["id"], meta["changesets"], meta["timeline"], meta["conversationInfo"]],
     }
-    w2 = create(repositoryPath=repo, initialAgent={"prompt": "Fix the login bug"})["result"]["workspace"]
+    w2 = create(repositoryPath=repo, initialAgent={"prompt": "Fix the login bug", "provider": "mock"})["result"]["workspace"]
     second = {"id": w2["id"], "branch": w2["branch"], "title": w2["title"]}
 
     # The remote moves on; a create on baseRef origin/main fetches it first.
@@ -81,7 +81,7 @@ def main():
             break
         time.sleep(0.1)
     cleaned["explicitBranchKept"] = "feature/x" in git(repo, "branch", "--format=%(refname:short)").split()
-    w4 = create(initialAgent={"prompt": "Fix the login bug"})["result"]["workspace"]
+    w4 = create(initialAgent={"prompt": "Fix the login bug", "provider": "mock"})["result"]["workspace"]
     plain = {"id": w4["id"], "branch": w4["branch"], "noWorktree": "worktreePath" not in w4 and "checkoutMode" not in w4}
 
     remote_ws = create(repositoryPath=repo, isRemote=True, branch="r")["result"]["workspace"]

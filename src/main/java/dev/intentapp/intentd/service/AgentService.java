@@ -51,6 +51,7 @@ import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.Pagination.Newest;
+import dev.intentapp.intentd.service.WorkspaceService.InitialAgents;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 
@@ -2625,6 +2626,146 @@ public final class AgentService {
     }
 
     /**
+     * The planned initial agent: its {@code agent.create} params, trimmed
+     * prompt and image blocks.
+     */
+    record InitialPlan(Map<String, Object> params, String prompt, Object imageBlocks) {}
+
+    /**
+     * {@code workspace.create}'s initial agent: the session is always created
+     * (flags {@code isInitialAgent} / {@code isFirstWorkspaceAgent}, the
+     * prompt as {@code initialMessage}, a foreground agent), and its first
+     * turn starts when there is a prompt or attachments.
+     */
+    public InitialAgents initialAgents() {
+        return new InitialAgents() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public Object plan(Map<?, ?> ia, String repositoryPath,
+                               boolean plainFolder) {
+                String prompt = ia.get("prompt") instanceof String raw && !SkillService.rustTrim(raw).isEmpty()
+                        ? SkillService.rustTrim(raw)
+                        : null;
+                var metadata = ia.get("metadata") instanceof Map<?, ?> m ? new LinkedHashMap<String, Object>((Map<String, Object>) m) : new LinkedHashMap<String, Object>();
+                metadata.put("isInitialAgent", true);
+                metadata.put("isFirstWorkspaceAgent", true);
+                if (prompt != null) {
+                    metadata.put("initialMessage", prompt);
+                } else {
+                    metadata.remove("initialMessage");
+                }
+                Object imageBlocks = ia.get("imageBlocks") != null ? ia.get("imageBlocks") : metadata.get("imageBlocks");
+                var params = new LinkedHashMap<String, Object>();
+                for (var k : List.of("name", "model", "provider", "reasoningEffort", "nameExplicitlySet", "rememberSpecialist",
+                        "contextReferences", "fileBlocks", "placement")) {
+                    if (ia.get(k) != null) {
+                        params.put(k, ia.get(k));
+                    }
+                }
+                if (ia.get("specialist") != null) {
+                    params.put("specialistId", ia.get("specialist"));
+                }
+                if (imageBlocks != null) {
+                    params.put("imageBlocks", imageBlocks);
+                }
+                params.put("metadata", metadata);
+                params.put("isBackground", false);
+                if (plainFolder && params.get("placement") != null) {
+                    throw RpcException.invalidParams("invalid params: initialAgent.placement: remote agents need a workspace with a git repository to start from");
+                }
+                Path specWp = repositoryPath == null ? null : Path.of(repositoryPath);
+                validatePlan(params, "workspace.create",
+                        specWp != null && Files.isDirectory(specWp)
+                                ? specWp
+                                : null);
+                return new InitialPlan(params, prompt, imageBlocks);
+            }
+
+            @Override
+            public Map<String, Object> start(String workspaceId, Object plan) {
+                var initial = (InitialPlan) plan;
+                var params = new LinkedHashMap<String, Object>(initial.params());
+                params.put("workspaceId", workspaceId);
+                var created = create(params);
+                @SuppressWarnings("unchecked")
+                var agent = (Map<String, Object>) created.get("agent");
+                boolean content = initial.prompt() != null || initial.imageBlocks() != null || params.get("fileBlocks") != null;
+                if (content && agent != null) {
+                    var send = new LinkedHashMap<String, Object>();
+                    send.put("agentId", agent.get("id"));
+                    send.put("workspaceId", workspaceId);
+                    send.put("content", initial.prompt() == null ? "" : initial.prompt());
+                    try {
+                        sendMessage(send);
+                    } catch (RuntimeException e) {
+                        System.getLogger("intentd.agents").log(Level.WARNING, "workspace.create: failed to start initial agent turn: " + e.getMessage());
+                    }
+                }
+                return created;
+            }
+        };
+    }
+
+    /**
+     * The checks of {@code agent.create} that need no workspace (the
+     * initial agent's are made before the workspace exists): model shape,
+     * specialist, and an explicit, default or specialist provider that is
+     * known and enabled.
+     */
+    void validatePlan(Map<String, Object> p, String method, Path specWp) {
+        String model = optStr(p, "model");
+        String providerId = optNonEmpty(p, "provider");
+        String specialistId = optStr(p, "specialistId");
+        optBoolStrict(p, "nameExplicitlySet");
+        optBoolStrict(p, "rememberSpecialist");
+        if (model != null && model.contains(":")) {
+            throw RpcException.invalidParams("invalid params: model must be a bare model id without ':' (got \"" + model + "\"); pass the provider separately alongside the bare model");
+        }
+        if (model != null && SkillService.rustTrim(model).isEmpty()) {
+            model = null;
+        }
+        String specialist = specialistId == null || specialists == null
+                ? specialistId
+                : specialists.canonicalIdOrErr(specialistId, specWp);
+        if (providerId != null && !providerId.contains("@") && provider(providerId) == null) {
+            var ids = new ArrayList<String>();
+            for (var x : ProviderService.PROVIDERS) {
+                ids.add((String) x.get("id"));
+            }
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": unknown provider: "
+                    + providerId
+                    + " (known providers: "
+                    + String.join(", ", ids)
+                    + ")");
+        }
+        if (providerId == null
+                && model == null
+                && specialist != null
+                && specialists != null
+                && specialists.resolve(specialist, specWp) instanceof Map<?, ?> specDef
+                && specDef.get("codingAgent") instanceof String coding
+                && !coding.isEmpty()) {
+            providerId = coding;
+        }
+        String effective = providerId != null ? providerId : derivedDefaultProvider();
+        if (effective == null) {
+            throw RpcException.invalidParams("invalid params: " + method + ": no default provider/model is configured — no explicit provider or model was given and model.defaultProvider is not set. Choose a provider in Settings > Agents, or pass an explicit provider/model.");
+        }
+        if (providerDisabled(effective)) {
+            var prov = provider(effective);
+            throw RpcException.invalidParams("invalid params: "
+                    + method
+                    + ": provider \""
+                    + effective
+                    + "\" ("
+                    + (prov == null ? effective : prov.get("displayName"))
+                    + ") is not enabled — enable it in Settings > Providers, or choose an enabled provider or model.");
+        }
+    }
+
+    /**
      * {@code agent_create_op} with the delegation fields the wire cannot set:
      * the parent agent, the task note and a forced {@code skipAutoCommit}.
      */
@@ -3814,6 +3955,9 @@ public final class AgentService {
         if (runtime.isBusy(s.id)) {
             runtime.interrupt(s.id);
         }
+        if (remoteAgents != null) {
+            remoteAgents.finalStop(s.id, "agent-retired");
+        }
         runtime.stop(s.id);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
@@ -3966,6 +4110,9 @@ public final class AgentService {
         }
         if (runtime.isBusy(id)) {
             runtime.interrupt(id);
+        }
+        if (remoteAgents != null) {
+            remoteAgents.finalStop(id, "agent-deleted");
         }
         runtime.stop(id);
         queue.drop(id);

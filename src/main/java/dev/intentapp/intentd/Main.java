@@ -315,9 +315,11 @@ public final class Main {
             var remoteMachines = new RemoteMachines(store, events, secrets, executor);
             remoteMachines.register(router);
             var remoteAgents = new RemoteAgents(store, events, secrets, remoteMachines, workspaces, agents);
+            workspaces.useInitialAgents(agents.initialAgents());
             var linkTraffic = new LinkTraffic();
             linkTraffic.register(router, events);
             executor.useTraffic(linkTraffic);
+            remoteAgents.useScripts(scripts);
             remoteAgents.useTraffic(linkTraffic);
             RemoteAgents.configureGitHooks(dataDir);
             WorkspaceMcpServer.remoteMachinesCapability = true;

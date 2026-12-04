@@ -1540,6 +1540,19 @@ public final class Store implements AutoCloseable {
           created_at TEXT NOT NULL
         );
 """,
+        // Remote agents' final stops (node-link.md "Final stop (nodeProtocol 9)"): not tied to the session row.
+        """
+        CREATE TABLE remote_final_stop (
+          agent_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          machine_id TEXT NOT NULL,
+          lease_id TEXT NOT NULL,
+          stop_id TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          repo_path TEXT NOT NULL,
+          requested_at TEXT NOT NULL
+        );
+""",
     };
 
     /**

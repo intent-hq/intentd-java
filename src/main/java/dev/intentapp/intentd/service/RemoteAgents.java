@@ -7,6 +7,7 @@ import java.io.OutputStream;
 import java.lang.ProcessBuilder.Redirect;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -34,6 +35,7 @@ import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
 import dev.intentapp.intentd.service.LinkTraffic.Peer;
+import dev.intentapp.intentd.service.MachineScripts.Link;
 import dev.intentapp.intentd.service.NodeGit.Refused;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
@@ -115,7 +117,113 @@ public final class RemoteAgents implements RemoteHost {
         return machines;
     }
 
+    // ---- final stop (node-link.md "Final stop (nodeProtocol 9)") ------------------------------------
+
+    /** Reasons after whose ack the {@code remote_agent} row goes too. */
+    private static final List<String> FORGETTING = List.of("agent-deleted", "workspace-deleted", "machine-removed");
+
+    /**
+     * Ends a remote agent for good: writes its durable {@code remote_final_stop}
+     * row, then sends the final stop (resent on every new link until
+     * acknowledged). A machine below protocol 9 gets a plain stop.
+     */
+    public void finalStop(String agentId, String reason) {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            return;
+        }
+        var r = rows.getFirst();
+        Path repo = workspaces.repositoryPath((String) r.get("workspace_id"));
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT INTO remote_final_stop (agent_id, workspace_id, machine_id, lease_id, stop_id, reason, repo_path, requested_at) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(agent_id) DO NOTHING",
+                        agentId,
+                        r.get("workspace_id"),
+                        r.get("node_id"),
+                        r.get("lease_id"),
+                        UUID.randomUUID().toString(),
+                        reason,
+                        repo == null ? "" : repo.toString(),
+                        Ids.now()));
+        var row = store.tx(db -> store.rows(db, "SELECT * FROM remote_final_stop WHERE agent_id = ?", agentId)).getFirst();
+        Thread.ofVirtual()
+                .name("final-stop-" + agentId)
+                .start(() -> sendFinal(row));
+    }
+
+    boolean finalPending(String agentId) {
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_final_stop WHERE agent_id = ?", agentId)).isEmpty();
+    }
+
+    private void sendFinal(Map<String, Object> row) {
+        String machineId = (String) row.get("machine_id");
+        var c = connectors.computeIfAbsent(machineId, Connector::new);
+        try {
+            c.ensure();
+        } catch (RuntimeException e) {
+            return;
+        }
+        var l = c.link;
+        if (l == null) {
+            return;
+        }
+        var stop = new LinkedHashMap<String, Object>();
+        stop.put("type", "stop");
+        stop.put("agentId", row.get("agent_id"));
+        stop.put("stopId", row.get("stop_id"));
+        if (l.protocol >= MachineRunner.FINAL_STOP_PROTOCOL) {
+            stop.put("final", true);
+        }
+        l.send(stop);
+    }
+
+    /** A stop ack that answers a final stop settles it. */
+    private void finalAcked(String agentId, String stopId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT reason FROM remote_final_stop WHERE agent_id = ? AND stop_id = ?",
+                agentId, stopId));
+        if (rows.isEmpty()) {
+            return;
+        }
+        String reason = (String) rows.getFirst().get("reason");
+        store.tx(db -> {
+            store.exec(db, "DELETE FROM remote_final_stop WHERE agent_id = ?", agentId);
+            if (FORGETTING.contains(reason)) {
+                store.exec(db, "DELETE FROM remote_agent WHERE agent_id = ?", agentId);
+            }
+            return null;
+        });
+        var ms = machineScripts;
+        if (ms != null) {
+            ms.agentGone(agentId);
+        }
+    }
+
     private volatile LinkTraffic traffic;
+
+    /** Remote agents' machine runs of saved scripts (nodeProtocol 8). */
+    private volatile MachineScripts machineScripts;
+
+    public void useScripts(ScriptService scripts) {
+        this.machineScripts = new MachineScripts(scripts, events, new Link() {
+            @Override
+            public int protocol(String nodeId) {
+                var c = connectors.computeIfAbsent(nodeId, Connector::new);
+                c.ensure();
+                var l = c.link;
+                if (l == null) {
+                    throw new IllegalStateException("the link to the machine is down");
+                }
+                return l.protocol;
+            }
+
+            @Override
+            public boolean send(String nodeId, Map<String, Object> frame) {
+                var c = connectors.get(nodeId);
+                return c != null && c.send(frame);
+            }
+        });
+    }
 
     /**
      * The owner's link-traffic capture, which records the links this backend
@@ -632,10 +740,18 @@ public final class RemoteAgents implements RemoteHost {
                         p.lost();
                     }
                 }
+                var ms = machineScripts;
+                if (ms != null) {
+                    Thread.ofVirtual().start(() -> ms.lost(machineId));
+                }
             });
             link = l;
             lease = leaseId;
             l.start();
+            // Final stops not yet acknowledged go out again on every new link.
+            for (var pendingStop : store.tx(db -> store.rows(db, "SELECT * FROM remote_final_stop WHERE machine_id = ?", machineId))) {
+                Thread.ofVirtual().start(() -> sendFinal(pendingStop));
+            }
             store.tx(db -> store.exec(db, "UPDATE exposed_machine SET last_connected_at = ? WHERE id = ?",
                     Ids.now(), machineId));
             // The git connection of this binding: the machine fetches and pushes agent refs over it.
@@ -665,6 +781,19 @@ public final class RemoteAgents implements RemoteHost {
          * workspace repository.
          */
         Path repository(Remote remote, String service) throws Refused {
+            // A final stop's push: receive-pack only, into the repository recorded with the stop.
+            var finals = store.tx(db -> store.rows(db, "SELECT f.repo_path FROM remote_final_stop f JOIN exposed_machine m ON m.id = f.machine_id AND m.lease_id = f.lease_id " + "WHERE f.agent_id = ? AND f.workspace_id = ? AND f.machine_id = ?",
+                    remote.agentId(), remote.workspaceId(), machineId));
+            if (!finals.isEmpty()) {
+                if (!String.valueOf(service).contains("receive-pack")) {
+                    throw new Refused("node-git-denied");
+                }
+                Path repo = Path.of((String) finals.getFirst().get("repo_path"));
+                if (!Files.isDirectory(repo)) {
+                    throw new Refused("node-git-unavailable");
+                }
+                return repo;
+            }
             var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (rows.isEmpty()) {
@@ -689,9 +818,22 @@ public final class RemoteAgents implements RemoteHost {
                     // Nothing to do on protocol 7.
                 }
                 case "stopAck" -> {
+                    if (frame.containsKey("finalPush") && l.protocol < MachineRunner.FINAL_STOP_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
                     var f = stopAcks.remove(String.valueOf(frame.get("stopId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                    finalAcked(String.valueOf(frame.get("agentId")), String.valueOf(frame.get("stopId")));
+                }
+                case "scriptStarted", "scriptOutput", "scriptExited" -> {
+                    var ms = machineScripts;
+                    if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL || ms == null) {
+                        l.close(1008, "node-link-protocol");
+                    } else {
+                        ms.onFrame(machineId, frame);
                     }
                 }
                 case "request" -> Thread.ofVirtual()
@@ -770,6 +912,20 @@ public final class RemoteAgents implements RemoteHost {
                     if (internal) {
                         return refusal(METHOD_NOT_FOUND, "remote-request-unsupported: head does not serve `" + method + "` yet");
                     }
+                }
+            }
+            var ms = machineScripts;
+            if (ms != null && method.startsWith("script.")) {
+                try {
+                    Object value = ms.call(session.workspaceId, session.id, machineId, method,
+                            args instanceof Map<?, ?> am ? am : Map.of());
+                    if (value != null) {
+                        var ok = new LinkedHashMap<String, Object>();
+                        ok.put("ok", value);
+                        return ok;
+                    }
+                } catch (HostError e) {
+                    return refusal(CALL_FAILED, e.getMessage());
                 }
             }
             var bindings = new AgentBindings(agents.runtime, session).features(agents.runtime.sessionFeatures(session));
@@ -1120,7 +1276,9 @@ public final class RemoteAgents implements RemoteHost {
                 return;
             }
             Thread.ofVirtual().start(() -> {
-                connector.stop(agentId);
+                if (!finalPending(agentId)) {
+                    connector.stop(agentId);
+                }
                 exited(null);
             });
         }

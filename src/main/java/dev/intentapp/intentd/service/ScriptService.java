@@ -22,6 +22,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
 
@@ -442,8 +444,27 @@ public final class ScriptService {
     static Map<String, Object> row(Managed m) {
         var row = m.def.toWire();
         row.put("runtime", m.state.toWire());
+        var hook = machineRuns;
+        if (hook != null) {
+            var entries = hook.apply(m.def.workspaceId(), m.def.id());
+            if (!entries.isEmpty()) {
+                row.put("machineRuns", entries);
+            }
+        }
         return row;
     }
+
+    /**
+     * Remote agents' machine runs of a script ({@code machineRuns} on rows),
+     * set by {@link MachineScripts}.
+     */
+    static volatile BiFunction<String, String, List<Object>> machineRuns;
+
+    /**
+     * Stops and drops a script's machine runs when its definition is replaced
+     * or removed.
+     */
+    static volatile BiConsumer<String, String> definitionGone;
 
     private void emitChanged(String ws, String id, String action) {
         Managed m = scripts.get(key(ws, id));
@@ -636,6 +657,10 @@ public final class ScriptService {
             }
             if (old != null && old.runId != null) {
                 stopInner(ws, scriptId, true, "cancelled by definition replacement");
+            }
+            var gone = definitionGone;
+            if (gone != null && old != null) {
+                gone.accept(ws, scriptId);
             }
             boolean stored = store.tx(db -> store.upsertScript(db, def, true));
             if (!stored) {
@@ -2784,6 +2809,10 @@ public final class ScriptService {
                   .map(ws::equals)
                   .orElse(false)) {
             throw notFound(id);
+        }
+        var gone = definitionGone;
+        if (gone != null) {
+            gone.accept(ws, id);
         }
         ReentrantLock definition = definitionLock(id);
         definition.lock();

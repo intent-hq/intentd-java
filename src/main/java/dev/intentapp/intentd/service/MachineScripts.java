@@ -1,0 +1,503 @@
+package dev.intentapp.intentd.service;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.js.JsEngine.HostError;
+import dev.intentapp.intentd.service.ScriptService.RuntimeState;
+import dev.intentapp.intentd.store.Store.ScriptDef;
+
+/**
+ * Remote agents' machine runs of saved scripts (scripts.md "Scripts of remote
+ * agents (remoteScripts: 1)"; node-link.md "Saved scripts (nodeProtocol 8)").
+ * The definitions stay on the backend; when a remote agent starts a script,
+ * the process runs on its machine in its checkout, driven by {@code
+ * scriptStart} / {@code scriptStop} frames, and the backend keeps that run's
+ * state, output and {@code lastRun}. Each remote agent has at most one machine
+ * run per script. A service run is restarted by this supervisor (one second
+ * after an exit it did not ask for), each process with a new {@code spawnId}.
+ */
+final class MachineScripts {
+    /** What a machine run needs from the link to its machine. */
+    interface Link {
+        /**
+         * The negotiated protocol of the machine's link, connecting on demand;
+         * throws when unreachable.
+         */
+        int protocol(String nodeId);
+
+        /** Sends a script frame to the machine; false when the link is down. */
+        boolean send(String nodeId, Map<String, Object> frame);
+    }
+
+    /** Most output kept per machine run, in memory (the newest bytes). */
+    static final int OUTPUT_CAP = 4 * 1024 * 1024;
+
+    static final long STOP_WAIT_MS = 10_000;
+
+    final class Run {
+        final String workspaceId;
+        final String scriptId;
+        final String agentId;
+        final String nodeId;
+        volatile ScriptDef def;
+        final RuntimeState state = new RuntimeState();
+        volatile String spawnId;
+        volatile boolean stoppedByUser;
+        final StringBuilder output = new StringBuilder();
+        volatile Map<String, Object> lastRun;
+        final Object exited = new Object();
+
+        Run(String workspaceId, String scriptId, String agentId,
+            String nodeId) {
+            this.workspaceId = workspaceId;
+            this.scriptId = scriptId;
+            this.agentId = agentId;
+            this.nodeId = nodeId;
+        }
+
+        boolean live() {
+            return List.of("starting", "running", "restarting").contains(state.status);
+        }
+
+        Map<String, Object> entry() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("remoteAgentId", agentId);
+            m.put("nodeId", nodeId);
+            synchronized (this) {
+                m.put("runtime", state.toWire());
+            }
+            if (lastRun != null) {
+                m.put("lastRun", lastRun);
+            }
+            return m;
+        }
+    }
+
+    private final Map<List<String>, Run> runs = new ConcurrentHashMap<>();
+    private final ScriptService scripts;
+    private final EventBus events;
+    private final Link link;
+
+    MachineScripts(ScriptService scripts, EventBus events, Link link) {
+        this.scripts = scripts;
+        this.events = events;
+        this.link = link;
+        ScriptService.definitionGone = this::definitionGone;
+        ScriptService.machineRuns = (ws, id) -> {
+            var out = new ArrayList<Object>();
+            for (var r : runs.values()) {
+                if (r.workspaceId.equals(ws) && r.scriptId.equals(id)) {
+                    out.add(r.entry());
+                }
+            }
+            return out;
+        };
+    }
+
+    private static List<String> key(String ws, String scriptId, String agentId) {
+        return List.of(ws, scriptId, agentId);
+    }
+
+    /**
+     * The calling remote agent's {@code ws.script.*} frame; null when the frame
+     * is not about a run.
+     */
+    Object call(String ws, String agentId, String nodeId,
+                String method, Map<?, ?> a) {
+        if (a.get("remoteAgentId") instanceof String other && !other.equals(agentId)) {
+            throw new HostError("remote-script-not-owned: a remote agent can only address its own machine runs");
+        }
+        String rest = method.substring("script.".length());
+        return switch (rest) {
+            case "start" -> start(ws, agentId, nodeId, scriptId(a), false);
+            case "restart" -> start(ws, agentId, nodeId, scriptId(a), true);
+            case "stop" -> stop(ws, agentId, scriptId(a));
+            case "status" -> status(ws, agentId, scriptId(a));
+            case "output" -> output(ws, agentId, scriptId(a),
+                    a.get("maxLines") instanceof Long n ? n : null);
+            case "run" -> run(ws, agentId, nodeId, scriptId(a), a);
+            case "monitor", "monitors", "unmonitor", "monitorDetails", "monitorsPage" ->
+                    throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": script monitors on machine runs are not available in this backend yet; poll ws.script.status instead");
+            default -> null;
+        };
+    }
+
+    private static String scriptId(Map<?, ?> a) {
+        if (a.get("scriptId") instanceof String id && !id.isEmpty()) {
+            return id;
+        }
+        throw new HostError("scriptId is required");
+    }
+
+    private ScriptDef definition(String ws, String id) {
+        var m = scripts.ensureKnown(ws, id);
+        if (m == null || m.def == null) {
+            throw new HostError("not found: script " + id);
+        }
+        return m.def;
+    }
+
+    private Run run(String ws, String agentId, String id) {
+        var r = runs.get(key(ws, id, agentId));
+        if (r == null) {
+            throw new HostError("not found: script " + id);
+        }
+        return r;
+    }
+
+    private Map<String, Object> start(String ws, String agentId, String nodeId,
+            String id, boolean restart) {
+        var def = definition(ws, id);
+        int protocol;
+        try {
+            protocol = link.protocol(nodeId);
+        } catch (RuntimeException e) {
+            throw new HostError("machine-unreachable: " + e.getMessage());
+        }
+        if (protocol < RemoteRouting.SCRIPT_PROTOCOL) {
+            throw new HostError("machine-update-required: the agent's machine needs an update to run saved scripts");
+        }
+        var r = runs.computeIfAbsent(key(ws, id, agentId), k -> new Run(ws, id, agentId, nodeId));
+        if (r.live() && !restart) {
+            return reply(id, r.state.runId);
+        }
+        if (r.live()) {
+            stopProcess(r);
+        }
+        synchronized (r) {
+            r.def = def;
+            r.stoppedByUser = false;
+            r.output.setLength(0);
+            reset(r.state);
+            r.state.runId = "run-" + UUID.randomUUID();
+            r.state.status = "starting";
+            r.state.startedBy = Map.of("kind", "agent", "agentId", agentId);
+        }
+        spawn(r);
+        changed(r);
+        return reply(id, r.state.runId);
+    }
+
+    private static void reset(RuntimeState state) {
+        state.pid = null;
+        state.exitCode = null;
+        state.startedAt = null;
+        state.stoppedAt = null;
+        state.restartCount = 0;
+        state.error = null;
+        state.detectedUrl = null;
+        state.exitReason = null;
+    }
+
+    private static Map<String, Object> reply(String id, String runId) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("scriptId", id);
+        if (runId != null) {
+            out.put("runId", runId);
+        }
+        return out;
+    }
+
+    private void spawn(Run r) {
+        var def = r.def;
+        String spawnId = UUID.randomUUID().toString();
+        r.spawnId = spawnId;
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "scriptStart");
+        frame.put("agentId", r.agentId);
+        frame.put("scriptId", r.scriptId);
+        frame.put("spawnId", spawnId);
+        frame.put("command", def.command());
+        frame.put("mode", def.mode());
+        if (def.cwd() != null && !def.cwd().isEmpty()) {
+            frame.put("cwd", def.cwd());
+        }
+        if (def.env() != null && !def.env().isEmpty()) {
+            var env = new ArrayList<Object>();
+            def.env().forEach((k, v) -> env.add(Map.of("key", k, "value", v)));
+            frame.put("env", env);
+        }
+        if (!link.send(r.nodeId, frame)) {
+            exited(r, spawnId, null, "remote-script-lost: the link to the machine is down");
+        }
+    }
+
+    /** A script frame from the machine {@code nodeId}. */
+    void onFrame(String nodeId, Map<String, Object> f) {
+        if (!(f.get("agentId") instanceof String agentId) || !(f.get("scriptId") instanceof String id) || !(f.get("spawnId") instanceof String spawnId)) {
+            return;
+        }
+        Run r = null;
+        for (var candidate : runs.values()) {
+            if (candidate.agentId.equals(agentId) && candidate.scriptId.equals(id) && candidate.nodeId.equals(nodeId)) {
+                r = candidate;
+            }
+        }
+        if (r == null || !spawnId.equals(r.spawnId)) {
+            return;
+        }
+        switch (String.valueOf(f.get("type"))) {
+            case "scriptStarted" -> {
+                synchronized (r) {
+                    r.state.status = "running";
+                    r.state.pid = f.get("pid") instanceof Long pid ? pid : null;
+                    r.state.startedAt = Ids.now();
+                }
+                changed(r);
+            }
+            case "scriptOutput" -> {
+                if (f.get("data") instanceof String data) {
+                    synchronized (r) {
+                        r.output.append(data);
+                        if (r.output.length() > OUTPUT_CAP) {
+                            r.output.delete(0, r.output.length() - OUTPUT_CAP);
+                        }
+                        if (r.state.detectedUrl == null) {
+                            r.state.detectedUrl = ScriptRuns.findLocalUrl(data);
+                        }
+                    }
+                }
+            }
+            case "scriptExited" -> exited(r, spawnId, f.get("exitCode") instanceof Long code ? code : null,
+                    f.get("error") instanceof String e ? e : null);
+            default -> {}
+        }
+    }
+
+    private void exited(Run r, String spawnId, Long exitCode,
+                        String error) {
+        boolean restart;
+        synchronized (r) {
+            if (!spawnId.equals(r.spawnId)) {
+                return;
+            }
+            r.spawnId = null;
+            r.state.status = "exited";
+            r.state.exitCode = exitCode != null ? exitCode : -1L;
+            r.state.error = exitCode != null
+                    ? null
+                    : error != null ? error : "remote-script-lost: the machine reported no exit code";
+            r.state.stoppedAt = Ids.now();
+            r.state.pid = null;
+            restart = "service".equals(r.def.mode())
+                      && !r.stoppedByUser
+                      && (error == null || !error.startsWith("node-script-"))
+                      && (error == null || !error.startsWith("remote-script-lost"));
+            if ("command".equals(r.def.mode())) {
+                var last = new LinkedHashMap<String, Object>();
+                last.put("outcome",
+                        r.stoppedByUser ? "cancelled" : r.state.exitCode == 0 ? "succeeded" : "failed");
+                last.put("exitCode", r.state.exitCode);
+                if (r.state.startedAt != null) {
+                    last.put("startedAt", r.state.startedAt);
+                }
+                last.put("stoppedAt", r.state.stoppedAt);
+                if (r.state.error != null) {
+                    last.put("error", r.state.error);
+                }
+                r.lastRun = last;
+            }
+            if (restart) {
+                r.state.status = "restarting";
+                r.state.restartCount++;
+            }
+            r.notifyAll();
+        }
+        changed(r);
+        if (restart) {
+            Thread.ofVirtual().start(() -> {
+                try {
+                    Thread.sleep(ScriptService.AUTO_RESTART_DELAY.toMillis());
+                } catch (InterruptedException e) {
+                    return;
+                }
+                synchronized (r) {
+                    if (!"restarting".equals(r.state.status) || r.stoppedByUser) {
+                        return;
+                    }
+                }
+                spawn(r);
+            });
+        }
+    }
+
+    private void stopProcess(Run r) {
+        String spawnId;
+        synchronized (r) {
+            r.stoppedByUser = true;
+            spawnId = r.spawnId;
+            if (spawnId == null) {
+                r.state.status = "exited";
+                r.notifyAll();
+                return;
+            }
+        }
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "scriptStop");
+        frame.put("agentId", r.agentId);
+        frame.put("scriptId", r.scriptId);
+        frame.put("spawnId", spawnId);
+        if (link.send(r.nodeId, frame)) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_WAIT_MS);
+            synchronized (r) {
+                while (spawnId.equals(r.spawnId) && System.nanoTime() < deadline) {
+                    try {
+                        r.wait(Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        exited(r, spawnId, null, "remote-script-lost: the machine did not acknowledge the stop");
+    }
+
+    private Map<String, Object> stop(String ws, String agentId, String id) {
+        var r = runs.get(key(ws, id, agentId));
+        if (r == null) {
+            definition(ws, id);
+            return reply(id, null);
+        }
+        if (r.live()) {
+            stopProcess(r);
+        } else {
+            // Dismiss a stopped run: its entry leaves the rows.
+            runs.remove(key(ws, id, agentId), r);
+        }
+        changed(r);
+        return reply(id, null);
+    }
+
+    private Map<String, Object> status(String ws, String agentId, String id) {
+        var r = run(ws, agentId, id);
+        synchronized (r) {
+            return r.state.toWire();
+        }
+    }
+
+    private String output(String ws, String agentId, String id,
+                          Long maxLines) {
+        var r = runs.get(key(ws, id, agentId));
+        if (r == null) {
+            definition(ws, id);
+            return "No output yet.";
+        }
+        String text;
+        synchronized (r) {
+            text = r.output.toString();
+        }
+        if (text.isEmpty()) {
+            return "No output yet.";
+        }
+        int n = ScriptRuns.clampLineCount(maxLines, 100);
+        int total = text.split("\n", -1).length;
+        return ScriptRuns.formatOutputTail(ScriptRuns.lastNLines(text, n), total, n);
+    }
+
+    private Map<String, Object> run(String ws, String agentId, String nodeId,
+            String id, Map<?, ?> a) {
+        long timeout = a.get("timeoutSeconds") instanceof Long t
+                ? t
+                : a.get("timeout") instanceof Long t2 ? t2 : 300;
+        start(ws, agentId, nodeId, id, true);
+        var r = run(ws, agentId, id);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
+        boolean timedOut = false;
+        synchronized (r) {
+            while (!"exited".equals(r.state.status)) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    timedOut = true;
+                    break;
+                }
+                try {
+                    r.wait(Math.max(1, TimeUnit.NANOSECONDS.toMillis(left)));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (timedOut) {
+            stopProcess(r);
+        }
+        int n = ScriptRuns.clampLineCount(a.get("maxLines") instanceof Long m ? m : null, 100);
+        String text;
+        synchronized (r) {
+            text = ScriptRuns.lastNLines(r.output.toString(), n);
+        }
+        return ScriptRuns.runResult(r.state.exitCode == null ? -1 : r.state.exitCode, text, timedOut);
+    }
+
+    /**
+     * The link to {@code nodeId} dropped: every live run on it ends with {@code
+     * remote-script-lost:}.
+     */
+    void lost(String nodeId) {
+        for (var r : runs.values()) {
+            if (r.nodeId.equals(nodeId) && r.live()) {
+                synchronized (r) {
+                    r.stoppedByUser = true;
+                }
+                String spawnId = r.spawnId;
+                if (spawnId != null) {
+                    exited(r, spawnId, null, "remote-script-lost: the link to the machine closed");
+                }
+            }
+        }
+    }
+
+    /**
+     * The agent ended for good (its final stop was acknowledged): its machine
+     * runs are settled and dropped.
+     */
+    void agentGone(String agentId) {
+        for (var r : List.copyOf(runs.values())) {
+            if (r.agentId.equals(agentId)) {
+                String spawnId = r.spawnId;
+                if (spawnId != null) {
+                    synchronized (r) {
+                        r.stoppedByUser = true;
+                    }
+                    exited(r, spawnId, null, "remote-script-lost: the agent was stopped for good");
+                }
+                runs.remove(key(r.workspaceId, r.scriptId, agentId), r);
+            }
+        }
+    }
+
+    /**
+     * A changed or removed definition: every machine run of it stops and its
+     * entries go.
+     */
+    void definitionGone(String ws, String id) {
+        for (var r : List.copyOf(runs.values())) {
+            if (r.workspaceId.equals(ws) && r.scriptId.equals(id)) {
+                if (r.live()) {
+                    stopProcess(r);
+                }
+                runs.remove(key(ws, id, r.agentId), r);
+            }
+        }
+    }
+
+    private void changed(Run r) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("scriptId", r.scriptId);
+        data.put("remoteAgentId", r.agentId);
+        data.put("nodeId", r.nodeId);
+        synchronized (r) {
+            data.put("state", r.state.toWire());
+        }
+        events.publish("script:state", r.workspaceId, data);
+    }
+}
