@@ -27,6 +27,7 @@ import dev.intentapp.intentd.service.BrowserTabs;
 import dev.intentapp.intentd.service.Clients;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.CrossWorkspace;
+import dev.intentapp.intentd.service.DesktopControl;
 import dev.intentapp.intentd.service.DraftService;
 import dev.intentapp.intentd.service.EventSubscriptions;
 import dev.intentapp.intentd.service.FileService;
@@ -157,7 +158,8 @@ public final class Main {
             events.persistTo(store);
             router.bindCaller(store::primaryPrincipalId);
             new EventService(events).register(router);
-            new EventLogService(store).register(router);
+            var eventLog = new EventLogService(store);
+            eventLog.register(router);
             var workspaces = new WorkspaceService(store, events);
             workspaces.register(router);
             var notes = new NoteService(store, workspaces, events);
@@ -209,6 +211,16 @@ public final class Main {
             var browserTabs = new BrowserTabs(store, events, clients);
             browserTabs.register(router);
             system.useClients(clients, browserTabs);
+            var desktop = new DesktopControl(store, events, clients);
+            desktop.useBrowserTabs(browserTabs);
+            desktop.register(router);
+            eventLog.useDesktopEpoch(c -> {
+                var conn = clients.desktopConnection(c);
+                return conn == null ? null : conn.epoch();
+            });
+            workspaces.onArchive(desktop::terminateWorkspace);
+            workspaces.onRetire(desktop::terminateWorkspace);
+            workspaces.onDelete(ws -> desktop.forget(ws, null));
             var server = new ServerService(config, tokens, cert, wss);
             server.register(router);
             var pins = new LinkedHashMap<String, Pin>();
@@ -256,6 +268,8 @@ public final class Main {
             Runtime.getRuntime().addShutdownHook(new Thread(hostExec.registerStreams(router, events)));
             agents.useHostExec(hostExec);
             agents.useBrowserTabs(browserTabs);
+            desktop.useAgents(agents);
+            desktop.recover();
             agents.usePrimitives(primitives);
             var scriptMonitors = new ScriptMonitors(store, events, agents, router);
             scriptMonitors.register(router);

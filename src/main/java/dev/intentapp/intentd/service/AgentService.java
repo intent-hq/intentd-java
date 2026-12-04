@@ -123,6 +123,36 @@ public final class AgentService {
         runtime.primitives = primitives;
     }
 
+    /**
+     * Late wiring: desktop control ({@code ws.desktop.*}, the snapshot state,
+     * terminations).
+     */
+    public void useDesktop(DesktopControl desktop) {
+        runtime.desktop = desktop;
+    }
+
+    /**
+     * {@code desktop_terminate_agent}: a stopped, retired, reported or deleted
+     * agent ends its control.
+     */
+    void terminateDesktop(String agentId) {
+        DesktopControl d = runtime.desktop;
+        if (d != null) {
+            d.terminateAgent(agentId);
+        }
+    }
+
+    /** The session's effective {@code agentFeatures.desktopControl}. */
+    boolean desktopFeature(Session s) {
+        return runtime.feature(s, "desktopControl");
+    }
+
+    /** A system message on a terminal agent's conversation, without a turn. */
+    void appendSystemMessage(String agentId, String message, Map<String, Object> metadata) {
+        runtime.appendMessage(agentId, "msg-" + UUID.randomUUID(), "system", message, metadata,
+                Ids.now());
+    }
+
     /** Late wiring: {@code ws.browser.*}. */
     public void useBrowserTabs(BrowserTabs browserTabs) {
         runtime.browserTabs = browserTabs;
@@ -428,6 +458,7 @@ public final class AgentService {
         if (rows.isEmpty() || !ws.equals(rows.getFirst().get("workspace_id"))) {
             throw RpcException.notFound("not found: agent session " + caller);
         }
+        terminateDesktop(caller);
         var row = rows.getFirst();
         if (!(row.get("parent_agent_id") instanceof String parent)) {
             throw RpcException.internal("report_to_parent is only available to delegated agents");
@@ -1915,9 +1946,12 @@ public final class AgentService {
         router.register("agent.workers.list", (p, c) -> workersList(p.raw()));
         router.register("agent.workers.stop", (p, c) -> workersStop(p.raw()));
         router.register("agent.workers.subscribe", this::workersSubscribe);
-        router.register("agent.stop",
+        router.register(
+                "agent.stop",
                 (p, c) -> {
-                    runtime.interrupt(requireAgentId(p.raw()));
+                    String stopId = requireAgentId(p.raw());
+                    terminateDesktop(stopId);
+                    runtime.interrupt(stopId);
                     return Map.of("success", true);
                 });
     }
@@ -3699,6 +3733,7 @@ public final class AgentService {
         if (s.retiredAt != null) {
             return alreadyRetired(s.retiredAt);
         }
+        terminateDesktop(id);
         var family = descendants(id);
         var active = family.stream()
                            .filter(c -> c.retiredAt == null && runningTurn(c.status))
@@ -3836,6 +3871,7 @@ public final class AgentService {
      */
     Map<String, Object> delete(Map<String, Object> p) {
         String id = requireAgentId(p);
+        terminateDesktop(id);
         String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
                 ? w
                 : null;

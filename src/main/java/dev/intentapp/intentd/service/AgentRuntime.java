@@ -97,6 +97,7 @@ final class AgentRuntime {
     volatile HookService hooks;
     volatile HostExec hostExec;
     volatile BrowserTabs browserTabs;
+    volatile DesktopControl desktop;
     volatile PrimitiveService primitives;
     volatile ScriptMonitors scriptMonitors;
     volatile AgentService service;
@@ -207,7 +208,7 @@ final class AgentRuntime {
     }
 
     @SuppressWarnings("unchecked")
-    private boolean feature(Session s, String key) {
+    boolean feature(Session s, String key) {
         Map<String, Object> f = s.harnessFeatures instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
         Object v = f != null && f.containsKey(key)
                 ? f.get(key)
@@ -232,7 +233,9 @@ final class AgentRuntime {
     /** {@code build_agent_snapshot} with the parts the port has. */
     Map<String, Object> agentSnapshot(Session s) {
         var snap = new LinkedHashMap<String, Object>();
-        snap.put("desktopControl", Map.of("status", "inactive"));
+        DesktopControl d = desktop;
+        snap.put("desktopControl",
+                d == null ? Map.of("status", "inactive") : d.currentState(s.id));
         String iso = Ids.now();
         int dot = iso.indexOf('.');
         snap.put("time", dot >= 0 ? iso.substring(0, dot) + "Z" : iso);
@@ -2461,6 +2464,7 @@ final class AgentRuntime {
             return;
         }
         queue.persist(s.id);
+        refreshDesktopWake(s.id, next);
         annotateDequeueWait(next);
         stampQueuedMessageId(next);
         queue.publishProcessing(s.id, s.workspaceId, List.of(next));
@@ -2479,6 +2483,7 @@ final class AgentRuntime {
     void flush(Session s, List<QueuedMessage> entries) {
         queue.persist(s.id);
         for (var e : entries) {
+            refreshDesktopWake(s.id, e);
             annotateDequeueWait(e);
             stampQueuedMessageId(e);
         }
@@ -2506,6 +2511,18 @@ final class AgentRuntime {
                .append(entries.get(i).content);
         }
         return out.toString();
+    }
+
+    /**
+     * {@code desktop_refresh_wake}: a desktop wake says what is true when it is
+     * delivered.
+     */
+    @SuppressWarnings("unchecked")
+    private void refreshDesktopWake(String agentId, QueuedMessage m) {
+        DesktopControl d = desktop;
+        if (d != null && m.messageMetadata instanceof Map<?, ?> md && "desktop_control".equals(md.get("type"))) {
+            m.content = d.refreshWake(agentId, (Map<String, Object>) md, m.content);
+        }
     }
 
     /**

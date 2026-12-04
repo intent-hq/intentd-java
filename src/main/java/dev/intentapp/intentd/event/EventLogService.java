@@ -11,10 +11,14 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.Ids;
 import dev.intentapp.intentd.store.Store;
@@ -42,10 +46,33 @@ public final class EventLogService {
         this.store = store;
     }
 
+    private volatile Function<Connection, String> desktopEpoch = c -> null;
+
+    /** The desktop connection epoch of a reader ({@code current_connection}). */
+    public void useDesktopEpoch(Function<Connection, String> desktopEpoch) {
+        this.desktopEpoch = desktopEpoch;
+    }
+
+    /**
+     * Runs a read with the wire reader's desktop identity bound ({@code
+     * query_events}' filter).
+     */
+    private Object asReader(Connection c, Supplier<Object> body) {
+        String principal = Caller.principalId();
+        if (c == null || principal == null) {
+            return body.get();
+        }
+        String epoch = desktopEpoch.apply(c);
+        return ScopedValue.where(Store.DESKTOP_READER, new String[] {principal, epoch}).call(body::get);
+    }
+
     public void register(Router router) {
-        router.register("event.query", (p, c) -> query(p));
-        router.register("event.workspaceSummary", (p, c) -> workspaceSummary(p));
-        router.register("event.agentActivity", (p, c) -> agentActivity(p));
+        router.register("event.query",
+                (p, c) -> asReader(c, () -> query(p)));
+        router.register("event.workspaceSummary",
+                (p, c) -> asReader(c, () -> workspaceSummary(p)));
+        router.register("event.agentActivity",
+                (p, c) -> asReader(c, () -> agentActivity(p)));
     }
 
     private static String requireWorkspace(Params p) {

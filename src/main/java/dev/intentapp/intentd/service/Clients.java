@@ -718,7 +718,7 @@ public final class Clients {
      * {@code DesktopConnection}: the logical client, principal and connection
      * incarnation.
      */
-    record DesktopConn(String clientId, String principalId, String epoch) {
+    public record DesktopConn(String clientId, String principalId, String epoch) {
         Map<String, Object> json() {
             var m = new LinkedHashMap<String, Object>();
             m.put("clientId", clientId);
@@ -756,7 +756,7 @@ public final class Clients {
      * {@code current_connection}: the hello'd desktop binding of {@code
      * connection}, or null.
      */
-    DesktopConn desktopConnection(Connection connection) {
+    public DesktopConn desktopConnection(Connection connection) {
         synchronized (entries) {
             for (Entry e : entries) {
                 if (e.connection == connection && e.identity != null) {

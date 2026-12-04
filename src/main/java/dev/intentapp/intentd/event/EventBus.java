@@ -124,6 +124,16 @@ public final class EventBus {
     }
 
     /**
+     * An event with {@code actor} and event-level {@code metadata} (stored, not
+     * sent).
+     */
+    public void publishWithMetadata(String type, String workspaceId, Map<String, Object> actor,
+            Map<String, Object> metadata, Map<String, Object> data) {
+        publishAttributed(type, workspaceId, actor, null, metadata, data,
+                false);
+    }
+
+    /**
      * An agent-actored event with event-level {@code metadata} (stored, not
      * sent).
      */

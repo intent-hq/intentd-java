@@ -164,12 +164,13 @@ public final class SystemService {
         server.put("implementation", "intentd-java");
         server.put("protocolVersion", Version.PROTOCOL);
         // Exact integer flags, in intentd's order, for the contracts this port serves whole.
-        // Not advertised (not ported or not complete): desktopControl, liveState,
+        // Not advertised (not ported or not complete): liveState,
         // eventStreamRecovery, the multiplayer and pairing flags, repositoryContext,
         // repositorySelection, nativeReview*, repositoryResource*, gitlab*,
         // submissionCorrelation and remoteAgentSkills.
         var capabilities = new LinkedHashMap<String, Object>();
         for (String k : List.of(
+                "desktopControl",
                 "discussionConversations",
                 "discussionMessageActions",
                 "discussionReactions",

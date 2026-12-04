@@ -659,6 +659,12 @@ public final class BrowserTabs {
         actor.put("type", "user");
         actor.put("id", host);
         events.publishAs(type, tab.workspaceId, actor, null, data);
+        DesktopControl d = desktop;
+        if (d != null
+                && (tab.ownerAgentId != null
+                        || changes != null && (changes.containsKey("ownerAgentId") || changes.containsKey("hostClientId")))) {
+            d.assignmentChanged(tab.workspaceId);
+        }
     }
 
     // ---- client-facing registry methods ----
@@ -925,6 +931,20 @@ public final class BrowserTabs {
     }
 
     /** {@code driving_client_route}: the target and the rule that chose it. */
+    private volatile DesktopControl desktop;
+
+    void useDesktop(DesktopControl desktop) {
+        this.desktop = desktop;
+    }
+
+    /**
+     * {@code driving_client_route}: the driving client and the rule that chose
+     * it.
+     */
+    Object[] drivingRoute(String workspaceId) {
+        return route(workspaceId);
+    }
+
     Object[] route(String workspaceId) {
         if (WorkspaceService.CHIEF_ID.equals(workspaceId)) {
             return new Object[] {Target.DEFAULT, "default"};
@@ -936,6 +956,11 @@ public final class BrowserTabs {
             }
         } catch (NotFound ignored) {
             // An unknown workspace is unpinned.
+        }
+        DesktopControl d = desktop;
+        String active = d == null ? null : d.activeClient(workspaceId);
+        if (active != null) {
+            return new Object[] {Target.client(active), "desktop"};
         }
         for (Tab t : listOpen(workspaceId)) {
             if (t.ownerAgentId != null && !t.navigationOnly) {
@@ -1141,6 +1166,10 @@ public final class BrowserTabs {
             data.put("workspaceId", workspaceId);
             data.put("changes", changes);
             events.publish("workspace:updated", workspaceId, data);
+            DesktopControl d = desktop;
+            if (d != null) {
+                d.assignmentChanged(workspaceId);
+            }
             String committed = pin(workspaceId);
             if (committed != null) {
                 migrateClaimed(workspaceId, committed);

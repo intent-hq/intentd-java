@@ -1360,6 +1360,14 @@ public final class Store implements AutoCloseable {
         CREATE INDEX idx_browser_tab_host ON browser_tab(host_client_id, created_at, tab_id);
         CREATE INDEX idx_browser_tab_workspace ON browser_tab(workspace_id);
 """,
+        // Desktop control's durable rows (intentd keeps them under desktop.v1/ keys of its
+        // settings table): remembered consent, requests, terminal Stop credentials, the outbox.
+        """
+        CREATE TABLE desktop_state (
+          key   TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+""",
     };
 
     /**
@@ -3001,9 +3009,27 @@ public final class Store implements AutoCloseable {
             Long limit,
             Long offset) {}
 
+    /**
+     * The wire reader of an event query: {@code [principalId, desktop
+     * connection epoch or null]}. Unbound (agents, in-process reads): no
+     * desktop events.
+     */
+    public static final ScopedValue<String[]> DESKTOP_READER = ScopedValue.newInstance();
+
     public List<EventRow> queryEvents(Connection c, EventQuery q) throws SQLException {
-        var sql = new StringBuilder("SELECT id, workspace_id, timestamp, event_type, actor, session_id, correlation_id, parent_event_id, metadata_json, data_json FROM event WHERE event_type NOT LIKE 'desktop:%' AND event_type NOT GLOB 'discussion:*'");
         var args = new ArrayList<Object>();
+        String desktop = " AND event_type NOT LIKE 'desktop:%'";
+        if (DESKTOP_READER.isBound()) {
+            String[] reader = DESKTOP_READER.get();
+            args.add(reader[0]);
+            desktop = " AND (event_type NOT LIKE 'desktop:%' OR (json_extract(metadata_json,'$.desktopPrincipalId') = ? " + "AND (json_extract(metadata_json,'$.desktopConnectionEpoch') IS NULL";
+            if (reader[1] != null) {
+                args.add(reader[1]);
+                desktop += " OR json_extract(metadata_json,'$.desktopConnectionEpoch') = ?";
+            }
+            desktop += ")))";
+        }
+        var sql = new StringBuilder("SELECT id, workspace_id, timestamp, event_type, actor, session_id, correlation_id, parent_event_id, metadata_json, data_json FROM event WHERE 1=1" + desktop + " AND event_type NOT GLOB 'discussion:*'");
         if (q.workspaceId() != null) {
             sql.append(" AND workspace_id = ?");
             args.add(q.workspaceId());

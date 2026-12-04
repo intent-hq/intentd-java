@@ -23,6 +23,7 @@ import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRpc.CallSpec;
+import dev.intentapp.intentd.service.Desktop.Failure;
 import dev.intentapp.intentd.service.Discussions.Target;
 import dev.intentapp.intentd.service.TurnAttachments.Attachment;
 import dev.intentapp.intentd.service.TurnAttachments.Policy;
@@ -88,6 +89,7 @@ final class AgentBindings implements Bindings {
             case "discussion" -> discussion(rest, a);
             case "pr" -> pr(rest, a);
             case "browser" -> browser(rest, a);
+            case "desktop" -> desktop(rest, args);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -104,6 +106,28 @@ final class AgentBindings implements Bindings {
      * {@code bindings/pr.rs}: {@code ws.pr.snapshot} (the monitor is not ported
      * yet).
      */
+    /**
+     * {@code ws.desktop.*} ({@code bindings/desktop.rs}): agent identity comes
+     * from the session, never from arguments.
+     */
+    private Object desktop(String method, Object args) {
+        var d = runtime.desktop;
+        if (d == null || !List.of("startControl", "endControl", "listDisplay", "screenshot", "move", "click",
+                "type", "keypress", "scroll", "drag", "focusWindow")
+                .contains(method)) {
+            throw new HostError("Unknown desktop method: " + method);
+        }
+        try {
+            DesktopControl.validateAction(method, args);
+            return d.agentOp(session.workspaceId, session.id, method, args,
+                    features == null || features.desktopControl());
+        } catch (Failure e) {
+            throw new HostError(e.text());
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
+
     /**
      * {@code ws.browser.*} ({@code bindings/browser.rs}): {@code exec} and
      * {@code listTabs} go through the agent browser path, {@code clients}
