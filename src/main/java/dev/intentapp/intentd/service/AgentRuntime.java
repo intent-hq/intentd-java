@@ -172,8 +172,17 @@ final class AgentRuntime {
         String lineage = lineageNote(cur);
         String goal = cur.goal == null ? null : h.conversationGoalBlock(cur.goal);
         String stdin = TurnContext.stdinContext(cur.workspaceId, pendingTurnOptions.remove(s.id));
+        // agent_role_reminder: rebuilt every turn for a specialist agent from its frozen identity (a frozen
+        // name without a frozen reminder stays silent).
+        String reminder = null;
+        if (cur.specialist != null
+                && cur.metadata instanceof Map<?, ?> md
+                && md.get("specialistName") instanceof String specialistName
+                && md.get("specialistRoleReminder") instanceof String roleReminder) {
+            reminder = h.roleReminderPrefix(specialistName, roleReminder);
+        }
         return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, stdin, naming, lineage,
-                null, goal, body));
+                reminder, goal, body));
     }
 
     /**
