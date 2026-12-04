@@ -5,6 +5,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -30,7 +32,9 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.ScriptDef;
+import dev.intentapp.intentd.store.Store.VersionAuthor;
 
 /**
  * Workspace homes on an orchestrator (nodes.md "Workspace homes"; intentd
@@ -1275,12 +1279,13 @@ final class Homes {
                     if (!oldRow.isEmpty() && oldRow.getFirst().get("node_id") instanceof String oldNode) {
                         store.exec(
                                 db,
-                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'moved', 0, ?)",
+                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, orphaned_at) VALUES (?, ?, ?, ?, 'moved', 0, ?, ?)",
                                 UUID.randomUUID().toString(),
                                 ws,
                                 oldRow.getFirst().get("home_id"),
                                 oldNode,
-                                now);
+                                now,
+                                orphanedAtOf(Instant.now()));
                     }
                     store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = ?, cloud_machine_id = ?, name = ?, state = 'attached', since = ?, backup_failing_since = NULL WHERE workspace_id = ?",
                             newHomeId, node, target.get("cloudMachineId"), target.get("name"), now, ws);
@@ -1591,10 +1596,113 @@ final class Homes {
         }
     }
 
-    /** {@code homeStopAck}: the row goes with its ack. */
+    /**
+     * A moved home's pending stop on {@code nodeId}: the {@code
+     * home/orphaned/<at>/} directory its last push may create (the record is
+     * the only authority for it), else null.
+     */
+    String orphanedAt(String ws, String homeId, String nodeId) {
+        var h = get(ws);
+        if (h != null && homeId.equals(h.homeId()) && nodeId.equals(h.nodeId())) {
+            return null;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT orphaned_at FROM home_stop WHERE workspace_id = ? AND home_id = ? AND node_id = ? AND reason = 'moved' AND orphaned_at IS NOT NULL",
+                ws, homeId, nodeId));
+        return rows.isEmpty() ? null : (String) rows.getFirst().get("orphaned_at");
+    }
+
+    /**
+     * {@code orphaned_at_of}: the second of {@code now} in ISO 8601 basic form,
+     * a valid ref component.
+     */
+    static String orphanedAtOf(Instant now) {
+        return DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
+                .withZone(ZoneOffset.UTC)
+                .format(now);
+    }
+
+    /**
+     * {@code homeStopAck}: a removed ack ends its stop; a moved home's ack
+     * names the orphaned refs its last push left, and the workspace gets a
+     * notice naming them (nothing is merged). A failed one keeps the stop.
+     */
     void stopAcked(String nodeId, Map<String, Object> ack) {
-        store.tx(db -> store.exec(db, "DELETE FROM home_stop WHERE stop_id = ? AND node_id = ?",
-                String.valueOf(ack.get("stopId")), nodeId));
+        if ("failed".equals(ack.get("outcome"))) {
+            LOG.warning("remote machine: a home stop failed on the machine; it is sent again");
+            return;
+        }
+        String stopId = String.valueOf(ack.get("stopId"));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM home_stop WHERE stop_id = ? AND node_id = ?", stopId, nodeId));
+        store.tx(db -> store.exec(db, "DELETE FROM home_stop WHERE stop_id = ? AND node_id = ?", stopId, nodeId));
+        if (rows.isEmpty() || !"moved".equals(rows.getFirst().get("reason")) || !(rows.getFirst().get("orphaned_at") instanceof String at)) {
+            return;
+        }
+        String ws = (String) rows.getFirst().get("workspace_id");
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            return;
+        }
+        var refs = new ArrayList<String>();
+        for (String name : List.of("head", "wip")) {
+            String ref = "refs/intent/ws/" + ws + "/home/orphaned/" + at + "/" + name;
+            if (RemoteAgents.git(repo, "rev-parse", "--verify", "-q", ref) != null) {
+                refs.add(ref);
+            }
+        }
+        if (refs.isEmpty()) {
+            return;
+        }
+        var machine = store.tx(db -> store.rows(db, "SELECT name FROM exposed_machine WHERE id = ?", nodeId));
+        String from = machine.isEmpty() ? "the old home" : "the old home on " + machine.getFirst().get("name");
+        var content = new StringBuilder("The workspace's home moved. Work left on " + from + " after its last backup was saved to:\n\n");
+        for (String ref : refs) {
+            content.append("- `")
+                   .append(ref)
+                   .append("`\n");
+        }
+        content.append("\nNothing was merged. To bring it back, fetch the ref and merge or cherry-pick it in the home checkout.\n");
+        postNotice(ws, UUID.randomUUID().toString(),
+                "Work left on the old home", content.toString());
+    }
+
+    /**
+     * {@code post_home_notice}: a workspace note from Intent about its home
+     * (tag "home").
+     */
+    void postNotice(String ws, String id, String title,
+                    String content) {
+        String now = Ids.now();
+        var row = new NoteRow(
+                id,
+                ws,
+                title,
+                content,
+                "markdown",
+                List.of("home"),
+                false,
+                false,
+                false,
+                null,
+                "workspace",
+                null,
+                0,
+                now,
+                now);
+        try {
+            store.tx(db -> {
+                store.insertNote(db, row);
+                store.appendNoteVersion(db, row, now, new VersionAuthor("system", "Intent", "system"));
+                return null;
+            });
+        } catch (RuntimeException e) {
+            LOG.warning("could not post the home's notice: " + e.getMessage());
+            return;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("noteId", id);
+        data.put("title", title);
+        data.put("action", "create");
+        events.publish("note:created", ws, data);
     }
 
     /**

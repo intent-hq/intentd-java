@@ -605,8 +605,43 @@ final class MachineRunner {
                             null);
                 }
             }
+            // The home's script runs end with it.
+            String runOwner = homeOwner(h.workspaceId, homeId);
+            for (var run : List.copyOf(scripts.values())) {
+                if (run.agentId().equals(runOwner) && scripts.remove(run.key(), run)) {
+                    killScript(run.process());
+                }
+            }
             if (!"moved".equals(f.get("reason"))) {
                 push(h);
+            } else if (f.get("orphanedAt") instanceof String at && at.matches("[A-Za-z0-9_-]{1,64}") && h.checkout != null) {
+                // A moved home pushes its leftover checkout once to home/orphaned/<at>/{head,wip}.
+                try {
+                    String head = headOf(h.checkout);
+                    String wip;
+                    synchronized (h.pushLock) {
+                        wip = pushRepoTo(
+                                h.checkout,
+                                Remote.home(h.workspaceId, homeId, null),
+                                h.checkout.getParent().resolve("wip.index"),
+                                Map.of(),
+                                "orphaned/" + at + "/head",
+                                "orphaned/" + at + "/wip");
+                    }
+                    var orphaned = new LinkedHashMap<String, Object>();
+                    if (head != null) {
+                        orphaned.put("head", head);
+                    }
+                    if (wip != null) {
+                        orphaned.put("wip", wip);
+                    }
+                    ack.put("orphaned", orphaned);
+                } catch (IOException e) {
+                    // The checkout stays: the next resend tries again.
+                    ack.put("outcome", "failed");
+                    l.send(ack);
+                    return;
+                }
             }
             homes.remove(homeId);
             if (h.cache != null && h.checkout != null) {
@@ -3550,10 +3585,20 @@ final class MachineRunner {
     private String pushRepo(Path workdir, Remote remote, Path index,
                             Map<String, String> gitlinks)
             throws IOException {
+        return pushRepoTo(workdir, remote, index, gitlinks, "head", "wip");
+    }
+
+    /**
+     * {@link #pushRepo} to the refs {@code headName} and {@code wipName} under
+     * the remote's prefix.
+     */
+    private String pushRepoTo(Path workdir, Remote remote, Path index,
+            Map<String, String> gitlinks, String headName, String wipName)
+            throws IOException {
         String prefix = remote.prefix();
         String url = remote.url();
         git(workdir, "push", "-q", "--force", url,
-                "HEAD:" + prefix + "head");
+                "HEAD:" + prefix + headName);
         var env = gitEnv();
         env.put("GIT_INDEX_FILE", index.toString());
         if (run(workdir, env, "git", "add", "-A") == null) {
@@ -3578,7 +3623,7 @@ final class MachineRunner {
             return null;
         }
         git(workdir, "push", "-q", "--force", url,
-                commit.strip() + ":" + prefix + "wip");
+                commit.strip() + ":" + prefix + wipName);
         return commit.strip();
     }
 

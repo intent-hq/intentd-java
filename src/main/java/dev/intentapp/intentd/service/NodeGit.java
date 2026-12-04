@@ -78,6 +78,18 @@ final class NodeGit {
             "$prefix"*) name="${ref#"$prefix"}" ;;
             *) refuse "not this session's ref" ;;
             esac
+            # A moved home's last push (node-link.md "Home final stop"): only its create-only orphaned refs.
+            if [ -n "$INTENT_NODE_GIT_ORPHANED" ]; then
+              case "$name" in
+              "orphaned/$INTENT_NODE_GIT_ORPHANED/head"|"orphaned/$INTENT_NODE_GIT_ORPHANED/wip")
+                case "$old" in
+                *[!0]*) refuse "is create-only" ;;
+                esac
+                exit 0
+                ;;
+              *) refuse "a moved home pushes only its orphaned refs" ;;
+              esac
+            fi
             case "$name" in
             head)
               # A home's head accepts a rewrite only with its pin at home/rewritten/<old sha> (nodeProtocol 19).
@@ -260,6 +272,14 @@ final class NodeGit {
         default void received(Remote remote) {}
 
         /**
+         * A moved home's last push: the {@code home/orphaned/<this>/} directory
+         * it may create, else null.
+         */
+        default String orphaned(Remote remote) {
+            return null;
+        }
+
+        /**
          * A forge OPEN (nodeProtocol 17): the refreshed workspace repository and
          * the ACCEPT warning, or a {@code node-git-*} refusal.
          */
@@ -411,6 +431,10 @@ final class NodeGit {
                             pb.environment().put("GIT_TERMINAL_PROMPT", "0");
                             if (s.equals("git-receive-pack")) {
                                 pb.environment().put(PREFIX_ENV, remote.prefix());
+                                String orphaned = access.orphaned(remote);
+                                if (orphaned != null) {
+                                    pb.environment().put("INTENT_NODE_GIT_ORPHANED", orphaned);
+                                }
                             }
                             pb.redirectError(Redirect.DISCARD);
                             p = pb.start();

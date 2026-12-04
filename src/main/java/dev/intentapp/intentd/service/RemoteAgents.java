@@ -2744,6 +2744,11 @@ public final class RemoteAgents implements RemoteHost {
                             public ForgeOpen forge(Remote remote, String service) throws Refused {
                                 return Connector.this.forge(remote, service);
                             }
+
+                            @Override
+                            public String orphaned(Remote remote) {
+                                return remote.home() ? homes.orphanedAt(remote.workspaceId(), remote.agentId(), machineId) : null;
+                            }
                         }));
             } catch (DialException e) {
                 // The link works without it until a launch needs git; the next bind retries.
