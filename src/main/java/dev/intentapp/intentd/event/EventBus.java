@@ -191,9 +191,12 @@ public final class EventBus {
             });
         }
         var v = visibility;
+        var g = guestVisibility;
         boolean desktop = v != null && type.startsWith("desktop:");
         for (var entry : subscribers.entrySet()) {
-            if (!desktop || v.test(entry.getKey(), event)) {
+            Connection c = entry.getKey();
+            if ((!desktop || v.test(c, event))
+                    && (g == null || c.principalId() == null || g.test(c, event))) {
                 entry.getValue().offer(event);
             }
         }
@@ -220,6 +223,16 @@ public final class EventBus {
      */
     public void useVisibility(BiPredicate<Connection, Map<String, Object>> visibility) {
         this.visibility = visibility;
+    }
+
+    private volatile BiPredicate<Connection, Map<String, Object>> guestVisibility;
+
+    /**
+     * Multiplayer: what a credentialed (non-administrator) connection may
+     * receive (the collaborator event allowlist and workspace membership).
+     */
+    public void useGuestVisibility(BiPredicate<Connection, Map<String, Object>> visibility) {
+        this.guestVisibility = visibility;
     }
 
     /**

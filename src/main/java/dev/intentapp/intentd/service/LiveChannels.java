@@ -4,6 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Params;
@@ -70,6 +71,24 @@ public final class LiveChannels {
         this.agents = agents;
     }
 
+    private volatile BiPredicate<Connection, String> visibility;
+
+    /**
+     * Multiplayer: the workspaces a credentialed connection sees; the
+     * {@code workspace} channel's snapshot and deltas keep only those.
+     */
+    public void useVisibility(BiPredicate<Connection, String> visibility) {
+        this.visibility = visibility;
+    }
+
+    private boolean sees(Connection c, Object id) {
+        var v = visibility;
+        return v == null
+                || c == null
+                || c.principalId() == null
+                || id instanceof String s && v.test(c, s);
+    }
+
     public void register(Router router) {
         router.register("workspace.subscribe", this::workspaceSubscribe);
         router.register("workspace.unsubscribe", this::unsubscribe);
@@ -115,10 +134,19 @@ public final class LiveChannels {
                 replaceGroup,
                 () -> {
                     var page = workspaces.listPage(true, includeRetired, WorkspaceService.LIST_DEFAULT_LIMIT, null, true);
-                    return NoteService.subscriptionPush(id[0], "snapshot", 0, "snapshot", page.get("workspaces"),
-                            true, (String) page.get("nextToken"));
+                    Object rows = page.get("workspaces");
+                    if (rows instanceof List<?> list && c.principalId() != null) {
+                        rows = list.stream()
+                                   .filter(r -> r instanceof Map<?, ?> m && sees(c, m.get("id")))
+                                   .toList();
+                    }
+                    return NoteService.subscriptionPush(id[0], "snapshot", 0, "snapshot", rows, true,
+                            (String) page.get("nextToken"));
                 },
                 event -> {
+                    if (event.get("workspaceId") instanceof String w && !w.isEmpty() && !sees(c, w)) {
+                        return null;
+                    }
                     Map<String, Object> d = workspaceDelta(event, includeRetired);
                     return d == null ? null : push(id[0], "delta", seq.getAndIncrement(), "delta", d);
                 });

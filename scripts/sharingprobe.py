@@ -10,13 +10,14 @@ import os
 import re
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eventprobe import Conn  # noqa: E402
 from workersrestartprobe import start, stop  # noqa: E402
 
-GH = {"log": [], "user": True}
+GH = {"log": [], "user": True, "search": []}
 USERS = {"guest-one": {"login": "Guest-One", "id": 501, "name": "Guest One", "avatar_url": None}}
 
 
@@ -39,6 +40,15 @@ class Stub(BaseHTTPRequestHandler):
             if not GH["user"]:
                 return self.reply(401, {"message": "Bad credentials"})
             return self.reply(200, {"login": "owner", "id": 1, "name": "Owner"})
+        if self.path.startswith("/search/users?"):
+            q = dict(urllib.parse.parse_qsl(self.path.split("?", 1)[1]))
+            GH["search"].append(q)
+            if q.get("q", "").startswith("deny"):
+                return self.reply(403, {"message": "Requires authentication"})
+            items = [{"login": "guest-one", "id": 501, "name": "Guest One", "avatar_url": None},
+                     {"login": "guest-one", "id": 501}, {"login": "Not Valid!", "id": 9},
+                     {"login": "guest-two", "id": 502, "avatar_url": "https://a/2"}]
+            return self.reply(200, {"items": items})
         if self.path.startswith("/users/"):
             user = USERS.get(self.path[len("/users/"):])
             return self.reply(200, user) if user else self.reply(404, {"message": "Not Found"})
@@ -147,6 +157,13 @@ def main():
         out["hostList"] = call("host.invite.list")
         out["hostRevoke"] = [call("host.invite.revoke", inviteId=ids.get("HOSTINV")),
                              call("host.invite.revoke", inviteId=ids.get("HOSTINV"))]
+        out["search"] = [call("host.invite.searchAccounts", provider="github", query="gu", limit=0),
+                         call("host.invite.searchAccounts", provider="svn", query="gu"),
+                         call("host.invite.searchAccounts", provider="github", query="bad login"),
+                         call("host.invite.searchAccounts", provider="github", query="@g"),
+                         call("host.invite.searchAccounts", provider="github", query="@gu", limit=2),
+                         call("host.invite.searchAccounts", provider="github", query="deny"),
+                         GH["search"]]
         call("workspace.archive", workspaceId=ws)
         out["archived"] = call("workspace.invite.create", workspaceId=ws)
         out["events"] = [[e["event"]["type"], e["event"]["data"]] for e in sub.events(0.5)]

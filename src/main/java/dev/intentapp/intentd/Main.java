@@ -266,7 +266,8 @@ public final class Main {
             agents.register(router);
             var eventSubs = new EventSubscriptions(store, events, agents);
             eventSubs.register(router);
-            new LiveChannels(events, workspaces, agents).register(router);
+            var liveChannels = new LiveChannels(events, workspaces, agents);
+            liveChannels.register(router);
             new ChatChannel(events, agents).register(router);
             agents.useSubscriptions(eventSubs);
             eventSubs.healOnStartup();
@@ -289,8 +290,12 @@ public final class Main {
             scriptMonitors.start();
             Runtime.getRuntime().addShutdownHook(new Thread(scriptMonitors::close));
             new DraftService(store, events).register(router);
-            new PrincipalService(store).register(router);
-            new Sharing(store, events, settings, secrets, cert, wss).register(router);
+            var principalService = new PrincipalService(store);
+            principalService.register(router);
+            server.usePrincipals(principalService);
+            var sharing = new Sharing(store, events, settings, secrets, cert, wss);
+            sharing.register(router);
+            liveChannels.useVisibility(sharing::sees);
             agents.useFileTracking(new FileTracking(store, events, agents), router);
             agents.useUsageStats(router);
             agents.useAcceptChanges(secrets, router);

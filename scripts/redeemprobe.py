@@ -62,6 +62,53 @@ def res(r):
     return r["result"]
 
 
+class Guest:
+    """A credentialed /ws connection: requests with their replies, notifications kept."""
+
+    def __init__(self, port, token):
+        self.args = SimpleNamespace(port=port, insecure=False, fp=None, token=token)
+        self.sock, self.status = upgrade(self.args)
+        self.n = 0
+        self.events = []
+        self.pushes = []
+        self.closed = None
+
+    def call(self, method, **params):
+        self.n += 1
+        send_frame(self.sock, 1, json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}).encode())
+        while True:
+            op, payload = recv_frame(self.sock)
+            if op == 8:
+                self.closed = [int.from_bytes(payload[:2], "big"), payload[2:].decode()]
+                return ["closed"]
+            if op != 1:
+                continue
+            frame = json.loads(payload)
+            if frame.get("id") == self.n:
+                return res(frame)
+            if frame.get("method") == "events.event":
+                self.events.append(frame["params"]["event"])
+            if frame.get("method") == "subscription.push":
+                self.pushes.append(frame["params"])
+
+    def drain(self, seconds):
+        self.sock.settimeout(seconds)
+        try:
+            while True:
+                op, payload = recv_frame(self.sock)
+                if op == 8:
+                    self.closed = [int.from_bytes(payload[:2], "big"), payload[2:].decode()]
+                    return
+                if op == 1:
+                    frame = json.loads(payload)
+                    if frame.get("method") == "events.event":
+                        self.events.append(frame["params"]["event"])
+                    if frame.get("method") == "subscription.push":
+                        self.pushes.append(frame["params"])
+        except (OSError, EOFError):
+            return
+
+
 class Invite:
     """One /invite WebSocket: a request, then its reply."""
 
@@ -185,6 +232,38 @@ def main():
             "principalsAfter": call("principal.list"),
         }
         out["events"] = [[e["event"]["type"], e["event"]["data"]] for e in sub.events(0.5)]
+        other = call("workspace.create", title="Owner only")["workspace"]["id"]
+        ids["OTHER"] = other
+        guest = Guest(port, ids.get("TOKEN2", "x"))
+        g = {"upgrade": guest.status, "me": guest.call("principal.me")}
+        g["list"] = [w["id"] for w in guest.call("workspace.list")["workspaces"]]
+        g["unseen"] = [guest.call("workspace.get", workspaceId=other), guest.call("note.list", workspaceId=other)]
+        g["forbidden"] = [guest.call("settings.get"), guest.call("host.exec", command="true"),
+                          guest.call("principal.list"), guest.call("no.such.method")]
+        g["seen"] = len(guest.call("note.list", workspaceId=ws)["notes"]) >= 0
+        g["subscribe"] = sorted(guest.call("events.subscribe", eventTypes=["note:created", "settings:changed"]))
+        call("note.create", workspaceId=other, title="Private", content="x")
+        call("note.create", workspaceId=ws, title="Shared note", content="y")
+        call("settings.update", changes=[{"path": "sharing.machineName", "value": "Studio 2"}])
+        guest.drain(1.0)
+        g["events"] = [[e["type"], e["workspaceId"], e["data"].get("title")] for e in guest.events]
+        guest.call("workspace.subscribe")
+        guest.drain(1.0)
+        g["channel"] = [[w["id"] for w in p.get("snapshot") or []] for p in guest.pushes if p.get("kind") == "snapshot"]
+        info = guest.call("pairing.getSelfInfo")
+        g["selfInfo"] = [sorted(info), info.get("token") == ids.get("TOKEN2"), info.get("principal", {}).get("id"),
+                         info.get("uri", "").startswith("intent://pair?v=1&host=")] if isinstance(info, dict) else info
+        g["selfInfoParams"] = guest.call("pairing.getSelfInfo", extra=1)
+        owner_ws = Guest(port, call("server.pairingInfo")["token"])
+        own = owner_ws.call("pairing.getSelfInfo")
+        g["ownerSelfInfo"] = [own.get("principal", {}).get("hostRole"), own.get("token") == call("server.pairingInfo")["token"]] if isinstance(own, dict) else own
+        g["revokeSelf"] = guest.call("principal.revokeSelf")
+        guest.drain(2.0)
+        g["closed"] = guest.closed
+        g["reconnect"] = [Guest(port, ids.get("TOKEN2", "x")).status, Guest(port, ids.get("TOKEN1", "x")).status,
+                          Guest(port, "not-a-token").status]
+        g["members"] = [m["principalId"] for m in call("workspace.members.list", workspaceId=ws)["members"]]
+        out["guest"] = g
     finally:
         stop(binary, d2, proc)
         stub.shutdown()

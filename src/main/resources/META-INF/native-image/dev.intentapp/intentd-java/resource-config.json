@@ -29,6 +29,9 @@
         "pattern": "dev/intentapp/intentd/js/.*"
       },
       {
+        "pattern": "dev/intentapp/intentd/rpc/access\\.json"
+      },
+      {
         "pattern": "dev/intentapp/intentd/voice/.*"
       },
       {

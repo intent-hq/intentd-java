@@ -9,8 +9,8 @@ import dev.intentapp.intentd.store.Store;
 
 /**
  * {@code principal.me} (multiplayer): the bound wire principal, else the
- * primary principal, with its host role. This daemon has only the owner, so
- * the role is {@code owner} and the membership revision 0.
+ * primary principal, with its host role (owner, member or guest) and the
+ * host membership revision.
  */
 public final class PrincipalService {
     private final Store store;
@@ -31,14 +31,18 @@ public final class PrincipalService {
         }
         var r = rows.getFirst();
         boolean owner = r.get("is_primary") instanceof Long l && l == 1;
+        String id = (String) r.get("id");
+        boolean member = !owner && !store.tx(db -> store.rows(db, "SELECT 1 FROM host_member WHERE principal_id = ?", id)).isEmpty();
+        var state = store.tx(db -> store.rows(db, "SELECT revision FROM host_membership_state WHERE id = 1"));
+        long revision = state.isEmpty() ? 0L : (Long) state.getFirst().get("revision");
         var out = new LinkedHashMap<String, Object>();
         out.put("id", r.get("id"));
         out.put("login", r.get("login"));
         out.put("displayName", r.get("display_name"));
         out.put("avatarUrl", r.get("avatar_url"));
         out.put("isAdministrator", owner);
-        out.put("hostRole", owner ? "owner" : "guest");
-        out.put("hostMembershipRevision", 0L);
+        out.put("hostRole", owner ? "owner" : member ? "member" : "guest");
+        out.put("hostMembershipRevision", revision);
         var identity = Principals.identity(r);
         if (identity != null) {
             out.put("identity", identity);

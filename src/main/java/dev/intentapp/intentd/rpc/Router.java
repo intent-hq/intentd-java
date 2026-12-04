@@ -83,6 +83,37 @@ public final class Router {
 
         /** Closes the connection (best effort); the default does nothing. */
         default void close() {}
+
+        /**
+         * The non-administrator principal a credential admitted this
+         * connection as (multiplayer), or null for the owner's connections.
+         */
+        default String principalId() {
+            return null;
+        }
+
+        /**
+         * The bearer token that admitted this connection (null: none, or a
+         * local transport).
+         */
+        default String bearerToken() {
+            return null;
+        }
+    }
+
+    /**
+     * The access gate of credentialed (non-administrator) connections
+     * (intentd's connection allowlist and the services' membership checks):
+     * null admits the call, else the refusal to send.
+     */
+    public interface AccessGate {
+        RpcException check(Connection connection, String method, Map<String, Object> params);
+    }
+
+    private volatile AccessGate accessGate;
+
+    public void useAccessGate(AccessGate gate) {
+        this.accessGate = gate;
     }
 
     /**
@@ -286,6 +317,14 @@ public final class Router {
                 return isNotification ? null : Json.write(response);
             }
         }
+        String guest = connection == null ? null : connection.principalId();
+        AccessGate access = accessGate;
+        if (guest != null && access != null) {
+            RpcException refused = access.check(connection, method, params);
+            if (refused != null) {
+                return isNotification ? null : error(id, refused);
+            }
+        }
         Handler handler = handlers.get(method);
         if (handler == null) {
             return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
@@ -295,7 +334,8 @@ public final class Router {
             Object[] request = {!isNotification, id};
             Object result = ScopedValue.where(REQUEST, request).call(() -> g != null && g.isApp(connection)
                     ? g.runAs(connection, () -> handler.handle(new Params(params), connection))
-                    : Caller.with(principal.get(), () -> handler.handle(new Params(params), connection)));
+                    : Caller.with(guest != null ? guest : principal.get(),
+                            () -> handler.handle(new Params(params), connection)));
             if (isNotification || result == NO_REPLY) {
                 return null;
             }

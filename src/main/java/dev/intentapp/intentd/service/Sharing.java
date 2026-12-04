@@ -1,5 +1,13 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpClient.Redirect;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -11,13 +19,17 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -25,6 +37,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Handler;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.ScError;
@@ -48,6 +61,15 @@ import dev.intentapp.intentd.transport.WssController;
  * and {@code invite.accept} (an issued credential), behind a listener-wide
  * throttle.
  *
+ * <p>An issued credential admits a {@code /ws} connection as its principal
+ * ({@link #resolveCredential}). Such a connection is default-deny outside
+ * intentd's caller allowlists ({@code rpc/access.json}, from {@code
+ * catalog.rs} and {@code events.rs}: collaborator methods, plus member
+ * methods for host members), sees only the workspaces it may (a guest its
+ * memberships, a host member every workspace but Chief), receives only
+ * allowlisted events of those workspaces, and is closed 1008 "credential
+ * revoked" when its access is revoked.
+ *
  * <p>Port differences: invitation links are tunnel-only in intentd and the
  * tunnel is not ported, so {@code workspace.invite.create} and {@code
  * host.invite.create} answer {@code tunnel-down} unless the Java-only test
@@ -57,8 +79,11 @@ import dev.intentapp.intentd.transport.WssController;
  * a GitLab pin is {@code invite-pin-unknown} and a GitLab proof {@code
  * github-identity-required}; the owner's GitLab connection does not count
  * as a forge identity. Presence profile updates, reverse-channel device
- * removal and queued-message drops on a removal are not ported (credentialed
- * guests cannot connect yet).
+ * removal and queued-message drops on a removal are not ported. The
+ * services' per-method membership checks are approximated by one gate on a
+ * call's {@code workspaceId} / {@code agentId} params, and the lists a guest
+ * reads ({@code workspace.list}, the {@code workspace} channel) are filtered
+ * after paging.
  */
 public final class Sharing {
     static final long DEFAULT_INVITE_TTL_SECS = 7L * 24 * 60 * 60;
@@ -106,7 +131,8 @@ public final class Sharing {
         HOST_MEMBERSHIP,
         LISTENER_DOWN,
         TUNNEL_DOWN,
-        RATE_LIMITED
+        RATE_LIMITED,
+        UNVERIFIABLE
     }
 
     /**
@@ -157,6 +183,7 @@ public final class Sharing {
                 case LISTENER_DOWN -> "unsupported: TCP listener is not running — ensure the WSS listener is enabled " + "(server.wsApi.enabled) and started successfully (check daemon logs for bind " + "errors, e.g. port already in use) before pairing";
                 case TUNNEL_DOWN -> "tunnel is not running — invite links are tunnel-only; enable the tunnel " + "(server.tunnel.enabled) and wait for it to come up before inviting";
                 case RATE_LIMITED -> detail;
+                case UNVERIFIABLE -> "cannot verify identity on " + detail;
             };
         }
 
@@ -191,6 +218,7 @@ public final class Sharing {
                 case TUNNEL_DOWN -> Map.of("code", "tunnel-down");
                 case INVALID, INVALID_INPUT -> Map.of("code", "invalid-params");
                 case HOST_MEMBERSHIP -> Map.of("code", "host-membership-required");
+                case UNVERIFIABLE -> Map.of("code", "identity-unverifiable", "host", detail);
                 default -> null;
             };
             return new RpcException(code(), display(), data);
@@ -229,6 +257,135 @@ public final class Sharing {
             case "github-identity-required", "primary-identity-locked", "invite-flow-busy", "github-unreachable" -> RpcException.INTERNAL;
             default -> RpcException.INVALID_PARAMS;
         };
+    }
+
+    // ---- credentialed connections -----------------------------------------------------------
+
+    /** intentd's caller allowlists ({@code catalog.rs}, {@code events.rs}). */
+    record Access(Set<String> collaboratorMethods, Set<String> memberMethods, Set<String> collaboratorEvents,
+                  Set<String> memberEvents) {
+        @SuppressWarnings("unchecked")
+        static Access load() {
+            try (var in = Sharing.class.getResourceAsStream("/dev/intentapp/intentd/rpc/access.json")) {
+                var m = (Map<String, Object>) Json.parse(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+                Function<String, Set<String>> set = k -> Set.copyOf((List<String>) m.get(k));
+                return new Access(set.apply("collaboratorMethods"), set.apply("memberMethods"), set.apply("collaboratorEvents"),
+                        set.apply("memberEvents"));
+            } catch (IOException | RuntimeException e) {
+                throw new IllegalStateException("cannot load rpc/access.json", e);
+            }
+        }
+    }
+
+    private final Access access = Access.load();
+
+    /**
+     * {@code validate_token}'s credential half: the non-primary principal of
+     * an active credential (its {@code last_used_at} stamped), else null.
+     */
+    String resolveCredential(String token) {
+        String hash = hashSecret(token);
+        var r = rows(
+                "SELECT c.principal_id FROM principal_credential c JOIN principal p ON p.id = c.principal_id " + "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND p.is_primary = 0",
+                hash);
+        if (r.isEmpty()) {
+            return null;
+        }
+        store.tx(db -> store.exec(db, "UPDATE principal_credential SET last_used_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+                now(), hash));
+        return (String) r.getFirst().get("principal_id");
+    }
+
+    /**
+     * {@code get_host_role} without the not-found error: an unknown principal
+     * is a guest.
+     */
+    private String roleOf(String principal) {
+        try {
+            return hostRole(principal);
+        } catch (Fail f) {
+            return "guest";
+        }
+    }
+
+    /**
+     * Whether a credentialed principal can see {@code ws}: members every
+     * non-chief workspace, guests their own.
+     */
+    boolean visible(String principal, String role, String ws) {
+        if (role.equals("owner")) {
+            return true;
+        }
+        if (role.equals("member")) {
+            return !WorkspaceService.CHIEF_ID.equals(ws) && !ws.startsWith("__home__:");
+        }
+        return memberRole(ws, principal) != null;
+    }
+
+    /** Whether a credentialed connection sees workspace {@code ws}. */
+    public boolean sees(Router.Connection c, String ws) {
+        String principal = c.principalId();
+        return principal == null || visible(principal, roleOf(principal), ws);
+    }
+
+    /**
+     * The connection allowlist (default deny, -32003 "Forbidden" with no
+     * data) and, for a call naming a workspace or agent, the membership check
+     * the services run (an unseen workspace or agent is not found).
+     */
+    RpcException check(Router.Connection c, String method, Map<String, Object> params) {
+        String principal = c.principalId();
+        String role = roleOf(principal);
+        if (role.equals("owner")) {
+            return null;
+        }
+        if (!access.collaboratorMethods().contains(method) && !(role.equals("member") && access.memberMethods().contains(method))) {
+            return new RpcException(-32003, "Forbidden", null);
+        }
+        if (params.get("workspaceId") instanceof String ws && !ws.isEmpty() && !visible(principal, role, ws)) {
+            return RpcException.notFound("Workspace not found");
+        }
+        if (params.get("agentId") instanceof String agent && !agent.isEmpty()) {
+            var r = rows("SELECT workspace_id FROM agent_session WHERE id = ?", agent);
+            if (!r.isEmpty() && !visible(principal, role,
+                    (String) r.getFirst().get("workspace_id"))) {
+                return RpcException.notFound("Agent not found");
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The event a credentialed connection may receive: an allowlisted type in a
+     * workspace it sees.
+     */
+    boolean mayReceive(Router.Connection c, Map<String, Object> event) {
+        String principal = c.principalId();
+        String role = roleOf(principal);
+        if (role.equals("owner")) {
+            return true;
+        }
+        Object type = event.get("type");
+        if (!access.collaboratorEvents().contains(type) && !(role.equals("member") && access.memberEvents().contains(type))) {
+            return false;
+        }
+        String ws = event.get("workspaceId") instanceof String w ? w : "";
+        return ws.isEmpty() || visible(principal, role, ws);
+    }
+
+    /**
+     * Closes a revoked principal's connections; the caller's own connection
+     * closes after its reply ({@code principal.revokeSelf}).
+     */
+    private void revoked(String principal) {
+        if (wss == null) {
+            return;
+        }
+        if (principal.equals(Caller.principalId())) {
+            Router.afterReply(() -> wss.server().closePrincipal(principal));
+        } else {
+            wss.server().closePrincipal(principal);
+        }
     }
 
     // ---- registration ----------------------------------------------------------------------
@@ -289,9 +446,54 @@ public final class Sharing {
                     return domain(false, () -> hostMembersRemove(principal));
                 });
         router.register("host.invite.list", (p, c) -> domain(false, this::hostInviteList));
+        router.register(
+                "host.invite.searchAccounts",
+                (p, c) -> {
+                    String provider = requireStr(p, "provider");
+                    Object host = p.raw().get("host");
+                    if (host != null && !(host instanceof String)) {
+                        throw RpcException.invalidParams("host must be a string");
+                    }
+                    String query = requireStr(p, "query");
+                    Integer limit = null;
+                    if (p.raw().containsKey("limit")) {
+                        if (!(p.raw().get("limit") instanceof Long l) || l < 1 || l > 10) {
+                            throw RpcException.invalidParams("limit must be an integer from 1 to 10");
+                        }
+                        limit = (int) (long) (Long) p.raw().get("limit");
+                    }
+                    Integer n = limit;
+                    return domain(false, () -> searchAccounts(provider, (String) host, query, n));
+                });
         if (wss != null) {
             wss.server().useInviteEndpoint(this::inviteFrame);
+            wss.server().useCredentials(this::resolveCredential);
         }
+        router.useAccessGate(this::check);
+        Handler list = router.handler("workspace.list");
+        if (list != null) {
+            router.register(
+                    "workspace.list",
+                    (p, c) -> {
+                        Object result = list.handle(p, c);
+                        String principal = c == null ? null : c.principalId();
+                        if (principal == null || !(result instanceof Map<?, ?> m) || !(m.get("workspaces") instanceof List<?> rows)) {
+                            return result;
+                        }
+                        String role = roleOf(principal);
+                        var out = new LinkedHashMap<String, Object>();
+                        for (var e : m.entrySet()) {
+                            out.put((String) e.getKey(), e.getValue());
+                        }
+                        out.put("workspaces",
+                                rows.stream()
+                                    .filter(r ->
+                                        r instanceof Map<?, ?> row && row.get("id") instanceof String id && visible(principal, role, id))
+                                    .toList());
+                        return out;
+                    });
+        }
+        events.useGuestVisibility(this::mayReceive);
         router.register("host.invite.revoke",
                 (p, c) -> {
                     String invite = requireStr(p, "inviteId");
@@ -656,6 +858,9 @@ public final class Sharing {
                     });
         } finally {
             authority.unlock();
+        }
+        if (removal.removed() || revokeGuest) {
+            revoked(principal);
         }
         if (removal.removed()) {
             hostMembersChanged(principal, "guest", "removed");
@@ -1385,6 +1590,138 @@ public final class Sharing {
         out.put("invite", hostInviteWire(row, null));
         out.put("secret", secret);
         return out;
+    }
+
+    /** {@code build_user_search_query}: the login prefix, as a user-login search. */
+    static String userSearchQuery(String input) {
+        String t = input.strip();
+        if (t.startsWith("@")) {
+            t = t.substring(1).stripLeading();
+        }
+        int n = 0;
+        while (n < t.length()
+                && t.charAt(n) < 128
+                && (Character.isLetterOrDigit(t.charAt(n)) || t.charAt(n) == '-')) {
+            n++;
+        }
+        return n == 0 ? "" : t.substring(0, n) + " in:login type:user";
+    }
+
+    /**
+     * {@code host_invite_search_accounts_op} for GitHub: an anonymous
+     * {@code /search/users} lookup of a login prefix (at least 2 characters).
+     */
+    Object searchAccounts(String providerRaw, String host, String query,
+                          Integer limitParam) {
+        requireAdministrator("host.invite.searchAccounts");
+        String provider = parseProvider(providerRaw);
+        if (host != null && host.strip().isEmpty()) {
+            throw Fail.invalid("host must not be blank");
+        }
+        if (!provider.equals("github") || host != null && !host.strip().equalsIgnoreCase(GITHUB_HOST)) {
+            throw Fail.invite("github-identity-required");
+        }
+        int limit = limitParam == null ? 8 : limitParam;
+        String q = query.strip();
+        if (q.startsWith("@")) {
+            q = q.substring(1);
+        }
+        if (!q.isEmpty() && !validLogin(q, true)) {
+            throw Fail.invalid("query must be a valid account username prefix");
+        }
+        if (q.length() < 2) {
+            return Map.of("users", List.of());
+        }
+        String url = GitHub.apiBase()
+                + "/search/users?q="
+                + URLEncoder.encode(userSearchQuery(q), StandardCharsets.UTF_8)
+                + "&per_page="
+                + limit
+                + "&page=1";
+        HttpResponse<byte[]> resp;
+        try (var client = HttpClient.newBuilder()
+                .connectTimeout(GitHub.CONNECT_TIMEOUT)
+                .followRedirects(Redirect.NEVER)
+                .build()) {
+            resp = client.send(
+                    HttpRequest.newBuilder(URI.create(url))
+                            .timeout(GitHub.READ_TIMEOUT)
+                            .header("User-Agent", "intentd")
+                            .GET()
+                            .build(),
+                    BodyHandlers.ofByteArray());
+        } catch (IOException | IllegalArgumentException e) {
+            throw Fail.internal("source control api error: account search request failed");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw Fail.internal("source control api error: account search request failed");
+        }
+        int status = resp.statusCode();
+        String body = new String(resp.body(), StandardCharsets.UTF_8);
+        if (resp.body().length > 256 * 1024) {
+            throw Fail.internal("source control decode error: account search response too large");
+        }
+        Object parsed;
+        try {
+            parsed = Json.parse(body);
+        } catch (RuntimeException e) {
+            parsed = null;
+        }
+        if (status == 429
+                || status == 403
+                        && parsed instanceof Map<?, ?> m
+                        && m.get("message") instanceof String msg
+                        && msg.toLowerCase(Locale.ROOT).contains("rate limit")) {
+            throw new Fail(Kind2.RATE_LIMITED, "source control rate limited: account search rate limited");
+        }
+        if (status == 401 || status == 403) {
+            throw new Fail(Kind2.UNVERIFIABLE, GITHUB_HOST);
+        }
+        if (status < 200 || status >= 300) {
+            throw Fail.internal("source control api error: account directory unavailable (" + status + " " + reason(status) + ")");
+        }
+        if (!(parsed instanceof Map<?, ?> m) || !(m.get("items") instanceof List<?> items)) {
+            throw Fail.internal(parsed == null ? "source control decode error: invalid account search response" : "source control decode error: account search items missing");
+        }
+        var seen = new HashSet<Long>();
+        var users = new ArrayList<Object>();
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> u)
+                    || !(u.get("id") instanceof Long id)
+                    || id < 0
+                    || !(u.get("login") instanceof String)) {
+                throw Fail.internal("source control decode error: invalid account search users");
+            }
+        }
+        for (Object item : items.subList(0, Math.min(limit, items.size()))) {
+            var u = (Map<?, ?>) item;
+            long id = (Long) u.get("id");
+            String login = (String) u.get("login");
+            if (id <= 0 || !validLogin(login, true) || !seen.add(id)) {
+                continue;
+            }
+            var identity = new LinkedHashMap<String, Object>();
+            identity.put("provider", "github");
+            identity.put("host", GITHUB_HOST);
+            identity.put("externalUserId", Long.toString(id));
+            var row = new LinkedHashMap<String, Object>();
+            row.put("identity", identity);
+            row.put("login", login);
+            row.put("name", u.get("name"));
+            row.put("avatarUrl", u.get("avatar_url"));
+            users.add(row);
+        }
+        return Map.of("users", users);
+    }
+
+    private static String reason(int status) {
+        return switch (status) {
+            case 404 -> "Not Found";
+            case 500 -> "Internal Server Error";
+            case 502 -> "Bad Gateway";
+            case 503 -> "Service Unavailable";
+            default -> "";
+        };
     }
 
     Object hostInviteList() {

@@ -52,6 +52,28 @@ final class WsConnection implements Connection {
     private volatile long lastPongNanos = System.nanoTime();
     private volatile boolean closed;
     private volatile String clientId;
+    private volatile String principalId;
+
+    @Override
+    public String principalId() {
+        return principalId;
+    }
+
+    void bindPrincipal(String principalId) {
+        this.principalId = principalId;
+    }
+
+    private volatile String bearerToken;
+
+    @Override
+    public String bearerToken() {
+        return bearerToken;
+    }
+
+    void bindToken(String token) {
+        this.bearerToken = token;
+    }
+
     private final String connectedAt = Ids.now();
 
     @Override

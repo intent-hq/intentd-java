@@ -238,7 +238,15 @@ public final class SystemService {
         capabilities.put("liveState", true);
         // event-stream-recovery: lossRecovery leases, events.lost barriers and events.fence.
         capabilities.put("eventStreamRecovery", 1L);
-        for (String k : List.of("collaborationIdentity", "agentRetire", "scriptLifecycle")) {
+        for (String k : List.of(
+                "collaborationIdentity",
+                "hostMembership",
+                "workspaceMembershipEvents",
+                "workspaceGuestRoles",
+                "invitationAccountSearch",
+                "personalPairing",
+                "agentRetire",
+                "scriptLifecycle")) {
             capabilities.put(k, 1L);
         }
         capabilities.put("scriptMonitors", 2L);

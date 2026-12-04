@@ -10,6 +10,7 @@ import java.util.Map;
 
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.TokenStore;
+import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -42,6 +43,7 @@ public final class ServerService {
                     requireLocal(c, "pairing.getInfo is local-only");
                     return pairingInfo();
                 });
+        router.register("pairing.getSelfInfo", (p, c) -> selfInfo(p, c));
         router.register("server.pairingInfo",
                 (p, c) -> {
                     requireLocal(c, "server.* methods are local-only");
@@ -67,7 +69,57 @@ public final class ServerService {
         }
     }
 
+    private PrincipalService principals;
+
+    public void usePrincipals(PrincipalService principals) {
+        this.principals = principals;
+    }
+
+    private static RpcException denied() {
+        return new RpcException(-32003, "forbidden: pairing access revoked", Map.of("code", "access-revoked"));
+    }
+
+    /**
+     * {@code pairing.getSelfInfo}: the pairing payload carrying the caller's
+     * own credential (the owner's token locally; a remote connection's
+     * admitted token while it is still valid) and its {@code principal}.
+     */
+    private Map<String, Object> selfInfo(Params p, Connection c) {
+        if (!p.raw().isEmpty()) {
+            throw RpcException.invalidParams("invalid params: pairing.getSelfInfo takes no parameters");
+        }
+        String token;
+        if (c == null || c.isLocal()) {
+            token = tokens.token();
+        } else {
+            token = c.bearerToken();
+            if (!valid(token, c)) {
+                throw denied();
+            }
+        }
+        var result = pairingInfo(token);
+        @SuppressWarnings("unchecked")
+        var me = (Map<String, Object>) principals.me();
+        if (c != null && !c.isLocal() && !valid(token, c)) {
+            throw denied();
+        }
+        result.put("principal", me);
+        return result;
+    }
+
+    private boolean valid(String token, Connection c) {
+        if (token == null) {
+            return false;
+        }
+        String guest = c.principalId();
+        return guest == null ? wss.server().ownerToken(token) : guest.equals(wss.server().resolveCredential(token));
+    }
+
     private Map<String, Object> pairingInfo() {
+        return pairingInfo(tokens.token());
+    }
+
+    private Map<String, Object> pairingInfo(String token) {
         if (!wss.isRunning()) {
             throw new RpcException(RpcException.INTERNAL, "WSS listener is not running", Map.of("code", "listener-down"));
         }
@@ -90,13 +142,13 @@ public final class ServerService {
                 + "&fp="
                 + enc(fp)
                 + "&token="
-                + enc(tokens.token());
+                + enc(token);
         var m = new LinkedHashMap<String, Object>();
         m.put("uri", uri);
         m.put("hosts", hosts);
         m.put("port", port);
         m.put("fingerprint", fp);
-        m.put("token", tokens.token());
+        m.put("token", token);
         m.put("version", 1);
         m.put("daemonMode", "regular");
         return m;

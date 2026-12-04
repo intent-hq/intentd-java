@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -272,10 +273,22 @@ public final class WsServer {
             socket.close();
             return;
         }
-        if (!options.insecure() && !tokens.matches(bearer(request))) {
-            respond(out, 401, "Unauthorized", "text/plain", "unauthorized");
-            socket.close();
-            return;
+        String guest = null;
+        String admitted = null;
+        if (!options.insecure()) {
+            String token = bearer(request);
+            admitted = token;
+            if (!tokens.matches(token)) {
+                var resolver = credentials;
+                guest = resolver == null || token == null || token.isEmpty()
+                        ? null
+                        : resolver.apply(token);
+                if (guest == null) {
+                    respond(out, 401, "Unauthorized", "text/plain", "unauthorized");
+                    socket.close();
+                    return;
+                }
+            }
         }
         String key = request.header("sec-websocket-key");
         boolean isUpgrade = "GET".equals(request.method())
@@ -305,6 +318,8 @@ public final class WsServer {
 
         var connection = new WsConnection(socket, in, out, router, options.heartbeatInterval(),
                 options.heartbeatTimeout());
+        connection.bindPrincipal(guest);
+        connection.bindToken(admitted);
         synchronized (this) {
             if (!isRunning()) {
                 connection.close(WsConnection.GOING_AWAY, "Server shutting down");
@@ -316,6 +331,42 @@ public final class WsServer {
             connection.run();
         } finally {
             connections.remove(connection);
+        }
+    }
+
+    private volatile Function<String, String> credentials;
+
+    /**
+     * Multiplayer credential admission: a bearer that is not the owner's
+     * token resolves through {@code resolver} (token → the non-primary
+     * principal of an active credential, or null).
+     */
+    public void useCredentials(Function<String, String> resolver) {
+        this.credentials = resolver;
+    }
+
+    /** The principal an active guest credential {@code token} names, else null. */
+    public String resolveCredential(String token) {
+        var resolver = credentials;
+        return resolver == null || token == null || token.isEmpty()
+                ? null
+                : resolver.apply(token);
+    }
+
+    /** Whether {@code token} is the owner's current token. */
+    public boolean ownerToken(String token) {
+        return tokens.matches(token);
+    }
+
+    /**
+     * Closes {@code principalId}'s connections with 1008 "credential revoked"
+     * (intentd's revocation broadcast).
+     */
+    public void closePrincipal(String principalId) {
+        for (var c : List.copyOf(connections)) {
+            if (principalId.equals(c.principalId())) {
+                c.close(1008, "credential revoked");
+            }
         }
     }
 
