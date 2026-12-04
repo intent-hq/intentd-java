@@ -1649,6 +1649,9 @@ public final class AgentService {
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */
     volatile PrSnapshot prSnapshot;
 
+    /** The PR monitors, set by {@link #useGitHub}. */
+    volatile PrMonitors prMonitors;
+
     /**
      * The {@code github.*} methods; {@code cacheParent} is the repo cache's
      * parent folder.
@@ -1658,6 +1661,9 @@ public final class AgentService {
         new GitHubMethods(secrets, settings, cacheParent, events).register(router);
         new PrRefresh(store, events, secrets).register(router);
         prSnapshot = new PrSnapshot(store, secrets);
+        prMonitors = new PrMonitors(store, events, secrets, settings, this);
+        prMonitors.register(router);
+        prMonitors.start();
     }
 
     /** accept-changes.* (§5.18). */

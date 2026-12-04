@@ -104,8 +104,16 @@ final class AgentBindings implements Bindings {
      */
     private Object pr(String method, Map<?, ?> a) {
         var reader = runtime.service.prSnapshot;
-        if (reader == null || !method.equals("snapshot")) {
+        var monitors = runtime.service.prMonitors;
+        if (reader == null || monitors == null || !List.of("snapshot", "monitor", "unmonitor", "monitors").contains(method)) {
             throw new HostError("host: unknown method `pr." + method + "`");
+        }
+        if (method.equals("monitors")) {
+            try {
+                return monitors.list(session.workspaceId, session.id);
+            } catch (RpcException e) {
+                throw new HostError(errorText(e));
+            }
         }
         if (a.get("gitRootId") != null
                 || a.get("target") != null
@@ -127,7 +135,11 @@ final class AgentBindings implements Bindings {
             throw new HostError("repo must be an \"owner/name\" string");
         }
         try {
-            return reader.snapshot(session.workspaceId, number, (String) repo);
+            return switch (method) {
+                case "monitor" -> monitors.start(session.workspaceId, session.id, number, (String) repo);
+                case "unmonitor" -> monitors.stop(session.workspaceId, session.id, number, (String) repo);
+                default -> reader.snapshot(session.workspaceId, number, (String) repo);
+            };
         } catch (RpcException e) {
             throw new HostError(errorText(e));
         }

@@ -911,8 +911,17 @@ final class PrSnapshot {
     }
 
     /** One full read: the PR, the checklist and the comment counts. */
-    record Read(Pull pr, Map<String, Object> requirements, long reviewCommentCount,
-                Long conversationCount) {}
+    record Read(
+            Pull pr,
+            Map<String, Object> requirements,
+            long reviewCommentCount,
+            Long conversationCount,
+            boolean checkRunsKnown,
+            List<Map<String, Object>> statusChecks,
+            boolean ejectionKnown,
+            String evidenceHead,
+            String evidenceCommittedAt,
+            boolean checksRequired) {}
 
     static <T> T degrade(Supplier<T> read) {
         try {
@@ -943,6 +952,7 @@ final class PrSnapshot {
             signals.checksKnown = false;
             signals.checks.clear();
         }
+        boolean ejectionKnown = signals != null;
         List<Review> reviews = degrade(() -> reviews(gh, owner, repo, number));
         long[] agg = aggregate(reviews == null ? List.of() : reviews);
         boolean checksRunsKnown;
@@ -1005,17 +1015,22 @@ final class PrSnapshot {
         String committedAt = signals == null ? null : signals.headCommittedAt;
         boolean sameHead = signals != null && signals.checksHeadSha != null && signals.checksHeadSha.equals(pr.headSha());
         boolean checksRequired = signals != null && signals.branchRules != null && !((List<?>) signals.branchRules.get("requiredStatusChecks")).isEmpty();
-        var notStarted = checksNotStarted(
+        List<Map<String, Object>> statusChecks = signals != null && signals.checksKnown
+                ? dedupe(signals.checks.stream()
+                                .filter(Rollup::statusContext)
+                                .toList())
+                : null;
+        return new Read(
+                pr,
                 requirements,
+                (Long) tally[0],
+                conversations,
                 checksRunsKnown,
+                statusChecks,
+                ejectionKnown,
                 sameHead ? pr.headSha() : null,
                 sameHead ? committedAt : null,
-                checksRequired,
-                Instant.now());
-        if (notStarted != null) {
-            requirements.put("checksNotStarted", notStarted);
-        }
-        return new Read(pr, requirements, (Long) tally[0], conversations);
+                checksRequired);
     }
 
     /** {@code checks_not_started}. */
@@ -1163,6 +1178,11 @@ final class PrSnapshot {
         }
         Pull pr = read.pr();
         var req = read.requirements();
+        var notStarted = checksNotStarted(req, read.checkRunsKnown(), read.evidenceHead(),
+                read.evidenceCommittedAt(), read.checksRequired(), Instant.now());
+        if (notStarted != null) {
+            req.put("checksNotStarted", notStarted);
+        }
         String state = statusState(pr);
         var checks = (Map<String, Object>) req.get("checks");
         var items = (List<Map<String, Object>>) checks.get("items");

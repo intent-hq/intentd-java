@@ -1154,6 +1154,37 @@ public final class Store implements AutoCloseable {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS workspace_discussion_creation_retry ON workspace_discussion_conversation(workspace_id,first_principal_id,first_client_message_id);
 """,
+        // pr_monitor (0085, 0089, 0118, 0119): the PR monitors with the emit baseline and the
+        // case-insensitive one-per-agent and one-per-workspace identities.
+        """
+        CREATE TABLE IF NOT EXISTS pr_monitor (
+          monitor_id      TEXT PRIMARY KEY,
+          workspace_id    TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          agent_id        TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          repo_owner      TEXT NOT NULL,
+          repo_name       TEXT NOT NULL,
+          pr_number       INTEGER NOT NULL,
+          state           TEXT NOT NULL CHECK (state IN ('active', 'completed', 'cancelled')),
+          last_snapshot   TEXT,
+          pending_changes TEXT,
+          pending_since   TEXT,
+          last_change_at  TEXT,
+          last_polled_at  TEXT,
+          last_error      TEXT,
+          created_at      TEXT NOT NULL,
+          updated_at      TEXT NOT NULL,
+          baseline_snapshot TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_pr_monitor_workspace ON pr_monitor(workspace_id);
+        CREATE INDEX IF NOT EXISTS idx_pr_monitor_agent ON pr_monitor(agent_id);
+        CREATE INDEX IF NOT EXISTS idx_pr_monitor_state ON pr_monitor(state);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_monitor_identity
+          ON pr_monitor(agent_id, repo_owner COLLATE NOCASE, repo_name COLLATE NOCASE, pr_number)
+          WHERE state = 'active';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_monitor_workspace_identity
+          ON pr_monitor(workspace_id, repo_owner COLLATE NOCASE, repo_name COLLATE NOCASE, pr_number)
+          WHERE state = 'active';
+""",
     };
 
     /**

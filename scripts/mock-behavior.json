@@ -2,6 +2,48 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-prmon-own",
+   "response": "monitored",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "pr monitor",
+      "code": "const out = {};\nconst m = await ws.pr.monitor(7);\nout.first = [m.ok, Object.keys(m).join(','), m.monitor.repo, m.monitor.prNumber, m.monitor.state, m.monitor.hasPendingChanges, m.monitor.lastSnapshot.checks, m.requirements.approvals.decision];\nconst again = await ws.pr.monitor(7, { repo: 'o/mon' });\nout.again = [again.ok, again.monitor.monitorId === m.monitor.monitorId];\nout.list = (await ws.pr.monitors()).monitors.map(x => [x.repo, x.prNumber, x.state, x.hasPendingChanges]);\nfor (const [k, f] of [['unknown', () => ws.pr.unmonitor(99)], ['zero', () => ws.pr.monitor(0)]]) {\n  try { await f(); out[k] = 'ok'; } catch (e) { out[k] = String(e && e.message || e).split('\\n')[0]; }\n}\nawait ws.note.create('pr monitor own', JSON.stringify(out), []);\nreturn 'saved';"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-prmon-other",
+   "response": "monitored",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "pr monitor",
+      "code": "const r = await ws.pr.monitor(7);\nawait ws.note.create('pr monitor other', JSON.stringify([r.ok, r.refused, r.reason, r.repo, r.prNumber, r.ownerAgentName, r.instruction.split(';')[0]]), []);\nreturn 'saved';"
+     }
+    }
+   ]
+  },
+  {
+   "ifPromptContains": "wsapi-prmon-eight",
+   "response": "monitored",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "pr monitor",
+      "code": "const r = await ws.pr.monitor(8);\nconst out = [r.ok, r.monitor.prNumber];\ntry { await ws.pr.unmonitor(7); out.push('ok'); } catch (e) { out.push(String(e.message).split('\\n')[0]); }\nawait ws.note.create('pr monitor eight', JSON.stringify(out), []);\nreturn 'saved';"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-prsnap",
    "response": "snapshotted",
    "emitToolBlocks": true,
