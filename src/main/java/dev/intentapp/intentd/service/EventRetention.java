@@ -127,7 +127,7 @@ public final class EventRetention {
             LOG.warning("tool-payload retention sweep failed: " + e.getMessage());
         }
         try {
-            store.tx(db -> store.exec(db, "PRAGMA optimize"));
+            store.tx(db -> store.rows(db, "PRAGMA optimize"));
         } catch (RuntimeException e) {
             LOG.warning("PRAGMA optimize failed: " + e.getMessage());
         }
