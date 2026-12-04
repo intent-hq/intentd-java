@@ -75,9 +75,13 @@ class Guest:
 
     def call(self, method, **params):
         self.n += 1
+        self.sock.settimeout(30)
         send_frame(self.sock, 1, json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}).encode())
         while True:
             op, payload = recv_frame(self.sock)
+            if op == 9:
+                send_frame(self.sock, 10, payload)
+                continue
             if op == 8:
                 self.closed = [int.from_bytes(payload[:2], "big"), payload[2:].decode()]
                 return ["closed"]
@@ -92,21 +96,27 @@ class Guest:
                 self.pushes.append(frame["params"])
 
     def drain(self, seconds):
-        self.sock.settimeout(seconds)
-        try:
-            while True:
+        end = time.time() + seconds
+        while time.time() < end:
+            self.sock.settimeout(max(0.05, end - time.time()))
+            try:
                 op, payload = recv_frame(self.sock)
-                if op == 8:
-                    self.closed = [int.from_bytes(payload[:2], "big"), payload[2:].decode()]
+            except (OSError, EOFError):
+                if self.closed is not None or time.time() >= end:
                     return
-                if op == 1:
-                    frame = json.loads(payload)
-                    if frame.get("method") == "events.event":
-                        self.events.append(frame["params"]["event"])
-                    if frame.get("method") == "subscription.push":
-                        self.pushes.append(frame["params"])
-        except (OSError, EOFError):
-            return
+                continue
+            if op == 9:
+                send_frame(self.sock, 10, payload)
+                continue
+            if op == 8:
+                self.closed = [int.from_bytes(payload[:2], "big"), payload[2:].decode()]
+                return
+            if op == 1:
+                frame = json.loads(payload)
+                if frame.get("method") == "events.event":
+                    self.events.append(frame["params"]["event"])
+                if frame.get("method") == "subscription.push":
+                    self.pushes.append(frame["params"])
 
 
 class Invite:
@@ -118,11 +128,26 @@ class Invite:
         self.n = 0
 
     def raw(self, text):
+        self.sock.settimeout(30)
         send_frame(self.sock, 1, text.encode())
         while True:
             op, payload = recv_frame(self.sock)
+            if op == 9:
+                send_frame(self.sock, 10, payload)
             if op == 1:
                 return json.loads(payload)
+
+    def idle(self, seconds):
+        """Wait, answering the daemon's heartbeat pings."""
+        end = time.time() + seconds
+        while time.time() < end:
+            self.sock.settimeout(max(0.05, end - time.time()))
+            try:
+                op, payload = recv_frame(self.sock)
+            except (OSError, EOFError):
+                continue
+            if op == 9:
+                send_frame(self.sock, 10, payload)
 
     def call(self, method, **params):
         self.n += 1
@@ -180,40 +205,40 @@ def main():
         out["proveErrors"] = [inv.call("invite.prove", **pin(nonce="x", login="bad login", gistId="g1")),
                               inv.call("invite.prove", **pin(nonce="x", login="guest-one", gistId="g1", proofId="g1"))]
         out["throttled"] = inv.call("invite.inspect", **pin())
-        time.sleep(5.2)
+        inv.idle(5.2)
         GISTS["g1"] = gist("Guest-One", "not the nonce")
         out["wrongNonceLine"] = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g1"))
-        time.sleep(5.2)
+        inv.idle(5.2)
         out["spentNonce"] = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g1"))
-        time.sleep(5.2)
+        inv.idle(5.2)
         ch = inv.call("invite.challenge", **pin())
         GISTS["g2"] = gist("Guest-One", ch["nonce"])
-        time.sleep(5.2)
+        inv.idle(5.2)
         joined = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g2"))
         if isinstance(joined, dict):
             ids["GUEST1"] = joined["principalId"]
             ids["TOKEN1"] = joined["token"]
         out["joined"] = joined
-        time.sleep(5.2)
+        inv.idle(5.2)
         out["pinnedAgain"] = inv.call("invite.inspect", **pin())
         opn = lambda **p: {"inviteId": ids["OPEN"], "secret": ids["OPEN_SECRET"], **p}
-        time.sleep(5.2)
+        inv.idle(5.2)
         ch = inv.call("invite.challenge", **opn())
         GISTS["g3"] = gist("guest-two", ch["nonce"])
-        time.sleep(5.2)
+        inv.idle(5.2)
         two = inv.call("invite.prove", **opn(nonce=ch["nonce"], login="guest-two", proofId="g3"))
         if isinstance(two, dict):
             ids["GUEST2"] = two["principalId"]
             ids["TOKEN2"] = two["token"]
         out["reusableJoin"] = two
-        time.sleep(5.2)
+        inv.idle(5.2)
         out["accept"] = [inv.call("invite.accept", **opn(credential="nope"))]
-        time.sleep(5.2)
+        inv.idle(5.2)
         out["accept"].append(inv.call("invite.accept", **opn(credential=ids.get("TOKEN2", "x"))))
-        time.sleep(5.2)
+        inv.idle(5.2)
         hst = lambda **p: {"inviteId": ids["HOSTINV"], "secret": ids["HOSTINV_SECRET"], "scope": "host", **p}
         out["hostInspect"] = inv.call("invite.inspect", **hst())
-        time.sleep(5.2)
+        inv.idle(5.2)
         out["hostAccept"] = inv.call("invite.accept", **hst(credential=ids.get("TOKEN1", "x")))
         out["owner"] = {
             "principals": call("principal.list"),

@@ -218,7 +218,12 @@ public final class Sharing {
                 case TUNNEL_DOWN -> Map.of("code", "tunnel-down");
                 case INVALID, INVALID_INPUT -> Map.of("code", "invalid-params");
                 case HOST_MEMBERSHIP -> Map.of("code", "host-membership-required");
-                case UNVERIFIABLE -> Map.of("code", "identity-unverifiable", "host", detail);
+                case UNVERIFIABLE -> {
+                    var d = new LinkedHashMap<String, Object>();
+                    d.put("code", "identity-unverifiable");
+                    d.put("host", detail);
+                    yield d;
+                }
                 default -> null;
             };
             return new RpcException(code(), display(), data);
