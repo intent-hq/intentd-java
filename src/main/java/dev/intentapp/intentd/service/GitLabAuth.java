@@ -232,7 +232,7 @@ final class GitLabAuth {
     static Host parseBare(String raw) {
         String trimmed = SkillService.rustTrim(raw);
         if (trimmed.isEmpty()) {
-            throw RpcException.invalidParams("host must not be empty");
+            throw RpcException.invalidParams("invalid params: host must not be empty");
         }
         boolean space = trimmed.codePoints().anyMatch(Character::isWhitespace);
         if (trimmed.contains("://")
@@ -241,12 +241,12 @@ final class GitLabAuth {
                 || trimmed.contains("?")
                 || trimmed.contains("#")
                 || space) {
-            throw RpcException.invalidParams("host must be a bare host[:port] without scheme or path (got " + debug(trimmed) + ")");
+            throw RpcException.invalidParams("invalid params: host must be a bare host[:port] without scheme or path (got " + debug(trimmed) + ")");
         }
         try {
             return parse(trimmed);
         } catch (ScError e) {
-            throw RpcException.invalidParams("invalid host: " + e.getMessage());
+            throw RpcException.invalidParams("invalid params: invalid host: " + e.getMessage());
         }
     }
 
@@ -338,17 +338,17 @@ final class GitLabAuth {
         try {
             bare = parseBare(configuredHost());
         } catch (RpcException e) {
-            throw RpcException.invalidParams("invalid sourceControl.gitlab.host");
+            throw RpcException.invalidParams("invalid params: invalid sourceControl.gitlab.host");
         }
         String root = setting("sourceControl.gitlab.instanceBaseUrl");
         String instance;
         try {
             instance = instanceRoot(root != null ? root : configuredHost());
         } catch (ScError e) {
-            throw RpcException.invalidParams("invalid sourceControl.gitlab.instanceBaseUrl");
+            throw RpcException.invalidParams("invalid params: invalid sourceControl.gitlab.instanceBaseUrl");
         }
         if (!parse(instance).host.equals(bare.host)) {
-            throw RpcException.invalidParams("GitLab instanceBaseUrl and host must name the same authority");
+            throw RpcException.invalidParams("invalid params: GitLab instanceBaseUrl and host must name the same authority");
         }
         return instance;
     }
@@ -365,10 +365,10 @@ final class GitLabAuth {
             try {
                 target = parse(instanceRoot(instanceBaseUrl));
             } catch (ScError e) {
-                throw RpcException.invalidParams("invalid HTTPS GitLab instanceBaseUrl");
+                throw RpcException.invalidParams("invalid params: invalid HTTPS GitLab instanceBaseUrl");
             }
             if (host != null && !parseBare(host).host.equals(target.host)) {
-                throw RpcException.invalidParams("GitLab host and instanceBaseUrl must name the same authority");
+                throw RpcException.invalidParams("invalid params: GitLab host and instanceBaseUrl must name the same authority");
             }
             if (bound(target) && origin != null) {
                 try {
@@ -427,9 +427,9 @@ final class GitLabAuth {
 
     // ----------------------------------------------------------------- http
 
-    private record Resp(int status, String body) {}
+    record Resp(int status, String body) {}
 
-    private static String reason(int status) {
+    static String reason(int status) {
         return switch (status) {
             case 400 -> "400 Bad Request";
             case 401 -> "401 Unauthorized";
@@ -461,7 +461,7 @@ final class GitLabAuth {
         }
     }
 
-    private static Resp postForm(String url, Map<String, String> form) {
+    static Resp postForm(String url, Map<String, String> form) {
         var body = new StringBuilder();
         for (var e : form.entrySet()) {
             if (!body.isEmpty()) {
@@ -477,14 +477,14 @@ final class GitLabAuth {
                 .POST(BodyPublishers.ofString(body.toString())));
     }
 
-    private static Resp getBearer(String url, String token) {
+    static Resp getBearer(String url, String token) {
         return send(HttpRequest.newBuilder(URI.create(url))
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + token)
                 .GET());
     }
 
-    private static Object json(Resp r, String what) {
+    static Object json(Resp r, String what) {
         try {
             return Json.parse(r.body);
         } catch (RuntimeException e) {
@@ -496,7 +496,7 @@ final class GitLabAuth {
         }
     }
 
-    private static String oauthSummary(Object body) {
+    static String oauthSummary(Object body) {
         String code = body instanceof Map<?, ?> m && m.get("error") instanceof String s
                 ? s
                 : "unknown error";
@@ -557,6 +557,13 @@ final class GitLabAuth {
      * instance reports must include {@code api}.
      */
     static User validate(Host h, String token) {
+        return validateWithScopes(h, token).user();
+    }
+
+    record Validated(User user, List<String> scopes) {}
+
+    /** {@code validate_pat_with_scopes}: the user and the reported scopes. */
+    static Validated validateWithScopes(Host h, String token) {
         String t = SkillService.rustTrim(token);
         if (t.isEmpty()) {
             throw new ScError(Kind.AUTH, "gitlab token is empty");
@@ -608,7 +615,7 @@ final class GitLabAuth {
                     + (scopes.isEmpty() ? "none" : String.join(", ", scopes))
                     + ")");
         }
-        return user;
+        return new Validated(user, scopes);
     }
 
     // ---------------------------------------------------------------- store
@@ -712,10 +719,10 @@ final class GitLabAuth {
         TRANSIENT
     }
 
-    private record Grant(String access, String refresh, Long expiresAt) {}
+    record Grant(String access, String refresh, Long expiresAt) {}
 
     /** {@code parse_poll_response}: a grant, or null with {@code state}. */
-    private static Grant authorized(Object body) {
+    static Grant authorized(Object body) {
         if (body instanceof Map<?, ?> m && m.get("access_token") instanceof String t && !t.isEmpty()) {
             String refresh = m.get("refresh_token") instanceof String r && !r.isEmpty()
                     ? r
@@ -1073,11 +1080,11 @@ final class GitLabAuth {
         return Map.of("ok", true);
     }
 
-    private record Codes(String deviceCode, String userCode, String uri,
-                         long expiresIn, long interval) {}
+    record Codes(String deviceCode, String userCode, String uri,
+                 long expiresIn, long interval) {}
 
     /** {@code start_device_grant_with_store}. */
-    private static Codes startGrant(Host h, String clientId) {
+    static Codes startGrant(Host h, String clientId) {
         var form = new LinkedHashMap<String, String>();
         form.put("client_id", clientId);
         form.put("scope", "api");

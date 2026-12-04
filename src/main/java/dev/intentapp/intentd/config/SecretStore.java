@@ -39,6 +39,30 @@ public final class SecretStore {
         }
     }
 
+    private SecretStore(Path file, boolean unused) throws IOException {
+        this.file = file;
+        if (Files.exists(file)) {
+            if (!(Json.parse(Files.readString(file)) instanceof Map<?, ?> map)) {
+                throw new IOException("secrets file is not a JSON object: " + file);
+            }
+            map.forEach((k, v) -> {
+                if (v instanceof String s) {
+                    values.put((String) k, s);
+                }
+            });
+        }
+    }
+
+    /** {@code FileSecretStore::derived}: a store kept in its own file. */
+    public static SecretStore atFile(Path file) throws IOException {
+        return new SecretStore(file, true);
+    }
+
+    /** The backing file. */
+    public Path file() {
+        return file;
+    }
+
     public synchronized String load(String account) {
         return values.get(account);
     }

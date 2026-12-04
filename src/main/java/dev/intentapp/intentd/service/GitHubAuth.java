@@ -134,7 +134,7 @@ final class GitHubAuth {
         return out;
     }
 
-    private Map<?, ?> postJson(String url, Map<String, Object> body) {
+    static Map<?, ?> postJson(String url, Map<String, Object> body) {
         try {
             var req = HttpRequest.newBuilder(URI.create(url))
                     .timeout(GitHub.READ_TIMEOUT)

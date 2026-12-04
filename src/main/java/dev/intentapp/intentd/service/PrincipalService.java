@@ -23,7 +23,7 @@ public final class PrincipalService {
         router.register("principal.me", (p, c) -> me());
     }
 
-    private Object me() {
+    Object me() {
         String bound = Caller.principalId();
         var rows = bound != null ? store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE id = ?", bound)) : store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE is_primary = 1"));
         if (rows.isEmpty()) {

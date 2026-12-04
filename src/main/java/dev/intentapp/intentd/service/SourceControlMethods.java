@@ -77,7 +77,7 @@ final class SourceControlMethods {
             case "github" -> false;
             case "gitlab" -> true;
             default ->
-                    throw RpcException.invalidParams("provider must be \"github\" or \"gitlab\" (got " + GitLabAuth.debug(SkillService.rustTrim(raw)) + ")");
+                    throw RpcException.invalidParams("invalid params: provider must be \"github\" or \"gitlab\" (got " + GitLabAuth.debug(SkillService.rustTrim(raw)) + ")");
         };
     }
 
@@ -91,12 +91,12 @@ final class SourceControlMethods {
         String instance = optStrStrict(p, "instanceBaseUrl");
         boolean isGitlab = gitlabProvider(provider);
         if (instance != null && !isGitlab) {
-            throw RpcException.invalidParams("instanceBaseUrl is only accepted for GitLab");
+            throw RpcException.invalidParams("invalid params: instanceBaseUrl is only accepted for GitLab");
         }
         if (!isGitlab) {
             String h = host == null ? null : SkillService.rustTrim(host);
             if (h != null && !h.isEmpty()) {
-                throw RpcException.invalidParams("host is only accepted for provider \"gitlab\" (got " + GitLabAuth.debug(h) + ")");
+                throw RpcException.invalidParams("invalid params: host is only accepted for provider \"gitlab\" (got " + GitLabAuth.debug(h) + ")");
             }
             return null;
         }
@@ -117,23 +117,23 @@ final class SourceControlMethods {
         } else if (m.equals("pat")) {
             pat = true;
         } else {
-            throw RpcException.invalidParams("method must be \"device\" or \"pat\" (got " + GitLabAuth.debug(m) + ")");
+            throw RpcException.invalidParams("invalid params: method must be \"device\" or \"pat\" (got " + GitLabAuth.debug(m) + ")");
         }
         if (token != null && SkillService.rustTrim(token).isEmpty()) {
             token = null;
         }
         if (!pat && token != null) {
-            throw RpcException.invalidParams("token is only accepted with method \"pat\"");
+            throw RpcException.invalidParams("invalid params: token is only accepted with method \"pat\"");
         }
         if (t == null) {
             if (pat) {
-                throw RpcException.invalidParams("method \"pat\" is not accepted for provider \"github\"; set sourceControl.github.token via settings.update");
+                throw RpcException.invalidParams("invalid params: method \"pat\" is not accepted for provider \"github\"; set sourceControl.github.token via settings.update");
             }
             return github.auth().connect();
         }
         if (pat) {
             if (token == null) {
-                throw RpcException.invalidParams("token is required with method \"pat\"");
+                throw RpcException.invalidParams("invalid params: token is required with method \"pat\"");
             }
             return gitlab.connectPat(t, token);
         }
