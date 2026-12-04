@@ -28,6 +28,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
+import java.util.logging.Logger;
 import java.util.stream.Stream;
 
 import dev.intentapp.intentd.Version;
@@ -97,6 +98,7 @@ public final class RemoteAgents implements RemoteHost {
         this.homes = new Homes(store, events, this, workspaces);
         homes.resumeWarnings();
         homes.resumeMoves();
+        TransferImport.placeImported = this::placeImportedWorkspace;
         ScriptService.homeRuns = homes::openScript;
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
@@ -1758,6 +1760,140 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = ?, node_id = '', lease_id = '' WHERE agent_id = ?",
                 Json.write(cloud), Json.write(error), agentId));
         agentUpdated(ws, agentId);
+    }
+
+    // ---- imported workspaces (nodes.md "Imported workspaces") -----------------------------------------
+
+    private static final Logger LOG = Logger.getLogger(RemoteAgents.class.getName());
+
+    static final String NO_RUNNER_REASON = "No runner can take this transferred agent yet; it tries again at your next message.";
+
+    private final Map<String, Object> placementLocks = new ConcurrentHashMap<>();
+
+    /**
+     * {@code place_imported_workspace}: the workspace's home (on an
+     * orchestrator, when it has none and a repository), then each marked
+     * agent's runner. Best-effort.
+     */
+    void placeImportedWorkspace(String ws) {
+        if (DaemonMode.orchestrator() && homes.get(ws) == null && workspaces.repositoryPath(ws) != null) {
+            try {
+                homes.record(ws, homes.choose());
+            } catch (RuntimeException e) {
+                LOG.warning("import: no home for the workspace; move it with workspace.setHome: " + e.getMessage());
+            }
+        }
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM agent_session WHERE workspace_id = ? AND metadata LIKE '%importPlacementPending%'", ws))) {
+            try {
+                placeImported((String) r.get("id"));
+            } catch (RuntimeException e) {
+                LOG.info("import: agent not placed; it tries again at its next start: " + e.getMessage());
+            }
+        }
+    }
+
+    @Override
+    public boolean placeIfImported(Session s) {
+        if (!importMarked(s.id)) {
+            return false;
+        }
+        placeImported(s.id);
+        return placed(s.id);
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean importMarked(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT metadata FROM agent_session WHERE id = ?", agentId));
+        return !rows.isEmpty()
+                && rows.getFirst().get("metadata") instanceof String m
+                && Json.parse(m) instanceof Map<?, ?> md
+                && md.containsKey("importPlacementPending");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void clearImportMark(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT metadata FROM agent_session WHERE id = ?", agentId));
+        if (!rows.isEmpty() && rows.getFirst().get("metadata") instanceof String m && Json.parse(m) instanceof Map<?, ?> md) {
+            var next = new LinkedHashMap<String, Object>((Map<String, Object>) md);
+            next.remove("importPlacementPending");
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = ? WHERE id = ?",
+                    Json.write(next), agentId));
+        }
+    }
+
+    /**
+     * {@code place_imported_agent}: walk the ordered machine list with the
+     * agent's provider, as an unplaced {@code agent.create} does. On a daemon
+     * that runs providers itself a refusal keeps the agent here; on an
+     * orchestrator it keeps its mark, gets a blocker naming the refusal, and
+     * the refusal is thrown.
+     */
+    void placeImported(String agentId) {
+        synchronized (placementLocks.computeIfAbsent(agentId, k -> new Object())) {
+            var rows = store.tx(db -> store.rows(db, "SELECT workspace_id, provider, retired_at, attention_request_kind, attention_request_reason FROM agent_session WHERE id = ?", agentId));
+            if (rows.isEmpty() || !importMarked(agentId)) {
+                return;
+            }
+            var row = rows.getFirst();
+            String ws = (String) row.get("workspace_id");
+            if (row.get("retired_at") != null || placed(agentId)) {
+                clearImportMark(agentId);
+                return;
+            }
+            String provider = row.get("provider") instanceof String p && !p.isBlank()
+                    ? p
+                    : agents.settingValue("model.defaultProvider") instanceof String d && !d.isBlank()
+                            ? d.strip()
+                            : null;
+            try {
+                if (provider == null) {
+                    throw RpcException.invalidParams("the imported agent has no provider and no default is set");
+                }
+                Map<String, Object> machine;
+                WALK_PROVIDER.set(provider);
+                try {
+                    machine = admit(ws, null);
+                } finally {
+                    WALK_PROVIDER.remove();
+                }
+                if (machine != null && machine.get("cloudAdmitted") instanceof Admitted cloud) {
+                    placeCloud(ws, agentId, cloud);
+                } else if (machine != null) {
+                    place(ws, agentId, machine, null, null);
+                } else if (!DaemonMode.maySpawnProviderLocally()) {
+                    throw unavailable(false);
+                }
+                clearImportMark(agentId);
+                if ("blocker".equals(row.get("attention_request_kind")) && row.get("attention_request_reason") instanceof String reason && reason.startsWith(NO_RUNNER_REASON)) {
+                    store.tx(db -> store.exec(db, "UPDATE agent_session SET attention_request_kind = NULL, attention_request_reason = NULL, attention_request_timestamp = NULL WHERE id = ?", agentId));
+                    var cached = agents.load(agentId);
+                    if (cached != null) {
+                        cached.attentionRequestKind = null;
+                        cached.attentionRequestReason = null;
+                        cached.attentionRequestTimestamp = null;
+                    }
+                }
+            } catch (RpcException e) {
+                if (DaemonMode.maySpawnProviderLocally()) {
+                    // A daemon that runs providers itself keeps the agent here.
+                    clearImportMark(agentId);
+                } else {
+                    String reason = NO_RUNNER_REASON + " " + e.getMessage();
+                    String now = Ids.now();
+                    store.tx(db -> store.exec(db, "UPDATE agent_session SET attention_request_kind = 'blocker', attention_request_reason = ?, attention_request_timestamp = ?, updated_at = ? WHERE id = ?",
+                            reason, now, now, agentId));
+                    var cached = agents.load(agentId);
+                    if (cached != null) {
+                        cached.attentionRequestKind = "blocker";
+                        cached.attentionRequestReason = reason;
+                        cached.attentionRequestTimestamp = now;
+                    }
+                    agentUpdated(ws, agentId);
+                    throw e;
+                }
+            }
+            agentUpdated(ws, agentId);
+        }
     }
 
     /** The backend's git service (resolves a workspace's registered git roots). */

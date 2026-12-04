@@ -1702,6 +1702,11 @@ public final class AgentService {
         if (r != null && r.placed(id)) {
             return;
         }
+        // An imported agent still marked for a runner walks the ordered list again; a failure is the
+        // placement refusal (nodes.md "Imported workspaces").
+        if (r != null && r.placeIfImported(load(id))) {
+            return;
+        }
         throw DaemonMode.refusal(what + " for agent " + id + ", which runs on this backend");
     }
 

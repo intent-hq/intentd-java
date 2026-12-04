@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
@@ -771,6 +772,58 @@ final class TransferImport {
     }
 
     /**
+     * The agents an imported workspace places once its rows land (set by remote
+     * machines).
+     */
+    static volatile Consumer<String> placeImported;
+
+    /**
+     * {@code mark_imported_placements} (nodes.md "Imported workspaces"): drop
+     * each carried {@code remotePlacement} (it names the source's machines) and
+     * {@code backendParentWork}, and mark the agents that need a runner here
+     * ({@code importPlacementPending}): on an orchestrator every agent that is
+     * not retired, on any other daemon only the agents that had a placement.
+     */
+    @SuppressWarnings("unchecked")
+    static List<String> markPlacements(List<Object[]> rows, boolean orchestrator) {
+        var marked = new ArrayList<String>();
+        for (var map : table(rows, "agent_session")) {
+            Map<String, Object> metadata;
+            Object raw = map.get("metadata");
+            if (raw instanceof String text) {
+                try {
+                    if (!(Json.parse(text) instanceof Map<?, ?> m)) {
+                        continue;
+                    }
+                    metadata = new LinkedHashMap<>((Map<String, Object>) m);
+                } catch (RuntimeException e) {
+                    continue;
+                }
+            } else if (raw instanceof Map<?, ?> m) {
+                metadata = new LinkedHashMap<>((Map<String, Object>) m);
+            } else {
+                metadata = new LinkedHashMap<>();
+            }
+            boolean hadPlacement = metadata.remove("remotePlacement") != null;
+            boolean changed = hadPlacement;
+            changed |= metadata.remove("backendParentWork") != null;
+            changed |= metadata.remove("importPlacementPending") != null;
+            boolean retired = map.get("retired_at") != null;
+            if (!retired && (orchestrator || hadPlacement)) {
+                metadata.put("importPlacementPending", "1");
+                changed = true;
+                if (map.get("id") instanceof String id) {
+                    marked.add(id);
+                }
+            }
+            if (changed) {
+                map.put("metadata", Json.write(metadata));
+            }
+        }
+        return marked;
+    }
+
+    /**
      * {@code reconcile_imported_selections} (part): effort levels and active
      * aliases.
      */
@@ -1252,6 +1305,7 @@ final class TransferImport {
         Path targetRoot = workspaces.bootRoot();
         Transformed outcome = transform(rows, id, targetRoot, Ids.now());
         reconcileSelections(outcome.rows());
+        markPlacements(outcome.rows(), DaemonMode.orchestrator());
         Materialized materialized = null;
         Path bundle = extracted.resolve("git/repo.bundle");
         if (Files.exists(bundle)) {
@@ -1322,6 +1376,13 @@ final class TransferImport {
         events.publish("workspace:created", id, created);
         if (setup != null) {
             setup.markSkipped(id);
+        }
+        var place = placeImported;
+        if (place != null) {
+            // After the commit returns: the home (on an orchestrator) and each marked agent's runner.
+            Thread.ofVirtual()
+                    .name("import-place-" + id)
+                    .start(() -> place.accept(id));
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("workspace", wire);

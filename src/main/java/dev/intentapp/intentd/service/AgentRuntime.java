@@ -599,6 +599,10 @@ final class AgentRuntime {
             live.remove(s.id, existing);
         }
         var remote = remoteHost;
+        if (remote != null && !remote.placed(s.id) && remote.placeIfImported(s)) {
+            // An imported agent marked for a runner walks the machine list again at its start.
+            return launchRemote(remote, s);
+        }
         if (remote != null && remote.placed(s.id)) {
             return launchRemote(remote, s);
         }
@@ -675,6 +679,15 @@ final class AgentRuntime {
      */
     interface RemoteHost {
         boolean placed(String agentId);
+
+        /**
+         * An imported agent still marked for a runner (nodes.md "Imported
+         * workspaces"): place it now; true once it is placed. On an
+         * orchestrator a failed placement throws its refusal.
+         */
+        default boolean placeIfImported(Session s) {
+            return false;
+        }
 
         /**
          * Launches the agent on its machine and returns the proxy process
