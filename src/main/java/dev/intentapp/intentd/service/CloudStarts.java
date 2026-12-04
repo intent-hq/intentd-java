@@ -684,6 +684,12 @@ final class CloudStarts {
      * starts a new sandbox.
      */
     void resumeIfPaused(String machineId) {
+        var before = row(machineId);
+        if (before == null || List.of("running", "stopping").contains(cloudOf(before)
+                .get("state"))) {
+            // Running, or a kill already resumed it for its final stops (and holds the lifecycle lock).
+            return;
+        }
         synchronized (lifecycle.computeIfAbsent(machineId, k -> new Object())) {
             var r = row(machineId);
             if (r == null) {
@@ -706,6 +712,149 @@ final class CloudStarts {
                 throw e;
             }
             setState(machineId, "running");
+        }
+    }
+
+    // ---- the supervisor ----------------------------------------------------------------------------
+
+    static final int RENEW_MINUTES = 10;
+    static final int RUN_CAP_MINUTES = 50;
+
+    /** {@code Clock}: a settings minute and day (test seams), and the run cap. */
+    record Clock(long minuteMs, long dayMs, int runCapMinutes) {
+        static Clock current() {
+            return new Clock(envLong("INTENTD_E2B_MINUTE_MS", 60_000), envLong("INTENTD_E2B_DAY_MS", 86_400_000),
+                    (int) envLong("INTENTD_E2B_RUN_CAP_MINUTES", RUN_CAP_MINUTES));
+        }
+
+        private static long envLong(String name, long fallback) {
+            try {
+                String v = System.getenv(name);
+                long n = v == null ? 0 : Long.parseLong(v.strip());
+                return n > 0 ? n : fallback;
+            } catch (NumberFormatException e) {
+                return fallback;
+            }
+        }
+    }
+
+    /**
+     * {@code Activity}: when the machine was last busy and last renewed
+     * (nanoTime).
+     */
+    private static final class Activity {
+        long lastBusy = System.nanoTime();
+        long lastRenew = System.nanoTime();
+    }
+
+    private final Map<String, Activity> activity = new ConcurrentHashMap<>();
+
+    /**
+     * {@code spawn_supervisor}: a check of every cloud machine each half
+     * settings minute.
+     */
+    void startSupervisor() {
+        Thread.ofVirtual()
+                .name("cloud-supervisor")
+                .start(() -> {
+                    while (true) {
+                        var clock = Clock.current();
+                        try {
+                            Thread.sleep(Math.max(50, clock.minuteMs() / 2));
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            tick(clock);
+                        } catch (RuntimeException e) {
+                            LOG.fine("cloud machines: lifecycle check failed: " + e);
+                        }
+                    }
+                });
+    }
+
+    private static long since(Object iso) {
+        if (!(iso instanceof String s)) {
+            return 0;
+        }
+        try {
+            return Math.max(0, Duration.between(Instant.parse(s), Instant.now())
+                    .toMillis());
+        } catch (DateTimeParseException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * {@code tick} / {@code check}: renew a running sandbox's timeout, pause it
+     * when idle (or at the run cap), delete it when paused too long, and finish
+     * a transition a restart cut.
+     */
+    void tick(Clock clock) {
+        if (cloud.entries().isEmpty()) {
+            return;
+        }
+        for (var r : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NOT NULL"))) {
+            String machineId = (String) r.get("id");
+            var c = cloudOf(r);
+            String entryId = (String) c.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
+            var saved = cloud.find(entryId);
+            if (saved == null || "key-rejected".equals(saved.get("state")) || cloud.savedKey(entryId) == null) {
+                continue;
+            }
+            long now = System.nanoTime();
+            var a = activity.computeIfAbsent(machineId, k -> new Activity());
+            switch (String.valueOf(c.get("state"))) {
+                case "running" -> {
+                    if (now - a.lastRenew >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * RENEW_MINUTES)) {
+                        a.lastRenew = now;
+                        try {
+                            clientFor(c).setTimeout((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
+                        } catch (Lost e) {
+                            // E2B paused it itself (its timeout ran out): a demand resumes it, or finds it lost.
+                            agents.closeLink(machineId);
+                            setState(machineId, "paused");
+                            continue;
+                        } catch (RpcException e) {
+                            LOG.warning("cloud machine: could not renew the sandbox's timeout");
+                        }
+                    }
+                    if (agents.turnsOn(machineId) > 0) {
+                        a.lastBusy = now;
+                        continue;
+                    }
+                    long idleMinutes = saved.get("idlePauseMinutes") instanceof Number n ? n.longValue() : 10;
+                    boolean idle = now - a.lastBusy >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * idleMinutes);
+                    boolean capped = since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
+                    if (idle || capped) {
+                        try {
+                            pause(machineId);
+                            LOG.info("cloud machine: paused (" + (idle ? "idle" : "run cap") + ")");
+                        } catch (RpcException e) {
+                            a.lastBusy = now;
+                        }
+                    }
+                }
+                case "paused" -> {
+                    a.lastBusy = now;
+                    long days = saved.get("pausedDeleteDays") instanceof Number n ? n.longValue() : 7;
+                    if (since(c.get("pausedAt")) >= clock.dayMs() * days) {
+                        LOG.info("cloud machine: paused too long; deleting it");
+                        kill(machineId);
+                        activity.remove(machineId);
+                    }
+                }
+                case "pausing" -> {
+                    try {
+                        pause(machineId);
+                    } catch (RpcException e) {
+                        // The next check tries again.
+                    }
+                }
+                case "resuming" -> setState(machineId, "paused");
+                case "stopping" -> kill(machineId);
+                default -> {}
+            }
         }
     }
 

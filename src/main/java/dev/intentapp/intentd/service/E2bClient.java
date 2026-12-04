@@ -239,6 +239,27 @@ final class E2bClient {
         return true;
     }
 
+    /**
+     * {@code set_timeout}: the sandbox expires {@code timeoutSecs} from now;
+     * {@link Lost} on 404.
+     */
+    void setTimeout(String sandboxId, int timeoutSecs) {
+        var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId + "/timeout"))
+                .timeout(Duration.ofSeconds(60))
+                .header("X-API-Key", key)
+                .header("Content-Type", "application/json")
+                .POST(BodyPublishers.ofString(Json.write(Map.of("timeout", timeoutSecs))))
+                .build();
+        var response = send(request, "timeout");
+        if (response.statusCode() == 404) {
+            throw new Lost();
+        }
+        if (response.statusCode() / 100 != 2) {
+            throw CloudMachines.unavailable("api-error", true, response.statusCode(), "E2B refused the timeout renewal: HTTP " + response.statusCode(),
+                    entry);
+        }
+    }
+
     /** {@code delete}: false when the sandbox was already gone. */
     boolean delete(String sandboxId) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId))

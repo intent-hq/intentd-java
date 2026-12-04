@@ -1462,6 +1462,7 @@ public final class RemoteAgents implements RemoteHost {
         cloud.register(router);
         this.cloudStarts = new CloudStarts(store, cloud, machines, this);
         cloud.starts = cloudStarts;
+        cloudStarts.startSupervisor();
     }
 
     /** E2B sandbox starts (set by {@link #useCloudMachines}). */
