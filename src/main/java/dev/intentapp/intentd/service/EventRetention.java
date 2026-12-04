@@ -20,8 +20,11 @@ import dev.intentapp.intentd.store.Store;
  * minutes; the first tick waits 30 s.
  *
  * <p>Each tick also compacts old tool bodies ({@code agents.toolPayloadRetentionDays}).
- * Port differences: the paced incremental-vacuum drain is not ported; the TTL is
- * read live at each tick.
+ * After the sweeps each tick runs the time-paced freelist drain ({@code
+ * run_incremental_vacuum_drain}): {@code PRAGMA incremental_vacuum} chunks sized
+ * to hold the write lock for about 250 ms, with a pause between them, for at
+ * most a sixth of the tick interval. Port difference: the TTL is read live at
+ * each tick.
  */
 public final class EventRetention {
     private static final Logger LOG = Logger.getLogger(EventRetention.class.getName());
@@ -44,6 +47,76 @@ public final class EventRetention {
 
     private final Store store;
     private final SettingsService settings;
+
+    // The drain pacing (intentd retention.rs, intent-hq/intent#7448).
+    static final Duration VACUUM_CHUNK_HOLD_BUDGET = Duration.ofMillis(250);
+    static final int VACUUM_PROBE_CHUNK_PAGES = 32;
+    static final int VACUUM_MIN_CHUNK_PAGES = 8;
+    static final int VACUUM_MAX_CHUNK_PAGES = 2000;
+    static final Duration VACUUM_MIN_PAUSE = Duration.ofMillis(50);
+    static final int VACUUM_DRAIN_TICK_DIVISOR = 6;
+    static final int VACUUM_CHUNK_GROWTH_CAP = 2;
+
+    /**
+     * {@code vacuum_chunk_pages}: the largest page count whose projected hold
+     * fits the budget, clamped to [min, max] and to at most twice the previous
+     * chunk; never 0.
+     */
+    static int vacuumChunkPages(double msPerPage, Duration holdBudget, int previous,
+            int minPages, int maxPages) {
+        int min = Math.max(1, minPages);
+        int max = Math.max(min, maxPages);
+        long grown = (long) Math.max(1, previous) * VACUUM_CHUNK_GROWTH_CAP;
+        int ceiling = (int) Math.min(max, Math.max(min, Math.min(Integer.MAX_VALUE, grown)));
+        if (!(Double.isFinite(msPerPage) && msPerPage > 0)) {
+            return ceiling;
+        }
+        double fit = Math.floor(holdBudget.toNanos() / 1e6 / msPerPage);
+        int pages = fit >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) fit;
+        return Math.min(ceiling, Math.max(min, pages));
+    }
+
+    /**
+     * {@code run_incremental_vacuum_drain}: release freelist pages in paced
+     * chunks until the freelist is empty, a chunk frees nothing (a database in
+     * auto_vacuum NONE mode), or the next pause plus the next chunk's projected
+     * hold would pass {@code budget}. Returns {@code [pagesFreed, chunks,
+     * freelistRemaining]}.
+     */
+    long[] drainFreelist(Duration budget) {
+        long started = System.nanoTime();
+        int next = Math.min(Math.max(VACUUM_PROBE_CHUNK_PAGES, VACUUM_MIN_CHUNK_PAGES), VACUUM_MAX_CHUNK_PAGES);
+        Double msPerPage = null;
+        long freed = 0;
+        long chunks = 0;
+        long remaining = -1;
+        while (true) {
+            chunks++;
+            long[] chunk = store.incrementalVacuumChunk(next);
+            freed += chunk[0];
+            remaining = chunk[1];
+            if (chunk[1] == 0 || chunk[0] == 0) {
+                break;
+            }
+            double sample = chunk[2] / 1e6 / chunk[0];
+            msPerPage = msPerPage != null && sample < msPerPage
+                    ? (msPerPage + sample) / 2
+                    : sample;
+            next = vacuumChunkPages(msPerPage, VACUUM_CHUNK_HOLD_BUDGET, next, VACUUM_MIN_CHUNK_PAGES, VACUUM_MAX_CHUNK_PAGES);
+            long pauseNanos = Math.max(chunk[2], VACUUM_MIN_PAUSE.toNanos());
+            long projected = (long) (next * msPerPage * 1e6);
+            if (System.nanoTime() - started + pauseNanos + projected >= budget.toNanos()) {
+                break;
+            }
+            try {
+                Thread.sleep(Duration.ofNanos(pauseNanos));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return new long[] {freed, chunks, remaining};
+    }
 
     public EventRetention(Store store, SettingsService settings) {
         this.store = store;
@@ -125,6 +198,20 @@ public final class EventRetention {
             compactToolPayloads(now);
         } catch (RuntimeException e) {
             LOG.warning("tool-payload retention sweep failed: " + e.getMessage());
+        }
+        try {
+            var drain = drainFreelist(interval(hours).dividedBy(VACUUM_DRAIN_TICK_DIVISOR));
+            if (drain[0] > 0) {
+                LOG.info("incremental vacuum released "
+                        + drain[0]
+                        + " pages in "
+                        + drain[1]
+                        + " chunks ("
+                        + drain[2]
+                        + " remaining)");
+            }
+        } catch (RuntimeException e) {
+            LOG.warning("incremental vacuum failed: " + e.getMessage());
         }
         try {
             store.tx(db -> store.rows(db, "PRAGMA optimize"));

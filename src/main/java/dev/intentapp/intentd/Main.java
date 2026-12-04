@@ -179,6 +179,22 @@ public final class Main {
         var stopped = new CountDownLatch(1);
         var router = new Router();
         try (var store = new Store(dataDir.resolve("intentd.db"))) {
+            // One-time auto_vacuum activation (activate_incremental_vacuum), before any listener
+            // serves; a failure is logged and the daemon runs without returning freed pages.
+            try {
+                long[] activated = store.activateIncrementalVacuum();
+                if (activated != null) {
+                    System.err.println("auto_vacuum activated: one-time VACUUM converted the database to incremental mode (pages "
+                            + activated[0]
+                            + " -> "
+                            + activated[1]
+                            + ", "
+                            + activated[2]
+                            + " ms)");
+                }
+            } catch (RuntimeException e) {
+                System.err.println("auto_vacuum activation failed; continuing without incremental vacuum: " + e.getMessage());
+            }
             var config = new Config(dataDir);
             var secrets = new SecretStore(dataDir);
             var tokens = new TokenStore(secrets);
@@ -276,12 +292,14 @@ public final class Main {
             workspaces.useSettings(settings);
             new RulesService(store, settings).register(router);
             var providers = new ProviderService(dataDir, secrets, events);
+            settings.onReferenceCheck(changes -> providers.validateSettingsReferences(changes, settings.effective("model.providerDefaults"), settings.effective("providers.fastMode")));
             providers.useSettings(settings);
             providers.cleanupPending();
             providers.migrateRemoteChoices();
             providers.register(router);
             var specialists = new SpecialistService(store);
             specialists.useSettings(settings);
+            providers.useSpecialists(specialists);
             specialists.register(router);
             specialists.startWatcher(events);
             var skillService = new SkillService(store, events);

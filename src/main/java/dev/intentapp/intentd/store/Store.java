@@ -1680,8 +1680,19 @@ public final class Store implements AutoCloseable {
         } catch (IOException e) {
             throw new SQLException("cannot create data directory: " + e.getMessage(), e);
         }
+        boolean fresh;
+        try {
+            fresh = !Files.exists(file) || Files.size(file) == 0;
+        } catch (IOException e) {
+            fresh = false;
+        }
         db = DriverManager.getConnection("jdbc:sqlite:" + file.toAbsolutePath());
         try (var st = db.createStatement()) {
+            // create_database_file: a new database is created in incremental auto-vacuum mode
+            // (before its first table), so freed pages can go back to the filesystem.
+            if (fresh) {
+                st.execute("PRAGMA auto_vacuum=INCREMENTAL");
+            }
             st.execute("PRAGMA journal_mode=WAL");
             st.execute("PRAGMA foreign_keys=ON");
             st.execute("PRAGMA busy_timeout=5000");
@@ -3699,6 +3710,130 @@ public final class Store implements AutoCloseable {
                 extra,
                 rs.getString("created_at"),
                 rs.getString("updated_at"));
+    }
+
+    private long pragmaLong(String pragma) throws SQLException {
+        try (var st = db.createStatement();
+             ResultSet rs = st.executeQuery("PRAGMA " + pragma)) {
+            return rs.next() ? rs.getLong(1) : 0;
+        }
+    }
+
+    /** {@code PRAGMA auto_vacuum}: 0 = NONE, 1 = FULL, 2 = INCREMENTAL. */
+    public long autoVacuumMode() {
+        lock.lock();
+        try {
+            return pragmaLong("auto_vacuum");
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * {@code PRAGMA freelist_count}: freed pages not yet returned to the
+     * filesystem.
+     */
+    public long freelistCount() {
+        lock.lock();
+        try {
+            return pragmaLong("freelist_count");
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * {@code activate_incremental_vacuum}: a database still in auto_vacuum NONE
+     * mode (created before the mode was set) is rebuilt once by {@code VACUUM}
+     * in incremental mode, then the message search index (keyed by
+     * agent_message rowids, which the rebuild may renumber) is rebuilt. Null
+     * when the mode was already set, else {@code [pagesBefore, pagesAfter,
+     * millis]}. Run at startup before any listener serves (no transaction is
+     * open: a VACUUM requirement).
+     */
+    public long[] activateIncrementalVacuum() {
+        lock.lock();
+        try {
+            if (pragmaLong("auto_vacuum") != 0) {
+                return null;
+            }
+            long before = pragmaLong("page_count");
+            long started = System.nanoTime();
+            try (var st = db.createStatement()) {
+                st.execute("PRAGMA auto_vacuum=INCREMENTAL");
+                st.execute("VACUUM");
+            }
+            db.setAutoCommit(false);
+            try (var st = db.createStatement()) {
+                st.execute("INSERT INTO agent_message_fts(agent_message_fts) VALUES('delete-all')");
+                st
+                        .execute("""
+                        INSERT INTO agent_message_fts(rowid, text)
+                        SELECT m.rowid, CASE
+                            WHEN json_valid(m.content) = 0 THEN m.content
+                            WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$')
+                            WHEN json_type(m.content) = 'array' THEN COALESCE(
+                              (SELECT group_concat(t, ' ') FROM (SELECT json_extract(m.content, je.fullkey || '.text') AS t
+                                 FROM json_each(m.content) AS je
+                                 WHERE json_type(m.content, je.fullkey || '.text') = 'text'
+                                 ORDER BY je.key)),
+                              '')
+                            ELSE json(m.content)
+                          END
+                        FROM agent_message m
+                        WHERE m.role IN ('user', 'assistant')""");
+                st.execute("DELETE FROM agent_message_search_ctx");
+                st
+                        .execute("""
+                        INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role)
+                        SELECT m.rowid, m.agent_id, s.workspace_id, m.role
+                        FROM agent_message m JOIN agent_session s ON s.id = m.agent_id
+                        WHERE m.role IN ('user', 'assistant')""");
+                db.commit();
+            } catch (SQLException e) {
+                db.rollback();
+                throw e;
+            } finally {
+                db.setAutoCommit(true);
+            }
+            return new long[] {before, pragmaLong("page_count"), (System.nanoTime() - started) / 1_000_000};
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * {@code incremental_vacuum_chunk}: one bounded {@code PRAGMA
+     * incremental_vacuum(N)} step under the store lock (released before
+     * returning, so queued writes run between chunks). {@code maxPages} is
+     * clamped to at least 1 (0 would release the whole freelist). Returns
+     * {@code [pagesFreed, freelistRemaining, elapsedNanos]}.
+     */
+    public long[] incrementalVacuumChunk(int maxPages) {
+        int pages = Math.max(1, maxPages);
+        lock.lock();
+        try {
+            long before = pragmaLong("freelist_count");
+            long started = System.nanoTime();
+            try (var st = db.createStatement()) {
+                // Each step of the pragma frees one page: execute() steps once (one page), while
+                // executeUpdate() steps the statement to completion.
+                st.executeUpdate("PRAGMA incremental_vacuum(" + pages + ")");
+            }
+            long elapsed = System.nanoTime() - started;
+            long after = pragmaLong("freelist_count");
+            return new long[] {Math.max(0, before - after), Math.max(0, after), elapsed};
+        } catch (SQLException e) {
+            throw new StoreException(e);
+        } finally {
+            lock.unlock();
+        }
     }
 
     @Override
