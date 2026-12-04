@@ -64,6 +64,7 @@ import dev.intentapp.intentd.service.CompleteOnce.Unavailable;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.NodeGit.Sessions;
 import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
+import dev.intentapp.intentd.service.ProfileEnv.AccountDirMissing;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillService.Meta;
@@ -89,6 +90,7 @@ final class MachineRunner {
     static final String BUSY = "node-agent-busy";
     static final String PROVIDER = "node-provider-unavailable";
     static final String CHECKOUT = "node-checkout-failed";
+    static final String PROFILE = "node-profile-unavailable";
     static final String START = "node-agent-start-failed";
 
     final String credentialId;
@@ -974,6 +976,18 @@ final class MachineRunner {
             // This port's one-shot route sets no effort; saved values are skipped as unsupported.
             return oneShotReply(requestId, "failed", "effort-unsupported", "invalid params: reasoningEffort " + Json.write(requested) + " is not supported by this machine's one-shot path");
         }
+        ProfileEnv profile = null;
+        if (f.get("profileEnv") != null) {
+            var wire = ProfileEnv.fromNodeWire(f.get("profileEnv"));
+            if (wire == null) {
+                return oneShotReply(requestId, "failed", "adapter-failed", "the selected provider profile's environment could not be read; no other account was used");
+            }
+            try {
+                profile = wire.forNode(PathUtils.homeDir()).withApiKeyHome(PathUtils.homeDir());
+            } catch (AccountDirMissing e) {
+                return oneShotReply(requestId, "failed", "adapter-failed", e.getMessage());
+            }
+        }
         try {
             String text = once.machineRun(
                     providerId,
@@ -986,7 +1000,8 @@ final class MachineRunner {
                         if (run.cancelled) {
                             p.destroyForcibly();
                         }
-                    });
+                    },
+                    profile);
             var reply = oneShotReply(requestId, "ok", null, null);
             reply.put("text", text);
             return reply;
@@ -1193,6 +1208,9 @@ final class MachineRunner {
 
         /** {@code launch.gitIdentity}: name and email, or null. */
         volatile String[] gitIdentity;
+
+        /** {@code launch.profileEnv} resolved on this machine, or null. */
+        volatile ProfileEnv profile;
 
         /** A home's last pushed wip commit. */
         volatile String lastWip;
@@ -1977,6 +1995,21 @@ final class MachineRunner {
         if (!known || providerDisabled.test(provider)) {
             exited(a, null, PROVIDER + ": provider \"" + provider + "\" is not available on this machine (unknown or disabled)");
             return;
+        }
+        if (f.get("profileEnv") != null) {
+            // node_profile: parsed strictly, account folders expanded against this machine's home
+            // and required to exist; the error never renders a value.
+            var wire = ProfileEnv.fromNodeWire(f.get("profileEnv"));
+            if (wire == null) {
+                exited(a, null, PROFILE + ": the selected provider profile's environment could not be read; no other account was used");
+                return;
+            }
+            try {
+                a.profile = wire.forNode(PathUtils.homeDir()).withApiKeyHome(PathUtils.homeDir());
+            } catch (AccountDirMissing e) {
+                exited(a, null, PROFILE + ": " + e.getMessage());
+                return;
+            }
         }
         if (f.get("checkoutOf") instanceof Map<?, ?> homeRef) {
             // A home-sharing agent (nodeProtocol 19): it works in that home checkout.
@@ -2908,6 +2941,9 @@ final class MachineRunner {
                 throw new IllegalStateException("mock provider requires MOCK_AGENT_SCRIPT_PATH");
             }
             argv = List.of("node", script);
+            if (a.profile != null) {
+                a.profile.applyTo(env);
+            }
         } else {
             String policy = setting.apply("remoteAgents.permission") instanceof String s && s.equals("denyAll")
                     ? "deny"
@@ -2915,7 +2951,7 @@ final class MachineRunner {
             Launch launch;
             try {
                 launch = ProviderLaunch.build(provider, model, effort, a.checkout, policy, setting,
-                        null);
+                        null, null, null, a.profile);
             } catch (ProviderLaunch.Failure e) {
                 throw new IllegalStateException(e.getMessage());
             }

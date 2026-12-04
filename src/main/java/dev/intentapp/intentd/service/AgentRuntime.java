@@ -38,6 +38,7 @@ import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.SerdePretty;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
 import dev.intentapp.intentd.service.AcpMapping.Mapped;
@@ -91,6 +92,12 @@ final class AgentRuntime {
 
     /** Effective settings by dotted path, set by {@link AgentService}. */
     volatile Function<String, Object> setting = path -> null;
+
+    /**
+     * {@code resolve_selected_profile}: the selection gate, then the overlay a
+     * new process for a provider reference runs with (null: none).
+     */
+    volatile Function<String, ProfileEnv> profileEnv = ref -> null;
 
     /** The RPC router the workspace_api bindings call into. */
     volatile Router router;
@@ -752,6 +759,16 @@ final class AgentRuntime {
             }
         }
         String policy = policyFor(s);
+        ProfileEnv profile;
+        try {
+            profile = profileEnv.apply(s.provider);
+        } catch (RpcException e) {
+            deleteQuietly(rulesPath);
+            throw new Failure(e.getMessage());
+        }
+        if (profile != null) {
+            profile = profile.withApiKeyHome(PathUtils.homeDir());
+        }
         AgentMcp mcp = startMcp(s, cfg, Boolean.TRUE.equals(cfg.get("supportsMcpConfig")), Boolean.TRUE.equals(cfg.get("supportsSessionMcpServers")));
         Launch launch;
         try {
@@ -764,7 +781,8 @@ final class AgentRuntime {
                     setting,
                     rulesPath == null ? null : rulesPath.toString(),
                     mcp.configFile() == null ? null : mcp.configFile().toString(),
-                    mcp.envConfig());
+                    mcp.envConfig(),
+                    profile);
         } catch (ProviderLaunch.Failure f) {
             deleteQuietly(rulesPath);
             mcp.close();

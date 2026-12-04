@@ -48,6 +48,7 @@ import dev.intentapp.intentd.service.NodeGit.Access;
 import dev.intentapp.intentd.service.NodeGit.ForgeOpen;
 import dev.intentapp.intentd.service.NodeGit.Refused;
 import dev.intentapp.intentd.service.NodeGit.Remote;
+import dev.intentapp.intentd.service.ProviderService.RemotePlan;
 import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
 import dev.intentapp.intentd.service.RemoteMachines.Linked;
 import dev.intentapp.intentd.service.RemoteMachines.Live;
@@ -992,6 +993,22 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("harnessVersion", s.harnessVersion);
         }
         launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
+        var providers = agents.providers;
+        if (providers != null) {
+            // Resolved at every start, so the machine runs with the configuration's current values;
+            // a configuration unmarked since placement is refused, and an unmarked Default sends nothing.
+            RemotePlan plan;
+            try {
+                plan = providers.remoteLaunchPlan(s.provider, false);
+            } catch (RpcException e) {
+                proxies.remove(s.id, proxy);
+                fail(s.workspaceId, s.id, "node-profile-unavailable", e.getMessage());
+                throw new IllegalStateException(e.getMessage());
+            }
+            if (plan.env() != null) {
+                launch.put("profileEnv", plan.env().toNodeWire());
+            }
+        }
         if (connector.link != null && connector.link.protocol >= SESSION_META_PROTOCOL) {
             // nodeProtocol 21: the instructions travel as the provider session _meta, not a first-prompt copy.
             String base = s.provider == null
@@ -1512,8 +1529,12 @@ public final class RemoteAgents implements RemoteHost {
      * that is online, on protocol 18 or later and lists the provider runs it
      * with one {@code oneShot}; never a second machine, never here.
      */
-    Map<String, Object> quickComplete(String providerId, String model, String prompt,
+    Map<String, Object> quickComplete(String selection, String model, String prompt,
             String system, String requestedEffort, long timeoutMs) {
+        String providerId = CompleteOnce.base(selection);
+        // The launch rules: a profile's overlay travels with the one-shot; an unmarked Default sends nothing.
+        var providerSvc = agents.providers;
+        ProfileEnv profile = providerSvc == null ? null : providerSvc.remoteLaunchPlan(selection, false).env();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         boolean anyMachine = false;
         String older = null;
@@ -1585,6 +1606,9 @@ public final class RemoteAgents implements RemoteHost {
         frame.put("requestId", requestId);
         frame.put("operation", "complete");
         frame.put("input", input);
+        if (profile != null) {
+            frame.put("profileEnv", profile.toNodeWire());
+        }
         frame.put("timeoutMs", Math.max(1, timeoutMs));
         var reply = new CompletableFuture<Map<String, Object>>();
         chosen.oneShotReplies.put(requestId, reply);

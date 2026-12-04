@@ -1743,7 +1743,16 @@ public final class AgentService {
     public void useApps(Path dataDir, ProviderService providers, AttachmentService attachments,
                         Router router) {
         new AppLibrary(store, events, dataDir, this, providers, attachments).register(router);
+        providers.useEnablement(this::providerDisabled);
+        this.providers = providers;
+        runtime.profileEnv = ref -> {
+            providers.ensureSelectable(ref);
+            return providers.resolveLocalProfileEnv(ref);
+        };
     }
+
+    /** The provider profiles (set by {@link #useApps}); null in tests. */
+    volatile ProviderService providers;
 
     /**
      * {@code rehydrate_after_import}: the imported agents' queues, then the
@@ -2939,6 +2948,10 @@ public final class AgentService {
                 : parentAgentId != null && remote.placed(parentAgentId)
                         ? remote.admitChild(ws, p.get("placement"), parentAgentId)
                         : remote.admit(ws, p.get("placement"));
+        if (machine != null && providers != null) {
+            // remote_launch_needs: the launch rules for the selected configuration on a machine.
+            providers.remoteLaunchPlan(effective, false);
+        }
         var s = new Session();
         s.id = "agent-" + UUID.randomUUID();
         s.workspaceId = ws;
@@ -3096,6 +3109,15 @@ public final class AgentService {
             if (preview.digest() != null) {
                 out.put("digest", preview.digest());
             }
+        }
+        // provider_replacement_required: a named profile selection whose next turn would be refused.
+        var pr = providers;
+        String reason = pr == null ? null : pr.replacementReason(s.provider);
+        if (reason != null) {
+            var r = new LinkedHashMap<String, Object>();
+            r.put("providerRef", s.provider);
+            r.put("reason", reason);
+            out.put("providerReplacementRequired", r);
         }
         return out;
     }
@@ -4749,6 +4771,14 @@ public final class AgentService {
         var s = load(id);
         if (s == null) {
             throw RpcException.invalidParams("invalid params: unknown agent id: " + id);
+        }
+        // ensure_turn_provider_selectable: a removed profile or a disabled provider refuses the
+        // turn here, structured, before anything persists (PROTOCOL §5.54).
+        if (providers != null) {
+            String selection = s.provider != null && !s.provider.isEmpty()
+                    ? s.provider
+                    : setting("model.defaultProvider") instanceof String d ? SkillService.rustTrim(d) : null;
+            providers.ensureSelectable(selection);
         }
         String messageId = p.get("messageId") instanceof String m ? m : "user-msg-" + UUID.randomUUID();
         Map<String, Object> metadata = stampPrincipalAttribution(p.get("messageMetadata"));

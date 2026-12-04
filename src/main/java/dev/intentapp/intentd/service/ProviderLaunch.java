@@ -149,6 +149,27 @@ final class ProviderLaunch {
             String mcpConfigFile,
             String envMcpConfig)
             throws Failure {
+        return build(selection, storedModel, storedEffort, cwd, permissionPolicy, setting,
+                rulesFile, mcpConfigFile, envMcpConfig, null);
+    }
+
+    /**
+     * {@link #build} with the selection's resolved profile overlay (PROTOCOL
+     * §5.54): it beats the inherited and captured environment but never
+     * Intent's own wiring.
+     */
+    static Launch build(
+            String selection,
+            String storedModel,
+            String storedEffort,
+            Path cwd,
+            String permissionPolicy,
+            Function<String, Object> setting,
+            String rulesFile,
+            String mcpConfigFile,
+            String envMcpConfig,
+            ProfileEnv profile)
+            throws Failure {
         String providerId = selection.contains("@") ? selection.substring(0, selection.indexOf('@')) : selection;
         Map<String, Object> config = ProviderService.provider(providerId);
         if (config == null) {
@@ -240,7 +261,9 @@ final class ProviderLaunch {
         PathUtils.loginShellCredentials()
                 .env()
                 .forEach((k, v) -> {
-                    if (!providerEnv.containsKey(k) && !inherited.containsKey(k)) {
+                    if (!providerEnv.containsKey(k)
+                            && !inherited.containsKey(k)
+                            && (profile == null || !profile.controls(k))) {
                         explicit.put(k, v);
                     }
                 });
@@ -267,6 +290,9 @@ final class ProviderLaunch {
             l.processCwd = cwd;
         }
         var env = new TreeMap<String, String>(inherited);
+        if (profile != null) {
+            profile.applyTo(env);
+        }
         env.putAll(explicit);
         if (l.viaNpx) {
             env.keySet().removeIf(AdapterProbe::isNpmWorkspaceSelectorEnv);
@@ -278,7 +304,12 @@ final class ProviderLaunch {
             try {
                 var context = Context.discoverOrBundled(cli, true);
                 var launchEnv = new TreeMap<String, String>();
-                context.apply(launchEnv, explicit);
+                context.apply(launchEnv, Map.of());
+                if (profile != null) {
+                    profile.applyTo(launchEnv);
+                }
+                launchEnv.putAll(explicit);
+                context.applySelection(launchEnv);
                 if (l.viaNpx) {
                     launchEnv.keySet().removeIf(AdapterProbe::isNpmWorkspaceSelectorEnv);
                 }

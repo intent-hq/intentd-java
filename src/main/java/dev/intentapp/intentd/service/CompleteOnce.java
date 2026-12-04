@@ -41,7 +41,7 @@ final class CompleteOnce {
 
     /** Quick actions on a machine (an orchestrator's route, nodeProtocol 18). */
     interface MachineQuickActions {
-        Map<String, Object> complete(String providerId, String model, String prompt,
+        Map<String, Object> complete(String selection, String model, String prompt,
                 String system, String requestedEffort, long timeoutMs);
     }
 
@@ -186,8 +186,7 @@ final class CompleteOnce {
             if (m == null) {
                 return unavailable(NO_MACHINE);
             }
-            return m.complete(base(runProvider), runModel, prompt, system, effort,
-                    timeout);
+            return m.complete(runProvider, runModel, prompt, system, effort, timeout);
         }
         return onRoute(
                 runProvider,
@@ -267,8 +266,14 @@ final class CompleteOnce {
      * 18): the same turn as {@link #onRoute} with no cwd; {@code spawned} gets
      * the process so a cancel can end it. The cleaned text.
      */
-    String machineRun(String providerId, String model, String prompt,
-                      String system, long timeoutMs, Consumer<Process> spawned)
+    String machineRun(
+            String providerId,
+            String model,
+            String prompt,
+            String system,
+            long timeoutMs,
+            Consumer<Process> spawned,
+            ProfileEnv profile)
             throws OneShotFailure, Unavailable {
         String trimmedSystem = system == null || SkillService.rustTrim(system).isEmpty()
                 ? null
@@ -290,7 +295,7 @@ final class CompleteOnce {
             turnPrompt = trimmedSystem == null ? prompt : "System: " + trimmedSystem + "\n\n" + prompt;
         }
         return cleanAgentMessage(run(providerId, model, null, turnPrompt, meta,
-                Duration.ofMillis(timeoutMs), spawned));
+                Duration.ofMillis(timeoutMs), spawned, profile));
     }
 
     static final String TEST_PROMPT = "say hello";
@@ -445,11 +450,37 @@ final class CompleteOnce {
             Duration timeout,
             Consumer<Process> spawned)
             throws OneShotFailure, Unavailable {
+        ProfileEnv profile = agents.runtime.profileEnv.apply(selection);
+        return run(
+                selection,
+                model,
+                cwd,
+                prompt,
+                meta,
+                timeout,
+                spawned,
+                profile == null ? null : profile.withApiKeyHome(PathUtils.homeDir()));
+    }
+
+    /**
+     * {@link #run} with an already resolved overlay (a machine's one-shot gets
+     * it from the backend).
+     */
+    String run(
+            String selection,
+            String model,
+            Path cwd,
+            String prompt,
+            Map<String, Object> meta,
+            Duration timeout,
+            Consumer<Process> spawned,
+            ProfileEnv profile)
+            throws OneShotFailure, Unavailable {
         Path dir = cwd != null ? cwd : Path.of(System.getProperty("user.home"));
         Launch launch;
         try {
             launch = ProviderLaunch.build(selection, model, null, dir, "ask",
-                    agents::settingValue, null);
+                    agents::settingValue, null, null, null, profile);
         } catch (ProviderLaunch.Failure f) {
             String msg = f.getMessage();
             throw new Unavailable(msg != null && msg.contains("npx not found")

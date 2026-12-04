@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.SecretStore;
@@ -1632,6 +1633,201 @@ public final class ProviderService {
             out.put("activation", act);
             return out;
         }
+    }
+
+    private volatile Predicate<String> disabled = id -> false;
+
+    /** The provider enablement check (AgentService.providerDisabled). */
+    public void useEnablement(Predicate<String> disabled) {
+        this.disabled = disabled;
+    }
+
+    /**
+     * {@code replacement_required}: the structured refusal of an unselectable
+     * reference.
+     */
+    static RpcException replacementRequired(String reference, String reason) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "provider-profile-replacement-required");
+        data.put("providerRef", reference);
+        data.put("reason", reason);
+        return new RpcException(RpcException.INVALID_PARAMS, "invalid params: " + ("provider-disabled".equals(reason) ? "the selected profile's provider is disabled" : "the selected provider profile is no longer available") + "; choose another model to continue",
+                data);
+    }
+
+    /**
+     * {@code provider_replacement_reason_in}: null for a bare id or a
+     * selectable reference.
+     */
+    String replacementReason(String reference) {
+        if (reference == null || !reference.contains("@")) {
+            return null;
+        }
+        if (!hasReference(reference)) {
+            return "profile-missing";
+        }
+        return disabled.test(reference.substring(0, reference.indexOf('@'))) ? "provider-disabled" : null;
+    }
+
+    /** {@code ensure_provider_ref_selectable}. */
+    void ensureSelectable(String reference) {
+        String reason = replacementReason(reference);
+        if (reason != null) {
+            throw replacementRequired(reference, reason);
+        }
+    }
+
+    /**
+     * {@code resolve_profile_env}: the overlay a new process for {@code
+     * reference} runs with, or null. A bare id is the Default configuration
+     * (null when it saves no environment); an unknown qualified reference is
+     * replacement-required; an unreadable environment fails closed. Reserved
+     * keys are dropped even if the stored document was edited outside the
+     * daemon. {@code home} expands a leading {@code ~} of account folders (null
+     * for a remote launch: the machine expands it against its own home).
+     */
+    ProfileEnv resolveProfileEnv(String reference, Path home) {
+        if (reference == null) {
+            return null;
+        }
+        String base;
+        EnvDoc doc;
+        if (!reference.contains("@")) {
+            if (!PROFILE_BASES.contains(reference)) {
+                return null;
+            }
+            base = reference;
+            DefaultMeta saved;
+            synchronized (mutation) {
+                saved = defaults.get(base);
+            }
+            if (saved == null || saved.envId() == null) {
+                return null;
+            }
+            doc = loadEnv(saved.envId());
+            if (doc == null) {
+                throw RpcException.internal("the " + base + " Default configuration environment is unavailable");
+            }
+        } else {
+            if (!hasReference(reference)) {
+                throw replacementRequired(reference, "profile-missing");
+            }
+            base = reference.substring(0, reference.indexOf('@'));
+            doc = loadEnv(reference.substring(reference.indexOf('@') + 1));
+            if (doc == null) {
+                throw RpcException.internal("provider profile " + reference + " environment is unavailable");
+            }
+        }
+        var entries = new ArrayList<ProfileEnv.Entry>();
+        for (Entry e : doc.entries()) {
+            if (reservedKeyReason(e.key(), base) != null) {
+                continue;
+            }
+            entries.add(new ProfileEnv.Entry(e.key(),
+                    e.set() ? ProfileEnv.expandAccountDir(e.key(), e.value(), home) : null));
+        }
+        return new ProfileEnv(reference, doc.fingerprint(), entries);
+    }
+
+    /**
+     * {@code resolve_profile_env} for a local launch: account folders expand
+     * against the daemon's home.
+     */
+    ProfileEnv resolveLocalProfileEnv(String reference) {
+        return resolveProfileEnv(reference, PathUtils.homeDir());
+    }
+
+    /**
+     * {@code resolve_remote_profile_env}: the selection gate, then the
+     * unexpanded overlay.
+     */
+    ProfileEnv resolveRemoteProfileEnv(String reference) {
+        ensureSelectable(reference);
+        return resolveProfileEnv(reference, null);
+    }
+
+    /**
+     * {@code RemoteLaunchPlan}: the overlay a remote launch sends (null: none),
+     * and whether it runs on the machine's own sign-in.
+     */
+    record RemotePlan(ProfileEnv env, boolean machineSignIn) {}
+
+    /**
+     * {@code remote_launch_plan}: what a remote launch of {@code reference}
+     * sends, or the refusal {@code profile-not-remote-compatible}. On a machine
+     * an unmarked Default runs on the machine's own sign-in; on a cloud machine
+     * (no sign-in of its own) it is refused. On an orchestrator every
+     * configuration counts as marked.
+     */
+    RemotePlan remoteLaunchPlan(String reference, boolean cloud) {
+        if (reference == null || !(reference.contains("@") || PROFILE_BASES.contains(reference))) {
+            return new RemotePlan(null, false);
+        }
+        boolean isDefault = !reference.contains("@");
+        ProfileEnv env = resolveRemoteProfileEnv(reference);
+        Boolean choice;
+        synchronized (mutation) {
+            choice = !DaemonMode.maySpawnProviderLocally()
+                    ? Boolean.TRUE
+                    : isDefault ? defaultChoice(reference) : profileChoice(reference.substring(reference.indexOf('@') + 1));
+        }
+        var entries = env == null ? List.<Entry>of() : env.entries()
+                .stream()
+                .map(
+                        e -> new Entry(e.key(), e.value() == null ? null : ""))
+                .toList();
+        Object[] compat = classify(choice, entries, isDefault);
+        if (compat == null) {
+            return new RemotePlan(env, isDefault && env == null);
+        }
+        if (isDefault && !cloud) {
+            return new RemotePlan(null, true);
+        }
+        throw notRemoteCompatible(reference, (String) compat[0],
+                (List<?>) compat[1]);
+    }
+
+    /** {@code not_remote_compatible_error}. */
+    private RpcException notRemoteCompatible(String reference, String reason, List<?> keys) {
+        boolean qualified = reference.contains("@");
+        String base = qualified ? reference.substring(0, reference.indexOf('@')) : reference;
+        String name;
+        synchronized (mutation) {
+            if (qualified) {
+                String id = reference.substring(reference.indexOf('@') + 1);
+                name = profilesOrEmpty()
+                        .stream()
+                        .filter(m -> m.id().equals(id) && m.baseProvider().equals(base))
+                        .map(Meta::name)
+                        .findFirst()
+                        .orElse(reference);
+            } else {
+                var d = defaults.get(base);
+                name = d != null && d.name() != null
+                        ? d.name()
+                        : DEFAULT_NAME;
+            }
+        }
+        String display = switch (base) {
+            case "claude-code" -> "Claude Code";
+            case "codex" -> "Codex";
+            default -> base;
+        };
+        String folders = String.join(", ",
+                keys.stream()
+                    .map(String::valueOf)
+                    .toList());
+        boolean folder = ACCOUNT_FOLDER.equals(reason);
+        String message = qualified
+                ? folder ? name + " uses an account folder (" + folders + ") that only exists on this backend, so it can't run on another machine; pick a configuration that uses an API key or token and is marked for remote machines." : name + " isn't marked for remote machines. Turn on Use on remote machines for it in Settings → Providers → " + display + ", or pick a configuration that is marked."
+                : folder ? name + " uses an account folder (" + folders + ") that only exists on this backend, and E2B has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines." : name + " isn't marked for remote machines, and E2B has no sign-in of its own; pick a profile with an API key or token that is marked for remote machines.";
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "profile-not-remote-compatible");
+        data.put("providerRef", reference);
+        data.put("name", name);
+        data.put("reason", reason);
+        data.put("keys", new ArrayList<Object>(keys));
+        return new RpcException(RpcException.INVALID_PARAMS, message, data);
     }
 
     /** {@code has_reference}: a qualified reference to a saved profile. */
