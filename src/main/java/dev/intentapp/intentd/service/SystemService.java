@@ -107,10 +107,48 @@ public final class SystemService {
         server.put("version", Version.DAEMON);
         server.put("implementation", "intentd-java");
         server.put("protocolVersion", Version.PROTOCOL);
-        // Exact integer flags. boundedReads covers the ported reads: note.get and note.list.
+        // Exact integer flags, in intentd's order, for the contracts this port serves whole.
+        // Not advertised (not ported or not complete): desktopControl, liveState,
+        // eventStreamRecovery, the multiplayer and pairing flags, repositoryContext,
+        // repositorySelection, nativeReview*, repositoryResource*, gitlab*,
+        // submissionCorrelation, agentWorkers, remoteAgentSkills, intentAppPackages and
+        // intentAppsPrivileged (this port's apps are the non-privileged build).
         var capabilities = new LinkedHashMap<String, Object>();
-        capabilities.put("noteTruncatedRead", 1L);
-        capabilities.put("boundedReads", 1L);
+        for (String k : List.of(
+                "discussionConversations",
+                "discussionMessageActions",
+                "discussionReactions",
+                "discussionAgentMessaging",
+                "discussionAgentActivity",
+                "discussionPrincipalMentions",
+                "discussionManagement",
+                "agentRetire",
+                "scriptLifecycle")) {
+            capabilities.put(k, 1L);
+        }
+        capabilities.put("scriptMonitors", 2L);
+        for (String k : List.of(
+                "scriptActiveLists",
+                "scriptAutoStartInPlace",
+                "prWorkspaceLookup",
+                "noteTruncatedRead",
+                "workspaceLabels",
+                "secretRequests",
+                "workspaceAutoArchiveOptOut",
+                "messageBlockPages",
+                "boundedReads",
+                "agentPlugins",
+                "intentApps",
+                "sessionImport",
+                "conversationGoal",
+                "agentSteer",
+                "scriptOutputCursor")) {
+            capabilities.put(k, 1L);
+        }
+        capabilities.put("agentIsolation", 2L);
+        capabilities.put("repoCreate", 1L);
+        capabilities.put("workspaceLineage", 1L);
+        capabilities.put("startupStatus", 1L);
         server.put("capabilities", capabilities);
         return server;
     }

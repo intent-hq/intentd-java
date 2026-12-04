@@ -194,6 +194,15 @@ public final class UdsServer implements AutoCloseable {
         }
 
         @Override
+        public void close() {
+            try {
+                out.close();
+            } catch (IOException e) {
+                // already closed
+            }
+        }
+
+        @Override
         public void onClose(Runnable action) {
             synchronized (closeActions) {
                 if (!ended) {

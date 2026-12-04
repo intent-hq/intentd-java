@@ -241,6 +241,11 @@ final class WsConnection implements Connection {
     }
 
     /** Sends a close frame (best effort) and ends the connection. */
+    @Override
+    public void close() {
+        close(1000, "app session ended");
+    }
+
     void close(int code, String reason) {
         if (closed) {
             return;

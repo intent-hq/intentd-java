@@ -2367,8 +2367,23 @@ public final class WorkspaceService {
      */
     static Map<String, Object> capabilities() {
         var caps = new LinkedHashMap<String, Object>();
-        for (String k : List.of("workspaceLabels", "workspaceAutoArchiveOptOut", "messageBlockPages",
-                "boundedReads", "scriptOutputCursor", "conversationGoal")) {
+        // system_capabilities, without the multiplayer workspaceGuestRoles and remoteAgentSkills.
+        for (String k : List.of(
+                "discussionConversations",
+                "discussionMessageActions",
+                "discussionReactions",
+                "discussionAgentMessaging",
+                "discussionAgentActivity",
+                "discussionPrincipalMentions",
+                "discussionManagement",
+                "workspaceLabels",
+                "workspaceAutoArchiveOptOut",
+                "messageBlockPages",
+                "sessionImport",
+                "boundedReads",
+                "scriptOutputCursor",
+                "conversationGoal",
+                "agentSteer")) {
             caps.put(k, 1L);
         }
         return caps;

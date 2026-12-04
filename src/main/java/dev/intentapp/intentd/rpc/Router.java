@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -58,6 +59,33 @@ public final class Router {
          * already ended.
          */
         void onClose(Runnable action);
+
+        /** Closes the connection (best effort); the default does nothing. */
+        default void close() {}
+    }
+
+    /**
+     * The Intent apps binding of a connection ({@code app_conn.rs}): {@code
+     * app.session.attach} as the first request binds it to an app principal,
+     * whose calls are limited to its level's allowlist.
+     */
+    public interface AppGate {
+        Map<String, Object> attach(Map<String, Object> params, Connection connection);
+
+        boolean isApp(Connection connection);
+
+        boolean allows(Connection connection, String method);
+
+        <T> T runAs(Connection connection, Supplier<T> body);
+
+        Object principalMe(Connection connection);
+    }
+
+    private volatile AppGate appGate;
+    private final Map<Connection, Boolean> seen = new ConcurrentHashMap<>();
+
+    public void useAppGate(AppGate gate) {
+        this.appGate = gate;
     }
 
     private final Map<String, Handler> handlers = new HashMap<>();
@@ -166,12 +194,57 @@ public final class Router {
             return isNotification ? null : error(id, RpcException.invalidParams("Invalid params: expected an object"));
         }
 
+        AppGate gate = appGate;
+        boolean first = false;
+        if (gate != null && connection != null) {
+            first = seen.putIfAbsent(connection, Boolean.TRUE) == null;
+            if (first) {
+                connection.onClose(() -> seen.remove(connection));
+            }
+        }
+        if (gate != null && method.equals("app.session.attach")) {
+            if (!first) {
+                afterReplyClose(connection);
+                return isNotification ? null : error(
+                        id,
+                        new RpcException(RpcException.INVALID_PARAMS, "app.session.attach must be the first request on the connection", Map.of("code", "attach-not-first")));
+            }
+            try {
+                Map<String, Object> result = gate.attach(params, connection);
+                if (isNotification) {
+                    return null;
+                }
+                var response = new LinkedHashMap<String, Object>();
+                response.put("jsonrpc", "2.0");
+                response.put("id", id);
+                response.put("result", result);
+                return Json.write(response);
+            } catch (RpcException e) {
+                afterReplyClose(connection);
+                return isNotification ? null : error(id, e);
+            }
+        }
+        if (gate != null && gate.isApp(connection)) {
+            if (!gate.allows(connection, method)) {
+                return isNotification ? null : error(id, new RpcException(-32003, "Forbidden", null));
+            }
+            if (method.equals("principal.me")) {
+                var response = new LinkedHashMap<String, Object>();
+                response.put("jsonrpc", "2.0");
+                response.put("id", id);
+                response.put("result", gate.principalMe(connection));
+                return isNotification ? null : Json.write(response);
+            }
+        }
         Handler handler = handlers.get(method);
         if (handler == null) {
             return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
         }
         try {
-            Object result = Caller.with(principal.get(), () -> handler.handle(new Params(params), connection));
+            AppGate g = gate;
+            Object result = g != null && g.isApp(connection)
+                    ? g.runAs(connection, () -> handler.handle(new Params(params), connection))
+                    : Caller.with(principal.get(), () -> handler.handle(new Params(params), connection));
             if (isNotification) {
                 return null;
             }
@@ -192,6 +265,12 @@ public final class Router {
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "handler " + method + " failed", e);
             return isNotification ? null : error(id, new RpcException(RpcException.INTERNAL, "Internal error: " + e.getMessage(), null));
+        }
+    }
+
+    private static void afterReplyClose(Connection connection) {
+        if (connection != null) {
+            AFTER_REPLY.get().add(connection::close);
         }
     }
 

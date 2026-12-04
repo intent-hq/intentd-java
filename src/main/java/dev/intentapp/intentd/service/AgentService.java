@@ -1650,6 +1650,14 @@ public final class AgentService {
         new Sentry(secrets, settings).register(router);
     }
 
+    /**
+     * Intent apps (phase 1): the library under {@code <dataDir>/apps}, sessions
+     * and app principals.
+     */
+    public void useApps(Path dataDir, Router router) {
+        new AppLibrary(store, events, dataDir).register(router);
+    }
+
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */
     volatile PrSnapshot prSnapshot;
 

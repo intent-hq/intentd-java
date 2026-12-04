@@ -1297,6 +1297,21 @@ public final class Store implements AutoCloseable {
           ) WHERE u IS NOT NULL;
         END;
 """,
+        // intent_app and intent_app_storage (0202): the Intent apps library and app storage.
+        """
+        CREATE TABLE IF NOT EXISTS intent_app (
+            app_id TEXT PRIMARY KEY NOT NULL,
+            record_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS intent_app_storage (
+            app_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value_json TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            PRIMARY KEY (app_id, key)
+        );
+""",
     };
 
     /**
