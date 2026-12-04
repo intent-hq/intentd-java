@@ -444,6 +444,29 @@ final class AgentRuntime {
     /** The pending warning turn after an idle timeout: {@code [text, turnId]}. */
     private final Map<String, String[]> idleWarnings = new ConcurrentHashMap<>();
 
+    /**
+     * {@code STALE_CANCEL_WINDOW}: a daemon cancel can surface on a prompt this
+     * long after.
+     */
+    static final long STALE_CANCEL_WINDOW_MS = 60_000;
+
+    /** When the daemon last wrote {@code session/cancel} per agent (nanoTime). */
+    private final Map<String, Long> staleCancels = new ConcurrentHashMap<>();
+
+    /** {@code arm_stale_cancel}. */
+    void armStaleCancel(String agentId) {
+        staleCancels.put(agentId, System.nanoTime());
+    }
+
+    /**
+     * {@code take_stale_cancel}: true for a cancel within the window; always
+     * clears it.
+     */
+    boolean takeStaleCancel(String agentId) {
+        Long at = staleCancels.remove(agentId);
+        return at != null && (System.nanoTime() - at) / 1_000_000 <= STALE_CANCEL_WINDOW_MS;
+    }
+
     /** Agents whose current turn already used its one silent redrive. */
     private final Set<String> silentRedrives = ConcurrentHashMap.newKeySet();
 
@@ -2939,7 +2962,8 @@ final class AgentRuntime {
             while (outcome.equals("failover")
                     || outcome.equals("redrive")
                     || outcome.equals("idle-warn")
-                    || outcome.equals("trunc-redrive")) {
+                    || outcome.equals("trunc-redrive")
+                    || outcome.equals("spurious-redrive")) {
                 Session next = loadSession.apply(s.id);
                 if (next == null) {
                     outcome = "failed";
@@ -3143,6 +3167,9 @@ final class AgentRuntime {
             status.put("timestamp", System.currentTimeMillis());
             events.publishAgent("agent:stream:status", s.workspaceId, s.id, status);
             PromptOutcome outcome;
+            boolean spuriousCancelArmed = takeStaleCancel(s.id);
+            // The attempt's post-output transient fetch failure [attempts, cause] (monorepo#5419).
+            Object[][] postOutputFetchRef = {null};
             try {
                 // In-place retries after a transient provider fetch failure (monorepo#3007): only
                 // output-free attempts are retried, at most twice, 1 s then 2 s apart.
@@ -3157,7 +3184,12 @@ final class AgentRuntime {
                                 && t.text.length() == 0
                                 && !l.conn.stdoutClosed()
                                 && l.transcript == t;
-                        if (fetchRetry >= MAX_TRANSIENT_PROMPT_FETCH_RETRIES || !noOutput || !QuotaErrors.isTransientProviderFetchFailure(retryable.kind, retryable.rpcCode, retryable.rpcMessage, retryable.getMessage())) {
+                        boolean transientFetch = QuotaErrors.isTransientProviderFetchFailure(retryable.kind, retryable.rpcCode, retryable.rpcMessage, retryable.getMessage());
+                        if (transientFetch && !noOutput && l.transcript == t) {
+                            // After output: not retried in place; the terminal path raises a blocker (monorepo#5419).
+                            postOutputFetchRef[0] = new Object[] {fetchRetry + 1, "streamed output"};
+                        }
+                        if (fetchRetry >= MAX_TRANSIENT_PROMPT_FETCH_RETRIES || !noOutput || !transientFetch) {
                             throw retryable;
                         }
                         fetchRetry++;
@@ -3177,6 +3209,9 @@ final class AgentRuntime {
                             throw retryable;
                         }
                         if (!t.blocks.isEmpty() || t.text.length() > 0 || l.transcript != t) {
+                            if (l.transcript == t) {
+                                postOutputFetchRef[0] = new Object[] {fetchRetry, "streamed output"};
+                            }
                             throw retryable; // output arrived during the backoff: the retry is abandoned
                         }
                     }
@@ -3270,6 +3305,26 @@ final class AgentRuntime {
                     pending.attachments.finishTurn(s.id);
                 }
                 turnBookkeeping(s, t, null, false);
+                Object[] postOutputFetch = postOutputFetchRef[0];
+                if (postOutputFetch != null) {
+                    String reason = "Turn failed with a transient provider fetch failure after "
+                            + postOutputFetch[1]
+                            + " (attempt "
+                            + postOutputFetch[0]
+                            + " of "
+                            + (MAX_TRANSIENT_PROMPT_FETCH_RETRIES + 1)
+                            + "; error class: transient provider fetch failure). The in-place retry only applies to attempts with no streamed output and no side-effecting client request, so the turn was not retried and the agent is stopping with status error. Provider error: "
+                            + f.getMessage();
+                    LOG.warning("transient provider fetch failure after output — not retrying in place; attention raised: " + s.id);
+                    var svc = service;
+                    if (svc != null) {
+                        try {
+                            CallerAgent.runAs(s.id, () -> svc.requestAttention(s.workspaceId, "blocker", reason, s.id));
+                        } catch (RuntimeException e) {
+                            LOG.warning("failed to raise attention for the post-output transient fetch failure: " + e.getMessage());
+                        }
+                    }
+                }
                 if ("stall".equals(f.kind)) {
                     // Raised before the terminal agent:failed, as intentd does.
                     raiseStallBlocker(s, t, l.activity.idleMs());
@@ -3283,6 +3338,22 @@ final class AgentRuntime {
             }
             if (!release(l, t)) {
                 return "aborted";
+            }
+            // Stale daemon cancel: a prompt resolved "cancelled" before any output shortly after the
+            // daemon cancelled this agent's previous turn (an adapter applies cancels late). Nothing
+            // is persisted and no terminal event fires: the worker redrives the prompt once.
+            if (spuriousCancelArmed
+                    && "cancelled".equals(outcome.stopReason())
+                    && t.blocks.isEmpty()
+                    && t.text.length() == 0) {
+                LOG.warning("session/prompt cancelled before output without a daemon cancel — redriving once: " + s.id);
+                if (hintsBefore != null) {
+                    pendingTurnOptions.put(s.id, hintsBefore);
+                }
+                if (attachedBefore != null) {
+                    pendingAttachments.put(s.id, attachedBefore);
+                }
+                return "spurious-redrive";
             }
             clearImportHandoff(s.id);
             // The silent tail: how long the provider was quiet before the prompt resolved.
@@ -3536,6 +3607,7 @@ final class AgentRuntime {
         if (blocks != null) {
             l.settling = true;
         }
+        armStaleCancel(agentId);
         try {
             AcpSession.cancel(l.conn, l.acpSessionId);
         } catch (RuntimeException e) {
