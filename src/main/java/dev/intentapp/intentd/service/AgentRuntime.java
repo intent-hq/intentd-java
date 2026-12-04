@@ -1708,6 +1708,10 @@ final class AgentRuntime {
     /** One running provider process. */
     static final class Live {
         Process process;
+
+        /** A remote run's configuration at launch (null for a local process). */
+        String remoteSelection;
+
         AcpConnection conn;
         String acpSessionId;
         final ReentrantLock turn = new ReentrantLock();
@@ -1770,7 +1774,8 @@ final class AgentRuntime {
     private Live ensureLive(Session s) {
         Live existing = live.get(s.id);
         if (existing != null && existing.process.isAlive() && !existing.conn.stdoutClosed()) {
-            if (existing.provider == null || Objects.equals(existing.provider, s.provider)) {
+            String running = existing.provider != null ? existing.provider : existing.remoteSelection;
+            if (running == null || Objects.equals(running, s.provider)) {
                 return existing;
             }
             // The selection changed since the process started (a provider or profile switch, a
@@ -1893,6 +1898,29 @@ final class AgentRuntime {
         default boolean instructionsInMeta(String agentId) {
             return false;
         }
+
+        /**
+         * Whether the agent's live or last launch runs on its machine's own
+         * sign-in (sent no account): that account is not this backend's, so
+         * its quota never marks or clears this backend's configurations. An
+         * unknown launch (none since this daemon started) counts as one.
+         */
+        default boolean machineSignIn(String agentId) {
+            return true;
+        }
+
+        /**
+         * Whether the agent is placed on a cloud machine (it has no sign-in of
+         * its own).
+         */
+        default boolean cloud(String agentId) {
+            return false;
+        }
+
+        /** The agent's machine name, for messages. */
+        default String machineName(String agentId) {
+            return "its machine";
+        }
     }
 
     volatile RemoteHost remoteHost;
@@ -1914,6 +1942,8 @@ final class AgentRuntime {
         }
         var l = new Live();
         l.process = p;
+        // A remote run is replaced when the session's configuration changes (a quota failover).
+        l.remoteSelection = s.provider;
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 List.of());
         l.conn.onNotification(n -> onNotification(s, l, n));
@@ -3761,6 +3791,9 @@ final class AgentRuntime {
                 failoverReplays.add(s.id);
             }
             return true;
+        } catch (RemoteFailoverRefused e) {
+            failoverRefusals.put(s.id, e.getMessage());
+            return false;
         } catch (RuntimeException e) {
             LOG.warning("quota failover failed: " + e.getMessage());
             return false;
@@ -4226,14 +4259,33 @@ final class AgentRuntime {
     }
 
     /**
+     * {@code QuotaFailoverOutcome::Refused}: the actionable text a remote agent
+     * fails with.
+     */
+    final Map<String, String> failoverRefusals = new ConcurrentHashMap<>();
+
+    /**
+     * Thrown by a quota failover that cannot move a remote agent ({@code
+     * remote-failover-unavailable:}).
+     */
+    static final class RemoteFailoverRefused extends RuntimeException {
+        RemoteFailoverRefused(String message) {
+            super(message);
+        }
+    }
+
+    /**
      * {@code agent:failed}; a failure whose text classifies as a provider
      * quota rejection ({@code quotaClassifiable}: a spawn failure's text, or a
      * prompt failure that is an RPC or auth error) carries the additive {@code
      * errorCode: "quota-exceeded"} and the {@code providerId} whose allowance
      * ran out (omitted when unresolved).
      */
-    private void failed(Session s, String error, String turnId,
+    private void failed(Session s, String errorText, String turnId,
                         boolean quotaClassifiable) {
+        // A remote agent's quota failover that could not move it fails with what to do instead.
+        String refusal = failoverRefusals.remove(s.id);
+        String error = refusal != null ? refusal : errorText;
         lastFailure.put(s.id, error);
         // persist_terminal_error_status (monorepo#840, #2009): the identical-failure streak, then the
         // Error status with stop_reason, durable before any terminal event.

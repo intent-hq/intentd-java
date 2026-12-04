@@ -1087,7 +1087,7 @@ public final class RemoteAgents implements RemoteHost {
         // last journaled start names this one; a machine that kept only its disk says so once.
         String nodeId = (String) r.get("node_id");
         if (r.get("launched_on") instanceof String last && !last.isEmpty() && !last.equals(nodeId)) {
-            launch.put("newMachine", machineName(nodeId));
+            launch.put("newMachine", nodeName(nodeId));
         }
         boolean resumedFromDisk = diskResumed.remove(s.id) && !launch.containsKey("newMachine");
         if (resumedFromDisk) {
@@ -1108,6 +1108,8 @@ public final class RemoteAgents implements RemoteHost {
             if (plan.env() != null) {
                 launch.put("profileEnv", plan.env().toNodeWire());
             }
+            // A run kept on the machine keeps the account it launched with: only a launch records it.
+            launchedSignIn.put(s.id, plan.machineSignIn());
         }
         if (connector.link != null && connector.link.protocol >= SESSION_META_PROTOCOL) {
             // nodeProtocol 21: the instructions travel as the provider session _meta, not a first-prompt copy.
@@ -3472,6 +3474,32 @@ public final class RemoteAgents implements RemoteHost {
         }
     }
 
+    /**
+     * Whether each agent's last launch from this daemon ran on its machine's
+     * own sign-in.
+     */
+    private final Map<String, Boolean> launchedSignIn = new ConcurrentHashMap<>();
+
+    @Override
+    public boolean machineSignIn(String agentId) {
+        return launchedSignIn.getOrDefault(agentId, true);
+    }
+
+    @Override
+    public boolean cloud(String agentId) {
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ? AND (r.cloud_json IS NOT NULL OR m.cloud_json IS NOT NULL)",
+                agentId))
+                     .isEmpty();
+    }
+
+    @Override
+    public String machineName(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", agentId));
+        return rows.isEmpty() || !(rows.getFirst().get("node_id") instanceof String n) || n.isEmpty()
+                ? "its machine"
+                : nodeName(n);
+    }
+
     /** Agents whose machine started again from its disk since they last ran there. */
     private final Set<String> diskResumed = ConcurrentHashMap.newKeySet();
 
@@ -3487,7 +3515,7 @@ public final class RemoteAgents implements RemoteHost {
     }
 
     /** The machine's display name for {@code newMachine}, or its id. */
-    private String machineName(String nodeId) {
+    private String nodeName(String nodeId) {
         var rows = store.tx(db -> store.rows(db, "SELECT name FROM exposed_machine WHERE id = ?", nodeId));
         return !rows.isEmpty() && rows.getFirst().get("name") instanceof String n && !n.isBlank()
                 ? n

@@ -54,6 +54,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.AgentRuntime.ProviderReturnHooks;
 import dev.intentapp.intentd.service.AgentRuntime.QuotaFailover;
+import dev.intentapp.intentd.service.AgentRuntime.RemoteFailoverRefused;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
@@ -1959,7 +1960,11 @@ public final class AgentService {
             @Override
             public void working(String agentId, String provider, Instant attemptStarted) {
                 var pr = providers;
-                if (pr != null && provider != null && !provider.isBlank()) {
+                boolean machineSignIn = runtime.remoteHost != null && runtime.remoteHost.placed(agentId) && runtime.remoteHost.machineSignIn(agentId);
+                if (pr != null
+                        && provider != null
+                        && !provider.isBlank()
+                        && !machineSignIn) {
                     pr.quotaCache.markWorking(pr.liveActivation.processRead(agentId, provider), attemptStarted, Instant.now());
                 }
             }
@@ -2047,9 +2052,11 @@ public final class AgentService {
      * still carries the failed attempt's identity: a user switch always wins)
      * moves the agent onto the next candidate of its rotation (backups of its
      * own base in saved order, then home), preferring unmarked ones. Null when
-     * nothing moved (no candidate left, base disabled, identity changed, a
-     * remote agent); when home rejected a return with nothing left, the return
-     * timer moves to the reported reset or the next backoff step.
+     * nothing moved (no candidate left, base disabled, identity changed); a
+     * remote agent passes over backups its machine cannot run and, with none
+     * left, throws {@link AgentRuntime.RemoteFailoverRefused}; when home
+     * rejected a return with nothing left, the return timer moves to the
+     * reported reset or the next backoff step.
      */
     String switchForQuota(Session s, List<String> tried, String error) {
         var pr = providers;
@@ -2058,17 +2065,18 @@ public final class AgentService {
         }
         Instant now = Instant.now();
         Instant reported = ProviderReturn.parseResetTime(error, now, ZoneId.systemDefault());
-        // Every other conversation learns of the spent quota now, whether or not this one moves.
-        pr.quotaCache.markExhausted(pr.liveActivation.processRead(s.id, s.provider), reported, now);
+        boolean remote = runtime.remoteHost != null && runtime.remoteHost.placed(s.id);
+        // Every other conversation learns of the spent quota now, whether or not this one moves; a remote
+        // run on its machine's own sign-in used another account than this backend's and marks nothing.
+        if (!remote || !runtime.remoteHost.machineSignIn(s.id)) {
+            pr.quotaCache.markExhausted(pr.liveActivation.processRead(s.id, s.provider), reported, now);
+        }
         var current = load(s.id);
         if (current == null
                 || current.provider == null
                 || !current.provider.equals(s.provider)
                 || !Objects.equals(current.model, s.model)) {
             return null;
-        }
-        if (runtime.remoteHost != null && runtime.remoteHost.placed(s.id)) {
-            return null; // Port difference: a remote agent's failover is not ported.
         }
         String from = current.provider;
         if (providerDisabled(baseOf(from))) {
@@ -2078,9 +2086,44 @@ public final class AgentService {
             tried.add(from);
         }
         State state = ProviderReturn.read(current.metadata);
-        var walk = candidateWalk(from, tried, pr.backupRefs(baseOf(from)),
-                state == null ? null : state.home, pr.savedRefs());
-        String target = nextCandidateAvoiding(walk, pr.quotaCache.exhausted(now));
+        // A remote agent only moves to a configuration that can run on its machine; the others count as
+        // tried and are passed over.
+        String target;
+        String passedOver = null;
+        String passedWhy = null;
+        while (true) {
+            var walk = candidateWalk(from, tried, pr.backupRefs(baseOf(from)),
+                    state == null ? null : state.home, pr.savedRefs());
+            target = nextCandidateAvoiding(walk, pr.quotaCache.exhausted(now));
+            if (target == null || !remote) {
+                break;
+            }
+            tried.add(target);
+            String why = remoteRefusal(s.id, target);
+            if (why == null) {
+                break;
+            }
+            if (passedOver == null) {
+                passedOver = target;
+                passedWhy = why;
+            }
+        }
+        if (target == null && remote && passedOver != null) {
+            if (state != null && state.home.equals(from)) {
+                var failedReturn = ProviderReturn.onFailedReturn(state, reported, now);
+                store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)), updated_at = ? WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ?",
+                        Json.write(failedReturn.toJson()), Ids.now(), s.id, current.workspaceId, from, current.model));
+            }
+            throw new RemoteFailoverRefused(REMOTE_FAILOVER_UNAVAILABLE
+                    + " "
+                    + pr.readableSelection(from)
+                    + " ran out of quota on "
+                    + runtime.remoteHost.machineName(s.id)
+                    + ". The backup "
+                    + pr.readableSelection(passedOver)
+                    + " can't run there: "
+                    + passedWhy);
+        }
         if (target == null) {
             if (state != null && state.home.equals(from)) {
                 var failedReturn = ProviderReturn.onFailedReturn(state, reported, now);
@@ -2089,9 +2132,42 @@ public final class AgentService {
             }
             return null;
         }
-        tried.add(target);
+        if (!tried.contains(target)) {
+            tried.add(target);
+        }
         var next = ProviderReturn.onSwitch(state, from, target, reported, now);
         return landQuotaSwitch(current, target, next, false) ? target : null;
+    }
+
+    /** {@code REMOTE_FAILOVER_UNAVAILABLE}. */
+    static final String REMOTE_FAILOVER_UNAVAILABLE = "remote-failover-unavailable:";
+
+    /**
+     * {@code remote_refusal}: why {@code reference} cannot run on the remote
+     * agent's machine under its launch rules (null when it can); a sandbox has
+     * no sign-in, so there a candidate must send a set variable.
+     */
+    String remoteRefusal(String agentId, String reference) {
+        var pr = providers;
+        boolean cloud = runtime.remoteHost != null && runtime.remoteHost.cloud(agentId);
+        try {
+            var plan = pr.remoteLaunchPlan(reference, cloud);
+            if (cloud && (plan.env() == null || plan.env()
+                    .entries()
+                    .stream()
+                    .noneMatch(e -> e.value() != null))) {
+                return "It sends no sign-in, and a sandbox has none of its own.";
+            }
+            return null;
+        } catch (RpcException e) {
+            Logger.getLogger(AgentService.class.getName()).info("backup the launch rules refuse on the remote agent's machine; passed over: "
+                    + agentId
+                    + " "
+                    + reference
+                    + ": "
+                    + e.getMessage());
+            return e.getMessage();
+        }
     }
 
     /**
@@ -2162,7 +2238,9 @@ public final class AgentService {
         }
         Instant now = Instant.now();
         Instant until = pr.quotaCache.exhaustedUntil(s.provider, now);
-        if (until == null || (runtime.remoteHost != null && runtime.remoteHost.placed(agentId))) {
+        boolean remote = runtime.remoteHost != null && runtime.remoteHost.placed(agentId);
+        // A remote run on its machine's own sign-in uses another account: the backend's mark is not about it.
+        if (until == null || (remote && runtime.remoteHost.machineSignIn(agentId))) {
             return;
         }
         if (providerDisabled(baseOf(s.provider))) {
@@ -2173,7 +2251,7 @@ public final class AgentService {
         String target = null;
         for (String c : candidateWalk(s.provider, List.of(), pr.backupRefs(baseOf(s.provider)),
                 state == null ? null : state.home, pr.savedRefs())) {
-            if (!exhausted.contains(c)) {
+            if (!exhausted.contains(c) && (!remote || remoteRefusal(agentId, c) == null)) {
                 target = c;
                 break;
             }
