@@ -1087,6 +1087,7 @@ final class AgentRuntime {
                     || !t.proposalIndex.isEmpty()) {
                 return;
             }
+            publishHeldText(s, t);
             t.flushText();
             if (t.blocks.isEmpty()) {
                 return;
@@ -2993,13 +2994,49 @@ final class AgentRuntime {
             return messageId + ":" + index;
         }
 
+        /**
+         * Holds the start of each assistant text block until it is known not
+         * to be a Codex {@code ::browser-complete{…}} directive
+         * (intent#10267).
+         */
+        final LeadingDirectiveFilter leadingDirective = new LeadingDirectiveFilter();
+
         int pushChunk(String t, boolean thought) {
+            pushVisible(t, thought);
+            return blocks.size();
+        }
+
+        /**
+         * {@code push_chunk}: assistant text first passes the leading-directive
+         * filter; the text appended (to stream), or null while the block start
+         * is held back.
+         */
+        String pushVisible(String t, boolean thought) {
             if (thought != pendingThought) {
                 flushText();
                 pendingThought = thought;
             }
-            text.append(t);
-            return blocks.size();
+            String visible = thought ? t : leadingDirective.push(t);
+            if (visible != null) {
+                text.append(visible);
+            }
+            return visible;
+        }
+
+        /**
+         * {@code release_held_text}: text the filter still holds (a block
+         * boundary or the turn end is next) moves into the pending buffer;
+         * returned so the caller can stream it.
+         */
+        String releaseHeldText() {
+            if (pendingThought || !leadingDirective.isHolding()) {
+                return null;
+            }
+            String released = leadingDirective.finish();
+            if (released != null) {
+                text.append(released);
+            }
+            return released;
         }
 
         @SuppressWarnings("unchecked")
@@ -3013,6 +3050,8 @@ final class AgentRuntime {
         }
 
         void flushText() {
+            releaseHeldText();
+            leadingDirective.reset();
             if (!text.isEmpty()) {
                 var block = new LinkedHashMap<String, Object>();
                 block.put("type", pendingThought ? "thinking" : "text");
@@ -3432,6 +3471,7 @@ final class AgentRuntime {
                 return;
             }
             l.transcript = null;
+            publishHeldText(s, t);
             t.flushText();
             blocks = new ArrayList<>(t.blocks);
         }
@@ -3533,6 +3573,48 @@ final class AgentRuntime {
         }
     }
 
+    /**
+     * One streamed chunk: the internal {@code chat:stream:delta} (§7.1) and
+     * the throttled external {@code agent:stream:activity} (§7).
+     */
+    private void publishChunk(Session s, Transcript t, Object content,
+            String text, int index, String blockType) {
+        var delta = new LinkedHashMap<String, Object>();
+        delta.put("agentId", s.id);
+        delta.put("content", content);
+        delta.put("messageId", t.messageId);
+        delta.put("blockIndex", (long) index);
+        delta.put("blockId", t.blockId(index));
+        delta.put("blockType", blockType);
+        if (text != null) {
+            delta.put("textOffset", (long) (t.text.toString().getBytes(StandardCharsets.UTF_8).length - text.getBytes(StandardCharsets.UTF_8).length));
+        }
+        events.publishAgent("chat:stream:delta", s.workspaceId, s.id, delta);
+        long now = System.nanoTime();
+        if (t.lastActivityEmit == null || now - t.lastActivityEmit >= ACTIVITY_THROTTLE.toNanos()) {
+            t.lastActivityEmit = now;
+            var activity = new LinkedHashMap<String, Object>();
+            activity.put("agentId", s.id);
+            activity.put("messageId", t.messageId);
+            AgentPreview.stamp(activity,
+                    AgentPreview.liveResponseAndDigest(t.textBlocks(), !t.text.isEmpty() && !t.pendingThought));
+            events.publishAgent("agent:stream:activity", s.workspaceId, s.id, activity);
+        }
+    }
+
+    /**
+     * {@code publish_held_text}: streams the text block start the
+     * leading-directive filter held back before a block boundary or the
+     * turn end persists it.
+     */
+    void publishHeldText(Session s, Transcript t) {
+        String released = t.releaseHeldText();
+        if (released != null) {
+            publishChunk(s, t, released, released, t.blocks.size(),
+                    "text");
+        }
+    }
+
     private void route(Session s, Transcript t, Map<String, Object> note) {
         var mapped = AcpMapping.map((String) note.get("method"), note.get("params"));
         if (mapped instanceof Chunk || mapped instanceof ToolCall) {
@@ -3545,38 +3627,36 @@ final class AgentRuntime {
             case Chunk c -> {
                 int index;
                 String blockType;
+                Object content = c.content();
+                String visible = null;
                 if (c.text() != null) {
-                    index = t.pushChunk(c.text(), c.thought());
+                    if (c.thought()) {
+                        publishHeldText(s, t);
+                    }
+                    visible = t.pushVisible(c.text(), c.thought());
+                    if (visible == null) {
+                        // Held back: the block start may be a Codex control directive (intent#10267);
+                        // it streams once decided.
+                        return;
+                    }
+                    if (!visible.equals(c.text())) {
+                        content = visible;
+                    }
+                    index = t.blocks.size();
                     blockType = c.thought() ? "thinking" : "text";
                 } else {
+                    publishHeldText(s, t);
                     blockType = c.content() instanceof Map<?, ?> m && m.get("type") instanceof String ty
                             ? ty
                             : "unknown";
                     index = t.pushBlock(c.content());
                 }
-                var delta = new LinkedHashMap<String, Object>();
-                delta.put("agentId", s.id);
-                delta.put("content", c.content());
-                delta.put("messageId", t.messageId);
-                delta.put("blockIndex", (long) index);
-                delta.put("blockId", t.blockId(index));
-                delta.put("blockType", blockType);
-                if (c.text() != null) {
-                    delta.put("textOffset", (long) (t.text.toString().getBytes(StandardCharsets.UTF_8).length - c.text().getBytes(StandardCharsets.UTF_8).length));
-                }
-                events.publishAgent("chat:stream:delta", s.workspaceId, s.id, delta);
-                long now = System.nanoTime();
-                if (t.lastActivityEmit == null || now - t.lastActivityEmit >= ACTIVITY_THROTTLE.toNanos()) {
-                    t.lastActivityEmit = now;
-                    var activity = new LinkedHashMap<String, Object>();
-                    activity.put("agentId", s.id);
-                    activity.put("messageId", t.messageId);
-                    AgentPreview.stamp(activity,
-                            AgentPreview.liveResponseAndDigest(t.textBlocks(), !t.text.isEmpty() && !t.pendingThought));
-                    events.publishAgent("agent:stream:activity", s.workspaceId, s.id, activity);
-                }
+                publishChunk(s, t, content, visible, index, blockType);
             }
-            case ToolCall tc -> recordTool(s, t, tc);
+            case ToolCall tc -> {
+                publishHeldText(s, t);
+                recordTool(s, t, tc);
+            }
             case Usage u -> {
                 // Context-window occupancy (intent#3797): latest wins, in memory only.
                 recordContextUsage(s.id, u.used(), u.size());
@@ -4308,6 +4388,7 @@ final class AgentRuntime {
             } catch (RuntimeException e) {
                 LOG.warning("provider return announcement failed: " + e.getMessage());
             }
+            publishHeldText(s, t);
             t.flushText();
             // Turn-end attachment drain (§7.1): registered question cards become trailing blocks.
             var trailing = new ArrayList<Map<String, Object>>();
