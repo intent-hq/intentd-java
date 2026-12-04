@@ -250,6 +250,7 @@ public final class WsServer {
                         upgradeInvite(socket, in, out, request);
                     }
                 }
+                case "/node/link", "/node/claim", "/node/git" -> upgradeNode(socket, in, out, request);
                 default -> {
                     respond(out, 404, "Not Found", "text/plain", "not found");
                     socket.close();
@@ -441,6 +442,125 @@ public final class WsServer {
             }
         } finally {
             invitePermits.release();
+        }
+    }
+
+    /**
+     * The executor link's machine side, served on {@code /node/link} and {@code
+     * /node/claim}.
+     */
+    public interface NodeEndpoints {
+        /** The credential id of an unrevoked executor token, or null. */
+        String admit(String token);
+
+        /** Serves a bound-to-be link of {@code credentialId}; returns when it ends. */
+        void serveLink(String credentialId, NodeSocket socket);
+
+        /**
+         * Whether {@code headers} name the credential's current binding ({@code
+         * /node/git}).
+         */
+        boolean gitBinding(String credentialId, Map<String, String> headers);
+
+        /** Takes over a git connection of the credential's current binding. */
+        void serveGit(String credentialId, NodeSocket socket);
+
+        /** Serves one claim exchange; returns when it ends. */
+        void serveClaim(NodeSocket socket);
+    }
+
+    /** intentd's claim connection limit. */
+    public static final int MAX_CLAIM_CONNECTIONS = 32;
+
+    private final Semaphore claimPermits = new Semaphore(MAX_CLAIM_CONNECTIONS);
+    private volatile NodeEndpoints nodeEndpoints;
+
+    public void useNodeEndpoints(NodeEndpoints endpoints) {
+        this.nodeEndpoints = endpoints;
+    }
+
+    /**
+     * {@code /node/link} and {@code /node/claim}: 404 without an executor
+     * service; any {@code Origin} is 403 (only daemons dial these paths); the
+     * link admits only an executor token in the {@code Authorization} header
+     * (401 otherwise, also in insecure mode); a claim takes no credential and
+     * at most 32 run at once (503 beyond).
+     */
+    private void upgradeNode(Socket socket, InputStream in, OutputStream out,
+            Request request)
+            throws IOException {
+        var endpoints = nodeEndpoints;
+        if (endpoints == null) {
+            respond(out, 404, "Not Found", "text/plain", "not found");
+            socket.close();
+            return;
+        }
+        if (request.header("origin") != null) {
+            respond(out, 403, "Forbidden", "text/plain", "origin not allowed");
+            socket.close();
+            return;
+        }
+        boolean claim = request.path().equals("/node/claim");
+        String credential = null;
+        if (!claim) {
+            String auth = request.header("authorization");
+            String token = auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)
+                    ? auth.substring(7).strip()
+                    : null;
+            credential = token == null || token.isEmpty()
+                    ? null
+                    : endpoints.admit(token);
+            if (credential == null) {
+                respond(out, 401, "Unauthorized", "text/plain", "unauthorized");
+                socket.close();
+                return;
+            }
+            if (request.path().equals("/node/git") && !endpoints.gitBinding(credential, request.headers())) {
+                respond(out, 409, "Conflict", "text/plain", "binding is not current");
+                socket.close();
+                return;
+            }
+        }
+        String key = request.header("sec-websocket-key");
+        if (!"GET".equals(request.method())
+                || key == null
+                || key.isBlank()
+                || !"websocket".equalsIgnoreCase(request.header("upgrade"))) {
+            respond(out, 400, "Bad Request", "text/plain", "bad request");
+            socket.close();
+            return;
+        }
+        if (claim && !claimPermits.tryAcquire()) {
+            respond(out, 503, "Service Unavailable", "text/plain", "service unavailable");
+            socket.close();
+            return;
+        }
+        try {
+            String accept;
+            try {
+                accept = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-1")
+                        .digest((key.strip() + WS_GUID).getBytes(StandardCharsets.US_ASCII)));
+            } catch (GeneralSecurityException e) {
+                throw new IOException(e);
+            }
+            out.write(("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            var node = new NodeSocket(socket, in, out, false,
+                    claim ? 16 * 1024 : 8 * 1024 * 1024);
+            if (claim) {
+                socket.setSoTimeout(10_000);
+                endpoints.serveClaim(node);
+            } else if (request.path().equals("/node/git")) {
+                socket.setSoTimeout(0);
+                endpoints.serveGit(credential, node);
+            } else {
+                socket.setSoTimeout(0);
+                endpoints.serveLink(credential, node);
+            }
+        } finally {
+            if (claim) {
+                claimPermits.release();
+            }
         }
     }
 

@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
 import dev.intentapp.intentd.json.Json;
@@ -1475,6 +1476,70 @@ public final class Store implements AutoCloseable {
           PRIMARY KEY (instance, account_id)
         );
 """,
+        // Daemon-to-daemon remote machines. Machine side: executor credentials (token hash only),
+        // one binding per credential, node invites (secret hash only). Backend side: exposed
+        // machines with their lease (the token is in the secret store).
+        """
+        CREATE TABLE executor_credential (
+          id TEXT PRIMARY KEY,
+          token_hash TEXT NOT NULL UNIQUE,
+          backend_id TEXT NOT NULL,
+          backend_name TEXT NOT NULL,
+          backend_fingerprint TEXT,
+          created_at TEXT NOT NULL,
+          last_used_at TEXT,
+          revoked_at TEXT
+        );
+        CREATE TABLE executor_binding (
+          credential_id TEXT PRIMARY KEY REFERENCES executor_credential(id) ON DELETE CASCADE,
+          head_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          lease_id TEXT NOT NULL,
+          generation TEXT NOT NULL,
+          bound_at TEXT NOT NULL
+        );
+        CREATE TABLE node_invite (
+          id TEXT PRIMARY KEY,
+          secret_hash TEXT NOT NULL UNIQUE,
+          label TEXT,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          used_at TEXT,
+          used_by_backend_id TEXT,
+          credential_id TEXT REFERENCES executor_credential(id) ON DELETE SET NULL,
+          revoked_at TEXT
+        );
+        CREATE TABLE exposed_machine (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          hosts_json TEXT NOT NULL,
+          port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+          tc_address TEXT,
+          fingerprint TEXT NOT NULL,
+          credential_id TEXT NOT NULL,
+          platform_json TEXT,
+          capabilities_json TEXT,
+          observed_at TEXT,
+          state TEXT NOT NULL CHECK (state IN ('disconnected', 'unreachable', 'revoked', 'update-required')),
+          added_at TEXT NOT NULL,
+          last_connected_at TEXT,
+          node_protocol INTEGER,
+          lease_id TEXT NOT NULL,
+          generation TEXT NOT NULL DEFAULT '0',
+          acked_seq TEXT NOT NULL DEFAULT '0'
+        );
+        CREATE TABLE remote_agent (
+          agent_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          lease_id TEXT NOT NULL,
+          base_commit TEXT NOT NULL,
+          placement_json TEXT NOT NULL,
+          effective_isolation TEXT NOT NULL DEFAULT 'pending',
+          placement_error_json TEXT,
+          created_at TEXT NOT NULL
+        );
+""",
     };
 
     /**
@@ -2165,6 +2230,32 @@ public final class Store implements AutoCloseable {
                 return r.isEmpty() ? null : (String) r.getFirst().get("id");
             });
             primaryPrincipal = id;
+        }
+        return id;
+    }
+
+    private volatile String daemonId;
+
+    /**
+     * {@code daemon_id}: this daemon's persisted id (settings key {@code
+     * executor.daemonId}, a JSON string), minted on first read.
+     */
+    public String daemonId() {
+        String id = daemonId;
+        if (id == null) {
+            id = tx(db -> {
+                exec(db, "INSERT INTO settings (key, value) VALUES ('executor.daemonId', ?) ON CONFLICT(key) DO NOTHING",
+                        "\"" + UUID.randomUUID() + "\"");
+                var r = rows(db, "SELECT value FROM settings WHERE key = 'executor.daemonId'");
+                String raw = (String) r.getFirst().get("value");
+                return raw.startsWith("\"") && raw.endsWith("\"") && raw.length() > 2
+                        ? raw.substring(1, raw.length() - 1)
+                        : null;
+            });
+            if (id == null) {
+                throw new StoreException(new SQLException("corrupt daemon id"));
+            }
+            daemonId = id;
         }
         return id;
     }

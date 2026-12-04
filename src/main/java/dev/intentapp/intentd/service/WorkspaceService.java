@@ -812,6 +812,21 @@ public final class WorkspaceService {
      * The repo cache's parent for reads ({@code configured_worktrees_location}
      * unless the root is pinned, else the root); never creates a folder.
      */
+    /** The workspace's git checkout (its worktree), or null when it has none. */
+    Path repositoryPath(String workspaceId) {
+        var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
+        if (w == null) {
+            return null;
+        }
+        for (String col : List.of("path", "worktree_path", "repository_path")) {
+            String v = w.str(col);
+            if (v != null && !v.isEmpty() && Files.exists(Path.of(v).resolve(".git"))) {
+                return Path.of(v);
+            }
+        }
+        return null;
+    }
+
     public Path cacheReadParent() {
         String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
         if (!rootPinned && !location.isEmpty()) {

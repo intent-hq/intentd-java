@@ -81,6 +81,11 @@ final class AgentRuntime {
     /** The in-flight turn slots ({@code slots}): agents with a turn admitted. */
     final Set<String> busy = ConcurrentHashMap.newKeySet();
 
+    /** Agents with a live provider process. */
+    int liveCount() {
+        return live.size();
+    }
+
     /** The send queues, set by {@link AgentService}. */
     AgentQueue queue;
 
@@ -582,6 +587,10 @@ final class AgentRuntime {
             existing.cleanup.run();
             live.remove(s.id, existing);
         }
+        var remote = remoteHost;
+        if (remote != null && remote.placed(s.id)) {
+            return launchRemote(remote, s);
+        }
         if (!"mock".equals(s.provider)) {
             return launchProvider(s);
         }
@@ -642,6 +651,59 @@ final class AgentRuntime {
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);
         bindWorkers(s, l);
+        return l;
+    }
+
+    /**
+     * Agents placed on another machine: their provider runs there (node-link.md
+     * "Launch and agent lifecycle").
+     */
+    interface RemoteHost {
+        boolean placed(String agentId);
+
+        /**
+         * Launches the agent on its machine and returns the proxy process
+         * speaking ACP for it.
+         */
+        Process open(Session s);
+    }
+
+    volatile RemoteHost remoteHost;
+
+    /**
+     * A remote agent's live connection: the proxy process answers {@code
+     * initialize} and {@code session/new} itself and relays prompts,
+     * cancels and updates over the machine's link. The instructions ride
+     * the first prompt (no session meta on protocol 7).
+     */
+    private Live launchRemote(RemoteHost remote, Session s) {
+        Path cwd = cwd(s.workspaceId);
+        assembleSystemPrompt(s, cwd);
+        Process p;
+        try {
+            p = remote.open(s);
+        } catch (RuntimeException e) {
+            throw new Failure(e.getMessage());
+        }
+        var l = new Live();
+        l.process = p;
+        l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
+                List.of());
+        l.conn.onNotification(n -> onNotification(s, l, n));
+        l.root = cwd;
+        l.session = s;
+        l.conn.onRequest(r -> onRequest(l, r));
+        try {
+            initialize(l.conn);
+            var created = AcpSession.newSession(l.conn, cwd.toString(), List.of(), null);
+            l.acpSessionId = (String) created.get("sessionId");
+            contextUsages.remove(s.id);
+            prependPending.add(s.id);
+        } catch (AcpConnection.Failure f) {
+            p.destroy();
+            throw new Failure(f.getMessage());
+        }
+        live.put(s.id, l);
         return l;
     }
 

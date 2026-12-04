@@ -1589,6 +1589,9 @@ public final class AgentService {
         this.specialists = specialists;
     }
 
+    /** Agents placed on exposed machines (wired when remote machines are on). */
+    volatile RemoteAgents remoteAgents;
+
     /** {@code git_ops::worktree_path}-like: the workspace's checkout, or null. */
     private Path workspacePath(String workspaceId) {
         var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
@@ -2734,6 +2737,8 @@ public final class AgentService {
                 CatalogPage.swapRemove(meta, k);
             }
         }
+        var remote = remoteAgents;
+        Map<String, Object> machine = remote == null ? null : remote.admit(ws, p.get("placement"));
         var s = new Session();
         s.id = "agent-" + UUID.randomUUID();
         s.workspaceId = ws;
@@ -2795,6 +2800,9 @@ public final class AgentService {
         if (stats != null) {
             stats.recordSessionStarted(s.model, s.provider, derivedDefaultProvider(), s.parentAgentId != null);
         }
+        if (machine != null) {
+            remote.place(ws, s.id, machine, p.get("placement"));
+        }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("name", s.name);
@@ -2804,6 +2812,9 @@ public final class AgentService {
                 "agent",
                 lite(s, 0, null, null, null, null,
                         null, null));
+        if (machine != null) {
+            out.put("notice", "This agent runs on " + machine.get("name") + " and starts from the workspace's last commit; uncommitted changes are not carried.");
+        }
         return out;
     }
 
@@ -2845,6 +2856,11 @@ public final class AgentService {
             }
         }
         var out = new LinkedHashMap<String, Object>();
+        var placedFields = remoteAgents == null ? null : remoteAgents.fields(s.id);
+        if (placedFields != null) {
+            m = new LinkedHashMap<>(m);
+            m.putAll(placedFields);
+        }
         for (var e : m.entrySet()) {
             String k = e.getKey();
             Object v = e.getValue();

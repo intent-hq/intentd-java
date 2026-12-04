@@ -1,0 +1,840 @@
+package dev.intentapp.intentd.service;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.ProcessBuilder.Redirect;
+import java.lang.System.Logger.Level;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
+
+import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.config.SecretStore;
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AgentModel.Session;
+import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
+import dev.intentapp.intentd.service.NodeGit.Refused;
+import dev.intentapp.intentd.service.NodeGit.Remote;
+import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
+import dev.intentapp.intentd.service.RemoteMachines.Linked;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.transport.NodeSocket;
+import dev.intentapp.intentd.transport.NodeSocket.DialException;
+
+/**
+ * Agents placed on exposed machines (nodes.md "Placement subset"; node-link.md
+ * "Launch and agent lifecycle", "Journal and acknowledgements"): placement
+ * records the agent on the machine's lease and writes its {@code base} ref at
+ * the workspace's {@code HEAD}; the machine's connector binds on demand (a
+ * new generation per dial, the persisted journal watermark as {@code
+ * ackedSeq}), serves {@code /node/git} for the lease's agents, ingests the
+ * journal in sequence and acks it. The runtime sees a remote agent as a
+ * process ({@link Proxy}) that speaks ACP: {@code session/prompt} becomes a
+ * {@code prompt} frame answered by {@code turnEnded}, journal notifications
+ * become {@code session/update}, a destroy becomes a {@code stop}.
+ */
+public final class RemoteAgents implements RemoteHost {
+    static final long START_TIMEOUT_MS = Long.getLong("intentd.remote.startTimeoutMs", 300_000);
+
+    private final Store store;
+    private final EventBus events;
+    private final SecretStore secrets;
+    private final RemoteMachines machines;
+    private final WorkspaceService workspaces;
+    private final Map<String, Connector> connectors = new ConcurrentHashMap<>();
+    private final Map<String, Proxy> proxies = new ConcurrentHashMap<>();
+
+    public RemoteAgents(Store store, EventBus events, SecretStore secrets,
+                        RemoteMachines machines, WorkspaceService workspaces, AgentService agents) {
+        this.store = store;
+        this.events = events;
+        this.secrets = secrets;
+        this.machines = machines;
+        this.workspaces = workspaces;
+        agents.runtime.remoteHost = this;
+        agents.remoteAgents = this;
+    }
+
+    /**
+     * Installs the backend's receive hook for machine pushes; until then every
+     * push is refused.
+     */
+    public static void configureGitHooks(Path dataDir) {
+        try {
+            NodeGit.configureHooks(dataDir);
+        } catch (IOException e) {
+            System.getLogger("intentd.remote").log(Level.WARNING, "node git hooks: " + e.getMessage());
+        }
+    }
+
+    // ---- placement ----------------------------------------------------------------------------------
+
+    /**
+     * The closed remote {@code placement}: null for a local run, else the
+     * machine row it goes to. Checked before anything is created, including
+     * the workspace's commit to start from.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> admit(String ws, Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (!(raw instanceof Map<?, ?> m)) {
+            throw RpcException.invalidParams("invalid params: placement must be an object");
+        }
+        for (Object k : m.keySet()) {
+            if (!List.of("target", "os", "arch", "nodeId", "checkout", "exclusive").contains(k)) {
+                throw RpcException.invalidParams("invalid params: placement: unknown field `" + k + "`");
+            }
+        }
+        Object target = m.get("target");
+        if ("local".equals(target)) {
+            if (m.size() != 1) {
+                throw RpcException.invalidParams("invalid params: placement: target \"local\" takes no other fields");
+            }
+            return null;
+        }
+        if (target != null && !"remote".equals(target)) {
+            throw RpcException.invalidParams("invalid params: placement: unsupported target");
+        }
+        if (m.get("checkout") != null && !"isolated".equals(m.get("checkout"))) {
+            throw RpcException.invalidParams("invalid params: placement: checkout must be \"isolated\"");
+        }
+        if (Boolean.TRUE.equals(m.get("exclusive"))) {
+            throw RpcException.invalidParams("invalid params: placement: exclusive is not supported for remote agents");
+        }
+        String nodeId = m.get("nodeId") instanceof String n ? n : null;
+        String os = m.get("os") instanceof String o ? o : null;
+        String arch = m.get("arch") instanceof String a ? a : null;
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no git repository to start a remote agent from");
+        }
+        if (git(repo, "rev-parse", "--verify", "HEAD") == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE state NOT IN ('revoked', 'update-required') ORDER BY added_at, id"));
+        for (var row : rows) {
+            if (nodeId != null && !nodeId.equals(row.get("id"))) {
+                continue;
+            }
+            Map<String, Object> platform = row.get("platform_json") instanceof String pj && Json.parse(pj) instanceof Map<?, ?> pm
+                    ? (Map<String, Object>) pm
+                    : Map.of();
+            if (os != null && !os.equals(platform.get("os"))
+                    || arch != null && !arch.equals(platform.get("arch"))) {
+                continue;
+            }
+            return row;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "placement-unavailable");
+        data.put("reason", nodeId != null ? "unknown-node" : "no-capacity");
+        data.put("retryable", nodeId == null);
+        throw new RpcException(RpcException.INVALID_PARAMS, "placement-unavailable: no exposed machine can run this agent", data);
+    }
+
+    /**
+     * Records the placed agent and writes its {@code base} ref at the
+     * workspace's {@code HEAD}.
+     */
+    Map<String, Object> place(String ws, String agentId, Map<String, Object> machine,
+            Object placement) {
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no git repository to start a remote agent from");
+        }
+        String head = git(repo, "rev-parse", "HEAD");
+        if (head == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
+        }
+        String base = head.strip();
+        if (git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/base", base) == null) {
+            throw RpcException.internal("remote-launch-failed: could not write the agent's base ref");
+        }
+        var resolved = new LinkedHashMap<String, Object>();
+        resolved.put("target", "remote");
+        resolved.put("checkout", "isolated");
+        resolved.put("nodeId", machine.get("id"));
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        agentId,
+                        ws,
+                        machine.get("id"),
+                        machine.get("lease_id"),
+                        base,
+                        Json.write(resolved),
+                        Ids.now()));
+        return fields(agentId);
+    }
+
+    static String git(Path cwd, String... args) {
+        try {
+            var argv = new ArrayList<String>(List.of("git"));
+            argv.addAll(List.of(args));
+            var pb = new ProcessBuilder(argv)
+                    .directory(cwd.toFile())
+                    .redirectError(Redirect.DISCARD);
+            Process p = pb.start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return p.waitFor() == 0 ? out : null;
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    @Override
+    public boolean placed(String agentId) {
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+    }
+
+    /**
+     * The placed agent's {@code nodeId}, {@code nodeName}, {@code placement},
+     * {@code effectiveIsolation}, {@code placementError}; null when local.
+     */
+    Map<String, Object> fields(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS node_name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var r = rows.getFirst();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("nodeId", r.get("node_id"));
+        out.put("nodeName", r.get("node_name"));
+        out.put("placement", Json.parse((String) r.get("placement_json")));
+        out.put("effectiveIsolation", r.get("effective_isolation"));
+        if (r.get("placement_error_json") instanceof String pe) {
+            out.put("placementError", Json.parse(pe));
+        }
+        return out;
+    }
+
+    private void agentUpdated(String ws, String agentId) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("agentId", agentId);
+        var f = fields(agentId);
+        if (f != null) {
+            data.putAll(f);
+        }
+        events.publish("agent:updated", ws, data);
+    }
+
+    // ---- launch -------------------------------------------------------------------------------------
+
+    @Override
+    public Process open(Session s) {
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM remote_agent r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
+        if (rows.isEmpty()) {
+            throw new IllegalStateException("node-agent-unplaced: the agent has no lease on a machine");
+        }
+        var r = rows.getFirst();
+        var connector = connectors.computeIfAbsent((String) r.get("node_id"), Connector::new);
+        try {
+            connector.ensure();
+        } catch (RpcException e) {
+            fail(s.workspaceId, s.id, "node-unavailable", e.getMessage());
+            throw new IllegalStateException("node-unavailable: " + e.getMessage());
+        }
+        var proxy = new Proxy(s.id, s.workspaceId, connector);
+        var old = proxies.put(s.id, proxy);
+        if (old != null) {
+            old.exited(null);
+        }
+        var launch = new LinkedHashMap<String, Object>();
+        launch.put("type", "launch");
+        launch.put("agentId", s.id);
+        launch.put("workspaceId", s.workspaceId);
+        String provider = s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+        launch.put("provider", provider);
+        if (s.model != null) {
+            launch.put("model", s.model);
+        }
+        if (s.reasoningEffort != null) {
+            launch.put("reasoningEffort", s.reasoningEffort);
+        }
+        launch.put("baseCommit", r.get("base_commit"));
+        launch.put("repoKey", repoKey(s.workspaceId));
+        launch.put("agentFeatures", new LinkedHashMap<String, Object>());
+        launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
+        launch.put("agentName", label(s.name));
+        if (r.get("ws_title") instanceof String t && label(t) != null) {
+            launch.put("workspaceTitle", label(t));
+        }
+        launch.values().removeIf(v -> v == null);
+        if (!connector.send(launch)) {
+            proxies.remove(s.id, proxy);
+            throw new IllegalStateException("node-unavailable: the link to the machine closed");
+        }
+        try {
+            String error = proxy.started.get(START_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (error != null) {
+                proxies.remove(s.id, proxy);
+                throw new IllegalStateException(error);
+            }
+        } catch (TimeoutException e) {
+            proxies.remove(s.id, proxy);
+            throw new IllegalStateException("remote-launch-failed: the machine did not start the agent in time");
+        } catch (InterruptedException | ExecutionException e) {
+            proxies.remove(s.id, proxy);
+            throw new IllegalStateException("remote-launch-failed: " + e.getMessage());
+        }
+        return proxy;
+    }
+
+    static String label(String value) {
+        if (value == null || value.strip().isEmpty()) {
+            return null;
+        }
+        String v = value.strip();
+        byte[] b = v.getBytes(StandardCharsets.UTF_8);
+        if (b.length <= 256) {
+            return v;
+        }
+        int cut = 256;
+        while (cut > 0 && (b[cut] & 0xC0) == 0x80) {
+            cut--;
+        }
+        return new String(b, 0, cut, StandardCharsets.UTF_8);
+    }
+
+    String repoKey(String ws) {
+        Path repo = workspaces.repositoryPath(ws);
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(String.valueOf(repo)
+                    .getBytes(StandardCharsets.UTF_8));
+            return "r" + HexFormat.of().formatHex(d, 0, 12);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void fail(String ws, String agentId, String code,
+                      String detail) {
+        var err = new LinkedHashMap<String, Object>();
+        err.put("code", code);
+        err.put("detail", detail);
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_error_json = ? WHERE agent_id = ?",
+                Json.write(err), agentId));
+        agentUpdated(ws, agentId);
+    }
+
+    // ---- connector ----------------------------------------------------------------------------------
+
+    /** One machine's link: bound on demand, journal ingested in sequence. */
+    final class Connector {
+        final String machineId;
+        private volatile NodeLink link;
+        private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
+
+        Connector(String machineId) {
+            this.machineId = machineId;
+        }
+
+        synchronized void ensure() {
+            if (link != null && !link.isClosed()) {
+                return;
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId));
+            if (rows.isEmpty()) {
+                throw RpcException.invalidParams("node-agent-unplaced: the machine was removed");
+            }
+            var row = rows.getFirst();
+            String name = (String) row.get("name");
+            String token = secrets.load(RemoteMachines.account(machineId));
+            byte[] pin = NodeSocket.parsePin((String) row.get("fingerprint"));
+            if (token == null || pin == null) {
+                throw RpcException.internal("node-link-config: the machine's token or pin is missing");
+            }
+            @SuppressWarnings("unchecked")
+            var hosts = (List<String>) Json.parse((String) row.get("hosts_json"));
+            long[] generation = {Long.parseLong((String) row.get("generation"))};
+            long acked = Long.parseLong((String) row.get("acked_seq"));
+            String leaseId = (String) row.get("lease_id");
+            Linked linked;
+            try {
+                linked = machines.connect(
+                        machineId,
+                        hosts,
+                        (int) (long) (Long) row.get("port"),
+                        pin,
+                        token,
+                        () -> {
+                            generation[0]++;
+                            store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), machineId));
+                            var hello = machines.hello(machineId, leaseId, generation[0]);
+                            hello.put("ackedSeq", Long.toString(acked));
+                            return hello;
+                        });
+            } catch (ConnectFailure f) {
+                throw f.error(name);
+            }
+            var welcome = linked.welcome();
+            var l = new NodeLink(linked.socket(), (int) (long) (Long) welcome.get("protocol"));
+            l.onFrame(frame -> onFrame(l, frame));
+            l.onClose(() -> {
+                synchronized (Connector.this) {
+                    if (link == l) {
+                        link = null;
+                    }
+                }
+                for (var p : proxies.values()) {
+                    if (p.connector == this) {
+                        p.lost();
+                    }
+                }
+            });
+            link = l;
+            l.start();
+            store.tx(db -> store.exec(db, "UPDATE exposed_machine SET last_connected_at = ? WHERE id = ?",
+                    Ids.now(), machineId));
+            // The git connection of this binding: the machine fetches and pushes agent refs over it.
+            var binding = new LinkedHashMap<String, String>();
+            binding.put("x-intent-head-id", store.daemonId());
+            binding.put("x-intent-node-id", machineId);
+            binding.put("x-intent-lease-id", leaseId);
+            binding.put("x-intent-generation", Long.toString(generation[0]));
+            String route = linked.route();
+            int colon = route.lastIndexOf(':');
+            String host = route.substring(0, colon)
+                               .replace("[", "")
+                               .replace("]", "");
+            try {
+                var git = NodeSocket.dial(host, Integer.parseInt(route.substring(colon + 1)), pin, "/node/git",
+                        token, binding, RemoteMachines.ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES);
+                Thread.ofVirtual()
+                        .name("node-git-" + machineId)
+                        .start(() -> NodeGit.serve(git, this::repository));
+            } catch (DialException e) {
+                // The link works without it until a launch needs git; the next bind retries.
+            }
+        }
+
+        /**
+         * {@code NodeGitAccess::repository}: only this lease's agents, in their
+         * workspace repository.
+         */
+        Path repository(Remote remote, String service) throws Refused {
+            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+                    remote.agentId(), remote.workspaceId(), machineId));
+            if (rows.isEmpty()) {
+                throw new Refused("node-git-denied");
+            }
+            Path repo = workspaces.repositoryPath(remote.workspaceId());
+            if (repo == null) {
+                throw new Refused("node-git-unavailable");
+            }
+            return repo;
+        }
+
+        boolean send(Map<String, Object> frame) {
+            var l = link;
+            return l != null && l.send(frame);
+        }
+
+        private void onFrame(NodeLink l, Map<String, Object> frame) {
+            switch ((String) frame.get("type")) {
+                case "journal" -> ingest(l, frame);
+                case "replayComplete", "capabilitiesReply" -> {
+                    // Nothing to do on protocol 7.
+                }
+                case "stopAck" -> {
+                    var f = stopAcks.remove(String.valueOf(frame.get("stopId")));
+                    if (f != null) {
+                        f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                default -> l.close(1008, "node-link-protocol");
+            }
+        }
+
+        private synchronized void ingest(NodeLink l, Map<String, Object> record) {
+            long seq = Executor.counter(record.get("seq"));
+            var rows = store.tx(db -> store.rows(db, "SELECT acked_seq FROM exposed_machine WHERE id = ?", machineId));
+            if (rows.isEmpty() || seq < 0) {
+                return;
+            }
+            long watermark = Long.parseLong((String) rows.getFirst().get("acked_seq"));
+            if (seq > watermark) {
+                deliver(record);
+                store.tx(db -> store.exec(db, "UPDATE exposed_machine SET acked_seq = ? WHERE id = ?",
+                        Long.toString(seq), machineId));
+            }
+            var ack = new LinkedHashMap<String, Object>();
+            ack.put("type", "ack");
+            ack.put("seq", Long.toString(Math.max(seq, watermark)));
+            l.send(ack);
+        }
+
+        String stop(String agentId) {
+            String stopId = UUID.randomUUID().toString();
+            var f = new CompletableFuture<String>();
+            stopAcks.put(stopId, f);
+            var stop = new LinkedHashMap<String, Object>();
+            stop.put("type", "stop");
+            stop.put("agentId", agentId);
+            stop.put("stopId", stopId);
+            if (!send(stop)) {
+                stopAcks.remove(stopId);
+                return null;
+            }
+            try {
+                return f.get(30, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                stopAcks.remove(stopId);
+                return null;
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void deliver(Map<String, Object> record) {
+        String agentId = String.valueOf(record.get("agentId"));
+        String ws = String.valueOf(record.get("workspaceId"));
+        if (!(record.get("body") instanceof Map<?, ?> b)) {
+            return;
+        }
+        var body = (Map<String, Object>) b;
+        var proxy = proxies.get(agentId);
+        switch (String.valueOf(body.get("kind"))) {
+            case "started" -> {
+                store.tx(db -> store.exec(db, "UPDATE remote_agent SET effective_isolation = 'isolated', placement_error_json = NULL WHERE agent_id = ?", agentId));
+                agentUpdated(ws, agentId);
+                if (proxy != null) {
+                    proxy.started.complete(null);
+                }
+            }
+            case "notification" -> {
+                if (proxy != null && body.get("notification") != null) {
+                    proxy.emit(Map.of("jsonrpc", "2.0", "method", "session/update", "params",
+                            body.get("notification")));
+                }
+            }
+            case "turnEnded" -> {
+                if (proxy != null) {
+                    proxy.turnEnded(
+                            String.valueOf(body.get("stopReason")),
+                            body.get("error") instanceof String e ? e : null);
+                }
+            }
+            case "exited" -> {
+                String error = body.get("error") instanceof String e ? e : null;
+                if (error != null) {
+                    int colon = error.indexOf(':');
+                    fail(
+                            ws,
+                            agentId,
+                            colon > 0 ? error.substring(0, colon) : "remote-launch-failed",
+                            colon > 0 ? error.substring(colon + 1).strip() : error);
+                }
+                if (proxy != null) {
+                    proxy.started.complete(error != null ? error : "remote-launch-failed: the agent exited before it started");
+                    proxy.exited(error);
+                }
+            }
+            default -> {
+                // Unknown kinds are ignored on protocol 7.
+            }
+        }
+    }
+
+    // ---- proxy process ------------------------------------------------------------------------------
+
+    /** A remote agent as an ACP process for the runtime. */
+    final class Proxy extends Process {
+        final String agentId;
+        final String workspaceId;
+        final Connector connector;
+        final CompletableFuture<String> started = new CompletableFuture<>();
+        private final LinkedBlockingQueue<byte[]> stdout = new LinkedBlockingQueue<>();
+        private final CompletableFuture<Integer> exit = new CompletableFuture<>();
+        private volatile Object pendingPrompt;
+
+        Proxy(String agentId, String workspaceId, Connector connector) {
+            this.agentId = agentId;
+            this.workspaceId = workspaceId;
+            this.connector = connector;
+        }
+
+        void emit(Map<String, Object> message) {
+            if (!exit.isDone()) {
+                stdout.offer((Json.write(message) + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+        }
+
+        private void respond(Object id, Object result) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("jsonrpc", "2.0");
+            m.put("id", id);
+            m.put("result", result);
+            emit(m);
+        }
+
+        private void error(Object id, long code, String message) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("jsonrpc", "2.0");
+            m.put("id", id);
+            m.put("error", Map.of("code", code, "message", message));
+            emit(m);
+        }
+
+        /** One JSON-RPC message from the runtime. */
+        private void handle(Map<String, Object> msg) {
+            Object id = msg.get("id");
+            String method = msg.get("method") instanceof String m ? m : "";
+            @SuppressWarnings("unchecked")
+            Map<String, Object> params = msg.get("params") instanceof Map<?, ?> p ? (Map<String, Object>) p : Map.of();
+            switch (method) {
+                case "initialize" -> {
+                    var caps = new LinkedHashMap<String, Object>();
+                    caps.put("loadSession", false);
+                    caps.put("promptCapabilities", Map.of("image", true, "embeddedContext", true));
+                    var result = new LinkedHashMap<String, Object>();
+                    result.put("protocolVersion", 1L);
+                    result.put("agentCapabilities", caps);
+                    result.put("authMethods", List.of());
+                    respond(id, result);
+                }
+                case "authenticate", "session/set_mode", "session/set_model", "session/set_config_option" -> respond(id, new LinkedHashMap<String, Object>());
+                case "session/new" -> respond(id, Map.of("sessionId", agentId));
+                case "session/prompt" -> {
+                    pendingPrompt = id;
+                    var prompt = new LinkedHashMap<String, Object>();
+                    prompt.put("type", "prompt");
+                    prompt.put("agentId", agentId);
+                    prompt.put("turnId", UUID.randomUUID().toString());
+                    prompt.put("prompt", params.get("prompt") instanceof List<?> l ? l : List.of());
+                    if (!connector.send(prompt)) {
+                        pendingPrompt = null;
+                        error(id, -32603, "node-link-closed: the link to the machine closed");
+                    }
+                }
+                case "session/cancel" -> {
+                    var cancel = new LinkedHashMap<String, Object>();
+                    cancel.put("type", "cancel");
+                    cancel.put("agentId", agentId);
+                    connector.send(cancel);
+                }
+                default -> {
+                    if (id != null) {
+                        error(id, -32601, "method not found: " + method);
+                    }
+                }
+            }
+        }
+
+        void turnEnded(String stopReason, String error) {
+            Object id = pendingPrompt;
+            pendingPrompt = null;
+            if (id == null) {
+                return;
+            }
+            if (error != null) {
+                error(id, -32603, error);
+            } else {
+                respond(id, Map.of("stopReason", stopReason));
+            }
+        }
+
+        /**
+         * The link dropped: a running turn fails (the journal replays on the
+         * next bind).
+         */
+        void lost() {
+            Object id = pendingPrompt;
+            pendingPrompt = null;
+            if (id != null) {
+                error(id, -32603, "node-link-closed: the link to the machine closed during the turn");
+            }
+        }
+
+        void exited(String error) {
+            Object id = pendingPrompt;
+            pendingPrompt = null;
+            if (id != null) {
+                error(id, -32603, error != null ? error : "node-agent-not-running: the agent exited");
+            }
+            proxies.remove(agentId, this);
+            exit.complete(error == null ? 0 : 1);
+            stdout.offer(new byte[0]);
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return new OutputStream() {
+                private final ByteArrayOutputStream line = new ByteArrayOutputStream();
+
+                @Override
+                public synchronized void write(int b) {
+                    if (b == '\n') {
+                        flushLine();
+                    } else {
+                        line.write(b);
+                    }
+                }
+
+                @Override
+                public synchronized void write(byte[] b, int off, int len) {
+                    for (int i = off; i < off + len; i++) {
+                        write(b[i]);
+                    }
+                }
+
+                private void flushLine() {
+                    String text = line.toString(StandardCharsets.UTF_8);
+                    line.reset();
+                    if (text.isBlank()) {
+                        return;
+                    }
+                    try {
+                        if (Json.parse(text) instanceof Map<?, ?> m) {
+                            @SuppressWarnings("unchecked")
+                            var msg = (Map<String, Object>) m;
+                            Thread.ofVirtual().start(() -> handle(msg));
+                        }
+                    } catch (RuntimeException ignored) {
+                        // Not JSON.
+                    }
+                }
+            };
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return new InputStream() {
+                private byte[] current = new byte[0];
+                private int pos;
+
+                @Override
+                public int read() throws IOException {
+                    byte[] one = new byte[1];
+                    return read(one, 0, 1) < 0 ? -1 : one[0] & 0xFF;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    while (pos >= current.length) {
+                        try {
+                            current = stdout.take();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return -1;
+                        }
+                        pos = 0;
+                        if (current.length == 0) {
+                            stdout.offer(current);
+                            return -1;
+                        }
+                    }
+                    int n = Math.min(len, current.length - pos);
+                    System.arraycopy(current, pos, b, off, n);
+                    pos += n;
+                    return n;
+                }
+            };
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return InputStream.nullInputStream();
+        }
+
+        @Override
+        public int waitFor() throws InterruptedException {
+            try {
+                return exit.get();
+            } catch (ExecutionException e) {
+                return 1;
+            }
+        }
+
+        @Override
+        public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            try {
+                exit.get(timeout, unit);
+                return true;
+            } catch (TimeoutException e) {
+                return false;
+            } catch (ExecutionException e) {
+                return true;
+            }
+        }
+
+        @Override
+        public int exitValue() {
+            if (!exit.isDone()) {
+                throw new IllegalThreadStateException("running");
+            }
+            return exit.join();
+        }
+
+        @Override
+        public boolean isAlive() {
+            return !exit.isDone();
+        }
+
+        @Override
+        public void destroy() {
+            if (exit.isDone()) {
+                return;
+            }
+            Thread.ofVirtual().start(() -> {
+                connector.stop(agentId);
+                exited(null);
+            });
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            destroy();
+            return this;
+        }
+
+        @Override
+        public long pid() {
+            return -1;
+        }
+
+        @Override
+        public Stream<ProcessHandle> descendants() {
+            return Stream.empty();
+        }
+
+        @Override
+        public Stream<ProcessHandle> children() {
+            return Stream.empty();
+        }
+
+        @Override
+        public CompletableFuture<Process> onExit() {
+            return exit.thenApply(x -> this);
+        }
+
+        @Override
+        public String toString() {
+            return "remote agent " + agentId + " (intentd " + Version.DAEMON + ")";
+        }
+    }
+}

@@ -31,6 +31,7 @@ import dev.intentapp.intentd.service.CrossWorkspace;
 import dev.intentapp.intentd.service.DesktopControl;
 import dev.intentapp.intentd.service.DraftService;
 import dev.intentapp.intentd.service.EventSubscriptions;
+import dev.intentapp.intentd.service.Executor;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.FileTracking;
 import dev.intentapp.intentd.service.GitCredential;
@@ -40,6 +41,7 @@ import dev.intentapp.intentd.service.HostService;
 import dev.intentapp.intentd.service.LiveChannels;
 import dev.intentapp.intentd.service.McpService;
 import dev.intentapp.intentd.service.ModelCatalog;
+import dev.intentapp.intentd.service.NodeGitHelper;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PluginService;
 import dev.intentapp.intentd.service.Presence;
@@ -47,6 +49,8 @@ import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.PrincipalService;
 import dev.intentapp.intentd.service.ProviderService;
 import dev.intentapp.intentd.service.PushRelay;
+import dev.intentapp.intentd.service.RemoteAgents;
+import dev.intentapp.intentd.service.RemoteMachines;
 import dev.intentapp.intentd.service.RepoConfigService;
 import dev.intentapp.intentd.service.RulesService;
 import dev.intentapp.intentd.service.ScriptMonitors;
@@ -122,6 +126,7 @@ public final class Main {
             case "stop" -> System.exit(call(socket, "system.shutdown", "{}"));
             case "version" -> System.out.println("intentd-java " + Version.DAEMON + " (protocol " + Version.PROTOCOL + ")");
             case "plugin-exec" -> System.exit(pluginExec(Arrays.copyOfRange(args, i + 1, args.length)));
+            case "git-remote-intent" -> System.exit(NodeGitHelper.run(Arrays.copyOfRange(args, i + 1, args.length)));
             case "git-credential" -> System.exit(GitCredential.runHelper(i + 1 < args.length ? args[i + 1] : "", socket));
             case "mcp-bridge" -> {
                 // stdio <-> TCP proxy to an agent's workspace MCP listener (token in INTENTD_MCP_BRIDGE_TOKEN).
@@ -302,6 +307,13 @@ public final class Main {
             agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
             new PushRelay(store, secrets, settings, workspaces, agents).register(router, events);
+            var executor = new Executor(store, agents, settings, cert, wss);
+            executor.useDataDir(dataDir.toAbsolutePath());
+            executor.register(router);
+            var remoteMachines = new RemoteMachines(store, events, secrets, executor);
+            remoteMachines.register(router);
+            new RemoteAgents(store, events, secrets, remoteMachines, workspaces, agents);
+            RemoteAgents.configureGitHooks(dataDir);
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
             agents.useApps(dataDir, providers, attachments, router);
             transfer.useAgents(agents, workspaces, setup, router);
