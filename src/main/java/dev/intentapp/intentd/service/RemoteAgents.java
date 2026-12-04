@@ -613,6 +613,17 @@ public final class RemoteAgents implements RemoteHost {
             }
             return rows.getFirst();
         }
+        if (first == null && DaemonMode.orchestrator() && walkOrder()
+                .stream()
+                .noneMatch(k -> "machine".equals(k.get("kind")))) {
+            // An orchestrator with no machine added: nowhere to run an agent.
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "placement-unavailable");
+            data.put("reason", "no-agent-machine");
+            data.put("retryable", false);
+            throw new RpcException(RpcException.INVALID_PARAMS, "placement-unavailable: Add a machine under Settings \u2192 Machines; agents on this backend only run on other machines.",
+                    data);
+        }
         throw first != null ? first : unavailable(false);
     }
 

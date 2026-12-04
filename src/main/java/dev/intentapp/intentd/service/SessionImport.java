@@ -133,6 +133,9 @@ final class SessionImport {
      * capabilities.
      */
     private Scratch openScratch(String provider, Path cwd) {
+        if (!DaemonMode.maySpawnProviderLocally()) {
+            throw DaemonMode.refusal("starting a provider adapter");
+        }
         var argv = new ArrayList<String>();
         Launch launch = null;
         Path processCwd = cwd;
@@ -353,6 +356,7 @@ final class SessionImport {
     }
 
     private Object list(Params p) {
+        DaemonMode.refuse("agent.importableSessions.list");
         var raw = p.raw();
         String provider = optStrStrict(raw, "provider");
         if (provider != null && SkillService.rustTrim(provider).isEmpty()) {
@@ -669,6 +673,7 @@ final class SessionImport {
 
     @SuppressWarnings("unchecked")
     private Object importSession(Params p) {
+        DaemonMode.refuse("agent.importSession");
         var raw = p.raw();
         String ws = AgentService.requireWorkspace(raw);
         String provider = GitService.requireStr(p, "provider");

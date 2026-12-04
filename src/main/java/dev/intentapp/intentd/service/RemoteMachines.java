@@ -383,7 +383,11 @@ public final class RemoteMachines {
         var local = new LinkedHashMap<String, Object>();
         local.put("kind", "local");
         local.put("name", backendName());
-        pending.add(local);
+        // An orchestrator's list has no "This computer" row.
+        boolean orchestrator = DaemonMode.orchestrator();
+        if (!orchestrator) {
+            pending.add(local);
+        }
         for (var row : store.tx(db -> store.rows(db, "SELECT id, name FROM exposed_machine ORDER BY added_at, id"))) {
             var m = new LinkedHashMap<String, Object>();
             m.put("kind", "machine");
@@ -393,7 +397,7 @@ public final class RemoteMachines {
         }
         var saved = savedOrder();
         var out = new ArrayList<Map<String, Object>>();
-        if (saved.stream().noneMatch(k -> "local".equals(k.get("kind")))) {
+        if (!orchestrator && saved.stream().noneMatch(k -> "local".equals(k.get("kind")))) {
             out.add(pending.removeFirst());
         }
         for (var key : saved) {

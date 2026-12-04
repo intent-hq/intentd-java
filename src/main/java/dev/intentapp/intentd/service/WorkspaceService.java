@@ -813,6 +813,51 @@ public final class WorkspaceService {
      * unless the root is pinned, else the root); never creates a folder.
      */
     /** The workspace's git checkout (its worktree), or null when it has none. */
+    /**
+     * {@code refuse_local_folder_on_orchestrator}: an orchestrator creates
+     * workspaces from GitHub or GitLab only; a repositoryPath passes only when
+     * it is exactly an existing git workspace's. Port difference: the repo
+     * cache path rule is not ported.
+     */
+    private void refuseLocalFolderOnOrchestrator(boolean plainFolder, boolean isNewRepo, String clonePath,
+            String worktreePath, String path, String repositoryPath) {
+        if (!DaemonMode.orchestrator()) {
+            return;
+        }
+        if (plainFolder
+                || isNewRepo
+                || nonEmpty(clonePath) != null
+                || nonEmpty(worktreePath) != null
+                || nonEmpty(path) != null) {
+            throw DaemonMode.localFolder();
+        }
+        String repo = nonEmpty(repositoryPath);
+        if (repo == null) {
+            return;
+        }
+        Path wanted;
+        try {
+            wanted = Path.of(repo.startsWith("~/") ? System.getProperty("user.home") + repo.substring(1) : repo).toRealPath();
+        } catch (IOException | RuntimeException e) {
+            throw DaemonMode.localFolder();
+        }
+        for (var r : store.tx(db -> store.rows(db, "SELECT repository_path, plain_folder FROM workspace WHERE repository_path IS NOT NULL AND lower(status) != 'deleted'"))) {
+            if (Boolean.TRUE.equals(r.get("plain_folder")) || Long.valueOf(1).equals(r.get("plain_folder"))) {
+                continue;
+            }
+            try {
+                if (Path.of((String) r.get("repository_path"))
+                        .toRealPath()
+                        .equals(wanted)) {
+                    return;
+                }
+            } catch (IOException | RuntimeException e) {
+                // a row whose folder is gone does not match
+            }
+        }
+        throw DaemonMode.localFolder();
+    }
+
     Path repositoryPath(String workspaceId) {
         var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
         if (w == null) {
@@ -1027,8 +1072,9 @@ public final class WorkspaceService {
         boolean plainFolder = createBool(raw, "plainFolder");
         boolean isNewRepo = createBool(raw, "isNewRepo");
         String githubUrl = createString(raw, "githubUrl");
-        createString(raw, "clonePath");
+        String clonePathArg = createString(raw, "clonePath");
         PlainFolder.validateCreateShape(raw);
+        refuseLocalFolderOnOrchestrator(plainFolder, isNewRepo, clonePathArg, worktreePath, path, repositoryPath);
         String prompt = null;
         Object agentPlan = null;
         Object rawAgent = raw.get("initialAgent");

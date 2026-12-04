@@ -1685,11 +1685,33 @@ public final class AgentService {
         new SessionImport(store, events, this).register(router);
     }
 
+    /**
+     * {@code refuse_local_agent_in_orchestrator_mode}: on an orchestrator, a
+     * local agent (created before the switch) never starts; remote agents and
+     * unknown ids (the caller reports them) pass.
+     */
+    void refuseLocalAgent(Object agentId, String what) {
+        if (!DaemonMode.orchestrator() || !(agentId instanceof String id)) {
+            return;
+        }
+        if (load(id) == null) {
+            return;
+        }
+        var r = remoteAgents;
+        if (r != null && r.placed(id)) {
+            return;
+        }
+        throw DaemonMode.refusal(what + " for agent " + id + ", which runs on this backend");
+    }
+
     /** agent.completeOnce (§5.32). */
     public void useCompleteOnce(Router router) {
         completeOnce = new CompleteOnce(store, this);
         router.register("host.providerTestPrompt",
                 (p, c) -> {
+                    if (DaemonMode.orchestrator()) {
+                        throw DaemonMode.refusal("the provider test prompt");
+                    }
                     if (!(p.raw().get("providerId") instanceof String id) || id.isEmpty()) {
                         throw new RpcException(-32602, "Missing required parameter: providerId", Map.of("code", "invalid-params"));
                     }
@@ -1845,7 +1867,11 @@ public final class AgentService {
         router.register("agent.create", (p, c) -> create(p.raw()));
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));
-        router.register("agent.sendMessage", (p, c) -> sendMessage(p.raw()));
+        router.register("agent.sendMessage",
+                (p, c) -> {
+                    refuseLocalAgent(p.raw().get("agentId"), "agent.sendMessage");
+                    return sendMessage(p.raw());
+                });
         router.register("agent.setGoal", (p, c) -> goals.setGoal(p.raw()));
         router.register("agent.dismissQuestions", (p, c) -> pending.dismissQuestions(p.raw()));
         router.register("agent.resolveProposal", (p, c) -> pending.resolveProposal(p.raw()));
@@ -1880,7 +1906,11 @@ public final class AgentService {
                 (p, c) ->
                         Map.of("session", getSession(requireAgentId(p.raw()))));
         router.register("agent.rename", (p, c) -> rename(p.raw()));
-        router.register("agent.setModel", (p, c) -> setModel(p.raw()));
+        router.register("agent.setModel",
+                (p, c) -> {
+                    refuseLocalAgent(p.raw().get("agentId"), "agent.setModel");
+                    return setModel(p.raw());
+                });
         router.register("agent.getModels",
                 (p, c) -> {
                     // Auggie's CLI catalog (skipped for now): an unavailable CLI is an empty list.
@@ -1900,9 +1930,17 @@ public final class AgentService {
         router.register("agent.getSessionStats", (p, c) -> sessionStats(p.raw()));
         router.register("agent.summary", (p, c) -> summary(p.raw()));
         router.register("agent.delegate", (p, c) -> wireDelegate(p.raw()));
-        router.register("agent.retry", (p, c) -> retry(p.raw()));
+        router.register("agent.retry",
+                (p, c) -> {
+                    refuseLocalAgent(p.raw().get("agentId"), "agent.retry");
+                    return retry(p.raw());
+                });
         router.register("agent.sendQueuedMessagesNow", (p, c) -> sendQueuedMessagesNow(p.raw()));
-        router.register("agent.editAndRegenerate", (p, c) -> editAndRegenerate(p.raw()));
+        router.register("agent.editAndRegenerate",
+                (p, c) -> {
+                    refuseLocalAgent(p.raw().get("agentId"), "agent.editAndRegenerate");
+                    return editAndRegenerate(p.raw());
+                });
         router.register(
                 "task.removeAgentFromAllTasks",
                 (p, c) -> {
@@ -1933,7 +1971,11 @@ public final class AgentService {
         router.register("agent.restore", (p, c) -> restore(p.raw()));
         router.register("agent.markSeen", (p, c) -> markSeen(p.raw()));
         router.register("agent.update", (p, c) -> update(p.raw()));
-        router.register("agent.queueMessage", (p, c) -> queueMessage(p.raw()));
+        router.register("agent.queueMessage",
+                (p, c) -> {
+                    refuseLocalAgent(p.raw().get("agentId"), "agent.queueMessage");
+                    return queueMessage(p.raw());
+                });
         router.register("agent.removeQueuedMessage", (p, c) -> removeQueuedMessage(p.raw()));
         router.register("agent.getSubscriptions",
                 (p, c) -> {
@@ -2882,6 +2924,15 @@ public final class AgentService {
             }
         }
         var remote = remoteAgents;
+        if (DaemonMode.orchestrator()) {
+            // Every agent of an orchestrator runs on another machine.
+            if (p.get("placement") instanceof Map<?, ?> pm && "local".equals(pm.get("target"))) {
+                DaemonMode.refuse("placement target \"local\"");
+            }
+            if (remote == null) {
+                DaemonMode.refuse("a local agent");
+            }
+        }
         // A remote agent's sub-agent with an open placement goes to its parent's machine first.
         Map<String, Object> machine = remote == null
                 ? null

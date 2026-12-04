@@ -101,8 +101,12 @@ public final class InterruptedAgents {
 
     void register(Router router) {
         router.register("agent.listInterrupted", (p, c) -> list());
-        router.register("agent.resolveInterrupted",
-                (p, c) -> resolve(ids(p.raw(), "resume"), ids(p.raw(), "abandon")));
+        router.register("agent.resolveInterrupted", (p, c) -> {
+            for (String id : ids(p.raw(), "resume")) {
+                agents.refuseLocalAgent(id, "resuming an interrupted agent");
+            }
+            return resolve(ids(p.raw(), "resume"), ids(p.raw(), "abandon"));
+        });
     }
 
     private static List<String> ids(Map<String, Object> p, String key) {

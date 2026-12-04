@@ -29,6 +29,7 @@ import dev.intentapp.intentd.service.ChatChannel;
 import dev.intentapp.intentd.service.Clients;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.CrossWorkspace;
+import dev.intentapp.intentd.service.DaemonMode;
 import dev.intentapp.intentd.service.DesktopControl;
 import dev.intentapp.intentd.service.DraftService;
 import dev.intentapp.intentd.service.EventSubscriptions;
@@ -256,6 +257,7 @@ public final class Main {
                 pins.put(Config.WS_PORT, new Pin((long) pinnedPort, "INTENTD_TCP_PORT"));
             }
             var settings = new SettingsService(config, secrets, store, events, pins);
+            DaemonMode.init(settings.effective("daemon.mode"));
             settings.onServerChanges(server::check, server::apply);
             settings.register(router);
             workspaces.useSettings(settings);

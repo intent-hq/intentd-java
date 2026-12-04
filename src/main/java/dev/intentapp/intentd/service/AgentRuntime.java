@@ -595,6 +595,10 @@ final class AgentRuntime {
         if (remote != null && remote.placed(s.id)) {
             return launchRemote(remote, s);
         }
+        if (!DaemonMode.maySpawnProviderLocally()) {
+            // One gate for every local provider spawn: an orchestrator's agents run only on other machines.
+            throw DaemonMode.refusal("starting a local agent");
+        }
         if (!"mock".equals(s.provider)) {
             return launchProvider(s);
         }

@@ -186,6 +186,7 @@ public final class Executor implements NodeEndpoints {
 
     private Object mint(Params params, Connection c) {
         requireOwner(c, "executor.mint");
+        DaemonMode.refuse("executor.mint");
         var p = params.raw();
         String backendId = textParam(p, "backendId", true);
         String backendName = textParam(p, "backendName", true);
@@ -309,6 +310,7 @@ public final class Executor implements NodeEndpoints {
 
     private Object inviteCreate(Params params, Connection c) {
         requireOwner(c, "executor.invite.create");
+        DaemonMode.refuse("executor.invite.create");
         var p = params.raw();
         String label = textParam(p, "label", false);
         long secs = DEFAULT_EXPIRES_SECS;
@@ -641,6 +643,11 @@ public final class Executor implements NodeEndpoints {
 
     @Override
     public void serveLink(String credentialId, NodeSocket socket) {
+        if (DaemonMode.orchestrator()) {
+            // An orchestrator never runs agents for another backend: every bind is refused after the token.
+            socket.close(1008, "node-link-orchestrator-mode");
+            return;
+        }
         Map<String, Object> hello;
         var t = traffic;
         Peer tp = t == null ? null : trafficPeer(credentialId);
