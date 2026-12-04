@@ -204,6 +204,17 @@ public final class SetupService {
 
     // ---- the setup stage ----------------------------------------------------------------------
 
+    /**
+     * {@code record_setup_skipped} + the completion: an imported workspace runs
+     * no setup stage.
+     */
+    void markSkipped(String ws) {
+        var finished = new LinkedHashMap<String, Object>();
+        finished.put("finishedAt", Ids.now());
+        record(ws, "skipped", finished);
+        completed(ws, false, null);
+    }
+
     private void record(String ws, String state, Map<String, Object> extra) {
         var m = new LinkedHashMap<String, Object>();
         m.put("state", state);

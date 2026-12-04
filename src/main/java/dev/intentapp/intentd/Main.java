@@ -258,7 +258,7 @@ public final class Main {
             agents.useHostMethods(settings, secrets, router);
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
             agents.useApps(dataDir, providers, attachments, router);
-            transfer.useAgents(agents, workspaces, router);
+            transfer.useAgents(agents, workspaces, setup, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);
             agents.useDiscussions(router);

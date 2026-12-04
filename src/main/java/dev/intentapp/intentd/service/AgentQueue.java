@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -58,6 +59,39 @@ final class AgentQueue {
                 live.computeIfAbsent((String) r.get("agent_id"), k -> new ArrayList<>()).add(q);
             }
         }
+    }
+
+    /**
+     * {@code rehydrate_agent_queues} for imported agents: those with no live
+     * queue yet.
+     */
+    @SuppressWarnings("unchecked")
+    int rehydrateFor(Collection<String> agentIds) {
+        int loaded = 0;
+        for (String agentId : agentIds) {
+            var rows = store.tx(db -> store.rows(db, "SELECT payload, turn_id FROM agent_queue WHERE agent_id = ? ORDER BY position", agentId));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            synchronized (lock) {
+                if (live.containsKey(agentId) && !live.get(agentId).isEmpty()) {
+                    continue;
+                }
+                for (var r : rows) {
+                    if (!(Json.parse((String) r.get("payload")) instanceof Map<?, ?> p)) {
+                        continue;
+                    }
+                    var q = QueuedMessage.fromPayload((Map<String, Object>) p);
+                    if (r.get("turn_id") instanceof String t && !t.isEmpty()) {
+                        q.turnId = t;
+                    }
+                    submissionOrder.accumulateAndGet(q.submissionOrder, Math::max);
+                    live.computeIfAbsent(agentId, k -> new ArrayList<>()).add(q);
+                    loaded++;
+                }
+            }
+        }
+        return loaded;
     }
 
     record Enqueued(QueuedMessage entry, int position) {}

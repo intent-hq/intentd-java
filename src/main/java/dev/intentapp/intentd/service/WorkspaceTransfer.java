@@ -103,11 +103,13 @@ public final class WorkspaceTransfer {
      * The export and import halves, which need the agents and workspaces (late
      * wiring).
      */
-    public void useAgents(AgentService agents, WorkspaceService workspaces, Router router) {
+    public void useAgents(AgentService agents, WorkspaceService workspaces, SetupService setup,
+                          Router router) {
         export = new TransferExport(store, events, this, agents, workspaces, files,
                 assetsRoot);
         export.register(router);
         export.sweepStaleStaging();
+        new TransferImport(store, events, workspaces, agents, assetsRoot, setup).register(router);
     }
 
     // ---- plan ------------------------------------------------------------------------------

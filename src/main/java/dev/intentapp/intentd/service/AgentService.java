@@ -1661,6 +1661,31 @@ public final class AgentService {
         new AppLibrary(store, events, dataDir, this, providers, attachments).register(router);
     }
 
+    /**
+     * {@code rehydrate_after_import}: the imported agents' queues, then the
+     * idempotent boot loaders (completion watches, event subscriptions,
+     * hooks); PR monitors are read from the store by their ticker. Delegation
+     * groups are not rehydrated by this port.
+     */
+    Map<String, Object> rehydrateImported(Collection<String> agentIds, String workspaceId) {
+        int queues = runtime.queue == null ? 0 : runtime.queue.rehydrateFor(agentIds);
+        int watches = runtime.watches == null ? 0 : runtime.watches.healOnStartup();
+        int subs = runtime.subscriptions == null ? 0 : runtime.subscriptions.healOnStartup();
+        int hooks = runtime.hooks == null ? 0 : runtime.hooks.rehydrate();
+        long monitors = store.tx(db -> store.rows(db, "SELECT COUNT(*) AS n FROM pr_monitor WHERE workspace_id = ? AND state = 'active'", workspaceId))
+                             .getFirst()
+                             .get("n") instanceof Number n
+                ? n.longValue() : 0;
+        var out = new LinkedHashMap<String, Object>();
+        out.put("hooks", (long) hooks);
+        out.put("eventSubscriptions", (long) subs);
+        out.put("prMonitors", monitors);
+        out.put("agentQueues", (long) queues);
+        out.put("delegationGroups", 0L);
+        out.put("completionWatches", (long) watches);
+        return out;
+    }
+
     /** The agents with a turn in flight. */
     Set<String> busyAgentIds() {
         return new HashSet<>(runtime.busyAgents());
