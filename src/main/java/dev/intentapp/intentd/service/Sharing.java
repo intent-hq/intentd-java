@@ -481,6 +481,16 @@ public final class Sharing {
         if (wss != null) {
             wss.server().useInviteEndpoint(this::inviteFrame);
             wss.server().useCredentials(this::resolveCredential);
+            wss.server().useGuestLimits(
+                    () ->
+                            new long[] {
+                                settings != null && settings.effective("sharing.maxGuestConnections") instanceof Number n
+                                        ? n.longValue()
+                                        : 40,
+                                settings != null && settings.effective("sharing.maxConnectionsPerGuest") instanceof Number n
+                                        ? n.longValue()
+                                        : 4
+                            });
             wss.server().useHostMembership(pid -> {
                 try {
                     return !hostRole(pid).equals("guest");

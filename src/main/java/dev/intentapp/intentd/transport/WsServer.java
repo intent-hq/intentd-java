@@ -31,6 +31,7 @@ import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -268,7 +269,11 @@ public final class WsServer {
             }
             switch (request.path()) {
                 case "/health" -> {
-                    String body = "{\"status\":\"ok\",\"clients\":" + clientCount() + "}";
+                    String body = "{\"status\":\"ok\",\"clients\":"
+                            + clientCount()
+                            + ",\"guestConnections\":"
+                            + guestConnections()
+                            + "}";
                     respond(out, 200, "OK", "application/json", body);
                     socket.close();
                 }
@@ -330,6 +335,35 @@ public final class WsServer {
             socket.close();
             return;
         }
+        // Guest connection caps (intentd GuestRegistry): a non-owner credential takes a
+        // listener-wide seat (sharing.maxGuestConnections) and one of its own
+        // (sharing.maxConnectionsPerGuest) before the 101; either spent is 503. The seats are
+        // returned when the connection ends. The owner token is never counted.
+        if (guest != null && !admitGuest(guest)) {
+            out.write(("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\nRetry-After: " + GUEST_CAP_RETRY_AFTER_SECS + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            socket.close();
+            return;
+        }
+        try {
+            accepted(socket, in, out, request, guest, admitted,
+                    tunnel);
+        } finally {
+            if (guest != null) {
+                releaseGuest(guest);
+            }
+        }
+    }
+
+    private void accepted(
+            Socket socket,
+            InputStream in,
+            OutputStream out,
+            Request request,
+            String guest,
+            String admitted,
+            boolean tunnel)
+            throws IOException {
         String key = request.header("sec-websocket-key");
         boolean isUpgrade = "GET".equals(request.method())
                 && "websocket".equalsIgnoreCase(request.header("upgrade"))
@@ -389,6 +423,55 @@ public final class WsServer {
             connection.run();
         } finally {
             connections.remove(connection);
+        }
+    }
+
+    /** intentd's {@code GUEST_CAP_RETRY_AFTER_SECS}. */
+    static final int GUEST_CAP_RETRY_AFTER_SECS = 30;
+
+    private volatile Supplier<long[]> guestLimits = () -> new long[] {40, 4};
+    private final Map<String, Integer> guestSeats = new HashMap<>();
+    private int guestTotal;
+
+    /**
+     * The live {@code [sharing.maxGuestConnections,
+     * sharing.maxConnectionsPerGuest]} (0 = unlimited), read at every
+     * admission.
+     */
+    public void useGuestLimits(Supplier<long[]> limits) {
+        this.guestLimits = limits;
+    }
+
+    private boolean admitGuest(String principalId) {
+        long[] caps = guestLimits.get();
+        synchronized (guestSeats) {
+            int held = guestSeats.getOrDefault(principalId, 0);
+            if ((caps[0] != 0 && guestTotal >= caps[0])
+                    || (caps[1] != 0 && held >= caps[1])) {
+                return false;
+            }
+            guestTotal++;
+            guestSeats.put(principalId, held + 1);
+            return true;
+        }
+    }
+
+    private void releaseGuest(String principalId) {
+        synchronized (guestSeats) {
+            guestTotal = Math.max(0, guestTotal - 1);
+            int held = guestSeats.getOrDefault(principalId, 0) - 1;
+            if (held <= 0) {
+                guestSeats.remove(principalId);
+            } else {
+                guestSeats.put(principalId, held);
+            }
+        }
+    }
+
+    /** Guest connections admitted now (the {@code /health} count). */
+    public int guestConnections() {
+        synchronized (guestSeats) {
+            return guestTotal;
         }
     }
 
