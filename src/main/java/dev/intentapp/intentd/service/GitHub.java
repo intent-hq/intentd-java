@@ -107,13 +107,7 @@ final class GitHub {
      */
     static GitHub open(SecretStore secrets) {
         var skipped = new ArrayList<String>();
-        String token = storedToken(secrets, skipped);
-        if (token == null) {
-            token = envToken(skipped);
-        }
-        if (token == null) {
-            token = ghToken(skipped);
-        }
+        String token = resolve("auto", secrets, skipped);
         if (token == null) {
             String msg = "github: no token found (set sourceControl.github.token, GITHUB_TOKEN/GH_TOKEN, or authenticate with `gh auth login`)";
             if (!skipped.isEmpty()) {
@@ -123,6 +117,68 @@ final class GitHub {
         }
         return new GitHub(apiBase(), token);
     }
+
+    /**
+     * {@code token::resolve_detailed}: one source ({@code explicit}, {@code
+     * env}, {@code gh-cli}) or, for {@code auto}, the stored token, then the
+     * environment, then {@code gh auth token}.
+     */
+    static String resolve(String source, SecretStore secrets, List<String> skipped) {
+        return switch (source) {
+            case "explicit" -> storedToken(secrets, skipped);
+            case "env" -> envToken(skipped);
+            case "gh-cli" -> ghToken(skipped);
+            default -> {
+                String token = storedToken(secrets, skipped);
+                if (token == null) {
+                    token = envToken(skipped);
+                }
+                if (token == null) {
+                    token = ghToken(skipped);
+                }
+                yield token;
+            }
+        };
+    }
+
+    /** {@code usable_token}: trimmed, non-empty, no control characters. */
+    static String usableToken(String token) {
+        if (token == null) {
+            return null;
+        }
+        String t = token.strip();
+        if (t.isEmpty() || t.codePoints().anyMatch(Character::isISOControl)) {
+            return null;
+        }
+        return t;
+    }
+
+    /** {@code is_https_github_url}. */
+    static boolean isHttpsGithubUrl(String url) {
+        if (url.length() < 8 || !url.substring(0, 8).equalsIgnoreCase("https://")) {
+            return false;
+        }
+        String rest = url.substring(8);
+        int end = rest.length();
+        for (char c : new char[] {'/', '?', '#'}) {
+            int i = rest.indexOf(c);
+            if (i >= 0 && i < end) {
+                end = i;
+            }
+        }
+        String authority = rest.substring(0, end);
+        String host = authority.substring(authority.lastIndexOf('@') + 1);
+        int colon = host.indexOf(':');
+        if (colon >= 0) {
+            host = host.substring(0, colon);
+        }
+        return host.equalsIgnoreCase("github.com");
+    }
+
+    /** {@code token_helper_config}: git reads the token from the environment. */
+    static final String TOKEN_ENV = "INTENT_GIT_GITHUB_TOKEN";
+
+    static final String TOKEN_HELPER_CONFIG = "credential.https://github.com.helper=!f() { test \"$1\" = get || exit 0; printf 'username=x-access-token\\npassword=%s\\n' \"$" + TOKEN_ENV + "\"; }; f";
 
     /** {@code resolve_api_base_uri}, else api.github.com. */
     static String apiBase() {

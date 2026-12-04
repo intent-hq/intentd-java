@@ -252,6 +252,7 @@ public final class Main {
             agents.useUsageStats(router);
             agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
+            agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);
             agents.useDiscussions(router);

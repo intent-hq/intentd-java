@@ -780,6 +780,21 @@ public final class WorkspaceService {
     }
 
     /** {@code resolve_workspaces_parent}. */
+    /**
+     * The repo cache's parent for reads ({@code configured_worktrees_location}
+     * unless the root is pinned, else the root); never creates a folder.
+     */
+    public Path cacheReadParent() {
+        String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
+        if (!rootPinned && !location.isEmpty()) {
+            var dir = Path.of(expandTilde(location));
+            if (dir.isAbsolute()) {
+                return dir;
+            }
+        }
+        return bootRoot;
+    }
+
     Path workspacesParent() {
         String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
         if (rootPinned || location.isEmpty()) {

@@ -29,6 +29,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -1643,6 +1644,16 @@ public final class AgentService {
     /** host.executionContext, workspace.findRepositories. */
     public void useHostMethods(SettingsService settings, SecretStore secrets, Router router) {
         new HostMethods(settings, this, secrets).register(router);
+    }
+
+    /**
+     * The {@code github.*} methods; {@code cacheParent} is the repo cache's
+     * parent folder.
+     */
+    public void useGitHub(SettingsService settings, SecretStore secrets, Supplier<Path> cacheParent,
+                          Router router) {
+        new GitHubMethods(secrets, settings, cacheParent, events).register(router);
+        new PrRefresh(store, events, secrets).register(router);
     }
 
     /** accept-changes.* (§5.18). */

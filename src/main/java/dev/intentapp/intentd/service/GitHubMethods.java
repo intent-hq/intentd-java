@@ -1,15 +1,32 @@
 package dev.intentapp.intentd.service;
 
+import java.io.File;
+import java.io.IOException;
+import java.lang.ProcessBuilder.Redirect;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.config.Toml;
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -18,6 +35,7 @@ import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.Pull;
 import dev.intentapp.intentd.service.GitHub.ScError;
 import dev.intentapp.intentd.service.GitHub.User;
+import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 
 /**
  * The repo-addressed {@code github.*} surface (PROTOCOL §5.27; {@code
@@ -32,10 +50,24 @@ final class GitHubMethods {
     static final int OWNER_ORG_PAGE_SIZE = 100;
     static final int OWNER_ORG_MAX_PAGES = 10;
 
-    private final SecretStore secrets;
+    /**
+     * Java-port test seam: the base of the cold-cache {@code git ls-remote}
+     * (intentd's builder field).
+     */
+    static final String LS_REMOTE_BASE_ENV = "INTENTD_TEST_BRANCHES_LS_REMOTE_BASE";
 
-    GitHubMethods(SecretStore secrets) {
+    private final SecretStore secrets;
+    private final SettingsService settings;
+    private final Supplier<Path> cacheParent;
+
+    private final GitHubAuth auth;
+
+    GitHubMethods(SecretStore secrets, SettingsService settings, Supplier<Path> cacheParent,
+                  EventBus events) {
         this.secrets = secrets;
+        this.settings = settings;
+        this.cacheParent = cacheParent;
+        this.auth = new GitHubAuth(secrets, settings, events);
     }
 
     private <T> T call(Function<GitHub, T> body) {
@@ -48,6 +80,17 @@ final class GitHubMethods {
 
     void register(Router router) {
         router.register("github.authStatus", (p, c) -> authStatus());
+        router.register("github.connect", (p, c) -> auth.connect());
+        router.register("github.cancelAuth",
+                (p, c) -> {
+                    // Only an omitted flowId is the unscoped cancel.
+                    Object id = p.raw().get("flowId");
+                    if (p.raw().containsKey("flowId") && !(id instanceof String)) {
+                        throw RpcException.invalidParams("flowId must be a string");
+                    }
+                    return auth.cancel((String) id);
+                });
+        router.register("github.revoke", (p, c) -> auth.revoke());
         router.register("github.getUser",
                 (p, c) ->
                         call(gh -> Map.of("user", userWire(gh.user()))));
@@ -68,6 +111,9 @@ final class GitHubMethods {
         router.register("github.issues.get", (p, c) -> issuesGet(p));
         router.register("github.issues.list", (p, c) -> issuesList(p));
         router.register("github.pulls.search", (p, c) -> pullsSearch(p));
+        router.register("github.repoConfig.get", (p, c) -> repoConfigGet(p));
+        router.register("github.relatedRepos.list", (p, c) -> relatedReposList(p));
+        router.register("github.branches.listCached", (p, c) -> branchesListCached(p));
         router.register("github.issues.search", (p, c) -> issuesSearch(p));
         router.register("github.pulls.checks", (p, c) -> pullsChecks(p));
         router.register("github.pulls.reviews", (p, c) -> pullsReviews(p));
@@ -204,8 +250,7 @@ final class GitHubMethods {
 
     /**
      * {@code github_auth_status}: a missing or rejected token is {@code
-     * isConfigured: false}. No device flow runs in this port, so {@code
-     * oauthUrl} is empty and {@code deviceFlow} null.
+     * isConfigured: false}; the resident device flow rides along.
      */
     Map<String, Object> authStatus() {
         boolean configured;
@@ -214,13 +259,7 @@ final class GitHubMethods {
         } catch (ScError e) {
             configured = false;
         }
-        var out = new LinkedHashMap<String, Object>();
-        out.put("isConfigured", configured);
-        out.put("oauthUrl", "");
-        out.put("configuredButNeedsUpdate", false);
-        out.put("updatedScopes", "");
-        out.put("deviceFlow", null);
-        return out;
+        return auth.statusWire(configured);
     }
 
     /** {@code build_user_search_query}. */
@@ -1474,5 +1513,420 @@ final class GitHubMethods {
                     var page = req.finish(issues, next);
                     return page("issues", page.items(), page.nextToken());
                 });
+    }
+
+    // ---- repository files ------------------------------------------------------------------
+
+    /**
+     * {@code get_file_content}: the UTF-8 text of one file, null when GitHub
+     * answers 404; directory or mis-encoded payloads are decode errors.
+     */
+    static String fileContent(GitHub gh, String owner, String repo,
+            String path, String ref) {
+        List<String[]> params = null;
+        if (ref != null) {
+            params = new ArrayList<>();
+            params.add(new String[] {"ref", ref});
+        }
+        Object v;
+        try {
+            v = gh.get(GitHub.repoPath(owner, repo, "/contents/" + encodePathSegments(path)), params);
+        } catch (ScError e) {
+            if (e.kind == Kind.NOT_FOUND) {
+                return null;
+            }
+            throw e;
+        }
+        if (v instanceof List<?>) {
+            throw new ScError(Kind.DECODE, "contents path is a directory, not a file");
+        }
+        if (!(GitHub.at(v, "content") instanceof String content)) {
+            throw new ScError(Kind.DECODE, "contents payload missing string `content`");
+        }
+        String encoding = GitHub.at(v, "encoding") instanceof String e ? e : "base64";
+        if (!encoding.equals("base64")) {
+            throw new ScError(Kind.DECODE, "unsupported contents encoding " + Toml.rustDebug(encoding));
+        }
+        var compact = new StringBuilder();
+        content.codePoints()
+               .filter(c -> !Plugins.rustWhitespace(c))
+               .forEach(compact::appendCodePoint);
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(compact.toString());
+        } catch (IllegalArgumentException e) {
+            throw new ScError(Kind.DECODE, "invalid base64 in contents payload: " + e.getMessage());
+        }
+        var decoder = StandardCharsets.UTF_8.newDecoder();
+        try {
+            return decoder.decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException e) {
+            throw new ScError(Kind.DECODE, "contents payload is not UTF-8");
+        }
+    }
+
+    /**
+     * {@code github_repo_config_get}: the remote {@code .intent/config.json},
+     * read tolerantly.
+     */
+    Map<String, Object> repoConfigGet(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        String ref = optStr(p, "ref");
+        return call(
+                gh -> {
+                    var out = new LinkedHashMap<String, Object>();
+                    String text;
+                    try {
+                        text = fileContent(gh, owner, repo, ".intent/config.json", ref);
+                    } catch (ScError e) {
+                        if (e.kind != Kind.DECODE) {
+                            throw e;
+                        }
+                        out.put("config", RepoConfigFile.normalize(new LinkedHashMap<>()));
+                        out.put("exists", true);
+                        return out;
+                    }
+                    if (text == null) {
+                        out.put("config", null);
+                        out.put("exists", false);
+                        return out;
+                    }
+                    out.put("config", tolerantConfig(text));
+                    out.put("exists", true);
+                    return out;
+                });
+    }
+
+    /** {@code parse_repo_config_tolerant}. */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> tolerantConfig(String text) {
+        try {
+            if (Json.parse(text) instanceof Map<?, ?> m) {
+                return RepoConfigFile.normalize((Map<String, Object>) m);
+            }
+        } catch (RuntimeException e) {
+            // Tolerant: invalid JSON or a schema mismatch is the empty config.
+        }
+        return RepoConfigFile.normalize(new LinkedHashMap<>());
+    }
+
+    /**
+     * {@code github_related_repos_list}: GitHub submodules from {@code
+     * .gitmodules}.
+     */
+    Map<String, Object> relatedReposList(Params p) {
+        String[] slug = requireRepoSlug(p);
+        String ref = optStr(p, "ref");
+        return call(gh -> {
+            String text;
+            try {
+                text = fileContent(gh, slug[0], slug[1], ".gitmodules", ref);
+            } catch (ScError e) {
+                if (e.kind != Kind.DECODE) {
+                    throw e;
+                }
+                text = null;
+            }
+            var repos = new ArrayList<Object>();
+            if (text != null) {
+                for (String[] r : relatedRepos(text, slug)) {
+                    var m = new LinkedHashMap<String, Object>();
+                    m.put("owner", r[0]);
+                    m.put("repo", r[1]);
+                    m.put("path", r[2]);
+                    repos.add(m);
+                }
+            }
+            return Map.of("repos", repos);
+        });
+    }
+
+    static final int RELATED_REPOS_CAP = 5;
+
+    /** {@code github_repo_from_gitmodules_url}. */
+    static RepoRef gitmodulesRepo(String url) {
+        String u = SkillService.rustTrim(url);
+        if (u.startsWith("./") || u.startsWith("../")) {
+            return null;
+        }
+        GitRemoteUrl parsed = GitRemoteUrl.parse(u);
+        if (parsed == null && !u.contains("://")) {
+            parsed = GitRemoteUrl.parse("https://" + u);
+        }
+        return parsed == null ? null : parsed.githubRepo();
+    }
+
+    /**
+     * {@code related_repos_from_gitmodules}: [owner, repo, path] rows, at most
+     * five.
+     */
+    static List<String[]> relatedRepos(String content, String[] parent) {
+        var out = new ArrayList<String[]>();
+        String[] section = null;
+        for (String raw : content.split("\\r?\\n", -1)) {
+            String line = SkillService.rustTrim(raw);
+            if (line.startsWith("#") || line.startsWith(";")) {
+                continue;
+            }
+            if (line.startsWith("[")) {
+                flushSection(section, parent, out);
+                section = isSubmoduleHeader(line) ? new String[2] : null;
+                continue;
+            }
+            if (section == null) {
+                continue;
+            }
+            int eq = line.indexOf('=');
+            if (eq < 0) {
+                continue;
+            }
+            String value = gitConfigValue(line.substring(eq + 1));
+            if (value == null) {
+                continue;
+            }
+            String key = SkillService.rustTrim(line.substring(0, eq));
+            if (key.equalsIgnoreCase("path")) {
+                section[0] = value;
+            } else if (key.equalsIgnoreCase("url")) {
+                section[1] = value;
+            }
+        }
+        flushSection(section, parent, out);
+        return out.size() > RELATED_REPOS_CAP ? new ArrayList<>(out.subList(0, RELATED_REPOS_CAP)) : out;
+    }
+
+    private static void flushSection(String[] section, String[] parent, List<String[]> out) {
+        if (section == null || section[0] == null || section[1] == null) {
+            return;
+        }
+        var repo = gitmodulesRepo(section[1]);
+        if (repo == null) {
+            return;
+        }
+        String[] r = {repo.owner(), repo.name()};
+        if (sameRepo(r, parent) || out.stream().anyMatch(e -> sameRepo(e, r))) {
+            return;
+        }
+        out.add(new String[] {repo.owner(), repo.name(), section[0]});
+    }
+
+    private static boolean isSubmoduleHeader(String line) {
+        String rest = line.substring(1);
+        int end = 0;
+        while (end < rest.length()) {
+            int c = rest.codePointAt(end);
+            if (Plugins.rustWhitespace(c) || c == ']') {
+                break;
+            }
+            end += Character.charCount(c);
+        }
+        return rest.substring(0, end).equalsIgnoreCase("submodule");
+    }
+
+    /** {@code git_config_value}: quotes, escapes and inline comments. */
+    static String gitConfigValue(String raw) {
+        var out = new StringBuilder();
+        String t = SkillService.rustTrim(raw);
+        boolean inQuotes = false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '\\') {
+                if (i + 1 >= t.length()) {
+                    return null;
+                }
+                char esc = t.charAt(++i);
+                out.append(switch (esc) {
+                    case 'n' -> '\n';
+                    case 't' -> '\t';
+                    case 'b' -> '\b';
+                    default -> esc;
+                });
+            } else if (c == '"') {
+                inQuotes = !inQuotes;
+            } else if ((c == '#' || c == ';') && !inQuotes) {
+                break;
+            } else {
+                out.append(c);
+            }
+        }
+        if (inQuotes) {
+            return null;
+        }
+        String value = SkillService.rustTrim(out.toString());
+        return value.isEmpty() ? null : value;
+    }
+
+    // ---- cached branches -------------------------------------------------------------------
+
+    /**
+     * {@code github_branches_list_cached}: the repo cache's remote branches,
+     * else one {@code git ls-remote}; never an error past the params.
+     */
+    Map<String, Object> branchesListCached(Params p) {
+        String owner = requireStr(p, "owner");
+        String repo = requireStr(p, "repo");
+        RepoCache.validateSegment("owner", owner);
+        RepoCache.validateSegment("repo", repo);
+        var cached = cachedBranches(RepoCache.cachePath(RepoCache.cacheRoot(cacheParent.get()), owner, repo), owner, repo);
+        if (cached != null) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("cached", true);
+            out.put("source", "cache");
+            out.put("branches", cached.getKey());
+            if (cached.getValue() != null) {
+                out.put("defaultBranch", cached.getValue());
+            }
+            return out;
+        }
+        String override = System.getenv(LS_REMOTE_BASE_ENV);
+        String base = override != null && !override.isEmpty()
+                ? override
+                : "https://github.com";
+        String url = base + "/" + owner + "/" + repo + ".git";
+        String token = null;
+        if (GitHub.isHttpsGithubUrl(url)) {
+            String source = settings == null
+                    ? null
+                    : settings.effective("sourceControl.github.tokenSource") instanceof String s ? s : null;
+            token = GitHub.usableToken(GitHub.resolve(source == null ? "auto" : source, secrets,
+                    new ArrayList<>()));
+        }
+        var remote = lsRemote(url, token);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("cached", false);
+        if (remote == null) {
+            out.put("branches", List.of());
+            return out;
+        }
+        out.put("source", "ls-remote");
+        out.put("branches", remote.getKey());
+        if (remote.getValue() != null) {
+            out.put("defaultBranch", remote.getValue());
+        }
+        return out;
+    }
+
+    /**
+     * {@code list_cached_branches}: null unless the cache is a clone of this
+     * GitHub repo and its lock is free.
+     */
+    static Entry<List<String>, String> cachedBranches(Path cache, String owner, String repo) {
+        if (!Files.isDirectory(cache)) {
+            return null;
+        }
+        var lock = RepoCache.lockFor(cache);
+        if (!lock.tryLock()) {
+            return null;
+        }
+        try {
+            var origin = GitCli.run(cache, "config", "--get", "remote.origin.url");
+            if (!origin.ok()) {
+                return null;
+            }
+            var slug = GitRemoteUrl.github(origin.out().strip());
+            if (slug == null || !sameRepo(new String[] {slug.owner(), slug.name()},
+                    new String[] {owner, repo})) {
+                return null;
+            }
+            var refs = GitCli.run(cache, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/");
+            if (!refs.ok()) {
+                return null;
+            }
+            var branches = new ArrayList<String>();
+            for (String l : refs.out().split("\n")) {
+                if (l.startsWith("refs/remotes/origin/")) {
+                    String name = l.substring("refs/remotes/origin/".length());
+                    if (!name.equals("HEAD") && !name.isEmpty()) {
+                        branches.add(name);
+                    }
+                }
+            }
+            Collections.sort(branches);
+            String def = null;
+            var head = GitCli.run(cache, "symbolic-ref", "-q", "refs/remotes/origin/HEAD");
+            if (head.ok() && head.out()
+                                 .strip()
+                                 .startsWith("refs/remotes/origin/")) {
+                def = head.out()
+                          .strip()
+                          .substring("refs/remotes/origin/".length());
+            }
+            return new SimpleEntry<>(branches, def);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * {@code ls_remote_branches}: branches and the default from one {@code git
+     * ls-remote}, or null.
+     */
+    static Entry<List<String>, String> lsRemote(String url, String token) {
+        var cmd = new ArrayList<String>();
+        cmd.add("git");
+        if (token != null) {
+            cmd.add("-c");
+            cmd.add(GitHub.TOKEN_HELPER_CONFIG);
+        }
+        cmd.addAll(List.of("ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"));
+        try {
+            var pb = new ProcessBuilder(cmd);
+            pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+            if (token != null) {
+                pb.environment().put(GitHub.TOKEN_ENV, token);
+            }
+            pb.redirectInput(Redirect.from(new File("/dev/null")));
+            pb.redirectError(Redirect.DISCARD);
+            var proc = pb.start();
+            var stdout = new CompletableFuture<String>();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    stdout.complete(new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    stdout.complete("");
+                }
+            });
+            if (!proc.waitFor(10, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+                return null;
+            }
+            if (proc.exitValue() != 0) {
+                return null;
+            }
+            return parseLsRemote(stdout.get(5, TimeUnit.SECONDS));
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }
+    }
+
+    /** {@code parse_ls_remote}. */
+    static Entry<List<String>, String> parseLsRemote(String stdout) {
+        var branches = new TreeSet<String>();
+        String def = null;
+        for (String line : stdout.split("\n")) {
+            if (line.startsWith("ref: ")) {
+                String rest = line.substring(5);
+                if (rest.endsWith("\tHEAD")) {
+                    String target = rest.substring(0, rest.length() - 5);
+                    if (target.startsWith("refs/heads/")) {
+                        def = target.substring("refs/heads/".length());
+                    }
+                }
+                continue;
+            }
+            int tab = line.indexOf('\t');
+            if (tab < 0) {
+                continue;
+            }
+            String ref = line.substring(tab + 1);
+            if (ref.startsWith("refs/heads/")) {
+                branches.add(ref.substring("refs/heads/".length()));
+            }
+        }
+        return new SimpleEntry<>(new ArrayList<>(branches), def);
     }
 }
