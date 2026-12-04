@@ -9,6 +9,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,6 +23,8 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1013,6 +1016,14 @@ final class AgentRuntime {
                 && init.get("_meta") instanceof Map<?, ?> meta
                 && meta.get("steering") instanceof Map<?, ?> st
                 && Boolean.TRUE.equals(st.get("supported"));
+        // method_for: Antigravity (agy acp) does not advertise steering but steers with a second
+        // concurrent session/prompt.
+        String base = s.provider == null
+                ? ""
+                : s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+        l.steerConcurrent = !advertised && ANTIGRAVITY_PROVIDER.equals(base);
+        steerHandoffs.remove(s.id);
+        advertised = advertised || l.steerConcurrent;
         l.steerable = advertised;
         Boolean prev = steerables.put(s.id, advertised);
         if (prev == null ? advertised : prev != advertised) {
@@ -1053,12 +1064,6 @@ final class AgentRuntime {
         return "live";
     }
 
-    /**
-     * {@code deliver_steer} ({@code _session/steering}): true when the adapter
-     * injected the content into the running turn; false means the caller
-     * falls back to an ordinary (queued) send. Port difference: the running
-     * turn is not split, so its assistant row lands after the steered row.
-     */
     /**
      * {@code split_turn_for_steer}: before a steer, the running turn persists
      * its output so far as its own assistant row and continues in a new one,
@@ -1109,6 +1114,16 @@ final class AgentRuntime {
     }
 
     boolean deliverSteer(String agentId, String text) {
+        return deliverSteer(agentId, text, null, null, null);
+    }
+
+    /**
+     * {@code deliver_steer}: the steer prompt is the composed text, then the
+     * message's resolved image and file attachments, then its note references,
+     * as an ordinary turn's prompt.
+     */
+    boolean deliverSteer(String agentId, String text, Object imageBlocks,
+                         Object fileBlocks, Object noteIds) {
         Live l = live.get(agentId);
         if (l == null || l.acpSessionId == null) {
             return false;
@@ -1116,9 +1131,34 @@ final class AgentRuntime {
         var block = new LinkedHashMap<String, Object>();
         block.put("type", "text");
         block.put("text", text);
+        var prompt = new ArrayList<Object>();
+        prompt.add(block);
+        Session owner = l.session;
+        prompt.addAll(Attachments.promptBlocks(store, imageBlocks, fileBlocks));
+        if (owner != null) {
+            prompt.addAll(TurnContext.noteReferenceBlocks(store, owner.workspaceId, noteIds));
+        }
+        if (l.steerConcurrent) {
+            // Arm the handoff before the write: the running prompt resolves within milliseconds of this one.
+            var handoff = new CompletableFuture<PromptOutcome>();
+            steerHandoffs.computeIfAbsent(agentId, k -> new ConcurrentLinkedDeque<>()).add(handoff);
+            String sessionId = l.acpSessionId;
+            Thread.ofVirtual()
+                    .name("steer-handoff-" + agentId)
+                    .start(() -> {
+                        try {
+                            handoff.complete(AcpSession.prompt(l.conn, sessionId, prompt, l.activity));
+                        } catch (AcpConnection.Failure f) {
+                            handoff.completeExceptionally(f);
+                        } catch (RuntimeException e) {
+                            handoff.completeExceptionally(e);
+                        }
+                    });
+            return true;
+        }
         var params = new LinkedHashMap<String, Object>();
         params.put("sessionId", l.acpSessionId);
-        params.put("prompt", List.of(block));
+        params.put("prompt", prompt);
         params.put("_meta", Map.of("steering", Map.of("idleBehavior", "promptRequired")));
         try {
             Object r = l.conn.request(STEERING_METHOD, params, STEERING_TIMEOUT);
@@ -1131,6 +1171,40 @@ final class AgentRuntime {
             LOG.warning("steer request failed; delivering as an ordinary send: " + agentId + ": " + f.getMessage());
             return false;
         }
+    }
+
+    /** {@code ANTIGRAVITY_PROVIDER}. */
+    static final String ANTIGRAVITY_PROVIDER = "antigravity";
+
+    /** Pending concurrent-prompt steers per agent, oldest first. */
+    private final Map<String, Deque<CompletableFuture<PromptOutcome>>> steerHandoffs = new ConcurrentHashMap<>();
+
+    /**
+     * {@code follow_steer_handoffs}: after a prompt resolves, each pending
+     * concurrent-prompt steer is awaited in order; the last result is the
+     * turn's. An error ends the chain through the turn's ordinary handling.
+     */
+    private PromptOutcome followSteerHandoffs(String agentId, PromptOutcome outcome) throws AcpConnection.Failure {
+        var q = steerHandoffs.get(agentId);
+        while (q != null) {
+            var next = q.poll();
+            if (next == null) {
+                break;
+            }
+            LOG.fine("steer handoff: the turn continues on the steering prompt: " + agentId);
+            try {
+                outcome = next.get();
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof AcpConnection.Failure f) {
+                    throw f;
+                }
+                throw AcpConnection.Failure.transport("steering prompt ended without a result");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw AcpConnection.Failure.transport("steering prompt ended without a result");
+            }
+        }
+        return outcome;
     }
 
     /** Agents whose current turn already used its one silent redrive. */
@@ -1708,6 +1782,9 @@ final class AgentRuntime {
     /** One running provider process. */
     static final class Live {
         Process process;
+
+        /** Steers by a second concurrent {@code session/prompt} (Antigravity). */
+        volatile boolean steerConcurrent;
 
         /** A remote run's configuration at launch (null for a local process). */
         String remoteSelection;
@@ -3935,6 +4012,7 @@ final class AgentRuntime {
                     try {
                         outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity, stallWatchdog(s, t),
                                 stallCheckMs());
+                        outcome = followSteerHandoffs(s.id, outcome);
                         break;
                     } catch (AcpConnection.Failure retryable) {
                         boolean noOutput = t.blocks.isEmpty()

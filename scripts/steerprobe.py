@@ -5,7 +5,9 @@ the agent steerable; agent.sendMessage priority "steer" during a turn sends the 
 a user row with messageMetadata.delivery "steer" (queued false) between the turn's output so far (persisted as its
 own row) and the rest of the turn;
 agent.sendQueuedMessageNow mode "steer" steers a queued entry the same way; a steer to an idle agent is an ordinary
-send; a busy session whose adapter does not advertise steering refuses with steer-unsupported. Args: binary, scratch
+send; a steer carries the message's note references after its text; a busy session whose adapter does not advertise
+steering refuses with steer-unsupported; Antigravity steers with a second concurrent session/prompt that carries the
+rest of the same turn. Args: binary, scratch
 dir."""
 import json
 import os
@@ -75,7 +77,13 @@ def main():
         now = call("agent.sendQueuedMessageNow", agentId=agent, workspaceId=ws, messageId=queued["queuedMessage"]["id"], mode="steer")
         wait_idle()
         out["sendNowSteer"] = [queued.get("queued"), now.get("queued"), rows()[-3:]]
-        out["steerLog"] = [json.loads(line) for line in open(os.path.join(d, "steers.log"))]
+        # A steer carries the message's note references after its text, as an ordinary turn's prompt does.
+        note = call("note.create", workspaceId=ws, title="Steer plan", content="Turn left, then up.")["note"]["id"]
+        call("agent.sendMessage", agentId=agent, workspaceId=ws, content="HOLD for a note")
+        time.sleep(1.5)
+        call("agent.sendMessage", agentId=agent, workspaceId=ws, content="follow the plan", priority="steer", noteIds=[note])
+        wait_idle()
+        out["steerLog"] = json.loads(json.dumps([json.loads(line) for line in open(os.path.join(d, "steers.log"))]).replace(note, "NOTE"))
     finally:
         stop(binary, d, proc)
     d, proc, sock = daemon(binary, scratch, "plain", {"response": "Plain.", "steering": {"holdOn": "HOLD"}})
@@ -90,6 +98,37 @@ def main():
         g = call("agent.getSession", agentId=agent, workspaceId=ws)
         out["unsupported"] = [e.get("code"), (e.get("data") or {}).get("code"), g.get("steerable", (g.get("session") or {}).get("steerable"))]
         call("agent.stop", agentId=agent, workspaceId=ws)
+    finally:
+        stop(binary, d, proc)
+    # Antigravity (agy acp) does not advertise steering but steers with a second concurrent session/prompt: the running
+    # prompt resolves at once and the second carries the rest of the same turn (one agent:idle). The agy stand-in runs
+    # the mock ACP agent.
+    agy = os.path.join(scratch, "bin", "agy")
+    with open(agy, "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.0.0; exit 0; }\nexec node '%s'\n" % os.environ.get("MOCK_AGENT_SCRIPT_PATH", ""))
+    os.chmod(agy, 0o755)
+    d, proc, sock = daemon(binary, scratch, "agy", {"response": "Plain.", "steering": {"holdOn": "HOLD"}})
+    try:
+        call = lambda m, **p: res(Conn(sock).call(m, p))
+        ws = call("workspace.create", title="Concurrent")["workspace"]["id"]
+        agent = call("agent.create", workspaceId=ws, provider="antigravity", name="Agy")["agent"]["id"]
+        sub = Conn(sock)
+        sub.call("events.subscribe", {"eventTypes": ["agent:idle"]})
+        sub.events(0.2)
+        call("agent.sendMessage", agentId=agent, workspaceId=ws, content="HOLD this turn")
+        time.sleep(1.5)
+        g = call("agent.getSession", agentId=agent, workspaceId=ws)
+        steered = call("agent.sendMessage", agentId=agent, workspaceId=ws, content="go up", priority="steer")
+        idles = 0
+        deadline = time.time() + 30
+        while time.time() < deadline and idles == 0:
+            idles += sum(1 for e in sub.events(0.4) if e["event"]["data"].get("agentId") == agent)
+        idles += sum(1 for e in sub.events(1.5) if e["event"]["data"].get("agentId") == agent)
+        conv = call("agent.getConversation", agentId=agent)["messages"]
+        rows = [[m["role"], "".join(b.get("text") or "" for b in m["contentBlocks"] if b.get("type") == "text").strip(),
+                 (m.get("metadata") or {}).get("delivery")] for m in conv]
+        out["concurrent"] = [g.get("steerable", (g.get("session") or {}).get("steerable")), steered.get("queued"), idles, rows[-3:],
+                             [json.loads(line) for line in open(os.path.join(d, "steers.log"))]]
     finally:
         stop(binary, d, proc)
     print(json.dumps(out))

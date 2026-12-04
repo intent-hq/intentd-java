@@ -61,6 +61,7 @@ import dev.intentapp.intentd.service.SecretRequests.MachineSecrets;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
+import dev.intentapp.intentd.transport.TailcatSupervisor;
 
 /**
  * Agents placed on exposed machines (nodes.md "Placement subset"; node-link.md
@@ -2789,6 +2790,7 @@ public final class RemoteAgents implements RemoteHost {
                 linked = machines.connect(
                         machineId,
                         hosts,
+                        row.get("tc_address") instanceof String tc ? tc : null,
                         (int) (long) (Long) row.get("port"),
                         pin,
                         token,
@@ -2918,16 +2920,25 @@ public final class RemoteAgents implements RemoteHost {
             binding.put("x-intent-lease-id", leaseId);
             binding.put("x-intent-generation", Long.toString(generation[0]));
             String route = linked.route();
-            int colon = route.lastIndexOf(':');
-            String host = route.substring(0, colon)
-                               .replace("[", "")
-                               .replace("]", "");
+            int linkPort = (int) (long) (Long) row.get("port");
             try {
-                var git = NodeSocket.dial(host, Integer.parseInt(route.substring(colon + 1)), pin, "/node/git",
-                        token, binding, RemoteMachines.ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES);
+                NodeSocket git;
+                if (route.startsWith("tailcat:")) {
+                    // The git connection takes the link's route: a tailcat pipe of its own.
+                    git = NodeSocket.dialTailcat(TailcatSupervisor.resolveBin(), route.substring("tailcat:".length()), linkPort, pin,
+                            "/node/git", token, binding, RemoteMachines.TOTAL_MS, NodeLink.MAX_FRAME_BYTES);
+                } else {
+                    int colon = route.lastIndexOf(':');
+                    String host = route.substring(0, colon)
+                                       .replace("[", "")
+                                       .replace("]", "");
+                    git = NodeSocket.dial(host, Integer.parseInt(route.substring(colon + 1)), pin, "/node/git",
+                            token, binding, RemoteMachines.ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES);
+                }
+                var gitSocket = git;
                 Thread.ofVirtual()
                         .name("node-git-" + machineId)
-                        .start(() -> NodeGit.serve(git, new Access() {
+                        .start(() -> NodeGit.serve(gitSocket, new Access() {
                             @Override
                             public Path repository(Remote remote, String service) throws Refused {
                                 return Connector.this.repository(remote, service);

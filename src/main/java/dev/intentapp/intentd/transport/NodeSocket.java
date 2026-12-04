@@ -6,9 +6,13 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.ProcessBuilder.Redirect;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -316,9 +320,113 @@ public final class NodeSocket implements AutoCloseable {
             int maxMessage)
             throws DialException {
         Socket raw = new Socket();
-        boolean[] mismatch = new boolean[1];
         try {
             raw.connect(new InetSocketAddress(host, port), timeoutMs);
+        } catch (IOException | RuntimeException e) {
+            close(raw);
+            throw new DialException("node-link-unavailable", 0, "unreachable");
+        }
+        return over(raw, host, port, pin, path, bearer,
+                headers, timeoutMs, maxMessage);
+    }
+
+    /**
+     * The tailcat route ({@code DialStream::tailcat}): the TCP hop is replaced
+     * by a tailcat pipe client ({@code tailcat <address> <port>}); the pin and
+     * the upgrade are unchanged. The pipe is bridged to a loopback socket so
+     * TLS runs over it; the child dies with the link.
+     */
+    public static NodeSocket dialTailcat(
+            Path bin,
+            String address,
+            int port,
+            byte[] pin,
+            String path,
+            String bearer,
+            Map<String, String> headers,
+            int timeoutMs,
+            int maxMessage)
+            throws DialException {
+        if (address == null || address.isEmpty() || address.startsWith("-")) {
+            throw new DialException("node-link-config", 0, "tailcat address is invalid");
+        }
+        Process child;
+        try {
+            child = new ProcessBuilder(bin.toString(), address, Integer.toString(port))
+                    .redirectError(Redirect.DISCARD)
+                    .start();
+        } catch (IOException e) {
+            throw new DialException("node-link-unavailable", 0, "tailcat could not start");
+        }
+        Socket client = new Socket();
+        try (var bridge = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            client.connect(bridge.getLocalSocketAddress(), timeoutMs);
+            bridge.setSoTimeout(timeoutMs);
+            Socket inner = bridge.accept();
+            Runnable end = () -> {
+                child.destroyForcibly();
+                close(inner);
+            };
+            Thread.ofVirtual()
+                    .name("tailcat-up")
+                    .start(() -> {
+                        pump(inner, child.getOutputStream(), end);
+                    });
+            Thread.ofVirtual()
+                    .name("tailcat-down")
+                    .start(() -> {
+                        try {
+                            pumpFlushing(child.getInputStream(), inner.getOutputStream());
+                        } catch (IOException ignored) {
+                            // The link or the child ended.
+                        }
+                        end.run();
+                    });
+        } catch (IOException e) {
+            child.destroyForcibly();
+            close(client);
+            throw new DialException("node-link-unavailable", 0, "tailcat bridge failed");
+        }
+        return over(client, "127.0.0.1", port, pin, path, bearer,
+                headers, timeoutMs, maxMessage);
+    }
+
+    private static void pump(Socket from, OutputStream to, Runnable end) {
+        try {
+            pumpFlushing(from.getInputStream(), to);
+        } catch (IOException ignored) {
+            // The link or the child ended.
+        }
+        end.run();
+    }
+
+    /**
+     * Copies until end of stream, flushing after every read (the child's stdin
+     * is buffered).
+     */
+    private static void pumpFlushing(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[16 * 1024];
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            out.write(buf, 0, n);
+            out.flush();
+        }
+    }
+
+    /** TLS with the pin, then the WebSocket upgrade, over a connected socket. */
+    private static NodeSocket over(
+            Socket raw,
+            String host,
+            int port,
+            byte[] pin,
+            String path,
+            String bearer,
+            Map<String, String> headers,
+            int timeoutMs,
+            int maxMessage)
+            throws DialException {
+        boolean[] mismatch = new boolean[1];
+        try {
             raw.setSoTimeout(timeoutMs);
             raw.setTcpNoDelay(true);
             var ctx = SSLContext.getInstance("TLS");

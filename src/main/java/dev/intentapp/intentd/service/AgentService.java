@@ -5781,7 +5781,7 @@ public final class AgentService {
                 }
                 String steerText = steerPrompt(s.workspaceId, content, hints);
                 runtime.splitTurnForSteer(id);
-                if (runtime.deliverSteer(id, steerText)) {
+                if (runtime.deliverSteer(id, steerText, imageBlocks, fileBlocks, p.get("noteIds"))) {
                     return persistSteerRow(s, messageId, content, imageBlocks, fileBlocks, metadata);
                 }
             }
@@ -6261,7 +6261,8 @@ public final class AgentService {
                 if (!steered.persisted) {
                     runtime.splitTurnForSteer(id);
                 }
-                if (!steered.persisted && runtime.deliverSteer(id, steerPrompt(s.workspaceId, steered.content, null))) {
+                if (!steered.persisted && runtime.deliverSteer(id, steerPrompt(s.workspaceId, steered.content, null),
+                        steered.imageBlocks, steered.fileBlocks, null)) {
                     queue.finishDraining(id);
                     queue.persistAndPublish(id, s.workspaceId);
                     return persistSteerRow(s, steered.id, steered.content, steered.imageBlocks, steered.fileBlocks, steered.messageMetadata);

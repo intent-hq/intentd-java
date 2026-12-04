@@ -71,10 +71,10 @@ import dev.intentapp.intentd.transport.WssController;
  * allowlisted events of those workspaces, and is closed 1008 "credential
  * revoked" when its access is revoked.
  *
- * <p>Port differences: invitation links are tunnel-only in intentd and the
- * tunnel is not ported, so {@code workspace.invite.create} and {@code
- * host.invite.create} answer {@code tunnel-down} unless the Java-only test
- * seam {@code INTENTD_TEST_INVITE_TC_ADDRESS} names a tunnel address. The
+ * <p>Invitation links are tunnel-only: {@code workspace.invite.create} and
+ * {@code host.invite.create} answer {@code tunnel-down} while the Tailcat
+ * tunnel is off or down ({@code INTENTD_TEST_INVITE_TC_ADDRESS} is a
+ * Java-only test seam that stands in for its address). Port differences: the
  * guest counts are read live instead of from intentd's {@code
  * workspace_sharing_summary} projection. Only GitHub identities are ported:
  * a GitLab pin is {@code invite-pin-unknown} and a GitLab proof {@code

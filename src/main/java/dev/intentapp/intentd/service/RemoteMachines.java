@@ -34,6 +34,7 @@ import dev.intentapp.intentd.transport.HostAddresses;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
 import dev.intentapp.intentd.transport.NodeSocket.Message;
+import dev.intentapp.intentd.transport.TailcatSupervisor;
 
 /**
  * The backend side of daemon-to-daemon remote agents (nodes.md "Backend
@@ -44,10 +45,10 @@ import dev.intentapp.intentd.transport.NodeSocket.Message;
  * token goes to the secret store under {@code remoteMachines.<id>.token},
  * never the row. Changes are announced as {@code remoteMachine:changed}.
  *
- * <p>Port differences: no tailcat route (the tunnel is not ported), so a
- * machine with only a {@code tcAddress} is unreachable; the probe and
- * refresh links close when done instead of staying connected for 10
- * minutes.
+ * <p>A machine's {@code tcAddress} is dialed after its direct hosts, through
+ * a {@code tailcat <address> <port>} pipe client ({@link
+ * NodeSocket#dialTailcat}). Port difference: the probe and refresh links
+ * close when done instead of staying connected for 10 minutes.
  */
 public final class RemoteMachines {
     static final int ATTEMPT_MS = 3_000;
@@ -798,6 +799,7 @@ public final class RemoteMachines {
                 linked = connect(
                         p.machineId(),
                         p.hosts(),
+                        p.tcAddress(),
                         p.port(),
                         pin,
                         p.token(),
@@ -955,6 +957,29 @@ public final class RemoteMachines {
     Linked connect(String machineId, List<String> hosts, int port,
                    byte[] pin, String token, HelloSource hello)
             throws ConnectFailure {
+        return connect(machineId, hosts, null, port, pin, token,
+                hello);
+    }
+
+    /** One way to open the link's socket. */
+    interface Dialer {
+        NodeSocket dial() throws DialException;
+    }
+
+    /**
+     * {@code connect}: race the direct routes and bind on the first that
+     * links, then try the tailcat route when the machine has a {@code tc…}
+     * address.
+     */
+    Linked connect(
+            String machineId,
+            List<String> hosts,
+            String tcAddress,
+            int port,
+            byte[] pin,
+            String token,
+            HelloSource hello)
+            throws ConnectFailure {
         var attempts = new ArrayList<Attempt>();
         long deadline = System.currentTimeMillis() + TOTAL_MS;
         for (Object[] r : race(hosts, port)) {
@@ -967,15 +992,27 @@ public final class RemoteMachines {
             if (System.currentTimeMillis() >= deadline) {
                 break;
             }
+            String bare = host.replace("[", "").replace("]", "");
             Object code = dialOnce(
-                    host.replace("[", "").replace("]", ""),
-                    port,
-                    pin,
-                    token,
+                    () -> NodeSocket.dial(bare, port, pin, "/node/link", token,
+                            Map.of(), ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES),
                     machineId,
                     hello.next(),
                     attempts,
                     label);
+            if (code instanceof Linked linked) {
+                return linked;
+            }
+        }
+        if (tcAddress != null && !tcAddress.isBlank()) {
+            var bin = TailcatSupervisor.resolveBin();
+            Object code = dialOnce(
+                    () -> NodeSocket.dialTailcat(bin, tcAddress, port, pin, "/node/link", token,
+                            Map.of(), TOTAL_MS, NodeLink.MAX_FRAME_BYTES),
+                    machineId,
+                    hello.next(),
+                    attempts,
+                    "tailcat:" + tcAddress);
             if (code instanceof Linked linked) {
                 return linked;
             }
@@ -990,20 +1027,12 @@ public final class RemoteMachines {
     }
 
     /** One dial and bind: the {@link Linked} link, else the attempt's code. */
-    private Object dialOnce(
-            String host,
-            int port,
-            byte[] pin,
-            String token,
-            String machineId,
-            Map<String, Object> hello,
-            List<Attempt> attempts,
-            String label)
+    private Object dialOnce(Dialer dialer, String machineId, Map<String, Object> hello,
+                            List<Attempt> attempts, String label)
             throws ConnectFailure {
         NodeSocket socket;
         try {
-            socket = NodeSocket.dial(host, port, pin, "/node/link", token,
-                    Map.of(), ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES);
+            socket = dialer.dial();
         } catch (DialException e) {
             attempts.add(new Attempt(label, e.code));
             return e.code;
@@ -1084,6 +1113,7 @@ public final class RemoteMachines {
                 linked = connect(
                         machineId,
                         hosts,
+                        row.get("tc_address") instanceof String tc ? tc : null,
                         (int) (long) (Long) row.get("port"),
                         pin,
                         token,

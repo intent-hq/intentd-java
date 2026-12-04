@@ -42,9 +42,8 @@ import dev.intentapp.intentd.store.Store;
  * remove} drops one with its key. The key lives in the secret store under
  * {@code cloudMachines.<id>.apiKey}; the entry under {@code cloud_provider}.
  *
- * <p>Port differences: E2B only (Northflank, Agent37 and Vercel entries are
- * refused); no sandboxes yet, so {@code pause} and {@code kill} answer
- * not-found and no capability flag is advertised.
+ * <p>The providers are E2B, Northflank, Agent37 and Vercel; sandboxes start,
+ * pause, resume and are killed through {@link CloudStarts}.
  */
 final class CloudMachines {
     private static final Logger LOG = Logger.getLogger(CloudMachines.class.getName());
