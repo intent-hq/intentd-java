@@ -70,6 +70,10 @@ final class GitHubMethods {
         this.auth = new GitHubAuth(secrets, settings, events);
     }
 
+    GitHubAuth auth() {
+        return auth;
+    }
+
     private <T> T call(Function<GitHub, T> body) {
         try {
             return body.apply(GitHub.open(secrets));

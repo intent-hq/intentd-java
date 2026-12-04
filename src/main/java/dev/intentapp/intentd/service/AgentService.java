@@ -1717,7 +1717,10 @@ public final class AgentService {
      */
     public void useGitHub(SettingsService settings, SecretStore secrets, Supplier<Path> cacheParent,
                           Router router) {
-        new GitHubMethods(secrets, settings, cacheParent, events).register(router);
+        var githubMethods = new GitHubMethods(secrets, settings, cacheParent, events);
+        githubMethods.register(router);
+        new SourceControlMethods(secrets, settings, githubMethods, new GitLabAuth(secrets, settings, events))
+                .register(router);
         new PrRefresh(store, events, secrets).register(router);
         prSnapshot = new PrSnapshot(store, secrets);
         prMonitors = new PrMonitors(store, events, secrets, settings, this);

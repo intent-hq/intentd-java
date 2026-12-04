@@ -112,7 +112,13 @@ def main():
     msgs = conv["messages"] if isinstance(conv, dict) else []
     author = lambda md: None if md is None else dict(md, sourcePrincipalId=bool(md.get("sourcePrincipalId")))
     out["conversation"] = [[m["role"], author((m.get("metadata") or {}).get("humanAuthor"))] for m in msgs][:2]
-    listed = [x["id"] for x in call("workspace.list")["workspaces"]]
+    listed, token = [], None
+    while True:
+        page = call("workspace.list", **({"nextToken": token} if token else {}))
+        listed += [x["id"] for x in page["workspaces"]]
+        token = page.get("nextToken")
+        if not token:
+            break
     out["listed"] = ws in listed
     b2 = bad(manifest=dict(manifest, workspaceId="ws-other"))
     out["otherId"] = b2 if not isinstance(b2, dict) else "begun"

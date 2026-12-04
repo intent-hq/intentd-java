@@ -83,6 +83,11 @@ final class GitHubAuth {
         }
     }
 
+    /** {@code next_flow_id}: shared by the GitHub and GitLab flows. */
+    static long nextFlowId() {
+        return NEXT_FLOW.getAndIncrement();
+    }
+
     /** {@code resolve_login_base_uri}. */
     static String loginBase() {
         String env = System.getenv(LOGIN_BASE_ENV);
@@ -192,7 +197,7 @@ final class GitHubAuth {
             if (slot != null && slot.live()) {
                 return connectResponse(slot);
             }
-            var s = new Slot(NEXT_FLOW.getAndIncrement(), userCode, uri, interval,
+            var s = new Slot(nextFlowId(), userCode, uri, interval,
                     System.nanoTime() + expiresIn * 1_000_000_000L);
             slot = s;
             Thread.ofVirtual()
