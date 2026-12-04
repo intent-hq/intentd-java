@@ -173,6 +173,72 @@ final class E2bClient {
         return RemoteMachines.coded(false, "cloud-quota", message, data);
     }
 
+    /** E2B no longer has the sandbox. */
+    static final class Lost extends RuntimeException {
+        Lost() {
+            super("sandbox not found");
+        }
+    }
+
+    /**
+     * {@code connect}: resume a paused sandbox (true) or keep a running one;
+     * {@link Lost} when it is gone.
+     */
+    boolean connect(String sandboxId, int timeoutSecs) {
+        var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/v2/sandboxes/" + sandboxId + "/connect"))
+                .timeout(Duration.ofSeconds(120))
+                .header("X-API-Key", key)
+                .header("Content-Type", "application/json")
+                .POST(BodyPublishers.ofString(Json.write(Map.of("timeout", timeoutSecs))))
+                .build();
+        var response = send(request, "connect");
+        int status = response.statusCode();
+        if (status == 404) {
+            throw new Lost();
+        }
+        if (status == 401 || status == 403) {
+            throw CloudMachines.keyRejected(status, entry);
+        }
+        if (status / 100 != 2) {
+            throw CloudMachines.unavailable(
+                    "api-error",
+                    status >= 500 || status == 409 || status == 429,
+                    status,
+                    "E2B failed to resume the sandbox: HTTP " + status,
+                    entry);
+        }
+        return status == 201;
+    }
+
+    /**
+     * {@code pause}: keep the sandbox's memory. The POST states {@code
+     * Content-Length: 0} (E2B answers 411 without it). Returns false on a
+     * conflict (already paused); {@link Lost} when it is gone.
+     */
+    boolean pause(String sandboxId) {
+        var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId + "/pause"))
+                .timeout(Duration.ofSeconds(120))
+                .header("X-API-Key", key)
+                .POST(BodyPublishers.noBody())
+                .build();
+        var response = send(request, "pause");
+        int status = response.statusCode();
+        if (status == 404) {
+            throw new Lost();
+        }
+        if (status == 409) {
+            return false;
+        }
+        if (status == 401 || status == 403) {
+            throw CloudMachines.keyRejected(status, entry);
+        }
+        if (status / 100 != 2) {
+            throw CloudMachines.unavailable("api-error", status >= 500 || status == 429, status,
+                    "E2B refused the pause: HTTP " + status, entry);
+        }
+        return true;
+    }
+
     /** {@code delete}: false when the sandbox was already gone. */
     boolean delete(String sandboxId) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId))

@@ -2,6 +2,8 @@ package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,6 +21,7 @@ import java.util.logging.Logger;
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.E2bClient.Lost;
 import dev.intentapp.intentd.service.E2bClient.Sandbox;
 import dev.intentapp.intentd.service.RemoteMachines.AddParams;
 import dev.intentapp.intentd.store.Store;
@@ -551,6 +554,230 @@ final class CloudStarts {
         return "intent-" + starter + "-" + UUID.randomUUID()
                 .toString()
                 .replace("-", "");
+    }
+
+    // ---- the lifecycle -----------------------------------------------------------------------------
+
+    static final String SANDBOX_LOST_MESSAGE = "The cloud provider removed this agent's sandbox, so its turn was interrupted. Work it pushed is kept; work it did not push is lost. The next message starts a new sandbox.";
+
+    /** Lifecycle locks, by machine id. */
+    private final Map<String, Object> lifecycle = new ConcurrentHashMap<>();
+
+    private Map<String, Object> row(String machineId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND cloud_json IS NOT NULL", machineId));
+        return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> cloudOf(Map<String, Object> row) {
+        return new LinkedHashMap<>((Map<String, Object>) Json.parse((String) row.get("cloud_json")));
+    }
+
+    private E2bClient clientFor(Map<String, Object> cloudRecord) {
+        String entryId = (String) cloudRecord.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
+        var saved = cloud.find(entryId);
+        if (saved != null && "key-rejected".equals(saved.get("state"))) {
+            throw CloudMachines.keyRejected(null, entryId);
+        }
+        String key = cloud.savedKey(entryId);
+        if (key == null) {
+            throw CloudMachines.notConfigured(entryId);
+        }
+        return new E2bClient(key, entryId);
+    }
+
+    /**
+     * {@code set_state} with {@code apply_state}'s running-time bookkeeping;
+     * announces the row.
+     */
+    private void setState(String machineId, String state) {
+        var r = row(machineId);
+        if (r == null) {
+            return;
+        }
+        var c = cloudOf(r);
+        if (state.equals(c.get("state"))) {
+            return;
+        }
+        String now = Ids.now();
+        long seconds = c.get("runningSeconds") instanceof Number n ? n.longValue() : 0;
+        if (c.get("runningSince") instanceof String since) {
+            try {
+                seconds += Math.max(0, Duration.between(Instant.parse(since), Instant.now())
+                        .toSeconds());
+            } catch (DateTimeParseException e) {
+                // Unreadable: the stored seconds only.
+            }
+        }
+        switch (state) {
+            case "running" -> {
+                c.put("runningSince", now);
+                c.remove("pausedAt");
+            }
+            case "paused" -> {
+                c.put("runningSeconds", seconds);
+                c.remove("runningSince");
+                c.putIfAbsent("pausedAt", now);
+            }
+            case "pausing", "stopping" -> {
+                c.put("runningSeconds", seconds);
+                c.remove("runningSince");
+            }
+            default -> {}
+        }
+        c.put("state", state);
+        store.tx(db -> store.exec(db, "UPDATE exposed_machine SET cloud_json = ? WHERE id = ?",
+                Json.write(c), machineId));
+        var fresh = row(machineId);
+        if (fresh != null) {
+            cloud.events().publish("cloudMachine:changed", String.valueOf(c.get("workspaceId")), Map.of("machine", RemoteMachines.machineJson(fresh)));
+        }
+    }
+
+    /**
+     * {@code cloudMachines.pause}: keep the sandbox's memory and close its
+     * link; refused while an agent there runs a turn (machine-in-use). A paused
+     * machine resumes at its next use.
+     */
+    Map<String, Object> pause(String machineId) {
+        synchronized (lifecycle.computeIfAbsent(machineId, k -> new Object())) {
+            var r = row(machineId);
+            if (r == null) {
+                throw RemoteMachines.coded(false, "not-found", "No cloud machine " + machineId + ".", Map.of());
+            }
+            var c = cloudOf(r);
+            String entryId = (String) c.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
+            if (!List.of("running", "pausing").contains(c.get("state"))) {
+                return Map.of("machine", RemoteMachines.machineJson(r));
+            }
+            var client = clientFor(c);
+            int turns = agents.turnsOn(machineId);
+            if (turns > 0) {
+                throw RemoteMachines.coded(false, "machine-in-use", r.get("name")
+                        + " is running "
+                        + turns
+                        + " agent turn"
+                        + (turns == 1 ? "" : "s")
+                        + "; try again when they finish.",
+                        Map.of("runningAgents", (long) turns, "cloudMachineId", entryId));
+            }
+            agents.closeLink(machineId);
+            setState(machineId, "pausing");
+            try {
+                client.pause((String) c.get("sandboxId"));
+            } catch (Lost e) {
+                lost(machineId);
+                throw CloudMachines.unavailable("sandbox-lost", false, null, SANDBOX_LOST_MESSAGE, entryId);
+            } catch (RpcException e) {
+                setState(machineId, "running");
+                throw e;
+            }
+            setState(machineId, "paused");
+            return Map.of("machine", RemoteMachines.machineJson(row(machineId)));
+        }
+    }
+
+    /**
+     * {@code resume}: a paused cloud machine is resumed (E2B connect) before a
+     * link is dialed; a sandbox E2B no longer has is lost: its row goes and its
+     * agents are unlinked with {@code sandbox-lost}, so their next message
+     * starts a new sandbox.
+     */
+    void resumeIfPaused(String machineId) {
+        synchronized (lifecycle.computeIfAbsent(machineId, k -> new Object())) {
+            var r = row(machineId);
+            if (r == null) {
+                return;
+            }
+            var c = cloudOf(r);
+            if ("running".equals(c.get("state"))) {
+                return;
+            }
+            String entryId = (String) c.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
+            var client = clientFor(c);
+            setState(machineId, "resuming");
+            try {
+                client.connect((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
+            } catch (Lost e) {
+                lost(machineId);
+                throw CloudMachines.unavailable("sandbox-lost", false, null, SANDBOX_LOST_MESSAGE, entryId);
+            } catch (RpcException e) {
+                setState(machineId, "paused");
+                throw e;
+            }
+            setState(machineId, "running");
+        }
+    }
+
+    /**
+     * {@code sandbox_lost}: no final stops, no E2B delete; the agents get
+     * {@code sandbox-lost}.
+     */
+    private void lost(String machineId) {
+        var err = new LinkedHashMap<String, Object>();
+        err.put("code", "sandbox-lost");
+        err.put("detail", SANDBOX_LOST_MESSAGE);
+        removeRow(machineId, err);
+    }
+
+    /**
+     * {@code cloudMachines.kill}: final stops for its agents (a paused sandbox
+     * is resumed for them), then the row, its token and the sandbox go; its
+     * agents are left without a machine.
+     */
+    Map<String, Object> kill(String machineId) {
+        List<String> unconfirmed = List.of();
+        synchronized (lifecycle.computeIfAbsent(machineId, k -> new Object())) {
+            var r = row(machineId);
+            if (r == null) {
+                return Map.of("ok", true, "unconfirmedStops", List.of());
+            }
+            var c = cloudOf(r);
+            E2bClient client;
+            try {
+                client = clientFor(c);
+            } catch (RpcException e) {
+                client = null;
+            }
+            boolean stops = client != null;
+            if (client != null && !"running".equals(c.get("state"))) {
+                try {
+                    setState(machineId, "stopping");
+                    client.connect((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
+                } catch (RuntimeException e) {
+                    stops = false;
+                }
+            } else {
+                setState(machineId, "stopping");
+            }
+            if (stops) {
+                unconfirmed = agents.stopMachineAgents(machineId);
+            }
+            removeRow(machineId, null);
+            if (client != null) {
+                try {
+                    client.delete((String) c.get("sandboxId"));
+                } catch (RuntimeException e) {
+                    LOG.warning("cloud machine: could not delete its sandbox");
+                }
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ok", true);
+        out.put("unconfirmedStops", unconfirmed);
+        return out;
+    }
+
+    /**
+     * {@code remove_machine}'s records: the agents are unlinked (with {@code
+     * error}), the row and token go.
+     */
+    private void removeRow(String machineId, Map<String, Object> error) {
+        var r = row(machineId);
+        String ws = r == null ? "" : String.valueOf(cloudOf(r).get("workspaceId"));
+        agents.unlinkAgentsOf(machineId, error);
+        agents.dropCloudRow(machineId);
+        cloud.events().publish("cloudMachine:changed", ws, Map.of("machineId", machineId, "removed", true));
     }
 
     /**

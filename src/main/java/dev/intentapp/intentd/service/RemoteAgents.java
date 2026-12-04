@@ -400,7 +400,10 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(db -> {
             store.exec(db, "DELETE FROM remote_final_stop WHERE agent_id = ?", agentId);
             if (FORGETTING.contains(reason)) {
-                store.exec(db, "DELETE FROM remote_agent WHERE agent_id = ?", agentId);
+                // A cloud agent whose sandbox was removed stays a cloud agent without a machine: its next
+                // message starts a new sandbox (never a local provider on this backend).
+                store.exec(db, "DELETE FROM remote_agent WHERE agent_id = ? AND NOT (? = 'machine-removed' AND cloud_json IS NOT NULL)",
+                        agentId, reason);
             }
             return null;
         });
@@ -1458,6 +1461,7 @@ public final class RemoteAgents implements RemoteHost {
         var cloud = new CloudMachines(store, events, secrets);
         cloud.register(router);
         this.cloudStarts = new CloudStarts(store, cloud, machines, this);
+        cloud.starts = cloudStarts;
     }
 
     /** E2B sandbox starts (set by {@link #useCloudMachines}). */
@@ -1595,6 +1599,52 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = ?, node_id = '', lease_id = '' WHERE agent_id = ?",
                 Json.write(cloud), Json.write(error), agentId));
         agentUpdated(ws, agentId);
+    }
+
+    /** The turns running on agents placed on {@code machineId}. */
+    int turnsOn(String machineId) {
+        int n = 0;
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+            if (agents.runtime.isBusy((String) r.get("agent_id"))) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Close the machine's link (a paused sandbox is dialed again at its next
+     * use).
+     */
+    void closeLink(String machineId) {
+        var c = connectors.remove(machineId);
+        if (c != null && c.link != null) {
+            c.link.close(1000, "");
+        }
+        // A paused sandbox never answers the close: its agents' processes end here, so their next
+        // message launches them again once the machine resumes.
+        for (var p : proxies.values()) {
+            if (c != null && p.connector == c) {
+                p.lost();
+            }
+        }
+    }
+
+    /**
+     * The agents on a removed cloud machine are left without one (their next
+     * message starts a new sandbox).
+     */
+    void unlinkAgentsOf(String machineId, Map<String, Object> error) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id FROM remote_agent WHERE node_id = ?", machineId))) {
+            String id = (String) r.get("agent_id");
+            var proxy = proxies.remove(id);
+            if (proxy != null) {
+                proxy.exited(null);
+            }
+            store.tx(db -> store.exec(db, "UPDATE remote_agent SET node_id = '', lease_id = '', placement_error_json = ? WHERE agent_id = ?",
+                    error == null ? null : Json.write(error), id));
+            agentUpdated((String) r.get("workspace_id"), id);
+        }
     }
 
     /**
@@ -2333,6 +2383,10 @@ public final class RemoteAgents implements RemoteHost {
                 throw RpcException.invalidParams("node-agent-unplaced: the machine was removed");
             }
             var row = rows.getFirst();
+            if (row.get("cloud_json") != null && cloudStarts != null) {
+                // A paused cloud machine resumes at its next use.
+                cloudStarts.resumeIfPaused(machineId);
+            }
             String name = (String) row.get("name");
             String token = secrets.load(RemoteMachines.account(machineId));
             byte[] pin = NodeSocket.parsePin((String) row.get("fingerprint"));

@@ -164,6 +164,13 @@ def main():
                    "MOCK_AGENT_SCRIPT_PATH": os.environ.get("MOCK_AGENT_SCRIPT_PATH", ""),
                    "MOCK_AGENT_BEHAVIOR": json.dumps({"response": "Cloud reply."}), "PROBE_CLOUD_TAG": scratch,
                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    # The backend never installs or runs a provider CLI: the first npx on its PATH is a stand-in that refuses, with no
+    # npm next to it (so no bundled CLI install either).
+    guard = os.path.join(scratch, "backend-bin")
+    os.makedirs(guard, exist_ok=True)
+    with open(os.path.join(guard, "npx"), "w") as f:
+        f.write("#!/bin/sh\necho 'npx is blocked on the probe backend' >&2\nexit 1\n")
+    os.chmod(os.path.join(guard, "npx"), stat.S_IRWXU)
     fake = Fake(os.path.join(scratch, "e2b"), shim, sandbox_env)
     os.makedirs(fake.root, exist_ok=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler(fake))
@@ -180,7 +187,7 @@ def main():
     os.makedirs(os.path.join(d, "home"), exist_ok=True)
     env = dict(os.environ)
     env.pop("GIT_CONFIG_PARAMETERS", None)
-    env.update({"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"), "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
+    env.update({"PATH": guard + ":/usr/bin:/bin", "HOME": os.path.join(d, "home"), "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
                 "INTENTD_E2B_API_URL": base, "INTENTD_E2B_ENVD_URL": base, "INTENTD_E2B_MANIFEST_BASE_URL": base + "/releases",
                 "INTENTD_E2B_DIRECT_HOST": "127.0.0.1", "INTENTD_E2B_AGENT_PROVIDERS": "claude-code",
                 "INTENTD_E2B_DAEMON_WAIT_SECS": "60", "INTENTD_MCP_BRIDGE_EXE": binary})

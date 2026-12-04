@@ -1898,6 +1898,8 @@ final class MachineRunner {
         launched.add(agentId);
         var old = agents.get(agentId);
         if (old != null && old.process != null && old.process.isAlive()) {
+            // The relaunch replaces it: its exit is not this launch's exit.
+            old.stopping = true;
             old.process.destroyForcibly();
         }
         Map<String, Object> prepared = null;

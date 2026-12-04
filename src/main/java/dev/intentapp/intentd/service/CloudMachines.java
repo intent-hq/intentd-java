@@ -177,6 +177,10 @@ final class CloudMachines {
                 id, json));
     }
 
+    EventBus events() {
+        return events;
+    }
+
     /** The entry's saved key, or null. */
     String savedKey(String id) {
         return secrets.load(account(id));
@@ -629,6 +633,14 @@ final class CloudMachines {
         if (!(params.raw().get("machineId") instanceof String id) || id.isEmpty()) {
             throw RpcException.invalidParams("Missing required parameter: machineId");
         }
-        throw RemoteMachines.coded(false, "not-found", "No cloud machine " + id + ".", Map.of());
+        var rows = store.tx(db -> store.rows(db, "SELECT id FROM exposed_machine WHERE id = ? AND cloud_json IS NOT NULL", id));
+        var s = starts;
+        if (rows.isEmpty() || s == null) {
+            throw RemoteMachines.coded(false, "not-found", "No cloud machine " + id + ".", Map.of());
+        }
+        return what.equals("pause") ? s.pause(id) : s.kill(id);
     }
+
+    /** The sandbox lifecycle (set by RemoteAgents.useCloudMachines). */
+    volatile CloudStarts starts;
 }
