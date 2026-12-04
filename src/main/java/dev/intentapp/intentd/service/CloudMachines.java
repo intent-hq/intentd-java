@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.Version;
@@ -111,9 +112,15 @@ final class CloudMachines {
      */
     static RpcException unavailable(String reason, boolean retryable, Integer status,
             String message, String entry) {
+        return unavailable(reason, retryable, status, message, entry, E2B);
+    }
+
+    /** {@code cloud_machine_unavailable} of {@code provider}'s adapter. */
+    static RpcException unavailable(String reason, boolean retryable, Integer status,
+            String message, String entry, String provider) {
         boolean internal = !List.of("not-configured", "key-rejected", "entry-required", "project-missing", "permission-denied").contains(reason);
         var extra = new LinkedHashMap<String, Object>();
-        extra.put("provider", E2B);
+        extra.put("provider", provider);
         extra.put("reason", reason);
         extra.put("retryable", retryable);
         if (status != null) {
@@ -131,6 +138,30 @@ final class CloudMachines {
 
     static RpcException keyRejected(Integer status, String entry) {
         return unavailable("key-rejected", false, status, "E2B rejected the saved API key: save a working key for this E2B entry in Settings → Nodes.", entry);
+    }
+
+    /** {@code key_rejected_by}: the provider's own words for a rejected key. */
+    static RpcException keyRejectedBy(String provider, Integer status, String entry) {
+        if (provider.equals(E2B)) {
+            return keyRejected(status, entry);
+        }
+        String name = providerName(provider);
+        return unavailable("key-rejected", false, status, name
+                + " rejected the saved "
+                + (provider.equals(VercelClient.KIND) ? "access token" : "API key")
+                + ": save a working one for this "
+                + name
+                + " entry in Settings → Nodes.",
+                entry, provider);
+    }
+
+    static String providerName(String provider) {
+        return switch (provider) {
+            case "vercel" -> "Vercel";
+            case "northflank" -> "Northflank";
+            case "agent37" -> "Agent37";
+            default -> "E2B";
+        };
     }
 
     static RpcException templateMissing(String template, String entry) {
@@ -231,6 +262,69 @@ final class CloudMachines {
         changed(Map.of("provider", toWire(id, next)));
     }
 
+    private static String vercelParam(Map<String, Object> p, String name, Predicate<String> valid,
+            String rule) {
+        Object v = p.get(name);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s && valid.test(s)) {
+            return s;
+        }
+        throw RpcException.invalidParams(name + " must be " + rule);
+    }
+
+    /**
+     * {@code vercel_client}: entry {@code entry}'s Vercel client with {@code
+     * key}.
+     */
+    @SuppressWarnings("unchecked")
+    static VercelClient vercelClient(Map<String, Object> entry, String key, String id) {
+        var v = (Map<String, Object>) entry.get("vercel");
+        return new VercelClient(key, (String) v.get("teamId"),
+                (String) v.get("projectId"), id);
+    }
+
+    /** A row's saved json (a retired key's row too), or null. */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> rawEntry(String rowId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", rowId));
+        return rows.isEmpty()
+                ? null
+                : Json.parse((String) rows.getFirst().get("json")) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+    }
+
+    /**
+     * What a new sandbox of {@code size} starts from: the E2B template or the
+     * Vercel image.
+     */
+    @SuppressWarnings("unchecked")
+    static String wireTemplate(Map<String, Object> entry, String size) {
+        return entry.get("vercel") instanceof Map<?, ?> v ? v.get("image") + ":" + Version.DAEMON : template(entry, size);
+    }
+
+    /** The cloud API of entry {@code entry} with {@code key}. */
+    static CloudApi client(Map<String, Object> entry, String key, String id) {
+        return entry != null && entry.get("vercel") instanceof Map<?, ?>
+                ? vercelClient(entry, key, id)
+                : new E2bClient(key, id);
+    }
+
+    /**
+     * {@code check_vercel}: the project's sandbox list (the token, team and
+     * project, and what the reaper needs), then the image tag.
+     */
+    @SuppressWarnings("unchecked")
+    private static void checkVercel(Map<String, Object> next, String key, String id) {
+        var client = vercelClient(next, key, id);
+        client.checkKey();
+        String ref = ((Map<String, Object>) next.get("vercel")).get("image") + ":" + Version.DAEMON;
+        if (!client.imageReady(ref)) {
+            throw unavailable("template-missing", false, null, "Vercel has no image " + ref + " for this backend's Intent version; no sandbox was started. Update Intent, or set another image.",
+                    id, VercelClient.KIND);
+        }
+    }
+
     // ---- E2B HTTP ------------------------------------------------------------------------------------
 
     static String apiUrl() {
@@ -322,18 +416,35 @@ final class CloudMachines {
         m.put("name", entry.get("name"));
         m.put("state", entry.getOrDefault("state", "ready"));
         String size = (String) entry.getOrDefault("size", DEFAULT_SIZE);
-        m.put("template", template(entry, size));
+        var vercel = entry.get("vercel") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
+        m.put("template", wireTemplate(entry, size));
         m.put("agentProviders", agentProviders());
         var sizes = new ArrayList<Object>();
         for (Object s : (List<Object>) entry.getOrDefault("sizes", E2B_SIZES)) {
-            sizes.add(sizeInfo((String) s));
+            if (vercel != null) {
+                var info = new LinkedHashMap<String, Object>();
+                info.put("id", s);
+                info.put("vcpu", (long) vcpu((String) s));
+                info.put("memoryMiB", memoryMib((String) s));
+                sizes.add(info);
+            } else {
+                sizes.add(sizeInfo((String) s));
+            }
         }
         m.put("sizes", sizes);
         m.put("size", size);
         m.put("idlePauseMinutes", entry.getOrDefault("idlePauseMinutes", 10L));
         m.put("pausedDeleteDays", entry.getOrDefault("pausedDeleteDays", 7L));
         m.put("configuredAt", entry.get("configuredAt"));
-        m.put("templateProject", entry.getOrDefault("templateProject", DEFAULT_TEMPLATE_PROJECT));
+        if (vercel != null) {
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("teamId", vercel.get("teamId"));
+            settings.put("projectId", vercel.get("projectId"));
+            settings.put("image", vercel.get("image"));
+            m.put("vercel", settings);
+        } else {
+            m.put("templateProject", entry.getOrDefault("templateProject", DEFAULT_TEMPLATE_PROJECT));
+        }
         if (entry.get("checkedAt") != null) {
             m.put("checkedAt", entry.get("checkedAt"));
         }
@@ -406,14 +517,12 @@ final class CloudMachines {
         if (provider != null && !(provider instanceof String)) {
             throw RpcException.invalidParams("provider must be a string");
         }
-        if (provider != null && !E2B.equals(provider)) {
-            throw RpcException.invalidParams("this backend configures only E2B entries (provider \"e2b\")");
+        if (provider != null && !List.of(E2B, "northflank", "agent37", VercelClient.KIND).contains(provider)) {
+            throw RpcException.invalidParams("provider must be \"e2b\", \"northflank\", \"agent37\" or \"vercel\"");
         }
-        for (String other : List.of("projectId", "plans", "image", "teamId", "diskGiB", "instanceType",
-                "region")) {
-            if (p.get(other) != null) {
-                throw RpcException.invalidParams(other + " is not an E2B setting; an E2B entry has none");
-            }
+        if ("northflank".equals(provider) || "agent37".equals(provider)) {
+            // Port difference: this backend has no Northflank or Agent37 adapter yet.
+            throw RpcException.invalidParams("this backend configures only E2B and Vercel entries, not " + providerName((String) provider));
         }
         String apiKey = null;
         if (p.get("apiKey") != null) {
@@ -476,18 +585,69 @@ final class CloudMachines {
             if (saved == null) {
                 throw entryNotFound(requested, "");
             }
+            if (provider != null && !provider.equals(saved.getOrDefault("provider", E2B))) {
+                throw RpcException.invalidParams("the entry " + requested + " is a " + providerName((String) saved.getOrDefault("provider", E2B)) + " entry; its provider never changes");
+            }
             id = requested;
         } else if (name != null) {
             id = null;
             saved = null;
+        } else if (provider != null && !E2B.equals(provider)) {
+            throw RpcException.invalidParams("a new " + providerName((String) provider) + " entry needs a name");
         } else {
             id = LEGACY_ENTRY;
             saved = find(LEGACY_ENTRY);
         }
-        if (size != null && !E2B_SIZES.contains(size)) {
-            throw RpcException.invalidParams("E2B entries offer the sizes \"2x4\", \"4x8\", \"8x16\", \"16x32\", not \"" + size + "\"");
+        String kind = saved != null
+                ? (String) saved.getOrDefault("provider", E2B)
+                : provider != null ? (String) provider : E2B;
+        boolean vercel = kind.equals(VercelClient.KIND);
+        String providerLabel = providerName(kind);
+        String teamId = null;
+        String projectId = null;
+        String image = null;
+        if (vercel) {
+            teamId = vercelParam(p, "teamId", VercelClient::validTeamId, "a Vercel team id: team_ and then 1-64 letters or digits");
+            projectId = vercelParam(p, "projectId", VercelClient::validProjectId, "a Vercel project id: prj_ and then 1-64 letters or digits");
+            image = "".equals(p.get("image")) ? VercelClient.DEFAULT_IMAGE : vercelParam(p, "image", VercelClient::validImage, "a Vercel Container Registry repository without a tag: <team>/<project>/<repository>, or <repository>");
+        }
+        if (!kind.equals(E2B) && project != null) {
+            throw RpcException.invalidParams("templateProject is an E2B setting; a " + providerLabel + " entry has none");
+        }
+        if (p.get("plans") != null) {
+            throw RpcException.invalidParams("plans is a Northflank setting; a " + providerLabel + " entry has none");
+        }
+        if (!vercel && (p.get("projectId") != null || p.get("image") != null)) {
+            throw RpcException.invalidParams("projectId and image are Northflank or Vercel settings; a " + providerLabel + " entry has none");
+        }
+        if (!vercel && p.get("teamId") != null) {
+            throw RpcException.invalidParams("teamId is a Vercel setting; a " + providerLabel + " entry has none");
+        }
+        if (p.get("instanceType") != null || p.get("region") != null) {
+            throw RpcException.invalidParams("instanceType and region are Agent37 settings; a " + providerLabel + " entry has none");
+        }
+        if (p.get("diskGiB") != null) {
+            throw RpcException.invalidParams("diskGiB is a Northflank or Agent37 setting; a"
+                    + (kind.equals(E2B) ? "n " : " ")
+                    + providerLabel
+                    + " entry has none");
+        }
+        List<String> offered = vercel ? VercelClient.SIZES : E2B_SIZES;
+        if (size != null && !offered.contains(size)) {
+            throw RpcException.invalidParams(providerLabel
+                    + " entries offer the sizes "
+                    + String.join(", ",
+                            offered.stream()
+                                   .map(o -> "\"" + o + "\"")
+                                   .toList())
+                    + ", not \""
+                    + size
+                    + "\"");
         }
         boolean creating = saved == null;
+        if (creating && vercel && (teamId == null || projectId == null)) {
+            throw RpcException.invalidParams("a new Vercel entry needs teamId and projectId");
+        }
         if (creating && entries.size() >= MAX_ENTRIES) {
             throw RpcException.invalidParams("at most " + MAX_ENTRIES + " cloud machine entries can be set up");
         }
@@ -524,19 +684,44 @@ final class CloudMachines {
             if (keyFrom.equals(id)) {
                 throw RpcException.invalidParams("apiKeyFrom must name another entry");
             }
+            if (!kind.equals(find(keyFrom).getOrDefault("provider", E2B))) {
+                throw RpcException.invalidParams("apiKeyFrom must name another " + providerLabel + " entry");
+            }
             copied = secrets.load(account(keyFrom));
             if (copied == null) {
                 throw entryNotFound(keyFrom, " with a saved key");
             }
         }
         var next = saved == null ? new LinkedHashMap<String, Object>() : new LinkedHashMap<>(saved);
-        next.put("provider", E2B);
+        next.put("provider", kind);
         next.put("name", name);
         next.putIfAbsent("size", DEFAULT_SIZE);
         next.putIfAbsent("idlePauseMinutes", 10L);
         next.putIfAbsent("pausedDeleteDays", 7L);
-        next.putIfAbsent("templateProject", DEFAULT_TEMPLATE_PROJECT);
+        next.putIfAbsent("templateProject", vercel ? "" : DEFAULT_TEMPLATE_PROJECT);
         next.putIfAbsent("state", "ready");
+        if (vercel) {
+            var old = next.get("vercel") instanceof Map<?, ?> v ? (Map<String, Object>) v : Map.<String, Object>of();
+            if (creating) {
+                next.put("sizes", VercelClient.SIZES);
+                next.put("sizesVerified", true);
+            }
+            boolean moved = !creating
+                    && (teamId != null && !teamId.equals(old.get("teamId"))
+                            || projectId != null && !projectId.equals(old.get("projectId")));
+            if (moved && starts != null) {
+                int running = starts.entryMachines(id).size() + starts.entryStarts(id);
+                if (running > 0) {
+                    throw RemoteMachines.coded(false, "machine-in-use", running + " remote agent(s) still run on " + name + "; stop them or pass stopAgents: true.",
+                            Map.of("runningAgents", (long) running));
+                }
+            }
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("teamId", teamId != null ? teamId : old.get("teamId"));
+            settings.put("projectId", projectId != null ? projectId : old.get("projectId"));
+            settings.put("image", image != null ? image : old.getOrDefault("image", VercelClient.DEFAULT_IMAGE));
+            next.put("vercel", settings);
+        }
         if (size != null) {
             next.put("size", size);
         }
@@ -557,15 +742,25 @@ final class CloudMachines {
             throw notConfigured(id);
         }
         // The key is tested before anything is saved, whenever one is given or with validateOnly.
-        if (given != null || validateOnly) {
+        if (vercel) {
+            if (creating
+                    || validateOnly
+                    || given != null
+                    || teamId != null
+                    || projectId != null
+                    || image != null) {
+                checkVercel(next, key, id);
+                next.put("checkedAt", Ids.now());
+            }
+        } else if (given != null || validateOnly) {
             checkKey(key, id);
             next.put("checkedAt", Ids.now());
         }
-        boolean checkTemplate = validateOnly
+        boolean checkTemplate = !vercel && validateOnly
                 || given != null
                 || size != null
                 || project != null
-                || creating;
+                || !vercel && creating;
         if (checkTemplate) {
             var published = publishedSizes();
             if (published != null) {
@@ -586,9 +781,15 @@ final class CloudMachines {
             wire.put("state", "ready");
             return Map.of("provider", wire);
         }
-        String newId = id != null ? id : "e2b-" + UUID.randomUUID()
-                .toString()
-                .substring(0, 8);
+        String newId = id != null
+                ? id
+                : vercel ? "vercel-" + UUID.randomUUID()
+                        .toString()
+                        .replace("-", "")
+                        .substring(0, 12)
+                        : "e2b-" + UUID.randomUUID()
+                                       .toString()
+                                       .substring(0, 8);
         if (creating) {
             next.put("configuredAt", Ids.now());
         }
@@ -627,6 +828,10 @@ final class CloudMachines {
             machines.add(RemoteMachines.machineJson(row));
         }
         out.put("machines", machines);
+        // Port difference: only the kinds this backend can configure (no Northflank or Agent37 adapter yet),
+        // so no diskSettings either.
+        out.put("providerKinds", List.of(E2B, VercelClient.KIND));
+        out.put("diskSettings", new LinkedHashMap<>());
         return out;
     }
 
@@ -650,7 +855,12 @@ final class CloudMachines {
         }
         var saved = find(id);
         if (provider != null && saved != null && !provider.equals(saved.getOrDefault("provider", E2B))) {
-            throw RpcException.invalidParams("the entry " + id + " is a E2B entry, not " + provider);
+            throw RpcException.invalidParams("the entry "
+                    + id
+                    + " is a "
+                    + providerName((String) saved.getOrDefault("provider", E2B))
+                    + " entry, not "
+                    + provider);
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", true);
@@ -685,7 +895,7 @@ final class CloudMachines {
             out.put("unconfirmedStops", unconfirmed);
             s.forgetEntryOnAgents(id);
         }
-        if (key != null && new E2bClient(key, id).sandboxesLeft(store.daemonId(), id)) {
+        if (key != null && client(saved, key, id).sandboxesLeft(store.daemonId(), id)) {
             String retiredId = "retired-" + E2B + "-" + UUID.randomUUID()
                     .toString()
                     .replace("-", "")

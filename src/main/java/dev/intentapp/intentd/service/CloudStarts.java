@@ -174,11 +174,11 @@ final class CloudStarts {
         if (requested != null && !(requested instanceof String)) {
             throw RpcException.invalidParams("invalid params: placement: cloudMachineId must be a string");
         }
-        var entry = resolve((String) requested);
+        var entry = resolve((String) requested, "cloud".equals(m.get("target")));
         String id = entry.getKey();
         var saved = entry.getValue();
         if ("key-rejected".equals(saved.get("state"))) {
-            throw CloudMachines.keyRejected(null, id);
+            throw CloudMachines.keyRejectedBy((String) saved.getOrDefault("provider", CloudMachines.E2B), null, id);
         }
         ProfileEnv env = providers == null ? null : providers.remoteLaunchPlan(providerRef, true).env();
         if (env == null || env.entries()
@@ -215,6 +215,14 @@ final class CloudStarts {
      * ported: the creating agent's chain.
      */
     Entry<String, Map<String, Object>> resolve(String requested) {
+        return resolve(requested, false);
+    }
+
+    /**
+     * {@code config::resolve}; {@code anyProvider} ({@code target: "cloud"})
+     * picks among every provider's entries.
+     */
+    Entry<String, Map<String, Object>> resolve(String requested, boolean anyProvider) {
         var all = cloud.entries();
         if (all.isEmpty()) {
             throw CloudMachines.notConfigured(requested);
@@ -226,7 +234,7 @@ final class CloudStarts {
                       .orElseThrow(() -> CloudMachines.notConfigured(requested));
         }
         var e2b = all.stream()
-                     .filter(e -> CloudMachines.E2B.equals(e.getValue().getOrDefault("provider", CloudMachines.E2B)))
+                     .filter(e -> anyProvider || CloudMachines.E2B.equals(e.getValue().getOrDefault("provider", CloudMachines.E2B)))
                      .toList();
         if (e2b.isEmpty()) {
             throw CloudMachines.notConfigured(null);
@@ -235,7 +243,7 @@ final class CloudStarts {
             return e2b.getFirst();
         }
         for (var e : e2b) {
-            if (e.getKey().equals(CloudMachines.LEGACY_ENTRY)) {
+            if (!anyProvider && e.getKey().equals(CloudMachines.LEGACY_ENTRY)) {
                 return e;
             }
         }
@@ -252,7 +260,12 @@ final class CloudStarts {
         data.put("reason", "entry-required");
         data.put("retryable", false);
         data.put("entries", entries);
-        return failWith(RemoteMachines.coded(false, "cloud-machine-unavailable", "Several E2B entries are set up; pick one of: " + String.join(", ", names) + ".", data));
+        return failWith(RemoteMachines.coded(false, "cloud-machine-unavailable", "Several "
+                + (anyProvider ? "cloud machine" : "E2B")
+                + " entries are set up; pick one of: "
+                + String.join(", ", names)
+                + ".",
+                data));
     }
 
     private static <T> T failWith(RpcException e) {
@@ -436,9 +449,9 @@ final class CloudStarts {
             throw CloudMachines.notConfigured(entryId);
         }
         String entryName = (String) saved.get("name");
-        var client = new E2bClient(key, entryId);
+        var client = CloudMachines.client(saved, key, entryId);
         String size = (String) saved.getOrDefault("size", CloudMachines.DEFAULT_SIZE);
-        String template = CloudMachines.template(saved, size);
+        String template = CloudMachines.wireTemplate(saved, size);
         var metadata = new LinkedHashMap<String, String>();
         metadata.put("intentBackendId", store.daemonId());
         metadata.put("workspaceId", ws);
@@ -447,7 +460,7 @@ final class CloudStarts {
         metadata.put("intentdVersion", Version.DAEMON);
         Sandbox sandbox;
         try {
-            sandbox = client.create(template, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(owner));
+            sandbox = client.create(template, size, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(owner));
         } catch (RpcException e) {
             if (e.data() instanceof Map<?, ?> d && "key-rejected".equals(d.get("reason"))) {
                 cloud.noteKeyRejected(entryId);
@@ -461,7 +474,7 @@ final class CloudStarts {
             step.accept("connecting");
             machineId = (String) minted.get("machineId");
             var row = new LinkedHashMap<String, Object>();
-            row.put("provider", CloudMachines.E2B);
+            row.put("provider", client.kind());
             row.put("cloudMachineId", entryId);
             row.put("sandboxId", sandbox.id());
             row.put("state", "running");
@@ -516,7 +529,7 @@ final class CloudStarts {
      * {@code bootstrap::run} without a relay: start intentd, then mint this
      * backend's credential.
      */
-    private Map<String, Object> bootstrap(E2bClient client, Sandbox sandbox) {
+    private Map<String, Object> bootstrap(CloudApi client, Sandbox sandbox) {
         var started = client.run(sandbox, "/bin/sh", List.of("-c", START_SCRIPT), Map.of("INTENT_RELAY_URL", ""),
                 Duration.ofSeconds(120));
         if (!started.success()) {
@@ -686,17 +699,17 @@ final class CloudStarts {
         return new LinkedHashMap<>((Map<String, Object>) Json.parse((String) row.get("cloud_json")));
     }
 
-    private E2bClient clientFor(Map<String, Object> cloudRecord) {
+    private CloudApi clientFor(Map<String, Object> cloudRecord) {
         String entryId = (String) cloudRecord.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
         var saved = cloud.find(entryId);
         if (saved != null && "key-rejected".equals(saved.get("state"))) {
-            throw CloudMachines.keyRejected(null, entryId);
+            throw CloudMachines.keyRejectedBy((String) saved.getOrDefault("provider", CloudMachines.E2B), null, entryId);
         }
         String key = cloud.savedKey(entryId);
-        if (key == null) {
+        if (key == null || saved == null) {
             throw CloudMachines.notConfigured(entryId);
         }
-        return new E2bClient(key, entryId);
+        return CloudMachines.client(saved, key, entryId);
     }
 
     /**
@@ -817,9 +830,23 @@ final class CloudStarts {
             setState(machineId, "resuming");
             try {
                 client.connect((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
+                if (!client.keepsMemory()) {
+                    // A machine that keeps only its disk runs no intentd after a resume: start it again.
+                    var started = client.run(new Sandbox((String) c.get("sandboxId"), null), "/bin/sh", List.of("-c", START_SCRIPT),
+                            Map.of("INTENT_RELAY_URL", ""), Duration.ofSeconds(120));
+                    if (!started.success()) {
+                        throw failed("intentd could not start in the sandbox (exit " + started.exitCode() + "): " + tail(started.stderr()));
+                    }
+                    if (new String(started.stdout(), StandardCharsets.UTF_8)
+                            .lines()
+                            .anyMatch(l -> l.strip().equals("started"))) {
+                        LOG.info("cloud machine: intentd started again from the machine's disk");
+                    }
+                }
             } catch (Lost e) {
                 lost(machineId);
-                throw CloudMachines.unavailable("sandbox-lost", false, null, SANDBOX_LOST_MESSAGE, entryId);
+                throw CloudMachines.unavailable("sandbox-lost", false, null, SANDBOX_LOST_MESSAGE, entryId,
+                        client.kind());
             } catch (RpcException e) {
                 setState(machineId, "paused");
                 throw e;
@@ -971,7 +998,7 @@ final class CloudStarts {
                 cloud.dropRetired(retired.getKey());
                 continue;
             }
-            var client = new E2bClient(key, retired.getValue());
+            var client = CloudMachines.client(cloud.rawEntry(retired.getKey()), key, retired.getValue());
             reapWith(client, known, clock);
             if (!client.sandboxesLeft(store.daemonId(), retired.getValue())) {
                 cloud.dropRetired(retired.getKey());
@@ -984,11 +1011,12 @@ final class CloudStarts {
             if (key == null || "key-rejected".equals(e.getValue().get("state")) || !keys.add(key)) {
                 continue;
             }
-            reapWith(new E2bClient(key, e.getKey()), known, clock);
+            reapWith(CloudMachines.client(e.getValue(), key, e.getKey()),
+                    known, clock);
         }
     }
 
-    private void reapWith(E2bClient client, Set<String> known, Clock clock) {
+    private void reapWith(CloudApi client, Set<String> known, Clock clock) {
         List<Listed> listed;
         try {
             listed = client.list(Map.of("intentBackendId", store.daemonId()));
@@ -1164,7 +1192,7 @@ final class CloudStarts {
                 return Map.of("ok", true, "unconfirmedStops", List.of());
             }
             var c = cloudOf(r);
-            E2bClient client;
+            CloudApi client;
             try {
                 client = clientFor(c);
             } catch (RpcException e) {

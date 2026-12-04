@@ -30,7 +30,7 @@ import dev.intentapp.intentd.rpc.RpcException;
  * key, the envd token and process output are never logged; errors carry
  * neither.
  */
-final class E2bClient {
+final class E2bClient implements CloudApi {
     static final String DEFAULT_ENVD_URL = "https://sandbox.e2b.app";
     static final int ENVD_PORT = 49983;
     private static final int MAX_FRAME = 16 * 1024 * 1024;
@@ -79,6 +79,17 @@ final class E2bClient {
 
     private String scrub(String text) {
         return text == null ? "" : text.replace(key, "<redacted>");
+    }
+
+    @Override
+    public String kind() {
+        return CloudMachines.E2B;
+    }
+
+    @Override
+    public Sandbox create(String template, String size, int timeoutSecs,
+                          Map<String, String> metadata, String idempotencyKey) {
+        return create(template, timeoutSecs, metadata, idempotencyKey);
     }
 
     /** {@code create}: a sandbox of {@code template} that pauses on its timeout. */
@@ -186,7 +197,8 @@ final class E2bClient {
      * {@code connect}: resume a paused sandbox (true) or keep a running one;
      * {@link Lost} when it is gone.
      */
-    boolean connect(String sandboxId, int timeoutSecs) {
+    @Override
+    public boolean connect(String sandboxId, int timeoutSecs) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/v2/sandboxes/" + sandboxId + "/connect"))
                 .timeout(Duration.ofSeconds(120))
                 .header("X-API-Key", key)
@@ -217,7 +229,8 @@ final class E2bClient {
      * Content-Length: 0} (E2B answers 411 without it). Returns false on a
      * conflict (already paused); {@link Lost} when it is gone.
      */
-    boolean pause(String sandboxId) {
+    @Override
+    public boolean pause(String sandboxId) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId + "/pause"))
                 .timeout(Duration.ofSeconds(120))
                 .header("X-API-Key", key)
@@ -245,7 +258,8 @@ final class E2bClient {
      * {@code set_timeout}: the sandbox expires {@code timeoutSecs} from now;
      * {@link Lost} on 404.
      */
-    void setTimeout(String sandboxId, int timeoutSecs) {
+    @Override
+    public void setTimeout(String sandboxId, int timeoutSecs) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId + "/timeout"))
                 .timeout(Duration.ofSeconds(60))
                 .header("X-API-Key", key)
@@ -287,7 +301,8 @@ final class E2bClient {
      * pair, following every page ({@code x-next-token}).
      */
     @SuppressWarnings("unchecked")
-    List<Listed> list(Map<String, String> metadata) {
+    @Override
+    public List<Listed> list(Map<String, String> metadata) {
         var inner = new StringBuilder();
         for (var e : new TreeMap<>(metadata).entrySet()) {
             if (!inner.isEmpty()) {
@@ -338,23 +353,9 @@ final class E2bClient {
         throw CloudMachines.unavailable("api-error", true, null, "E2B failed: the sandbox list did not end", entry);
     }
 
-    /**
-     * {@code entry_sandboxes_left}: whether E2B still lists a sandbox of this
-     * backend started with entry {@code id} (one without an entry tag counts
-     * for {@code "e2b"}); true when E2B cannot answer.
-     */
-    boolean sandboxesLeft(String backendId, String id) {
-        try {
-            return list(Map.of("intentBackendId", backendId))
-                    .stream()
-                    .anyMatch(sb -> sb.metadata().get("intentEntryId") instanceof String e ? e.equals(id) : id.equals(CloudMachines.LEGACY_ENTRY));
-        } catch (RpcException e) {
-            return true;
-        }
-    }
-
     /** {@code delete}: false when the sandbox was already gone. */
-    boolean delete(String sandboxId) {
+    @Override
+    public boolean delete(String sandboxId) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId))
                 .timeout(Duration.ofSeconds(60))
                 .header("X-API-Key", key)
@@ -375,8 +376,9 @@ final class E2bClient {
      * {@code run_process}: start {@code cmd} in the sandbox through envd and
      * collect its output.
      */
-    Output run(Sandbox sandbox, String cmd, List<String> args,
-               Map<String, String> envs, Duration timeout) {
+    @Override
+    public Output run(Sandbox sandbox, String cmd, List<String> args,
+                      Map<String, String> envs, Duration timeout) {
         var process = new LinkedHashMap<String, Object>();
         process.put("cmd", cmd);
         process.put("args", args);
