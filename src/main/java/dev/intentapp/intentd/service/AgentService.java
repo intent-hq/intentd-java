@@ -4741,6 +4741,10 @@ public final class AgentService {
     /** Drops every secret held for a workspace's agents (archive, delete, retire). */
     public void clearWorkspaceSecrets(String workspaceId) {
         secrets.clearWorkspace(workspaceId);
+        var m = secrets.machine;
+        if (m != null) {
+            Thread.ofVirtual().start(() -> m.forgetAll(workspaceId));
+        }
     }
 
     /**

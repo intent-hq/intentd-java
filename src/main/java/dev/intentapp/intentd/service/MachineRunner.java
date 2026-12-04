@@ -19,12 +19,15 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -90,6 +93,26 @@ final class MachineRunner {
     private long seq;
     private final List<Map<String, Object>> pending = new ArrayList<>();
     final Map<String, Hosted> agents = new ConcurrentHashMap<>();
+
+    // ---- secrets on the machine (nodeProtocol 14) ----
+    static final int SECRETS_PROTOCOL = 14;
+    static final String SECRET_AGENT_NOT_ON_LEASE = "agent-not-on-lease";
+    static final String SECRET_INVALID_PARAMS = "invalid-params";
+
+    /** The bound backend's {@code headSession}: a new one drops every secret. */
+    private String headSession;
+
+    /** The lease agents of the newest bound hello. */
+    private final Set<String> leaseAgents = ConcurrentHashMap.newKeySet();
+
+    /** Agents launched since this process started. */
+    private final Set<String> launched = ConcurrentHashMap.newKeySet();
+
+    /** Agents that ended here for good: a later {@code secretPut} is refused. */
+    private final Set<String> ended = ConcurrentHashMap.newKeySet();
+
+    /** Each agent's secret values, in memory only (guarded by itself). */
+    private final Map<String, TreeMap<String, String>> held = new HashMap<>();
 
     /** One hosted agent. */
     static final class Hosted {
@@ -304,6 +327,128 @@ final class MachineRunner {
      * A new bound link: replay every record after {@code ackedSeq}, then {@code
      * replayComplete}.
      */
+    /**
+     * Before any frame of a new link: a different or missing {@code
+     * headSession} (the backend restarted, or an older one) drops every secret
+     * this credential holds; the hello's lease agents may receive secrets.
+     */
+    void adoptHead(Object session, Object lease) {
+        String s = session instanceof String x ? x : null;
+        synchronized (held) {
+            if (s == null || !s.equals(headSession)) {
+                held.clear();
+            }
+            headSession = s;
+        }
+        leaseAgents.clear();
+        if (lease instanceof List<?> ids) {
+            for (Object id : ids) {
+                if (id instanceof String agentId) {
+                    leaseAgents.add(agentId);
+                }
+            }
+        }
+    }
+
+    /** The credential became inactive: every secret goes. */
+    void dropSecrets() {
+        synchronized (held) {
+            held.clear();
+        }
+    }
+
+    /**
+     * {@code agentId} ended here for good: its secrets go, and no new one is
+     * taken.
+     */
+    private void endSecrets(String agentId) {
+        ended.add(agentId);
+        synchronized (held) {
+            held.remove(agentId);
+        }
+    }
+
+    /** One of the agent's held values, or null. */
+    String heldSecret(String agentId, String name) {
+        synchronized (held) {
+            var m = held.get(agentId);
+            return m == null ? null : m.get(name);
+        }
+    }
+
+    /**
+     * The one {@code secretReply} of a secret frame, or null for a malformed
+     * frame (its content is never echoed).
+     */
+    Map<String, Object> secretFrame(Map<String, Object> f) {
+        String type = (String) f.get("type");
+        var allowed = switch (type) {
+            case "secretPut" -> Set.of("type", "requestId", "agentId", "name", "value");
+            case "secretForget" -> Set.of("type", "requestId", "agentId", "name");
+            default -> Set.of("type", "requestId", "agentId");
+        };
+        if (!allowed.containsAll(f.keySet())
+                || !(f.get("requestId") instanceof String requestId)
+                || !(f.get("agentId") instanceof String agentId)
+                || type.equals("secretPut") && (!(f.get("name") instanceof String) || !(f.get("value") instanceof String))
+                || type.equals("secretForget") && f.get("name") != null && !(f.get("name") instanceof String)) {
+            return null;
+        }
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "secretReply");
+        reply.put("requestId", requestId);
+        reply.put("agentId", agentId);
+        reply.put("outcome", "ok");
+        boolean onLease = !ended.contains(agentId) && (leaseAgents.contains(agentId) || launched.contains(agentId));
+        synchronized (held) {
+            switch (type) {
+                case "secretPut" -> {
+                    String name = (String) f.get("name");
+                    String value = (String) f.get("value");
+                    if (!onLease) {
+                        reply.put("outcome", "failed");
+                        reply.put("error", SECRET_AGENT_NOT_ON_LEASE);
+                    } else if (!validSecret(name, value)) {
+                        reply.put("outcome", "failed");
+                        reply.put("error", SECRET_INVALID_PARAMS);
+                    } else {
+                        held.computeIfAbsent(agentId, k -> new TreeMap<>()).put(name, value);
+                    }
+                }
+                case "secretForget" -> {
+                    var m = held.get(agentId);
+                    boolean forgotten;
+                    if (f.get("name") instanceof String name) {
+                        forgotten = m != null && m.remove(name) != null;
+                        if (m != null && m.isEmpty()) {
+                            held.remove(agentId);
+                        }
+                    } else {
+                        forgotten = m != null && !m.isEmpty();
+                        held.remove(agentId);
+                    }
+                    reply.put("forgotten", forgotten);
+                }
+                default -> {
+                    var m = held.get(agentId);
+                    reply.put("names",
+                            m == null ? List.of() : List.copyOf(m.keySet()));
+                }
+            }
+        }
+        return reply;
+    }
+
+    private static boolean validSecret(String name, String value) {
+        try {
+            SecretRequests.validateName(name);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        int bytes = value.getBytes(StandardCharsets.UTF_8).length;
+        return bytes >= 1 && bytes <= SecretRequests.MAX_VALUE_BYTES;
+    }
+
     synchronized void attach(NodeLink l, long ackedSeq) {
         link = l;
         // A backend that acknowledged more than this machine remembers (a lost journal) still gets new seqs.
@@ -446,6 +591,17 @@ final class MachineRunner {
                 }
             }
             case "stop" -> stop(l, frame);
+            case "secretPut", "secretForget", "secretList" -> {
+                if (l.protocol < SECRETS_PROTOCOL) {
+                    return false;
+                }
+                var reply = secretFrame(frame);
+                if (reply == null) {
+                    l.close(1008, "node-link-frame-invalid");
+                } else {
+                    l.send(reply);
+                }
+            }
             case "ack" -> ack(Executor.counter(frame.get("seq")));
             case "response" -> response(frame);
             case "pushWip" -> {
@@ -526,6 +682,7 @@ final class MachineRunner {
                 || !base.matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
             throw new IllegalArgumentException("node-link-protocol");
         }
+        launched.add(agentId);
         var old = agents.get(agentId);
         if (old != null && old.process != null && old.process.isAlive()) {
             old.process.destroyForcibly();
@@ -1271,7 +1428,11 @@ final class MachineRunner {
      */
     private List<Object> startMcp(Hosted a) {
         Map<?, ?> af = a.agentFeatures;
-        var features = Features.of(k -> k.equals("secretRequests") ? Boolean.FALSE : af.get(k));
+        boolean secretsOn = protocol() >= SECRETS_PROTOCOL;
+        var features = Features.of(k -> k.equals("secretRequests") && !secretsOn
+                ? Boolean.FALSE
+                : af.get(k));
+        boolean secretEnv = features.secretRequests() && features.hostExec() && !a.isSubAgent;
         var bindings = new NodeWorkspaceApi(a.workspaceId, a.checkout, new Forwarder() {
             @Override
             public Object call(String method, Object args) {
@@ -1284,7 +1445,7 @@ final class MachineRunner {
             }
         },
                         runtime,
-                        () -> push(a));
+                        () -> push(a), secretEnv ? name -> heldSecret(a.agentId, name) : null);
         var server = new WorkspaceMcpServer(
                 Version.DAEMON,
                 false,
@@ -1574,6 +1735,7 @@ final class MachineRunner {
             throw new IllegalArgumentException("node-link-protocol");
         }
         if (fin) {
+            endSecrets(agentId);
             stopScriptsOf(agentId, l);
             // An owner's final stop first stops every agent that shares its checkout, as a plain stop does.
             for (var sharer : List.copyOf(agents.values())) {

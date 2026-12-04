@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -44,6 +45,8 @@ import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
 import dev.intentapp.intentd.service.RemoteMachines.Linked;
 import dev.intentapp.intentd.service.RemoteMachines.Live;
 import dev.intentapp.intentd.service.RemoteRouting.Route;
+import dev.intentapp.intentd.service.SecretRequests.MachineAnswer;
+import dev.intentapp.intentd.service.SecretRequests.MachineSecrets;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
@@ -80,6 +83,25 @@ public final class RemoteAgents implements RemoteHost {
         this.machines = machines;
         this.workspaces = workspaces;
         this.agents = agents;
+        agents.secrets.machine = new MachineSecrets() {
+            @Override
+            public boolean isRemote(String agentId) {
+                return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+            }
+
+            @Override
+            public MachineAnswer call(String agentId, String op, String name,
+                    String value) {
+                return machineSecret(agentId, op, name, value);
+            }
+
+            @Override
+            public void forgetAll(String workspaceId) {
+                for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ?", workspaceId))) {
+                    machineSecret((String) r.get("agent_id"), "forget", null, null);
+                }
+            }
+        };
         machines.live = new Live() {
             @Override
             public boolean connected(String machineId) {
@@ -1061,6 +1083,165 @@ public final class RemoteAgents implements RemoteHost {
         return Map.of("err", err);
     }
 
+    // ---- secrets on the machine (nodeProtocol 14) ----------------------------------------------------
+
+    static final long MACHINE_SECRET_WAIT_MS = 10_000;
+
+    /**
+     * Every secret operation of one agent, and the bind's flush of its queued
+     * forgets, one at a time.
+     */
+    private final Map<String, Object> secretLocks = new ConcurrentHashMap<>();
+
+    /**
+     * Forgets that got no answer, per agent (a null name: all), sent after the
+     * next protocol 14 bind.
+     */
+    private final Map<String, List<String>> secretForgets = new ConcurrentHashMap<>();
+
+    /**
+     * One secret frame for {@code agentId} (node-link.md "Secrets on the
+     * machine"), connecting on demand, with one 10 s deadline for both. A
+     * forget that gets no answer is queued for the next bind.
+     */
+    MachineAnswer machineSecret(String agentId, String op, String name,
+            String value) {
+        boolean forget = op.equals("forget");
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id WHERE r.agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            // No machine to reach: a forget has nothing left to drop.
+            return new MachineAnswer(forget ? "forgotten" : "offline", null, false);
+        }
+        var c = connectors.computeIfAbsent((String) rows.getFirst().get("node_id"),
+                Connector::new);
+        synchronized (secretLocks.computeIfAbsent(agentId, k -> new Object())) {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MACHINE_SECRET_WAIT_MS);
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", switch (op) {
+                case "put" -> "secretPut";
+                case "forget" -> "secretForget";
+                default -> "secretList";
+            });
+            frame.put("requestId", requestId);
+            frame.put("agentId", agentId);
+            if (name != null) {
+                frame.put("name", name);
+            }
+            if (value != null) {
+                frame.put("value", value);
+            }
+            var reply = new CompletableFuture<Map<String, Object>>();
+            c.secretReplies.put(requestId, reply);
+            var attempt = new CompletableFuture<Map<String, Object>>();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    c.ensure();
+                    var l = c.link;
+                    if (l == null
+                            || l.protocol < RemoteRouting.SECRETS_PROTOCOL
+                            || !flushForgets(c, l, agentId,
+                                    op.equals("put") ? name : null, deadline)
+                            || !l.send(frame)) {
+                        attempt.complete(null);
+                        return;
+                    }
+                    reply.whenComplete((r, e) -> attempt.complete(r));
+                } catch (RuntimeException e) {
+                    attempt.complete(null);
+                }
+            });
+            Map<String, Object> got;
+            try {
+                got = attempt.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (Exception e) {
+                got = null;
+            }
+            c.secretReplies.remove(requestId);
+            // The value's only copy on this side.
+            frame.remove("value");
+            if (got == null) {
+                if (forget) {
+                    secretForgets.computeIfAbsent(agentId, k -> Collections.synchronizedList(new ArrayList<>())).add(name);
+                    return new MachineAnswer("queued", null, false);
+                }
+                return new MachineAnswer("offline", null, false);
+            }
+            if (!"ok".equals(got.get("outcome"))) {
+                return new MachineAnswer("failed", null, false);
+            }
+            if (forget) {
+                return new MachineAnswer("forgotten", null, Boolean.TRUE.equals(got.get("forgotten")));
+            }
+            if (op.equals("list")) {
+                var names = new ArrayList<String>();
+                if (got.get("names") instanceof List<?> l) {
+                    l.forEach(n -> names.add(String.valueOf(n)));
+                }
+                return new MachineAnswer("names", names, false);
+            }
+            return new MachineAnswer("stored", null, false);
+        }
+    }
+
+    /**
+     * Sends the agent's queued forgets first (those of {@code putName} are
+     * dropped), so a queued forget never wipes a newer value; false when one
+     * gets no answer in time.
+     */
+    private boolean flushForgets(Connector c, NodeLink l, String agentId,
+            String putName, long deadline) {
+        var queued = secretForgets.get(agentId);
+        if (queued == null) {
+            return true;
+        }
+        if (putName != null) {
+            queued.removeIf(putName::equals);
+        }
+        while (!queued.isEmpty()) {
+            String n = queued.getFirst();
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "secretForget");
+            frame.put("requestId", requestId);
+            frame.put("agentId", agentId);
+            if (n != null) {
+                frame.put("name", n);
+            }
+            var reply = new CompletableFuture<Map<String, Object>>();
+            c.secretReplies.put(requestId, reply);
+            try {
+                if (!l.send(frame)) {
+                    return false;
+                }
+                reply.get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (Exception e) {
+                return false;
+            } finally {
+                c.secretReplies.remove(requestId);
+            }
+            queued.removeFirst();
+        }
+        secretForgets.remove(agentId, queued);
+        return true;
+    }
+
+    /**
+     * After a protocol 14 bind: the queued forgets of this machine's agents go
+     * out.
+     */
+    private void flushBound(Connector c, NodeLink l) {
+        for (String agentId : List.copyOf(secretForgets.keySet())) {
+            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ? AND node_id = ?", agentId, c.machineId));
+            if (rows.isEmpty()) {
+                continue;
+            }
+            synchronized (secretLocks.computeIfAbsent(agentId, k -> new Object())) {
+                flushForgets(c, l, agentId, null, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(MACHINE_SECRET_WAIT_MS));
+            }
+        }
+    }
+
     // ---- connector ----------------------------------------------------------------------------------
 
     /** One machine's link: bound on demand, journal ingested in sequence. */
@@ -1072,6 +1253,7 @@ public final class RemoteAgents implements RemoteHost {
         private volatile String lease;
 
         private final Map<String, CompletableFuture<String>> pushWipReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> secretReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
 
@@ -1114,6 +1296,11 @@ public final class RemoteAgents implements RemoteHost {
                             store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), machineId));
                             var hello = machines.hello(machineId, leaseId, generation[0]);
                             hello.put("ackedSeq", Long.toString(acked));
+                            var lease = new ArrayList<Object>();
+                            for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ? AND lease_id = ? ORDER BY agent_id", machineId, leaseId))) {
+                                lease.add(r.get("agent_id"));
+                            }
+                            hello.put("leaseAgents", lease);
                             sentHello[0] = hello;
                             return hello;
                         });
@@ -1151,6 +1338,9 @@ public final class RemoteAgents implements RemoteHost {
             link = l;
             lease = leaseId;
             l.start();
+            if (l.protocol >= RemoteRouting.SECRETS_PROTOCOL && !secretForgets.isEmpty()) {
+                Thread.ofVirtual().start(() -> flushBound(this, l));
+            }
             // Final stops not yet acknowledged go out again on every new link.
             for (var pendingStop : store.tx(db -> store.rows(db, "SELECT * FROM remote_final_stop WHERE machine_id = ?", machineId))) {
                 Thread.ofVirtual().start(() -> sendFinal(pendingStop));
@@ -1293,6 +1483,16 @@ public final class RemoteAgents implements RemoteHost {
                     var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                case "secretReply" -> {
+                    if (l.protocol < RemoteRouting.SECRETS_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = secretReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
                     }
                 }
                 case "skillsReply" -> {

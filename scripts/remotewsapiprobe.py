@@ -3,7 +3,7 @@
 "Workspace API on the machine") between two daemons on loopback: backend B places a mock agent on machine A
 whose turn runs workspace_api code on A. File, host and git.commit calls run in the agent's checkout on A;
 notes, the workspace details and the status message are forwarded to B over the link as workspace.call
-requests; ws.app, secondary git roots, saved scripts and secrets are refused with remote-agent-unsupported.
+requests; ws.app, secondary git roots, saved scripts and secrets (below their protocols) are refused with remote-agent-unsupported.
 Args: binary, scratch dir."""
 import json
 import os

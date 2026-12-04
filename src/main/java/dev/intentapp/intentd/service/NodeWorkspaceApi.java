@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
@@ -41,13 +42,20 @@ final class NodeWorkspaceApi implements Bindings {
     private final AgentRuntime runtime;
     private final BooleanSupplier push;
 
+    /**
+     * The agent's held secret values (nodeProtocol 14), or null when it has no
+     * secretEnv.
+     */
+    private final Function<String, String> secrets;
+
     NodeWorkspaceApi(String workspaceId, Path checkout, Forwarder head,
-                     AgentRuntime runtime, BooleanSupplier push) {
+                     AgentRuntime runtime, BooleanSupplier push, Function<String, String> secrets) {
         this.workspaceId = workspaceId;
         this.checkout = checkout;
         this.head = head;
         this.runtime = runtime;
         this.push = push;
+        this.secrets = secrets;
     }
 
     @Override
@@ -177,11 +185,15 @@ final class NodeWorkspaceApi implements Bindings {
     }
 
     private Object hostExec(Map<?, ?> a) {
-        if (a.get("secretEnv") != null) {
-            // Below nodeProtocol 14 neither side holds a remote agent's secrets.
-            throw new HostError("host: secretEnv is unavailable — " + AgentBindings.SECRET_REQUESTS_UNAVAILABLE);
-        }
         var args = new LinkedHashMap<Object, Object>(a);
+        if (a.get("secretEnv") != null) {
+            if (secrets == null) {
+                // Below nodeProtocol 14 neither side holds a remote agent's secrets.
+                throw new HostError("host: secretEnv is unavailable — " + AgentBindings.SECRET_REQUESTS_UNAVAILABLE);
+            }
+            return SecretRequests.execWith(args, secrets, SecretRequests::remoteUnavailable,
+                    x -> runtime.hostExec.runForWorkspace(workspaceId, x));
+        }
         args.remove("secretEnv");
         return runtime.hostExec.runForWorkspace(workspaceId, args);
     }

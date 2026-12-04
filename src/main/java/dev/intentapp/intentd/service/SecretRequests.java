@@ -39,6 +39,31 @@ final class SecretRequests {
     static final String CODE_REQUEST_UNKNOWN = "secret-request-unknown";
     static final String CODE_INVALID_PARAMS = "invalid-params";
     static final String CODE_UNAVAILABLE = "secret-unavailable";
+    static final String CODE_DELIVERY_FAILED = "secret-delivery-failed";
+    static final String MACHINE_OFFLINE = "machine-offline";
+
+    /**
+     * A remote agent's secrets on its machine (§5.56 "Remote agents";
+     * nodeProtocol 14).
+     */
+    interface MachineSecrets {
+        boolean isRemote(String agentId);
+
+        /**
+         * {@code op} is put, forget (name null: all) or list; at most 10 s,
+         * connecting included.
+         */
+        MachineAnswer call(String agentId, String op, String name,
+                           String value);
+
+        /** A forget without a name for each remote agent of the workspace (archive). */
+        void forgetAll(String workspaceId);
+    }
+
+    /** kind: stored, names, forgotten, queued, failed or offline. */
+    record MachineAnswer(String kind, List<String> names, boolean forgotten) {}
+
+    volatile MachineSecrets machine;
 
     private record Pending(String requestId, String name) {}
 
@@ -77,6 +102,10 @@ final class SecretRequests {
 
     static RpcException unknownRequest(String requestId) {
         return error(CODE_REQUEST_UNKNOWN, "secret request " + requestId + " is not pending: it was already answered, or it was lost when Intent restarted. Ask the agent to request the secret again.");
+    }
+
+    static RpcException remoteUnavailable(String name) {
+        return error(CODE_UNAVAILABLE, CODE_UNAVAILABLE + ": secret " + name + " is not available to this agent. Secrets are held in memory on this agent's machine and are lost when Intent restarts there or on the backend. Call ws.secret.request({ name: \"" + name + "\", reason }) and end your turn.");
     }
 
     static RpcException unavailable(String name) {
@@ -240,12 +269,34 @@ final class SecretRequests {
         out.put("secrets", secrets);
         out.put("pendingRequests", pending);
         out.put("answeredRequests", answered);
+        var m = machine;
+        if (m != null && m.isRemote(agentId)) {
+            // A remote agent's values are on its machine.
+            secrets.clear();
+            var answer = m.call(agentId, "list", null, null);
+            if (answer.kind().equals("names")) {
+                answer.names().forEach(n -> secrets.add(new LinkedHashMap<String, Object>(Map.of("name", n))));
+            } else {
+                out.put("secretsUnavailable", MACHINE_OFFLINE);
+            }
+        }
         return out;
     }
 
     Map<String, Object> forget(String ws, String agentId, String name) {
         validateName(name);
         session(ws, agentId);
+        var m = machine;
+        if (m != null && m.isRemote(agentId)) {
+            var answer = m.call(agentId, "forget", name, null);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("ok", true);
+            out.put("forgotten", answer.kind().equals("forgotten") && answer.forgotten());
+            if (answer.kind().equals("queued")) {
+                out.put("deferred", true);
+            }
+            return out;
+        }
         boolean forgotten;
         synchronized (this) {
             var key = new Key(ws, agentId);
@@ -286,26 +337,34 @@ final class SecretRequests {
             throw unknownRequest(requestId);
         }
         String name;
-        synchronized (this) {
-            var key = requests.remove(requestId);
-            var e = key == null ? null : agents.get(key);
-            var pe = e == null ? null : e.pending.stream()
-                    .filter(x -> x.requestId().equals(requestId))
-                    .findFirst()
-                    .orElse(null);
-            if (pe == null) {
-                throw unknownRequest(requestId);
+        var m = machine;
+        if (outcome.equals("provided")
+                && value != null
+                && m != null
+                && m.isRemote(owner)) {
+            name = deliver(requestId, owner, value, m);
+        } else {
+            synchronized (this) {
+                var key = requests.remove(requestId);
+                var e = key == null ? null : agents.get(key);
+                var pe = e == null ? null : e.pending.stream()
+                        .filter(x -> x.requestId().equals(requestId))
+                        .findFirst()
+                        .orElse(null);
+                if (pe == null) {
+                    throw unknownRequest(requestId);
+                }
+                e.pending.remove(pe);
+                e.surfaced.remove(requestId);
+                if (outcome.equals("provided") && value != null) {
+                    e.values.put(pe.name(), value);
+                }
+                if (e.answered.size() >= MAX_ANSWERED_PER_AGENT) {
+                    e.answered.pollFirst();
+                }
+                e.answered.addLast(new Answered(requestId, pe.name(), outcome));
+                name = pe.name();
             }
-            e.pending.remove(pe);
-            e.surfaced.remove(requestId);
-            if (outcome.equals("provided") && value != null) {
-                e.values.put(pe.name(), value);
-            }
-            if (e.answered.size() >= MAX_ANSWERED_PER_AGENT) {
-                e.answered.pollFirst();
-            }
-            e.answered.addLast(new Answered(requestId, pe.name(), outcome));
-            name = pe.name();
         }
         service.pending.recordSecretResolution(ws, owner, requestId, outcome);
         String content = outcome.equals("provided") ? "The user provided secret " + name + ". Use it with ws.host.exec and secretEnv: [\"" + name + "\"]; its value is never shown to you." : "The user declined to provide secret " + name + ".";
@@ -324,6 +383,55 @@ final class SecretRequests {
         out.put("requestId", requestId);
         out.put("name", name);
         return out;
+    }
+
+    /**
+     * {@code deliver_to_machine}: the value goes only to the agent's machine,
+     * and the request is answered only once the machine holds it. While it
+     * travels the request is claimed (another answer fails unknown);
+     * otherwise it returns to pending, the machine is asked to forget the
+     * name, and the call fails {@code secret-delivery-failed}. No copy is kept
+     * here.
+     */
+    private String deliver(String requestId, String owner, String value,
+                           MachineSecrets m) {
+        Key key;
+        Pending pe;
+        synchronized (this) {
+            key = requests.remove(requestId);
+            var e = key == null ? null : agents.get(key);
+            pe = e == null ? null : e.pending.stream()
+                    .filter(x -> x.requestId().equals(requestId))
+                    .findFirst()
+                    .orElse(null);
+            if (pe == null) {
+                throw unknownRequest(requestId);
+            }
+        }
+        var answer = m.call(owner, "put", pe.name(), value);
+        synchronized (this) {
+            var e = agents.get(key);
+            boolean still = e != null && e.pending.contains(pe);
+            if (still && answer.kind().equals("stored")) {
+                e.pending.remove(pe);
+                e.surfaced.remove(requestId);
+                if (e.answered.size() >= MAX_ANSWERED_PER_AGENT) {
+                    e.answered.pollFirst();
+                }
+                e.answered.addLast(new Answered(requestId, pe.name(), "provided"));
+                return pe.name();
+            }
+            if (still) {
+                requests.put(requestId, key);
+            }
+            String name = pe.name();
+            Thread.ofVirtual().start(() -> m.call(owner, "forget", name, null));
+            if (still) {
+                throw error(CODE_DELIVERY_FAILED, "secret-delivery-failed: couldn't deliver the secret to this agent's machine: it is offline or needs an update. Try again when it is online.");
+            }
+        }
+        // The agent or its workspace ended while the value travelled.
+        throw unknownRequest(requestId);
     }
 
     /**
@@ -459,24 +567,37 @@ final class SecretRequests {
      * {@code exec_with_secrets}: resolve {@code secretEnv} into the env, run,
      * redact stdout and stderr.
      */
-    @SuppressWarnings("unchecked")
     Object exec(String ws, String agentId, Map<Object, Object> args,
                 Function<Map<Object, Object>, Object> run) {
+        return execWith(args, name -> {
+            synchronized (this) {
+                var e = agents.get(new Key(ws, agentId));
+                return e == null ? null : e.values.get(name);
+            }
+        },
+                SecretRequests::unavailable,
+                run);
+    }
+
+    /**
+     * {@code exec_with_secrets} over any store: {@code lookup} gives a held
+     * value or null, {@code missing} the error for a name not held.
+     */
+    @SuppressWarnings("unchecked")
+    static Object execWith(Map<Object, Object> args, Function<String, String> lookup, Function<String, RpcException> missing,
+                           Function<Map<Object, Object>, Object> run) {
         Object spec = args.remove("secretEnv");
         if (spec == null) {
             return run.apply(args);
         }
         var pairs = parseSecretEnv(spec);
         var resolved = new LinkedHashMap<String, String>();
-        synchronized (this) {
-            var e = agents.get(new Key(ws, agentId));
-            for (String[] p : pairs) {
-                String v = e == null ? null : e.values.get(p[1]);
-                if (v == null) {
-                    throw unavailable(p[1]);
-                }
-                resolved.put(p[1], v);
+        for (String[] p : pairs) {
+            String v = lookup.apply(p[1]);
+            if (v == null) {
+                throw missing.apply(p[1]);
             }
+            resolved.put(p[1], v);
         }
         Object envRaw = args.get("env");
         var env = new LinkedHashMap<String, Object>();
