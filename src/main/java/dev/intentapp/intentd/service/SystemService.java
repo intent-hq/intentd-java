@@ -236,6 +236,8 @@ public final class SystemService {
         }
         // §6.9: every snapshot+delta channel (note, task, comment, agent, workspace, chat) is served.
         capabilities.put("liveState", true);
+        // event-stream-recovery: lossRecovery leases, events.lost barriers and events.fence.
+        capabilities.put("eventStreamRecovery", 1L);
         for (String k : List.of("collaborationIdentity", "agentRetire", "scriptLifecycle")) {
             capabilities.put(k, 1L);
         }

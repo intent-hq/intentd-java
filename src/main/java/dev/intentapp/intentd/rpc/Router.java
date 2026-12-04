@@ -31,6 +31,22 @@ public final class Router {
      */
     public static final Object JSON_NULL = new Object();
 
+    /**
+     * A handler result that sends no reply: the handler queued its own
+     * response (an {@code events.fence} reply rides the event lane).
+     */
+    public static final Object NO_REPLY = new Object();
+
+    private static final ScopedValue<Object[]> REQUEST = ScopedValue.newInstance();
+
+    /**
+     * The current request's {@code id} member as {@code [present, id]}, or null
+     * outside a handler.
+     */
+    public static Object[] requestId() {
+        return REQUEST.isBound() ? REQUEST.get() : null;
+    }
+
     @FunctionalInterface
     public interface Handler {
         /**
@@ -276,10 +292,11 @@ public final class Router {
         }
         try {
             AppGate g = gate;
-            Object result = g != null && g.isApp(connection)
+            Object[] request = {!isNotification, id};
+            Object result = ScopedValue.where(REQUEST, request).call(() -> g != null && g.isApp(connection)
                     ? g.runAs(connection, () -> handler.handle(new Params(params), connection))
-                    : Caller.with(principal.get(), () -> handler.handle(new Params(params), connection));
-            if (isNotification) {
+                    : Caller.with(principal.get(), () -> handler.handle(new Params(params), connection)));
+            if (isNotification || result == NO_REPLY) {
                 return null;
             }
             var response = new LinkedHashMap<String, Object>();

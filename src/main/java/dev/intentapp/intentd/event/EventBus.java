@@ -5,6 +5,7 @@ import java.lang.System.Logger.Level;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -12,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -35,6 +37,12 @@ public final class EventBus {
      * Rust receiver.
      */
     static final int QUEUE_LIMIT = 4096;
+
+    /**
+     * The 5,000 ms deadline for a loss barrier or fence reply
+     * (event-stream-recovery).
+     */
+    static final long LOSS_DEADLINE_NANOS = 5_000_000_000L;
 
     private static final Logger LOG = System.getLogger("intentd.events");
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -272,6 +280,35 @@ public final class EventBus {
     }
 
     /**
+     * {@code events.fence}: when every id names a live, started {@code
+     * lossRecovery} lease of this connection (1-64 distinct ids), queues
+     * {@code reply} behind everything already published to the connection
+     * and returns true; otherwise false.
+     */
+    public boolean fence(Connection connection, List<String> ids, String reply) {
+        Subscriber subscriber = subscribers.get(connection);
+        if (subscriber == null
+                || ids.isEmpty()
+                || ids.size() > 64
+                || new HashSet<>(ids).size() != ids.size()) {
+            return false;
+        }
+        for (String id : ids) {
+            boolean ok = false;
+            for (Subscription s : subscriber.subscriptions) {
+                if (s.id.equals(id) && s.lossRecovery && s.started) {
+                    ok = true;
+                }
+            }
+            if (!ok) {
+                return false;
+            }
+        }
+        subscriber.enqueueControl(reply);
+        return true;
+    }
+
+    /**
      * Removes one of this connection's subscriptions; {@code false} if it has
      * no such id.
      */
@@ -373,6 +410,12 @@ public final class EventBus {
         private final List<Supplier<String>> held = new ArrayList<>();
         private boolean started;
 
+        /** {@code lossRecovery: 1}: this lease receives {@code events.lost} barriers. */
+        boolean lossRecovery;
+
+        long generation;
+        boolean lossPending;
+
         Subscription(
                 String id,
                 List<String> eventTypes,
@@ -416,7 +459,7 @@ public final class EventBus {
          * A frame that is skipped if this subscription was removed before the
          * writer reached it.
          */
-        private Supplier<String> live(Supplier<String> frame) {
+        Supplier<String> live(Supplier<String> frame) {
             return () -> subscriber.subscriptions.contains(this) ? frame.get() : null;
         }
 
@@ -477,8 +520,12 @@ public final class EventBus {
         private final LinkedBlockingQueue<Supplier<String>> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
         private final Thread writer;
         private boolean warned;
+        private final Connection connection;
+        private long lossAt = -1;
+        private volatile boolean lossPending;
 
         Subscriber(Connection connection) {
+            this.connection = connection;
             writer = Thread.ofVirtual()
                     .name("event-writer")
                     .start(() -> {
@@ -499,6 +546,11 @@ public final class EventBus {
                                         connection.send(part);
                                     }
                                 }
+                                if (lossPending) {
+                                    synchronized (this) {
+                                        flushLosses();
+                                    }
+                                }
                             }
                         } catch (InterruptedException e) {
                             // Connection closed.
@@ -514,10 +566,95 @@ public final class EventBus {
             }
         }
 
-        void enqueue(Supplier<String> frame) {
-            if (!queue.offer(frame) && !warned) {
-                warned = true;
-                LOG.log(Level.WARNING, "event backlog over " + QUEUE_LIMIT + "; dropping events for a slow subscriber");
+        /**
+         * Queues a frame. A full queue drops it and marks a loss on every
+         * {@code lossRecovery} subscription of the connection; the {@code
+         * events.lost} barriers go out, in order, before the next frame.
+         */
+        synchronized void enqueue(Supplier<String> frame) {
+            if (lossPending && !flushLosses()) {
+                markLoss();
+                return;
+            }
+            if (!queue.offer(frame)) {
+                if (!warned) {
+                    warned = true;
+                    LOG.log(Level.WARNING, "event backlog over " + QUEUE_LIMIT + "; dropping events for a slow subscriber");
+                }
+                markLoss();
+            }
+        }
+
+        private void markLoss() {
+            boolean any = false;
+            for (Subscription s : subscriptions) {
+                if (s.lossRecovery) {
+                    s.lossPending = true;
+                    any = true;
+                }
+            }
+            if (!any) {
+                return;
+            }
+            lossPending = true;
+            if (lossAt < 0) {
+                lossAt = System.nanoTime();
+            } else if (System.nanoTime() - lossAt > LOSS_DEADLINE_NANOS) {
+                // The barrier could not be delivered in time: close the connection.
+                connection.close();
+            }
+        }
+
+        /**
+         * Queues each pending {@code events.lost} barrier; false when the queue
+         * is still full.
+         */
+        private boolean flushLosses() {
+            for (Subscription s : subscriptions) {
+                if (s.lossRecovery && s.lossPending) {
+                    long generation = s.generation + 1;
+                    var params = new LinkedHashMap<String, Object>();
+                    params.put("subscriptionId", s.id);
+                    params.put("generation", Long.toUnsignedString(generation));
+                    var scope = new LinkedHashMap<String, Object>();
+                    scope.put("workspaceId", s.workspaceId);
+                    params.put("scope", scope);
+                    var frame = new LinkedHashMap<String, Object>();
+                    frame.put("jsonrpc", "2.0");
+                    frame.put("method", "events.lost");
+                    frame.put("params", params);
+                    String text = Json.write(frame);
+                    if (!queue.offer(s.live(() -> text))) {
+                        if (System.nanoTime() - lossAt > LOSS_DEADLINE_NANOS) {
+                            connection.close();
+                        }
+                        return false;
+                    }
+                    s.generation = generation;
+                    s.lossPending = false;
+                }
+            }
+            lossPending = false;
+            lossAt = -1;
+            return true;
+        }
+
+        /**
+         * Queues a frame that must not be dropped (a fence reply); closes after
+         * the deadline.
+         */
+        void enqueueControl(String text) {
+            synchronized (this) {
+                if (lossPending) {
+                    flushLosses();
+                }
+            }
+            try {
+                if (!queue.offer(() -> text, LOSS_DEADLINE_NANOS, TimeUnit.NANOSECONDS)) {
+                    connection.close();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
 
