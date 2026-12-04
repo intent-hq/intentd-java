@@ -50,6 +50,7 @@ public final class HostService {
         router.register("host.listDirectory", (p, c) -> listDirectory(p.raw()));
         router.register("host.createDirectory", (p, c) -> createDirectory(p.raw()));
         router.register("host.directoryStatus", (p, c) -> directoryStatus(p.raw()));
+        HostEditors.register(router);
     }
 
     // ---- status ---------------------------------------------------------------------------------

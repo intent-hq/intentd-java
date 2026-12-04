@@ -1727,6 +1727,7 @@ public final class AgentService {
                           Router router) {
         var githubMethods = new GitHubMethods(secrets, settings, cacheParent, events);
         githubMethods.register(router);
+        GitCredential.register(router, settings, secrets);
         var gitlabAuth = new GitLabAuth(secrets, settings, events);
         new SourceControlMethods(secrets, settings, githubMethods, gitlabAuth).register(router);
         var collaboration = new Collaboration(store, secrets, settings, events, gitlabAuth,

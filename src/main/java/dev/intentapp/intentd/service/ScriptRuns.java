@@ -188,6 +188,7 @@ final class ScriptRuns {
     /** {@code saved_script_env_overlay}. */
     static List<Entry<String, String>> envOverlay(Path cwd, Map<String, String> scriptEnv) {
         var env = new ArrayList<Entry<String, String>>();
+        GitCredential.childEnv(cwd).forEach((k, v) -> env.add(new SimpleEntry<>(k, v)));
         env.add(new SimpleEntry<>("FORCE_COLOR", "1"));
         env.add(new SimpleEntry<>("TERM", "xterm-256color"));
         env.add(new SimpleEntry<>("PAGER", "cat"));

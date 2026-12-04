@@ -597,6 +597,7 @@ final class AgentRuntime {
             mockArgv.add(mcp.configFile().toString());
         }
         var pb = new ProcessBuilder(mockArgv).directory(cwd.toFile());
+        injectGitCredential(pb.environment(), cwd);
         Process p;
         try {
             p = pb.start();
@@ -693,6 +694,7 @@ final class AgentRuntime {
         var pb = new ProcessBuilder(argv).directory(launch.processCwd.toFile());
         pb.environment().clear();
         pb.environment().putAll(launch.env);
+        injectGitCredential(pb.environment(), cwd);
         Process p;
         try {
             p = pb.start();
@@ -2732,6 +2734,19 @@ final class AgentRuntime {
             l.cleanup.run();
         }
         live.clear();
+    }
+
+    /**
+     * {@code inject_git_credential_env}: the daemon-backed helper, unless the
+     * spawn already sets its own {@code GIT_CONFIG_PARAMETERS} (the daemon's
+     * inherited value is folded into the injected one).
+     */
+    static void injectGitCredential(Map<String, String> env, Path cwd) {
+        String current = env.get(GitCredential.GIT_CONFIG_PARAMETERS);
+        if (current != null && !current.equals(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS))) {
+            return;
+        }
+        env.putAll(GitCredential.childEnv(cwd));
     }
 
     /** The §5.5b worker projections of this daemon's live generations. */

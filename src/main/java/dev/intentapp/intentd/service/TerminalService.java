@@ -183,7 +183,18 @@ public final class TerminalService {
                             .map(Path::toString)
                             .orElse(null);
         }
+        // injected_git_env + overlay_credential_env: the credential helper and
+        // the commit identity, unless the caller sets the same key.
         var spawnEnv = new ArrayList<Entry<String, String>>();
+        Path gitCwd = spawnCwd == null ? null : Path.of(spawnCwd);
+        var injected = new ArrayList<Entry<String, String>>();
+        GitCredential.childEnv(gitCwd).forEach((k, v) -> injected.add(new SimpleEntry<>(k, v)));
+        injected.addAll(ScriptRuns.commitIdentityEnv(gitCwd));
+        for (var e : injected) {
+            if (env == null || !env.containsKey(e.getKey())) {
+                spawnEnv.add(e);
+            }
+        }
         if (env != null) {
             for (var e : env.entrySet()) {
                 spawnEnv.add(new SimpleEntry<>(e.getKey(), e.getValue()));

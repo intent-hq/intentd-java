@@ -1,0 +1,370 @@
+package dev.intentapp.intentd.service;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintStream;
+import java.lang.ProcessBuilder.Redirect;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import dev.intentapp.intentd.config.SecretStore;
+import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.transport.UdsClient;
+
+/**
+ * The daemon-backed git credential helper (monorepo#884): child git in
+ * agents, terminals and scripts gets {@code credential.https://github.com.helper}
+ * pointing at {@code intentd-java git-credential} through {@code
+ * GIT_CONFIG_PARAMETERS}, ahead of the helpers git would otherwise consult
+ * (re-added behind it); no token bytes enter the child environment. The
+ * helper asks the daemon over the socket ({@code system.gitCredential},
+ * local connections only), which answers only for https://github.com while
+ * {@code sourceControl.github.exposeGitCredentialToChildren} is on
+ * ({@code intent-git/src/auth.rs}, {@code intentd/src/git_credential.rs},
+ * {@code control.rs}). Port difference: the GitLab child-git branch (path
+ * scoped helpers per repository credential) is not ported; such requests get
+ * no credential.
+ */
+public final class GitCredential {
+    static final String GIT_CONFIG_PARAMETERS = "GIT_CONFIG_PARAMETERS";
+    static final String GITHUB_HELPER_KEY = "credential.https://github.com.helper";
+    static final String GITHUB_HELPER_RESET = GITHUB_HELPER_KEY + "=";
+    static final String TOKEN_USERNAME = "x-access-token";
+    static final long DAEMON_RPC_TIMEOUT_MS = 5000;
+
+    private GitCredential() {}
+
+    /** The daemon's settings and data dir, set once at startup. */
+    static volatile SettingsService settings;
+
+    static volatile Path dataDir;
+
+    /** Startup wiring from {@code Main}. */
+    public static void useDataDir(Path dir) {
+        dataDir = dir;
+    }
+
+    /** {@link #childEnv(SettingsService, Path)} with the daemon's settings. */
+    static Map<String, String> childEnv(Path cwd) {
+        return childEnv(settings, cwd);
+    }
+
+    // ------------------------------------------------------- child env
+
+    /** {@code expose_git_credential}. */
+    static boolean expose(SettingsService settings) {
+        if (System.getenv(GitHub.PRIVATE_PROFILE_ENV) != null) {
+            return false;
+        }
+        Object v = settings == null ? null : settings.effective("sourceControl.github.exposeGitCredentialToChildren");
+        return !(v instanceof Boolean b) || b;
+    }
+
+    /**
+     * {@code git_credential_env} / {@code daemon_helper_env}: the {@code
+     * GIT_CONFIG_PARAMETERS} pair for a child spawned in {@code cwd}, or none.
+     */
+    static Map<String, String> childEnv(SettingsService settings, Path cwd) {
+        if (!expose(settings)) {
+            return Map.of();
+        }
+        String exe = AgentRuntime.bridgeExe();
+        if (exe == null || exe.isEmpty()) {
+            return Map.of();
+        }
+        String inherited = System.getenv(GIT_CONFIG_PARAMETERS);
+        // Port difference: the helper names this daemon's data dir, so it
+        // reaches the right socket whatever the child's environment says.
+        Path dir = dataDir;
+        String command = shQuote(exe)
+                + (dir == null ? "" : " --data-dir " + shQuote(dir.toString()))
+                + " git-credential";
+        var entries = githubHelperEntries(GITHUB_HELPER_KEY + "=!" + command, discoverGithubHelpers(cwd, inherited));
+        return Map.of(GIT_CONFIG_PARAMETERS, configParameters(inherited, entries));
+    }
+
+    static List<String> githubHelperEntries(String entry, List<String> fallbacks) {
+        if (fallbacks == null) {
+            return List.of(entry);
+        }
+        var seen = new ArrayList<String>(List.of(entry));
+        var entries = new ArrayList<String>(List.of(GITHUB_HELPER_RESET, entry));
+        for (String f : fallbacks) {
+            if (seen.contains(f)) {
+                continue;
+            }
+            seen.add(f);
+            entries.add(f);
+        }
+        return entries;
+    }
+
+    /**
+     * {@code discover_github_helpers}: {@code git config --list -z} as the
+     * child sees it.
+     */
+    static List<String> discoverGithubHelpers(Path cwd, String inherited) {
+        var pb = new ProcessBuilder(
+                "git",
+                "-C",
+                cwd == null ? "/" : cwd.toString(),
+                "config",
+                "--list",
+                "-z");
+        if (inherited != null && !inherited.trim().isEmpty()) {
+            pb.environment().put(GIT_CONFIG_PARAMETERS, inherited);
+        } else {
+            pb.environment().remove(GIT_CONFIG_PARAMETERS);
+        }
+        pb.redirectInput(Redirect.from(new File("/dev/null")));
+        pb.redirectError(Redirect.DISCARD);
+        try {
+            Process p = pb.start();
+            byte[] out = p.getInputStream().readAllBytes();
+            if (p.waitFor() != 0) {
+                return null;
+            }
+            return helpersFromConfigList(new String(out, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    static List<String> helpersFromConfigList(String list) {
+        var helpers = new ArrayList<String>();
+        for (String record : list.split("\0", -1)) {
+            int nl = record.indexOf('\n');
+            if (nl < 0) {
+                continue;
+            }
+            String key = record.substring(0, nl);
+            String value = record.substring(nl + 1);
+            switch (keyScope(key)) {
+                case 1 -> {
+                    if (value.isEmpty()) {
+                        helpers.clear();
+                    } else {
+                        helpers.add(GITHUB_HELPER_KEY + "=" + value);
+                    }
+                }
+                case 2 -> helpers.add(key + "=" + value);
+                default -> {}
+            }
+        }
+        return helpers;
+    }
+
+    /**
+     * {@code github_helper_key_scope}: 0 unrelated, 1 every github.com request,
+     * 2 some.
+     */
+    static int keyScope(String key) {
+        if (!key.startsWith("credential.")) {
+            return 0;
+        }
+        String rest = key.substring("credential.".length());
+        if (rest.equals("helper")) {
+            return 1;
+        }
+        if (!rest.endsWith(".helper")) {
+            return 0;
+        }
+        String pattern = rest.substring(0, rest.length() - ".helper".length());
+        int sep = pattern.indexOf("://");
+        if (sep >= 0) {
+            if (!pattern.substring(0, sep).equalsIgnoreCase("https")) {
+                return 0;
+            }
+            pattern = pattern.substring(sep + 3);
+        }
+        int slash = pattern.indexOf('/');
+        String authority = slash < 0 ? pattern : pattern.substring(0, slash);
+        String path = slash < 0 ? "" : pattern.substring(slash + 1);
+        if (authority.contains("@")) {
+            return 0;
+        }
+        String host = authority.endsWith(":443") ? authority.substring(0, authority.length() - 4) : authority;
+        if (!host.equalsIgnoreCase("github.com")) {
+            return 0;
+        }
+        return path.isEmpty() ? 1 : 2;
+    }
+
+    static String configParameters(String inherited, List<String> entries) {
+        var params = new StringBuilder();
+        if (inherited != null && !inherited.trim().isEmpty()) {
+            params.append(inherited);
+        }
+        for (String e : entries) {
+            if (!params.isEmpty()) {
+                params.append(' ');
+            }
+            params.append(sqQuote(e));
+        }
+        return params.toString();
+    }
+
+    static String shQuote(String s) {
+        return "'" + s.replace("'", "'\\''") + "'";
+    }
+
+    /** {@code sq_quote}: git's own quoting of {@code '} and {@code !}. */
+    static String sqQuote(String s) {
+        var out = new StringBuilder("'");
+        for (char c : s.toCharArray()) {
+            if (c == '\'' || c == '!') {
+                out.append("'\\")
+                   .append(c)
+                   .append('\'');
+            } else {
+                out.append(c);
+            }
+        }
+        return out.append('\'').toString();
+    }
+
+    // -------------------------------------------------------- server
+
+    static void register(Router router, SettingsService settings, SecretStore secrets) {
+        GitCredential.settings = settings;
+        router.register(
+                "system.gitCredential",
+                (p, c) -> {
+                    if (c != null && !c.isLocal()) {
+                        throw new RpcException(RpcException.UNAUTHORIZED, "system.gitCredential is available over UDS only", null);
+                    }
+                    Map<String, Object> params = p.raw();
+                    var out = new LinkedHashMap<String, Object>();
+                    boolean scope = params.get("protocol") instanceof String proto
+                            && proto.equalsIgnoreCase("https")
+                            && params.get("host") instanceof String host
+                            && host.equalsIgnoreCase("github.com");
+                    String token = scope && expose(settings)
+                            ? usableToken(
+                                    GitHub.resolve(settings != null && settings.effective("sourceControl.github.tokenSource") instanceof String s
+                                            ? s
+                                            : "auto",
+                                            secrets, new ArrayList<>()))
+                            : null;
+                    if (token == null) {
+                        out.put("credential", null);
+                    } else {
+                        var cred = new LinkedHashMap<String, Object>();
+                        cred.put("username", TOKEN_USERNAME);
+                        cred.put("password", token);
+                        out.put("credential", cred);
+                    }
+                    return out;
+                });
+    }
+
+    /** {@code usable_token}. */
+    static String usableToken(String token) {
+        if (token == null) {
+            return null;
+        }
+        String t = token.trim();
+        return t.isEmpty() || t.chars().anyMatch(Character::isISOControl)
+                ? null
+                : t;
+    }
+
+    // ----------------------------------------------------------- CLI
+
+    /** {@code should_answer}. */
+    static boolean shouldAnswer(String operation, Map<String, String> attrs) {
+        if (!operation.equals("get")) {
+            return false;
+        }
+        boolean protocolOk = attrs.get("protocol") != null && attrs.get("protocol").equalsIgnoreCase("https");
+        boolean hostOk = attrs.get("host") != null && attrs.get("host").equalsIgnoreCase("github.com");
+        String user = attrs.get("username");
+        if (protocolOk && hostOk) {
+            return user == null || user.equals(TOKEN_USERNAME);
+        }
+        String host = attrs.get("host");
+        String path = attrs.get("path");
+        if (host == null || path == null) {
+            return false;
+        }
+        return protocolOk
+                && !host.isEmpty()
+                && !path.isEmpty()
+                && host.chars().noneMatch(ch -> "/@?#\\".indexOf(ch) >= 0)
+                && !path.startsWith("/")
+                && path.chars().noneMatch(ch -> "?#\\".indexOf(ch) >= 0)
+                && host.codePoints().noneMatch(Character::isISOControl)
+                && path.codePoints().noneMatch(Character::isISOControl)
+                && (user == null || user.equals("oauth2"));
+    }
+
+    /**
+     * {@code intentd git-credential <op>}: every miss is silent and exits 0,
+     * so git falls through to its remaining helpers.
+     */
+    public static int runHelper(String operation, Path socket) {
+        var attrs = new TreeMap<String, String>();
+        try {
+            var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+            String line;
+            while ((line = in.readLine()) != null && !line.isEmpty()) {
+                int eq = line.indexOf('=');
+                if (eq >= 0) {
+                    attrs.put(line.substring(0, eq), line.substring(eq + 1));
+                }
+            }
+        } catch (IOException e) {
+            return 0;
+        }
+        if (!shouldAnswer(operation, attrs)) {
+            return 0;
+        }
+        var params = new LinkedHashMap<String, Object>();
+        params.put("pid", ProcessHandle.current().pid());
+        params.put("protocol", attrs.get("protocol"));
+        params.put("host", attrs.get("host"));
+        params.put("path", attrs.get("path"));
+        params.put("username", attrs.get("username"));
+        Map<String, Object> response;
+        try {
+            response = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return UdsClient.call(socket, "system.gitCredential", params);
+                } catch (IOException e) {
+                    return null;
+                }
+            })
+                    .get(DAEMON_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return 0;
+        }
+        if (response == null
+                || !(response.get("result") instanceof Map<?, ?> result)
+                || !(result.get("credential") instanceof Map<?, ?> cred)
+                || !(cred.get("username") instanceof String user)
+                || !(cred.get("password") instanceof String pass)
+                || user.isEmpty()
+                || pass.isEmpty()
+                || user.chars().anyMatch(Character::isISOControl)
+                || pass.chars().anyMatch(Character::isISOControl)) {
+            return 0;
+        }
+        PrintStream out = System.out;
+        out.print("username=" + user + "\npassword=" + pass + "\n");
+        out.flush();
+        return 0;
+    }
+}

@@ -29,6 +29,7 @@ import dev.intentapp.intentd.service.DraftService;
 import dev.intentapp.intentd.service.EventSubscriptions;
 import dev.intentapp.intentd.service.FileService;
 import dev.intentapp.intentd.service.FileTracking;
+import dev.intentapp.intentd.service.GitCredential;
 import dev.intentapp.intentd.service.GitService;
 import dev.intentapp.intentd.service.HostExec;
 import dev.intentapp.intentd.service.HostService;
@@ -113,6 +114,7 @@ public final class Main {
             case "stop" -> System.exit(call(socket, "system.shutdown", "{}"));
             case "version" -> System.out.println("intentd-java " + Version.DAEMON + " (protocol " + Version.PROTOCOL + ")");
             case "plugin-exec" -> System.exit(pluginExec(Arrays.copyOfRange(args, i + 1, args.length)));
+            case "git-credential" -> System.exit(GitCredential.runHelper(i + 1 < args.length ? args[i + 1] : "", socket));
             case "mcp-bridge" -> {
                 // stdio <-> TCP proxy to an agent's workspace MCP listener (token in INTENTD_MCP_BRIDGE_TOKEN).
                 if (i + 2 >= args.length || !args[i + 1].equals("--connect")) {
@@ -135,6 +137,7 @@ public final class Main {
     }
 
     private static void serve(Path dataDir, Path socket, boolean insecureFlag) throws Exception {
+        GitCredential.useDataDir(dataDir.toAbsolutePath());
         boolean insecure = insecureFlag || "1".equals(System.getenv("INTENTD_INSECURE"));
         var stopped = new CountDownLatch(1);
         var router = new Router();
