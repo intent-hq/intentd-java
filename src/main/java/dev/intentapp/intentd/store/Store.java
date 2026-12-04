@@ -1609,6 +1609,10 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE workspace_home ADD COLUMN cloud_machine_id TEXT;
 """,
+        // Continuous backup (nodes.md): when a home's failing backup streak began.
+        """
+        ALTER TABLE workspace_home ADD COLUMN backup_failing_since TEXT;
+""",
     };
 
     /**

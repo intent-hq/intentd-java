@@ -3,6 +3,9 @@ package dev.intentapp.intentd.service;
 import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -13,6 +16,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -55,6 +60,8 @@ final class Homes {
             boolean backupWarning,
             String cloudMachineId) {}
 
+    private static final Logger LOG = Logger.getLogger(Homes.class.getName());
+
     private final Store store;
     private final EventBus events;
     private final RemoteAgents remote;
@@ -80,8 +87,163 @@ final class Homes {
                 (String) r.get("state"),
                 (String) r.get("since"),
                 (String) r.get("last_backup_at"),
-                r.get("backup_warning") instanceof Long b && b != 0,
+                warning((String) r.get("backup_failing_since")),
                 (String) r.get("cloud_machine_id"));
+    }
+
+    // ---- continuous backup ----------------------------------------------------------------------------
+
+    /**
+     * {@code BACKUP_WARNING_AFTER}: 15 minutes of failing backups
+     * (INTENTD_BACKUP_WARNING_MS).
+     */
+    static long warningAfterMs() {
+        try {
+            String v = System.getenv("INTENTD_BACKUP_WARNING_MS");
+            return v == null ? 15 * 60_000L : Long.parseLong(v.strip());
+        } catch (NumberFormatException e) {
+            return 15 * 60_000L;
+        }
+    }
+
+    /**
+     * {@code backup_warning_in}: how long until a streak begun at {@code since}
+     * raises the warning.
+     */
+    static Long warningInMs(String since) {
+        if (since == null) {
+            return null;
+        }
+        try {
+            long elapsed = Duration.between(Instant.parse(since), Instant.now()).toMillis();
+            return Math.max(0, warningAfterMs() - elapsed);
+        } catch (DateTimeParseException e) {
+            return null;
+        }
+    }
+
+    static boolean warning(String failingSince) {
+        Long left = warningInMs(failingSince);
+        return left != null && left == 0;
+    }
+
+    /**
+     * {@code record_failure}: a failed backup at {@code at} starts (or
+     * continues) the home's failing streak; its {@code backupWarning} is
+     * announced once the streak is 15 minutes old.
+     */
+    void recordFailure(String ws, String homeId, String at) {
+        store.tx(db -> store.exec(db, "UPDATE workspace_home SET backup_failing_since = COALESCE(backup_failing_since, ?) WHERE workspace_id = ? AND home_id = ?",
+                at, ws, homeId));
+        var rows = store.tx(db -> store.rows(db, "SELECT backup_failing_since FROM workspace_home WHERE workspace_id = ? AND home_id = ?",
+                ws, homeId));
+        if (!rows.isEmpty()) {
+            watchWarning(ws, homeId,
+                    (String) rows.getFirst().get("backup_failing_since"));
+        }
+    }
+
+    /**
+     * {@code warning_wait}: announce the home once its streak raises {@code
+     * backupWarning}.
+     */
+    void watchWarning(String ws, String homeId, String since) {
+        Long left = warningInMs(since);
+        if (left == null) {
+            return;
+        }
+        Thread.ofVirtual()
+                .name("home-backup-warning-" + ws)
+                .start(() -> {
+                    try {
+                        Thread.sleep(left);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    var h = get(ws);
+                    if (h != null && h.homeId().equals(homeId) && h.backupWarning()) {
+                        changed(ws);
+                    }
+                });
+    }
+
+    /**
+     * {@code redial}: a call found the home detached; dial its machine now,
+     * without waiting.
+     */
+    void redialIfDetached(Home h) {
+        if (h != null && "detached".equals(h.state()) && h.nodeId() != null) {
+            String nodeId = h.nodeId();
+            Thread.ofVirtual().start(() -> remote.connectedProtocol(nodeId));
+        }
+    }
+
+    /** A backup arrived: lastBackupAt moves and a failing streak ends. */
+    void backupSucceeded(String ws, String homeId) {
+        store.tx(db -> store.exec(db, "UPDATE workspace_home SET last_backup_at = ?, backup_failing_since = NULL WHERE workspace_id = ? AND home_id = ?",
+                Ids.now(), ws, homeId));
+        changed(ws);
+    }
+
+    /**
+     * {@code resume_warnings}: at start, wait for the warning of each failing
+     * streak.
+     */
+    void resumeWarnings() {
+        for (var r : store.tx(db -> store.rows(db, "SELECT workspace_id, home_id, backup_failing_since FROM workspace_home WHERE backup_failing_since IS NOT NULL"))) {
+            watchWarning((String) r.get("workspace_id"), (String) r.get("home_id"),
+                    (String) r.get("backup_failing_since"));
+        }
+    }
+
+    /**
+     * {@code INTENTD_LINK_LOSS_GRACE_MS}: how long a machine's link may stay
+     * down before its homes are detached.
+     */
+    static long linkLossGraceMs() {
+        try {
+            String v = System.getenv("INTENTD_LINK_LOSS_GRACE_MS");
+            return v == null ? 60_000L : Long.parseLong(v.strip());
+        } catch (NumberFormatException e) {
+            return 60_000L;
+        }
+    }
+
+    /**
+     * {@code link_lost} / {@code detach_homes}: when the machine's link stays
+     * down for the grace, its attached homes are detached and their failing
+     * streak starts at the loss. A cloud home is resumed on demand and never
+     * detached.
+     */
+    void linkLost(String nodeId, BooleanSupplier linkUp) {
+        if (onMachine(nodeId).isEmpty()) {
+            return;
+        }
+        String lostAt = Ids.now();
+        Thread.ofVirtual()
+                .name("home-detach-" + nodeId)
+                .start(() -> {
+                    try {
+                        Thread.sleep(linkLossGraceMs());
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    if (linkUp.getAsBoolean()) {
+                        return;
+                    }
+                    var cloud = store.tx(db -> store.rows(db, "SELECT 1 FROM exposed_machine WHERE id = ? AND cloud_json IS NOT NULL", nodeId));
+                    if (!cloud.isEmpty()) {
+                        return;
+                    }
+                    for (var h : onMachine(nodeId)) {
+                        int moved = store.tx(db -> store.exec(db, "UPDATE workspace_home SET state = 'detached', since = ? WHERE workspace_id = ? AND home_id = ? AND state = 'attached'", Ids.now(), h.workspaceId(), h.homeId()));
+                        if (moved > 0) {
+                            LOG.info("remote machine: the workspace's home is detached");
+                            recordFailure(h.workspaceId(), h.homeId(), lostAt);
+                            changed(h.workspaceId());
+                        }
+                    }
+                });
     }
 
     Home get(String ws) {
@@ -121,9 +283,9 @@ final class Homes {
         }
         boolean pushed = reply != null && "pushed".equals(reply.get("outcome"));
         if (pushed) {
-            store.tx(db -> store.exec(db, "UPDATE workspace_home SET last_backup_at = ?, backup_warning = 0 WHERE workspace_id = ? AND home_id = ?",
-                    Ids.now(), h.workspaceId(), h.homeId()));
-            changed(h.workspaceId());
+            backupSucceeded(h.workspaceId(), h.homeId());
+        } else {
+            recordFailure(h.workspaceId(), h.homeId(), Ids.now());
         }
         return pushed;
     }
@@ -503,7 +665,23 @@ final class Homes {
     void afterBind(String nodeId) {
         sendStops(nodeId);
         for (var h : onMachine(nodeId)) {
-            Thread.ofVirtual().start(() -> open(h.workspaceId()));
+            // attach_homes: a detached home is attached again; its failing streak goes on until a backup.
+            int attached = store.tx(db -> store.exec(db, "UPDATE workspace_home SET state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ? AND state = 'detached'",
+                    Ids.now(), h.workspaceId(), h.homeId()));
+            if (attached > 0) {
+                LOG.info("remote machine: the workspace's home is attached again");
+                changed(h.workspaceId());
+            }
+            Thread.ofVirtual().start(() -> {
+                open(h.workspaceId());
+                // push_failing: a home whose backups have been failing backs up now.
+                var now = get(h.workspaceId());
+                var rows = store.tx(db -> store.rows(db, "SELECT backup_failing_since FROM workspace_home WHERE workspace_id = ? AND backup_failing_since IS NOT NULL",
+                        h.workspaceId()));
+                if (now != null && !rows.isEmpty()) {
+                    push(now);
+                }
+            });
         }
     }
 
@@ -568,9 +746,7 @@ final class Homes {
                 changed(ws);
             }
             case "homePushed" -> {
-                store.tx(db -> store.exec(db, "UPDATE workspace_home SET last_backup_at = ?, backup_warning = 0 WHERE workspace_id = ? AND home_id = ?",
-                        Ids.now(), ws, homeId));
-                changed(ws);
+                backupSucceeded(ws, homeId);
             }
             default -> {
                 // Other home records are not ported yet.
@@ -616,6 +792,7 @@ final class Homes {
     @SuppressWarnings("unchecked")
     Object call(String ws, String method, Map<String, Object> params) {
         var h = ready(ws);
+        redialIfDetached(h);
         if (h == null || h.nodeId() == null || !"attached".equals(h.state())) {
             throw homeUnavailable("the workspace's home is " + (h == null ? "missing" : h.state()));
         }
@@ -686,6 +863,7 @@ final class Homes {
         @Override
         public boolean homed(String ws) {
             var h = ready(ws);
+            redialIfDetached(h);
             if (h == null) {
                 return false;
             }

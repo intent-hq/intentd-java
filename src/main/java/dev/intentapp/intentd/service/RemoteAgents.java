@@ -95,6 +95,7 @@ public final class RemoteAgents implements RemoteHost {
         this.agents = agents;
         CompleteOnce.machines = this::quickComplete;
         this.homes = new Homes(store, events, this, workspaces);
+        homes.resumeWarnings();
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
         workspaces.onArchive(ws -> homes.stop(ws, false));
@@ -2618,6 +2619,11 @@ public final class RemoteAgents implements RemoteHost {
                         link = null;
                     }
                 }
+                // Its homes are detached if the link stays down for the grace.
+                homes.linkLost(machineId, () -> {
+                    var now = connectors.get(machineId);
+                    return now != null && now.link != null && !now.link.isClosed();
+                });
                 for (var p : proxies.values()) {
                     if (p.connector == this) {
                         p.lost();
