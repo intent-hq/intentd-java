@@ -111,8 +111,7 @@ public final class SystemService {
         // Not advertised (not ported or not complete): desktopControl, liveState,
         // eventStreamRecovery, the multiplayer and pairing flags, repositoryContext,
         // repositorySelection, nativeReview*, repositoryResource*, gitlab*,
-        // submissionCorrelation, agentWorkers, remoteAgentSkills, intentAppPackages and
-        // intentAppsPrivileged (this port's apps are the non-privileged build).
+        // submissionCorrelation, agentWorkers and remoteAgentSkills.
         var capabilities = new LinkedHashMap<String, Object>();
         for (String k : List.of(
                 "discussionConversations",
@@ -139,6 +138,8 @@ public final class SystemService {
                 "boundedReads",
                 "agentPlugins",
                 "intentApps",
+                "intentAppPackages",
+                "intentAppsPrivileged",
                 "sessionImport",
                 "conversationGoal",
                 "agentSteer",

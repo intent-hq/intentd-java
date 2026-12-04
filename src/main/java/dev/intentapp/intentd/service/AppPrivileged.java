@@ -22,8 +22,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -101,11 +103,23 @@ final class AppPrivileged {
     }
 
     void register(Router router) {
-        for (String m : List.of("app.fs.stat", "app.fs.list", "app.fs.read", "app.fs.write", "app.fs.mkdir", "app.fs.delete",
-                "app.exec.run")) {
+        for (String m : List.of(
+                "app.fs.stat",
+                "app.fs.list",
+                "app.fs.read",
+                "app.fs.write",
+                "app.fs.mkdir",
+                "app.fs.delete",
+                "app.exec.run",
+                "app.network.fetch",
+                "app.secrets.list",
+                "app.secrets.request")) {
             router.register(m, (p, c) -> call(m, p));
         }
         router.register("app.session.grantPath", (p, c) -> grantPath(p));
+        router.register("app.secrets.provide", (p, c) -> secretsProvide(p));
+        router.register("app.secrets.dismiss", (p, c) -> secretsDismiss(p));
+        router.register("app.secrets.forget", (p, c) -> secretsForget(p));
         router.register("app.pendingPermissions", (p, c) -> pendingPermissions(p));
         router.register("app.respondPermission", (p, c) -> respondPermission(p));
         router.register("app.audit.list", (p, c) -> auditList(p));
@@ -432,8 +446,61 @@ final class AppPrivileged {
                 yield fs(app, method, params);
             }
             case "app.exec.run" -> exec(app, params);
+            case "app.network.fetch" -> fetch(app, params);
+            case "app.secrets.list" -> secretsList(app);
+            case "app.secrets.request" -> secretsRequest(app, params);
             default -> throw RpcException.notFound("method " + method);
         };
+    }
+
+    /** {@code app_network_fetch}: the fetch under its timeout and the session end. */
+    private Object fetch(Principal app, Params params) {
+        requireFeature(app, "network");
+        View view = view(app);
+        AppNetwork.Request req = AppNetwork.parse(params);
+        try (var slot = acquireSlot("fetch", app.appId(), FETCH_MAX_IN_FLIGHT, 1000)) {
+            admitFetchStart(app.appId());
+            Map<String, String> secrets = lib.secretValues(app.appId());
+            var task = new FutureTask<Map<String, Object>>(() -> AppNetwork.run(app.appId(), req, view.grant(), secrets));
+            Thread worker = Thread.ofVirtual()
+                    .name("app-fetch")
+                    .start(task);
+            var done = new CompletableFuture<Boolean>();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    task.get();
+                } catch (Exception ignored) {
+                    // Reported below.
+                }
+                done.complete(false);
+            });
+            view.ended().thenRun(() -> done.complete(true));
+            boolean ended;
+            try {
+                ended = done.get(req.timeoutMs(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                task.cancel(true);
+                worker.interrupt();
+                throw AppLibrary.serviceError("timeout", "the request timed out", null);
+            }
+            if (ended && !task.isDone()) {
+                task.cancel(true);
+                worker.interrupt();
+                throw RpcException.forbidden("app session ended");
+            }
+            try {
+                return task.get();
+            } catch (ExecutionException e) {
+                if (e.getCause() instanceof RpcException r) {
+                    throw r;
+                }
+                throw RpcException.internal("app.network.fetch failed: " + e.getCause());
+            }
+        } catch (RpcException e) {
+            throw e;
+        } catch (Exception e) {
+            throw RpcException.internal("app.network.fetch failed: " + e);
+        }
     }
 
     /** {@code app_exec_run}. */
@@ -524,6 +591,199 @@ final class AppPrivileged {
         } catch (Exception e) {
             throw RpcException.internal("app.fs task failed: " + e);
         }
+    }
+
+    // ---- secrets ---------------------------------------------------------------------------
+
+    static final int MAX_SECRET_REQUESTS = 4;
+    static final int MAX_SECRET_BYTES = 8192;
+
+    /** {@code app.secrets.list}. */
+    private Object secretsList(Principal app) {
+        requireFeature(app, "secrets");
+        View view = view(app);
+        var provided = lib.providedSecretNames(app.appId());
+        var out = new ArrayList<Object>();
+        if (view.grant().secrets() != null) {
+            for (String n : view.grant()
+                                .secrets()
+                                .names()) {
+                var b = AppScopes.effectiveBinding(view.grant(), n);
+                var m = new LinkedHashMap<String, Object>();
+                m.put("name", n);
+                m.put("provided", provided.contains(n));
+                m.put("persisted", false);
+                m.put("origins", b.origins());
+                m.put("commands", b.commands());
+                out.add(m);
+            }
+        }
+        return Map.of("secrets", out);
+    }
+
+    /** {@code app.secrets.request}. */
+    private Object secretsRequest(Principal app, Params params) {
+        requireFeature(app, "secrets");
+        String name = AppLibrary.reqStr(params, "name");
+        String reason = AppLibrary.optStr(params, "reason");
+        if (reason != null && reason.codePointCount(0, reason.length()) > 280) {
+            throw AppLibrary.invalidParams("reason must be at most 280 chars");
+        }
+        View view = view(app);
+        boolean granted = view.grant().secrets() != null && view.grant()
+                .secrets()
+                .names()
+                .contains(name);
+        if (!granted) {
+            throw AppExec.secretNotBound(name);
+        }
+        if (lib.providedSecretNames(app.appId()).contains(name)) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("provided", true);
+            m.put("requestId", null);
+            return m;
+        }
+        String requestId;
+        boolean created;
+        synchronized (lib.sessionsLock()) {
+            Session s = lib.sessionLocked(app.sessionId());
+            if (s == null) {
+                throw RpcException.forbidden("app session ended");
+            }
+            String[] existing = s.secretRequests()
+                                 .stream()
+                                 .filter(r -> r[0].equals(name))
+                                 .findFirst()
+                                 .orElse(null);
+            if (existing != null) {
+                requestId = existing[1];
+                created = false;
+            } else {
+                if (s.secretRequests().size() >= MAX_SECRET_REQUESTS) {
+                    throw AppLibrary.serviceError("rate-limited", "rate limited", Map.of("retryAfterMs", 1000L));
+                }
+                requestId = "asreq_" + UUID.randomUUID()
+                        .toString()
+                        .replace("-", "");
+                s.secretRequests().add(new String[] {name, requestId});
+                created = true;
+            }
+        }
+        if (created) {
+            var d = new LinkedHashMap<String, Object>();
+            d.put("appId", app.appId());
+            d.put("requestId", requestId);
+            d.put("name", name);
+            d.put("reason", reason);
+            publishTransient("app:secret-requested", d);
+            publishTransient("app:secrets-changed",
+                    AppLibrary.secretsChanged(app.appId(), List.of(name)));
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("provided", false);
+        m.put("requestId", requestId);
+        return m;
+    }
+
+    /**
+     * {@code app.secrets.provide} (user-only): kept in memory ({@code
+     * persisted: false}).
+     */
+    private Object secretsProvide(Params p) {
+        AppLibrary.requireUser();
+        String appId = AppLibrary.reqStr(p, "appId");
+        String name = AppLibrary.reqStr(p, "name");
+        if (!(p.raw().get("value") instanceof String value)) {
+            throw AppLibrary.invalidParams("value must be a string");
+        }
+        int bytes = value.getBytes(StandardCharsets.UTF_8).length;
+        if (value.isEmpty() || bytes > MAX_SECRET_BYTES || value.contains("\0")) {
+            throw AppLibrary.invalidParams("value must be 1\u20138192 UTF-8 bytes without NUL");
+        }
+        AppLibrary.optStr(p, "requestId");
+        boolean wasProvided;
+        boolean hadRequest;
+        synchronized (lib.libraryLock()) {
+            var record = lib.load(appId);
+            if (record == null) {
+                throw AppLibrary.notFound();
+            }
+            if (!AppLibrary.approvedForInstalledHash(record)) {
+                throw AppLibrary.refusal("not-approved", "the app is not approved for its installed bundle");
+            }
+            var grant = Scopes.fromWire(AppLibrary.approval(record).get("grantedScopes"));
+            boolean granted = grant != null && grant.secrets() != null && grant.secrets()
+                    .names()
+                    .contains(name);
+            if (!granted) {
+                throw AppExec.secretNotBound(name);
+            }
+            wasProvided = lib.providedSecretNames(appId).contains(name);
+            lib.putSecret(appId, name, value);
+            synchronized (lib.sessionsLock()) {
+                Session s = lib.openSessionLocked(appId);
+                hadRequest = s != null && s.secretRequests().removeIf(r -> r[0].equals(name));
+            }
+        }
+        if (!wasProvided || hadRequest) {
+            publishTransient("app:secrets-changed", AppLibrary.secretsChanged(appId, List.of(name)));
+        }
+        audit(appId, null, "secret-provide", "ok", null, name,
+                null);
+        var m = new LinkedHashMap<String, Object>();
+        m.put("provided", true);
+        m.put("persisted", false);
+        return m;
+    }
+
+    /**
+     * {@code app.secrets.dismiss}: the user closed the masked input without a
+     * value.
+     */
+    private Object secretsDismiss(Params p) {
+        String appId = AppLibrary.reqStr(p, "appId");
+        String requestId = AppLibrary.reqStr(p, "requestId");
+        if (lib.load(appId) == null) {
+            throw AppLibrary.notFound();
+        }
+        String dismissed = null;
+        synchronized (lib.sessionsLock()) {
+            Session s = lib.openSessionLocked(appId);
+            if (s != null) {
+                for (int i = 0; i < s.secretRequests().size(); i++) {
+                    if (s.secretRequests()
+                         .get(i)[1]
+                         .equals(requestId)) {
+                        dismissed = s.secretRequests().remove(i)[0];
+                        break;
+                    }
+                }
+            }
+        }
+        if (dismissed != null) {
+            publishTransient("app:secrets-changed", AppLibrary.secretsChanged(appId, List.of(dismissed)));
+        }
+        return Map.of("dismissed", dismissed != null);
+    }
+
+    /** {@code app.secrets.forget}: one name, or every value of the app. */
+    private Object secretsForget(Params p) {
+        String appId = AppLibrary.reqStr(p, "appId");
+        String name = AppLibrary.optStr(p, "name");
+        if (lib.load(appId) == null) {
+            throw AppLibrary.notFound();
+        }
+        List<String> keep = null;
+        if (name != null) {
+            keep = lib.providedSecretNames(appId)
+                      .stream()
+                      .filter(x -> !x.equals(name))
+                      .toList();
+        }
+        int forgotten = lib.dropSecrets(appId, keep);
+        audit(appId, null, "secret-forget", "ok", null,
+                name == null ? "*" : name, null);
+        return Map.of("forgotten", (long) forgotten);
     }
 
     // ---- prompts ---------------------------------------------------------------------------

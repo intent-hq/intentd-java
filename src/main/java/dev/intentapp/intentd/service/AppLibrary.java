@@ -13,12 +13,16 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -118,6 +122,10 @@ final class AppLibrary implements AppGate {
     /** M3: the privileged calls, prompts, path grants and audit log. */
     AppPrivileged privileged;
 
+    Object libraryLock() {
+        return library;
+    }
+
     Object sessionsLock() {
         return sessions;
     }
@@ -133,17 +141,106 @@ final class AppLibrary implements AppGate {
         }
     }
 
-    /** The secret values of the app held in memory (secrets are ported later). */
+    /**
+     * M3: provided secret values per app, memory only. This port has no OS
+     * credential store backend: it is intentd's documented fallback (the
+     * value is kept in memory, {@code persisted: false}).
+     */
+    private final Map<String, TreeMap<String, String>> secretMemory = new HashMap<>();
+
+    /** The secret values of the app held in memory (a copy). */
     Map<String, String> memorySecretValues(String appId) {
-        return Map.of();
+        synchronized (secretMemory) {
+            var m = secretMemory.get(appId);
+            return m == null ? Map.of() : new TreeMap<>(m);
+        }
+    }
+
+    /** {@code app_secret_values}: every provided value (memory only here). */
+    Map<String, String> secretValues(String appId) {
+        return memorySecretValues(appId);
+    }
+
+    /** {@code app_secret_state}: the provided names (none is persisted here). */
+    Set<String> providedSecretNames(String appId) {
+        return new TreeSet<>(memorySecretValues(appId).keySet());
+    }
+
+    void putSecret(String appId, String name, String value) {
+        synchronized (secretMemory) {
+            secretMemory.computeIfAbsent(appId, k -> new TreeMap<>()).put(name, value);
+        }
     }
 
     /**
-     * {@code app_secret_values}: memory, then the credential store (ported
-     * later).
+     * {@code app_drop_secrets}: drop every value of the app not in {@code
+     * keep} (null: all); publishes {@code app:secrets-changed}; returns the
+     * count.
      */
-    Map<String, String> secretValues(String appId) {
-        return memorySecretValues(appId);
+    int dropSecrets(String appId, Collection<String> keep) {
+        var dropped = new TreeSet<String>(AppBundle::compareBytes);
+        synchronized (secretMemory) {
+            var values = secretMemory.get(appId);
+            if (values != null) {
+                values.keySet().removeIf(n -> {
+                    if (keep != null && keep.contains(n)) {
+                        return false;
+                    }
+                    dropped.add(n);
+                    return true;
+                });
+                if (values.isEmpty()) {
+                    secretMemory.remove(appId);
+                }
+            }
+        }
+        if (!dropped.isEmpty() && privileged != null) {
+            privileged.publishTransient("app:secrets-changed", secretsChanged(appId, new ArrayList<>(dropped)));
+        }
+        return dropped.size();
+    }
+
+    static Map<String, Object> secretsChanged(String appId, List<String> names) {
+        var d = new LinkedHashMap<String, Object>();
+        d.put("appId", appId);
+        d.put("names", names);
+        return d;
+    }
+
+    /** {@code app_secret_requests}: name to requestId of the app's open session. */
+    Map<String, String> secretRequests(String appId) {
+        synchronized (sessions) {
+            String sid = appsOpen.get(appId);
+            Session s = sid == null ? null : sessions.get(sid);
+            var out = new LinkedHashMap<String, String>();
+            if (s != null) {
+                for (String[] r : s.secretRequests()) {
+                    out.put(r[0], r[1]);
+                }
+            }
+            return out;
+        }
+    }
+
+    /** The open session of an app (callers hold {@link #sessionsLock()}). */
+    Session openSessionLocked(String appId) {
+        String sid = appsOpen.get(appId);
+        return sid == null ? null : sessions.get(sid);
+    }
+
+    /**
+     * Publish {@code app:secrets-changed} for the pending requests of an ended
+     * session.
+     */
+    private void endedRequests(Session s) {
+        if (s != null && !s.secretRequests().isEmpty() && privileged != null) {
+            var names = new ArrayList<String>();
+            for (String[] r : s.secretRequests()) {
+                names.add(r[0]);
+            }
+            String appId = s.principal().appId();
+            Thread.ofVirtual().start(() -> privileged.publishTransient("app:secrets-changed", secretsChanged(appId, names)));
+        }
     }
 
     private void audit(String appId, String action, String summary) {
@@ -665,6 +762,7 @@ final class AppLibrary implements AppGate {
             installed.put("replaced", replaced);
             publish("app:installed", installed);
             if (reset) {
+                dropSecrets(manifest.id(), null);
                 audit(manifest.id(), "approval-reset", "new bundle " + bundle.hash());
                 publishApprovalChanged(record);
             }
@@ -767,9 +865,8 @@ final class AppLibrary implements AppGate {
         return v == null ? null : Json.parse(Json.write(v));
     }
 
-    /** Whether a secret value is provided for the app (secrets are ported later). */
     boolean secretProvided(Map<String, Object> record, String name) {
-        return false;
+        return memorySecretValues((String) record.get("id")).containsKey(name);
     }
 
     boolean secretPersisted(Map<String, Object> record, String name) {
@@ -777,13 +874,16 @@ final class AppLibrary implements AppGate {
     }
 
     String secretRequestId(Map<String, Object> record, String name) {
-        return null;
+        return secretRequests((String) record.get("id")).get(name);
     }
 
     private Map<String, Object> uninstall(Params p) {
         String appId = reqStr(p, "appId");
         synchronized (library) {
             endApp(appId);
+            if (load(appId) != null) {
+                dropSecrets(appId, null);
+            }
             int removed = store.tx(db -> {
                 store.exec(db, "DELETE FROM intent_app_storage WHERE app_id = ?", appId);
                 store.exec(db, "DELETE FROM intent_app_audit WHERE app_id = ?", appId);
@@ -869,6 +969,12 @@ final class AppLibrary implements AppGate {
             if (grantChanged) {
                 endApp(appId);
             }
+            dropSecrets(appId,
+                    grant.scopes() != null && grant.scopes().secrets() != null
+                            ? grant.scopes()
+                                   .secrets()
+                                   .names()
+                            : List.of());
             audit(appId, "approve", "level " + level + ", features [" + String.join(", ", features) + "]");
             publishApprovalChanged(record);
             return Map.of("app", wire(record));
@@ -1028,6 +1134,7 @@ final class AppLibrary implements AppGate {
             }
             close = new ArrayList<>(s.connections());
             s.ended().complete(null);
+            endedRequests(s);
         }
         for (var c : close) {
             bound.remove(c);
@@ -1056,6 +1163,7 @@ final class AppLibrary implements AppGate {
         if (s != null) {
             tokens.remove(s.tokenHash());
             s.ended().complete(null);
+            endedRequests(s);
             for (var c : s.connections()) {
                 bound.remove(c);
                 Thread.ofVirtual().start(c::close);
