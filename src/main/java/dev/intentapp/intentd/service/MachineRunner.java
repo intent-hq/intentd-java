@@ -482,6 +482,64 @@ final class MachineRunner {
      */
     private final Map<String, long[]> homePtys = new ConcurrentHashMap<>();
 
+    /** The home of each home terminal. */
+    private final Map<String, String> ptyHomes = new ConcurrentHashMap<>();
+
+    /**
+     * {@code homeStop} (reason retired): stop the home's terminals and the
+     * agents sharing its checkout, push the home refs once (authorized by the
+     * backend's record), remove the checkout and ack.
+     */
+    private void homeStop(NodeLink l, Map<String, Object> f) {
+        String homeId = String.valueOf(f.get("homeId"));
+        var ack = new LinkedHashMap<String, Object>();
+        ack.put("type", "homeStopAck");
+        ack.put("stopId", f.get("stopId"));
+        ack.put("workspaceId", f.get("workspaceId"));
+        ack.put("homeId", homeId);
+        var h = homes.get(homeId);
+        if (h != null) {
+            for (var e : ptyHomes.entrySet()) {
+                if (e.getValue().equals(homeId)) {
+                    var state = homePtys.get(e.getKey());
+                    if (state != null) {
+                        try {
+                            ptys().signal(state[0], "kill");
+                        } catch (RuntimeException ignored) {
+                            // already ending
+                        }
+                    }
+                }
+            }
+            for (var sharer : List.copyOf(agents.values())) {
+                if (sharer.ownerIsHome
+                        && homeId.equals(sharer.owner)
+                        && sharer.process != null
+                        && sharer.process.isAlive()) {
+                    sharer.stopping = true;
+                    killScript(sharer.process);
+                    exited(sharer, sharer.process.isAlive() ? null : sharer.process.exitValue(),
+                            null);
+                }
+            }
+            if (!"moved".equals(f.get("reason"))) {
+                push(h);
+            }
+            homes.remove(homeId);
+            if (h.cache != null && h.checkout != null) {
+                try {
+                    git(h.cache, "worktree", "remove", "--force", h.checkout.toString());
+                } catch (IOException ignored) {
+                    // deleted below
+                }
+            }
+            deleteTree(dir.resolve("homes").resolve(homeId));
+        }
+        leaseHomes.remove(homeId);
+        ack.put("outcome", "removed");
+        l.send(ack);
+    }
+
     private PtyHost ptys() {
         var p = ptys;
         if (p == null) {
@@ -566,6 +624,7 @@ final class MachineRunner {
         }
         long[] state = {id, 0};
         homePtys.put(terminalId, state);
+        ptyHomes.put(terminalId, h.agentId);
         Consumer<Chunk> listener = chunk -> {
             var out = new LinkedHashMap<String, Object>();
             out.put("type", "ptyOutput");
@@ -585,21 +644,23 @@ final class MachineRunner {
         }
         Thread.ofVirtual()
                 .name("home-pty-" + terminalId)
-                .start(() -> {
-                    var exit = pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
-                    homePtys.remove(terminalId);
-                    pty.kill(id);
-                    var now = link;
-                    if (now != null) {
-                        now.send(
-                                ptyExited(
-                                        terminalId,
-                                        exit != null && exit.observed()
-                                                ? (long) exit.code()
-                                                : null,
-                                        null));
-                    }
-                });
+                .start(
+                        () -> {
+                            var exit = pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
+                            homePtys.remove(terminalId);
+                            ptyHomes.remove(terminalId);
+                            pty.kill(id);
+                            var now = link;
+                            if (now != null) {
+                                now.send(
+                                        ptyExited(
+                                                terminalId,
+                                                exit != null && exit.observed()
+                                                        ? (long) exit.code()
+                                                        : null,
+                                                null));
+                            }
+                        });
     }
 
     /**
@@ -1007,6 +1068,9 @@ final class MachineRunner {
 
         /** A sharing agent's owner is a home ({@code owner} holds the homeId). */
         volatile boolean ownerIsHome;
+
+        /** {@code launch.sessionMeta.new}: the provider session _meta, or null. */
+        volatile Map<String, Object> sessionMeta;
 
         /** {@code launch.gitIdentity}: name and email, or null. */
         volatile String[] gitIdentity;
@@ -1517,6 +1581,14 @@ final class MachineRunner {
                         .name("home-open")
                         .start(() -> homeOpen(l, frame));
             }
+            case "homeStop" -> {
+                if (l.protocol < HOMES_PROTOCOL || !(frame.get("stopId") instanceof String) || !(frame.get("homeId") instanceof String)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("home-stop")
+                        .start(() -> homeStop(l, frame));
+            }
             case "ptyOpen" -> {
                 if (l.protocol < HOMES_PROTOCOL || !(frame.get("terminalId") instanceof String) || !(frame.get("homeId") instanceof String)) {
                     return false;
@@ -1739,6 +1811,19 @@ final class MachineRunner {
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
         a.harnessVersion = f.get("harnessVersion") instanceof String hv ? hv : null;
         a.gitIdentity = identityOf(f.get("gitIdentity"));
+        if (f.containsKey("sessionMeta")) {
+            // nodeProtocol 21: passed unchanged as _meta on session/new.
+            if (protocol() < 21
+                    || !(f.get("sessionMeta") instanceof Map<?, ?> sm)
+                    || !Set.of("new", "load").containsAll(sm.keySet())
+                    || sm.get("new") != null && !(sm.get("new") instanceof Map<?, ?>)
+                    || sm.get("load") != null && !(sm.get("load") instanceof Map<?, ?>)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            @SuppressWarnings("unchecked")
+            var fresh = (Map<String, Object>) sm.get("new");
+            a.sessionMeta = fresh;
+        }
         agents.put(agentId, a);
         if (forge != null) {
             if (a.isSubAgent
@@ -2662,7 +2747,7 @@ final class MachineRunner {
         } catch (AcpConnection.Failure ignored) {
             // Providers without authenticate.
         }
-        var created = AcpSession.newSession(a.conn, a.checkout.toString(), startMcp(a), null);
+        var created = AcpSession.newSession(a.conn, a.checkout.toString(), startMcp(a), a.sessionMeta);
         a.sessionId = (String) created.get("sessionId");
         Process p = a.process;
         p.onExit().thenRun(() -> {

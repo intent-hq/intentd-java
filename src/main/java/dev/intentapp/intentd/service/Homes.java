@@ -279,6 +279,7 @@ final class Homes {
 
     /** {@code after_bind}: a 19+ bind opens each of the machine's homes again. */
     void afterBind(String nodeId) {
+        sendStops(nodeId);
         for (var h : onMachine(nodeId)) {
             Thread.ofVirtual().start(() -> open(h.workspaceId()));
         }
@@ -287,6 +288,13 @@ final class Homes {
     /** {@code hello.leaseHomes}: the homes this backend expects on the machine. */
     List<Object> leaseHomes(String nodeId) {
         var out = new ArrayList<Object>();
+        // Every home with a pending stop stays on the lease until its ack.
+        for (var r : store.tx(db -> store.rows(db, "SELECT workspace_id, home_id FROM home_stop WHERE node_id = ?", nodeId))) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("workspaceId", r.get("workspace_id"));
+            m.put("homeId", r.get("home_id"));
+            out.add(m);
+        }
         for (var h : onMachine(nodeId)) {
             var m = new LinkedHashMap<String, Object>();
             m.put("workspaceId", h.workspaceId());
@@ -574,6 +582,77 @@ final class Homes {
             }
             t.pty.remoteExit(t.ptyId, frame.get("exitCode") instanceof Long c ? (int) (long) c : null);
         }
+    }
+
+    // ---- home final stop ------------------------------------------------------------------------------
+
+    /**
+     * The workspace was archived, retired or deleted: its home gets a durable
+     * {@code homeStop} (reason retired), sent now and after every bind until
+     * the machine acks it; the workspace no longer has a home.
+     */
+    void stop(String ws, boolean deleted) {
+        var h = get(ws);
+        if (h == null || h.nodeId() == null) {
+            return;
+        }
+        String stopId = UUID.randomUUID().toString();
+        store.tx(db -> {
+            store.exec(
+                    db,
+                    "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'retired', ?, ?)",
+                    stopId,
+                    ws,
+                    h.homeId(),
+                    h.nodeId(),
+                    deleted ? 1L : 0L,
+                    Ids.now());
+            store.exec(db, "DELETE FROM workspace_home WHERE workspace_id = ?", ws);
+            return null;
+        });
+        setups.remove(h.homeId());
+        for (var e : terminals.entrySet()) {
+            if (e.getValue().ws.equals(ws)) {
+                terminals.remove(e.getKey());
+                e.getValue().pty.remoteExit(e.getValue().ptyId, null);
+            }
+        }
+        Thread.ofVirtual().start(() -> sendStops(h.nodeId()));
+    }
+
+    /**
+     * Every pending home stop of the machine goes again (after each bind, and
+     * when recorded).
+     */
+    void sendStops(String nodeId) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT * FROM home_stop WHERE node_id = ? ORDER BY recorded_at", nodeId))) {
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "homeStop");
+            frame.put("stopId", r.get("stop_id"));
+            frame.put("workspaceId", r.get("workspace_id"));
+            frame.put("homeId", r.get("home_id"));
+            frame.put("reason", r.get("reason"));
+            if (r.get("orphaned_at") != null) {
+                frame.put("orphanedAt", r.get("orphaned_at"));
+            }
+            remote.homeSend(nodeId, frame);
+        }
+    }
+
+    /** {@code homeStopAck}: the row goes with its ack. */
+    void stopAcked(String nodeId, Map<String, Object> ack) {
+        store.tx(db -> store.exec(db, "DELETE FROM home_stop WHERE stop_id = ? AND node_id = ?",
+                String.valueOf(ack.get("stopId")), nodeId));
+    }
+
+    /**
+     * Whether a pending home stop authorizes the home's last push (not for a
+     * deleted workspace).
+     */
+    boolean stopPending(String ws, String homeId, String nodeId) {
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM home_stop WHERE workspace_id = ? AND home_id = ? AND node_id = ? AND deleted = 0",
+                ws, homeId, nodeId))
+                     .isEmpty();
     }
 
     /** Forgets the workspace's home (archive or delete): its in-memory setup goes. */

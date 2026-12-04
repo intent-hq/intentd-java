@@ -521,14 +521,24 @@ final class MachineScripts {
                     observeOutput(r, data);
                 }
             }
-            case "scriptExited" -> exited(r, spawnId, f.get("exitCode") instanceof Long code ? code : null,
-                    f.get("error") instanceof String e ? e : null);
+            case "scriptExited" -> exited(
+                    r,
+                    spawnId,
+                    f.get("exitCode") instanceof Long code ? code : null,
+                    f.get("error") instanceof String e ? e : null,
+                    // nodeProtocol 20: the machine's workload memory limit killed a process of the run.
+                    "memoryLimit".equals(f.get("exitReason")) ? "memoryLimit" : null);
             default -> {}
         }
     }
 
     private void exited(Run r, String spawnId, Long exitCode,
                         String error) {
+        exited(r, spawnId, exitCode, error, null);
+    }
+
+    private void exited(Run r, String spawnId, Long exitCode,
+                        String error, String exitReason) {
         boolean restart;
         synchronized (r) {
             if (!spawnId.equals(r.spawnId)) {
@@ -542,6 +552,9 @@ final class MachineScripts {
                     : error != null ? error : "remote-script-lost: the machine reported no exit code";
             r.state.stoppedAt = Ids.now();
             r.state.pid = null;
+            r.state.exitReason = exitCode != null && exitCode == 0
+                    ? null
+                    : exitReason;
             restart = "service".equals(r.def.mode())
                       && !r.stoppedByUser
                       && (error == null || !error.startsWith("node-script-"))
@@ -557,6 +570,9 @@ final class MachineScripts {
                 last.put("stoppedAt", r.state.stoppedAt);
                 if (r.state.error != null) {
                     last.put("error", r.state.error);
+                }
+                if (r.state.exitReason != null) {
+                    last.put("exitReason", r.state.exitReason);
                 }
                 r.lastRun = last;
             }

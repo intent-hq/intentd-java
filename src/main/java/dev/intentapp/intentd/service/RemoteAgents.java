@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -93,6 +94,9 @@ public final class RemoteAgents implements RemoteHost {
         this.homes = new Homes(store, events, this, workspaces);
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
+        workspaces.onArchive(ws -> homes.stop(ws, false));
+        workspaces.onRetire(ws -> homes.stop(ws, false));
+        workspaces.onDelete(ws -> homes.stop(ws, true));
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
@@ -988,6 +992,22 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("harnessVersion", s.harnessVersion);
         }
         launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
+        if (connector.link != null && connector.link.protocol >= SESSION_META_PROTOCOL) {
+            // nodeProtocol 21: the instructions travel as the provider session _meta, not a first-prompt copy.
+            String base = s.provider == null
+                    ? ""
+                    : s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+            boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
+            var meta = ProviderLaunch.sessionMeta(base, s.systemPrompt, s.name, orchestrator);
+            if (meta != null && s.systemPrompt != null) {
+                launch.put("sessionMeta", Map.of("new", meta, "load", meta));
+                metaLaunches.add(s.id);
+            } else {
+                metaLaunches.remove(s.id);
+            }
+        } else {
+            metaLaunches.remove(s.id);
+        }
         var identity = gitIdentity(workspaces.repositoryPath(s.workspaceId));
         if (identity != null) {
             // node-link.md "Commit identity": every launch, resolved again each time.
@@ -1281,6 +1301,16 @@ public final class RemoteAgents implements RemoteHost {
         }
         var l = c.link;
         return l != null && l.protocol >= Homes.HOMES_PROTOCOL && l.send(frame);
+    }
+
+    static final int SESSION_META_PROTOCOL = 21;
+
+    /** Agents whose last launch carried the instructions in sessionMeta. */
+    private final Set<String> metaLaunches = ConcurrentHashMap.newKeySet();
+
+    @Override
+    public boolean instructionsInMeta(String agentId) {
+        return metaLaunches.contains(agentId);
     }
 
     /**
@@ -2156,7 +2186,9 @@ public final class RemoteAgents implements RemoteHost {
                     throw new Refused("node-git-invalid");
                 }
                 var h = homes.get(remote.workspaceId());
-                if (h == null || !h.homeId().equals(remote.agentId()) || !machineId.equals(h.nodeId())) {
+                boolean current = h != null && h.homeId().equals(remote.agentId()) && machineId.equals(h.nodeId());
+                // A pending home stop authorizes the home's last push, also after the workspace was archived.
+                if (!current && !(String.valueOf(service).contains("receive-pack") && homes.stopPending(remote.workspaceId(), remote.agentId(), machineId))) {
                     throw new Refused("node-git-denied");
                 }
                 Path repo = workspaces.repositoryPath(remote.workspaceId());
@@ -2309,6 +2341,13 @@ public final class RemoteAgents implements RemoteHost {
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
                     }
+                }
+                case "homeStopAck" -> {
+                    if (l.protocol < Homes.HOMES_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    homes.stopAcked(machineId, frame);
                 }
                 case "ptyOutput", "ptyExited" -> {
                     if (l.protocol < Homes.HOMES_PROTOCOL) {

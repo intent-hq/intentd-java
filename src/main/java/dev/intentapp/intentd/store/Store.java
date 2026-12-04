@@ -1583,6 +1583,19 @@ public final class Store implements AutoCloseable {
           backup_warning INTEGER NOT NULL DEFAULT 0
         );
 """,
+        // Home final stops (node-link.md "Home final stop"): durable until the machine's ack.
+        """
+        CREATE TABLE IF NOT EXISTS home_stop (
+          stop_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          home_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          orphaned_at TEXT,
+          deleted INTEGER NOT NULL DEFAULT 0,
+          recorded_at TEXT NOT NULL
+        );
+""",
     };
 
     /**

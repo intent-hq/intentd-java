@@ -674,6 +674,14 @@ final class AgentRuntime {
          * speaking ACP for it.
          */
         Process open(Session s);
+
+        /**
+         * Whether the launch carried the instructions as the provider session
+         * {@code _meta} (nodeProtocol 21): then no first-prompt copy is sent.
+         */
+        default boolean instructionsInMeta(String agentId) {
+            return false;
+        }
     }
 
     volatile RemoteHost remoteHost;
@@ -706,7 +714,9 @@ final class AgentRuntime {
             var created = AcpSession.newSession(l.conn, cwd.toString(), List.of(), null);
             l.acpSessionId = (String) created.get("sessionId");
             contextUsages.remove(s.id);
-            prependPending.add(s.id);
+            if (!remote.instructionsInMeta(s.id)) {
+                prependPending.add(s.id);
+            }
         } catch (AcpConnection.Failure f) {
             p.destroy();
             throw new Failure(f.getMessage());
