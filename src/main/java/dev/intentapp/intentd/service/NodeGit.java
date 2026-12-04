@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -123,9 +124,14 @@ final class NodeGit {
      * An agent remote: {@code intent://ws/<ws>/agents/<agent>} (no modules on
      * protocol 7).
      */
-    record Remote(String workspaceId, String agentId, String moduleKey) {
+    record Remote(String workspaceId, String agentId, String moduleKey,
+                  boolean forge) {
         Remote(String workspaceId, String agentId) {
-            this(workspaceId, agentId, null);
+            this(workspaceId, agentId, null, false);
+        }
+
+        Remote(String workspaceId, String agentId, String moduleKey) {
+            this(workspaceId, agentId, moduleKey, false);
         }
 
         static Remote parse(String url) {
@@ -140,7 +146,13 @@ final class NodeGit {
             String ws = rest.substring(0, at);
             String agent = rest.substring(at + "/agents/".length());
             String module = null;
-            int m = agent.indexOf("/modules/");
+            boolean forge = false;
+            if (agent.endsWith("/forge")) {
+                // A sub-agent's forge remote (nodeProtocol 17): no suffix after it.
+                forge = true;
+                agent = agent.substring(0, agent.length() - "/forge".length());
+            }
+            int m = forge ? -1 : agent.indexOf("/modules/");
             if (m >= 0) {
                 module = agent.substring(m + "/modules/".length());
                 agent = agent.substring(0, m);
@@ -151,7 +163,7 @@ final class NodeGit {
             if (!valid(ws) || !valid(agent)) {
                 return null;
             }
-            return new Remote(ws, agent, module);
+            return new Remote(ws, agent, module, forge);
         }
 
         static boolean valid(String id) {
@@ -165,7 +177,8 @@ final class NodeGit {
                     + workspaceId
                     + "/agents/"
                     + agentId
-                    + (moduleKey == null ? "" : "/modules/" + moduleKey);
+                    + (moduleKey == null ? "" : "/modules/" + moduleKey)
+                    + (forge ? "/forge" : "");
         }
 
         String prefix() {
@@ -185,6 +198,36 @@ final class NodeGit {
 
         /** A push landed (head / wip moved). */
         default void received(Remote remote) {}
+
+        /**
+         * A forge OPEN (nodeProtocol 17): the refreshed workspace repository and
+         * the ACCEPT warning, or a {@code node-git-*} refusal.
+         */
+        default ForgeOpen forge(Remote remote, String service) throws Refused {
+            throw new Refused("node-git-invalid");
+        }
+    }
+
+    /** A forge session's repository and its ACCEPT warning (null: none). */
+    record ForgeOpen(Path repository, String warning) {}
+
+    /** The git namespace of the backend's GitHub refs. */
+    static final String FORGE_NAMESPACE = "intent-forge";
+
+    /**
+     * A forge session: upload-pack in the {@code intent-forge} namespace, only
+     * its refs.
+     */
+    static List<String> forgeCommand(Path repository) {
+        var argv = new ArrayList<String>(List.of("git"));
+        for (String c : List.of("uploadpack.allowTipSHA1InWant=false", "uploadpack.allowReachableSHA1InWant=false",
+                "uploadpack.allowAnySHA1InWant=false", "core.hooksPath=/dev/null")) {
+            argv.add("-c");
+            argv.add(c);
+        }
+        argv.add("upload-pack");
+        argv.add(repository.toString());
+        return argv;
     }
 
     static final class Refused extends Exception {
@@ -285,6 +328,14 @@ final class NodeGit {
                                 throw new Refused("node-git-invalid");
                             }
                             service = s;
+                            if (remote.forge()) {
+                                // A refresh from GitHub may take up to 30 s: off the read loop.
+                                String fs = s;
+                                Remote fr = remote;
+                                Thread.ofVirtual().start(() -> openForge(socket, sendLock, access, sessions, slots, id,
+                                        fs, fr));
+                                continue;
+                            }
                             Path repo = access.repository(remote, s);
                             var pb = new ProcessBuilder(command(s, repo, remote));
                             pb.environment()
@@ -398,12 +449,99 @@ final class NodeGit {
 
     // ---- machine: open sessions on the backend's connection ------------------------------------------
 
+    /**
+     * A forge OPEN: refresh, then upload-pack in the namespace, with any
+     * warning on the ACCEPT.
+     */
+    private static void openForge(
+            NodeSocket socket,
+            Object sendLock,
+            Access access,
+            Map<Integer, Process> sessions,
+            Semaphore slots,
+            int id,
+            String service,
+            Remote remote) {
+        Process p;
+        String warning;
+        try {
+            if (service.equals("git-receive-pack")) {
+                throw new Refused("node-git-push-refused");
+            }
+            var open = access.forge(remote, service);
+            warning = open.warning();
+            var pb = new ProcessBuilder(forgeCommand(open.repository()));
+            pb.environment()
+              .keySet()
+              .removeIf(k -> k.startsWith("GIT_"));
+            pb.environment().put("GIT_CONFIG_NOSYSTEM", "1");
+            pb.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+            pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+            pb.environment().put("GIT_NAMESPACE", FORGE_NAMESPACE);
+            pb.redirectError(Redirect.DISCARD);
+            p = pb.start();
+        } catch (Refused r) {
+            slots.release();
+            try {
+                send(socket, sendLock, encode(CLOSE, id, close(r.code)));
+            } catch (IOException ignored) {
+                // The link is gone.
+            }
+            return;
+        } catch (IOException | RuntimeException e) {
+            slots.release();
+            try {
+                send(socket, sendLock, encode(CLOSE, id, close("node-git-failed")));
+            } catch (IOException ignored) {
+                // The link is gone.
+            }
+            return;
+        }
+        sessions.put(id, p);
+        try {
+            byte[] payload = warning == null ? new byte[0] : Json.write(Map.of("warning", warning)).getBytes(StandardCharsets.UTF_8);
+            send(socket, sendLock, encode(ACCEPT, id, payload));
+        } catch (IOException e) {
+            p.destroyForcibly();
+            sessions.remove(id);
+            slots.release();
+            return;
+        }
+        String result = null;
+        try (InputStream out = p.getInputStream()) {
+            byte[] buf = new byte[CHUNK];
+            int n;
+            while ((n = out.read(buf)) > 0) {
+                send(socket, sendLock, encode(DATA, id, Arrays.copyOf(buf, n)));
+            }
+            result = p.waitFor() == 0 ? null : "node-git-failed";
+        } catch (IOException e) {
+            result = "node-git-unavailable";
+        } catch (InterruptedException e) {
+            result = "node-git-failed";
+        } finally {
+            sessions.remove(id);
+            slots.release();
+            try {
+                send(socket, sendLock, encode(CLOSE, id, close(result)));
+            } catch (IOException ignored) {
+                // The link is gone.
+            }
+        }
+    }
+
     /** The machine's sessions over one credential's current git connection. */
     static final class Sessions {
         private volatile NodeSocket socket;
         private final AtomicInteger next = new AtomicInteger(1);
         private final Map<Integer, LinkedBlockingQueue<byte[]>> inbox = new ConcurrentHashMap<>();
         private final Object sendLock = new Object();
+
+        /**
+         * At most 2 forge sessions at a time, so pushes of head and wip keep
+         * room (nodeProtocol 17).
+         */
+        private final Semaphore forgeSlots = new Semaphore(2);
 
         /** Takes over a new git connection (the older one is closed). */
         void attach(NodeSocket s) {
@@ -453,6 +591,18 @@ final class NodeGit {
             if (s == null || s.isClosed()) {
                 return "node-git-unavailable";
             }
+            var parsed = Remote.parse(url);
+            boolean forge = parsed != null && parsed.forge();
+            if (forge) {
+                try {
+                    if (!forgeSlots.tryAcquire(30, TimeUnit.SECONDS)) {
+                        return "node-git-busy";
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return "node-git-unavailable";
+                }
+            }
             int id = next.getAndIncrement();
             var q = new LinkedBlockingQueue<byte[]>();
             inbox.put(id, q);
@@ -473,6 +623,33 @@ final class NodeGit {
                 }
                 if (first[0] != ACCEPT) {
                     return "node-git-invalid";
+                }
+                if (first.length > 5) {
+                    // Only a forge ACCEPT may carry { warning? }; any other payload ends the session.
+                    String warning = null;
+                    boolean payloadOk = forge;
+                    try {
+                        if (Json.parse(new String(first, 5, first.length - 5, StandardCharsets.UTF_8)) instanceof Map<?, ?> m
+                                && m.keySet()
+                                    .stream()
+                                    .allMatch("warning"::equals)
+                                && (m.get("warning") == null || m.get("warning") instanceof String)) {
+                            warning = (String) m.get("warning");
+                        } else {
+                            payloadOk = false;
+                        }
+                    } catch (RuntimeException e) {
+                        payloadOk = false;
+                    }
+                    if (!payloadOk) {
+                        synchronized (sendLock) {
+                            s.sendBinary(encode(CLOSE, id, close("node-git-invalid")));
+                        }
+                        return "node-git-invalid";
+                    }
+                    if (warning != null) {
+                        out.write(("~" + warning + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
                 }
                 out.write('\n');
                 out.flush();
@@ -511,6 +688,9 @@ final class NodeGit {
                 return "node-git-unavailable";
             } finally {
                 inbox.remove(id);
+                if (forge) {
+                    forgeSlots.release();
+                }
             }
         }
 
@@ -533,6 +713,62 @@ final class NodeGit {
      */
     static void serveHelpers(Path socketPath, Function<String, Sessions> sessions) throws IOException {
         serveHelpers(socketPath, sessions, host -> null);
+    }
+
+    /**
+     * One sub-agent's own helper socket (nodeProtocol 17): it opens only that
+     * agent's forge remote; another forge remote is {@code node-git-denied},
+     * anything else {@code node-git-invalid}. Closed by the returned handle.
+     */
+    static Closeable serveForgeHelpers(Path socketPath, Sessions sessions, String allowedUrl) throws IOException {
+        Files.deleteIfExists(socketPath);
+        var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
+        server.bind(UnixDomainSocketAddress.of(socketPath));
+        Files.setPosixFilePermissions(socketPath, PosixFilePermissions.fromString("rw-------"));
+        Thread.ofVirtual()
+                .name("node-git-forge-helper")
+                .start(() -> {
+                    while (server.isOpen()) {
+                        SocketChannel ch;
+                        try {
+                            ch = server.accept();
+                        } catch (IOException e) {
+                            return;
+                        }
+                        Thread.ofVirtual().start(() -> {
+                            try (ch) {
+                                InputStream in = Channels.newInputStream(ch);
+                                OutputStream out = Channels.newOutputStream(ch);
+                                var line = new StringBuilder();
+                                int c;
+                                while ((c = in.read()) >= 0
+                                        && c != '\n'
+                                        && line.length() < 4096) {
+                                    line.append((char) c);
+                                }
+                                String[] parts = line.toString().split(" ", 2);
+                                Remote remote = parts.length == 2 ? Remote.parse(parts[1]) : null;
+                                String error;
+                                if (remote == null || !remote.forge() || !List.of("git-upload-pack", "git-receive-pack").contains(parts[0])) {
+                                    error = "node-git-invalid";
+                                } else if (!parts[1].equals(allowedUrl)) {
+                                    error = "node-git-denied";
+                                } else {
+                                    error = sessions.relay(parts[0], parts[1], in, out);
+                                }
+                                if (error != null) {
+                                    out.write(("!" + error + "\n").getBytes(StandardCharsets.UTF_8));
+                                }
+                            } catch (IOException ignored) {
+                                // The helper went away.
+                            }
+                        });
+                    }
+                });
+        return () -> {
+            server.close();
+            Files.deleteIfExists(socketPath);
+        };
     }
 
     /**
@@ -630,14 +866,30 @@ final class NodeGit {
                         InputStream sockIn = Channels.newInputStream(ch);
                         sock.write((cmd.substring("connect ".length()) + " " + url + "\n").getBytes(StandardCharsets.UTF_8));
                         sock.flush();
+                        boolean forge = url.endsWith("/forge");
                         int first = sockIn.read();
+                        while (first == '~') {
+                            // A forge ACCEPT's warning (nodeProtocol 17).
+                            while ((first = sockIn.read()) >= 0 && first != '\n') {
+                                // the warning code
+                            }
+                            System.err.println("warning: could not refresh from GitHub; showing the last fetched refs");
+                            first = sockIn.read();
+                        }
                         if (first != '\n') {
                             var err = new StringBuilder();
                             int d;
                             while ((d = sockIn.read()) >= 0 && d != '\n') {
                                 err.append((char) d);
                             }
-                            System.err.println("intent: " + err);
+                            String code = err.toString();
+                            if (forge && code.equals("node-git-push-refused")) {
+                                System.err.println("error: sub-agents hand work back through intent1; ask your parent to push");
+                            } else if (forge && code.equals("node-git-unavailable")) {
+                                System.err.println("error: could not fetch from GitHub through intent1: the backend is not reachable or has nothing to serve for this repository");
+                            } else {
+                                System.err.println("intent: " + code);
+                            }
                             return 128;
                         }
                         out.print("\n");

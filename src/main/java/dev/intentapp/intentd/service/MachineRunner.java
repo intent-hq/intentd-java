@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.ProcessBuilder.Redirect;
@@ -47,8 +48,11 @@ import dev.intentapp.intentd.mcp.McpBridge;
 import dev.intentapp.intentd.mcp.McpConfig;
 import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
+import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpSession.Activity;
+import dev.intentapp.intentd.service.CheckoutTransfer.PieceRequest;
+import dev.intentapp.intentd.service.CheckoutTransfer.PieceSource;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.NodeGit.Sessions;
 import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
@@ -124,6 +128,92 @@ final class MachineRunner {
      */
     private volatile String forgeToken;
 
+    // ---- checkout files (nodeProtocol 16) ----
+    static final int CHECKOUT_FILES_PROTOCOL = 16;
+
+    /** Snapshots of the agents' checkout files for pulls by other agents. */
+    private volatile PieceSource pulls;
+
+    private PieceSource pulls() {
+        var p = pulls;
+        if (p == null) {
+            synchronized (this) {
+                if (pulls == null) {
+                    Path staging = dir.resolve("pulls");
+                    CheckoutTransfer.deleteTree(staging);
+                    pulls = new PieceSource(staging);
+                }
+                p = pulls;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * {@code checkoutRead}: one piece of an agent's checkout, for an agent on
+     * the lease whose checkout exists (a sharer reads its owner's).
+     */
+    private void checkoutRead(NodeLink l, Map<String, Object> f) {
+        String requestId = (String) f.get("requestId");
+        String agentId = (String) f.get("agentId");
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "checkoutReadReply");
+        reply.put("requestId", requestId);
+        reply.put("agentId", agentId);
+        try {
+            boolean onLease = !ended.contains(agentId) && (leaseAgents.contains(agentId) || launched.contains(agentId));
+            var a = agents.get(agentId);
+            Path checkout = null;
+            if (a != null) {
+                checkout = a.owner != null && agents.get(a.owner) != null
+                        ? agents.get(a.owner).checkout
+                        : a.checkout;
+            }
+            if (checkout == null) {
+                Path own = dir.resolve("agents")
+                              .resolve(agentId)
+                              .resolve("checkout");
+                checkout = Files.isDirectory(own) ? own : null;
+            }
+            if (!onLease || checkout == null || !Files.isDirectory(checkout)) {
+                throw CheckoutTransfer.refused("source-unavailable", "the agent has no checkout on this machine");
+            }
+            long offset = ((Number) f.get("offset")).longValue();
+            long length = ((Number) f.get("length")).longValue();
+            var piece = pulls().read(
+                    agentId,
+                    checkout,
+                    new PieceRequest((String) f.get("path"), offset, length,
+                            (String) f.get("transferId")));
+            reply.put("outcome", "ok");
+            reply.put("piece", piece.toMap());
+        } catch (RpcException e) {
+            reply.put("outcome", "failed");
+            reply.put("error", e.getMessage());
+        } catch (RuntimeException e) {
+            reply.put("outcome", "failed");
+            reply.put("error", "file-pull-source-unavailable: the snapshot could not be read");
+        }
+        l.send(reply);
+    }
+
+    static boolean validCheckoutRead(Map<String, Object> f) {
+        return Set.of("type", "requestId", "agentId", "path", "transferId", "offset",
+                        "length")
+                        .containsAll(f.keySet())
+                && f.get("requestId") instanceof String
+                && f.get("agentId") instanceof String
+                && f.get("path") instanceof String
+                && (f.get("transferId") == null || f.get("transferId") instanceof String)
+                && f.get("offset") instanceof Number off
+                && off.doubleValue() == Math.floor(off.doubleValue())
+                && off.longValue() >= 0
+                && f.get("length") instanceof Number len
+                && len.doubleValue() == Math.floor(len.doubleValue())
+                && len.longValue() >= 1
+                && len.longValue() <= CheckoutTransfer.MAX_PIECE_BYTES;
+    }
+
     /** Each agent's secret values, in memory only (guarded by itself). */
     private final Map<String, TreeMap<String, String>> held = new HashMap<>();
 
@@ -182,6 +272,14 @@ final class MachineRunner {
 
         /** The first turn's note on the GitHub branch, or null. */
         volatile String forgeNote;
+
+        /** {@code launch.forgeFetch.remoteUrl} (nodeProtocol 17), or null. */
+        volatile String forgeFetch;
+
+        /** The agent's own forge helper socket and its path. */
+        volatile Closeable forgeSocket;
+
+        volatile Path forgeSocketPath;
 
         final List<McpBridge> proxyBridges = new CopyOnWriteArrayList<>();
 
@@ -387,6 +485,10 @@ final class MachineRunner {
      */
     private void endSecrets(String agentId) {
         ended.add(agentId);
+        var p = pulls;
+        if (p != null) {
+            p.forget(agentId);
+        }
         synchronized (held) {
             held.remove(agentId);
         }
@@ -653,6 +755,14 @@ final class MachineRunner {
                 }
             }
             case "stop" -> stop(l, frame);
+            case "checkoutRead" -> {
+                if (l.protocol < CHECKOUT_FILES_PROTOCOL || !validCheckoutRead(frame)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("checkout-read")
+                        .start(() -> checkoutRead(l, frame));
+            }
             case "forgeToken" -> {
                 if (l.protocol < FORGE_TOKEN_PROTOCOL) {
                     return false;
@@ -797,6 +907,16 @@ final class MachineRunner {
             }
             forge = Map.of("remoteUrl", remoteUrl, "branch", branch);
         }
+        String forgeFetch = null;
+        if (f.containsKey("forgeFetch")) {
+            if (protocol() < SUB_AGENT_FETCH_PROTOCOL
+                    || !(f.get("forgeFetch") instanceof Map<?, ?> ff)
+                    || ff.size() != 1
+                    || !(ff.get("remoteUrl") instanceof String fetchUrl)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            forgeFetch = fetchUrl;
+        }
         var a = new Hosted(agentId, ws);
         a.mcpProxies = proxies;
         a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
@@ -813,6 +933,13 @@ final class MachineRunner {
                 return;
             }
             a.forge = forge;
+        }
+        if (forgeFetch != null) {
+            if (forge != null || !a.isSubAgent || !FORGE_REMOTE.matcher(forgeFetch).matches()) {
+                exited(a, null, CHECKOUT + ": the launch's forge fetch remote is not usable");
+                return;
+            }
+            a.forgeFetch = forgeFetch;
         }
         String model = f.get("model") instanceof String m ? m : null;
         String effort = f.get("reasoningEffort") instanceof String e ? e : null;
@@ -841,6 +968,9 @@ final class MachineRunner {
             Thread.ofVirtual()
                     .name("machine-launch-" + agentId)
                     .start(() -> {
+                        if (a.forgeFetch != null) {
+                            applyForgeFetch(a);
+                        }
                         try {
                             spawn(a, provider, model, effort);
                         } catch (RuntimeException | AcpConnection.Failure e) {
@@ -912,6 +1042,9 @@ final class MachineRunner {
                             }
                             if (a.forge != null) {
                                 applyForge(a);
+                            }
+                            if (a.forgeFetch != null) {
+                                applyForgeFetch(a);
                             }
                             try {
                                 spawn(a, provider, model, effort);
@@ -1005,6 +1138,54 @@ final class MachineRunner {
         }
     }
 
+    static final int SUB_AGENT_FETCH_PROTOCOL = 17;
+
+    /**
+     * A sub-agent's GitHub fetch through the backend: an {@code origin} (when
+     * the checkout has none, worktree-scoped, no upstream) and its own helper
+     * socket, which opens only its forge remote.
+     */
+    private void applyForgeFetch(Hosted a) {
+        try {
+            String url = run(a.checkout, gitEnv(), "git", "config", "--get",
+                    "remote.origin.url");
+            if (url == null || url.isBlank()) {
+                enableWorktreeConfig(a.checkout);
+                git(a.checkout, "config", "--worktree", "remote.origin.url", a.forgeFetch);
+                git(a.checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+            }
+        } catch (IOException e) {
+            System.getLogger("intentd.machine").log(Level.WARNING, "forge fetch origin failed for " + a.agentId + ": " + e.getMessage());
+        }
+        closeForgeSocket(a);
+        try {
+            var sha = MessageDigest.getInstance("SHA-256");
+            sha.update((credentialId + "\0" + a.agentId).getBytes(StandardCharsets.UTF_8));
+            Path socket = gitSocket.resolveSibling("f" + HexFormat.of()
+                    .formatHex(sha.digest())
+                    .substring(0, 11)
+                    + ".sock");
+            a.forgeSocket = NodeGit.serveForgeHelpers(socket, git,
+                    new Remote(a.workspaceId, a.agentId, null, true).url());
+            a.forgeSocketPath = socket;
+        } catch (IOException | NoSuchAlgorithmException e) {
+            System.getLogger("intentd.machine").log(Level.WARNING, "forge helper socket failed for " + a.agentId + ": " + e.getMessage());
+        }
+    }
+
+    private static void closeForgeSocket(Hosted a) {
+        var old = a.forgeSocket;
+        a.forgeSocket = null;
+        a.forgeSocketPath = null;
+        if (old != null) {
+            try {
+                old.close();
+            } catch (IOException ignored) {
+                // gone already
+            }
+        }
+    }
+
     /**
      * The spawn environment's forge part: {@code GH_TOKEN} for every agent
      * while the machine holds a token, and for an agent with {@code forge}
@@ -1024,6 +1205,17 @@ final class MachineRunner {
                     + GitCredential.shQuote(gitSocket.toString());
             env.put(GitCredential.GIT_CONFIG_PARAMETERS,
                     GitCredential.configParameters(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS), GitCredential.githubHelperEntries(entry, List.of())));
+        }
+        if (a.forgeFetch != null && a.forgeSocketPath != null) {
+            // git fetch / push of the GitHub URLs go to the agent's forge remote through its own socket.
+            String forgeUrl = new Remote(a.workspaceId, a.agentId, null, true).url();
+            String repoPath = a.forgeFetch.substring("https://github.com/".length());
+            env.put(
+                    GitCredential.GIT_CONFIG_PARAMETERS,
+                    GitCredential.configParameters(env.get(GitCredential.GIT_CONFIG_PARAMETERS),
+                            List.of("url." + forgeUrl + ".insteadOf=" + a.forgeFetch, "url." + forgeUrl + ".insteadOf=git@github.com:" + repoPath)));
+            env.put("PATH", helperDir + ":" + env.getOrDefault("PATH", "/usr/bin:/bin"));
+            env.put(NodeGit.SOCKET_ENV, a.forgeSocketPath.toString());
         }
     }
 
@@ -1620,19 +1812,24 @@ final class MachineRunner {
                 ? Boolean.FALSE
                 : af.get(k));
         boolean secretEnv = features.secretRequests() && features.hostExec() && !a.isSubAgent;
-        var bindings = new NodeWorkspaceApi(a.workspaceId, a.checkout, new Forwarder() {
-            @Override
-            public Object call(String method, Object args) {
-                return forward(a.agentId, method, args);
-            }
+        var bindings = new NodeWorkspaceApi(
+                a.workspaceId,
+                a.checkout,
+                new Forwarder() {
+                    @Override
+                    public Object call(String method, Object args) {
+                        return forward(a.agentId, method, args);
+                    }
 
-            @Override
-            public int protocol() {
-                return MachineRunner.this.protocol();
-            }
-        },
-                        runtime,
-                        () -> push(a), secretEnv ? name -> heldSecret(a.agentId, name) : null);
+                    @Override
+                    public int protocol() {
+                        return MachineRunner.this.protocol();
+                    }
+                },
+                runtime,
+                () -> push(a),
+                a.agentId,
+                secretEnv ? name -> heldSecret(a.agentId, name) : null);
         var server = new WorkspaceMcpServer(
                 Version.DAEMON,
                 false,
@@ -1931,6 +2128,10 @@ final class MachineRunner {
         }
         if (fin) {
             endSecrets(agentId);
+            var gone = agents.get(agentId);
+            if (gone != null) {
+                closeForgeSocket(gone);
+            }
             stopScriptsOf(agentId, l);
             // An owner's final stop first stops every agent that shares its checkout, as a plain stop does.
             for (var sharer : List.copyOf(agents.values())) {

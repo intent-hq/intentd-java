@@ -37,8 +37,13 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
+import dev.intentapp.intentd.service.CheckoutTransfer.Piece;
+import dev.intentapp.intentd.service.CheckoutTransfer.PieceRequest;
+import dev.intentapp.intentd.service.FilePulls.RemoteSource;
 import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.service.MachineScripts.Link;
+import dev.intentapp.intentd.service.NodeGit.Access;
+import dev.intentapp.intentd.service.NodeGit.ForgeOpen;
 import dev.intentapp.intentd.service.NodeGit.Refused;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
@@ -83,6 +88,17 @@ public final class RemoteAgents implements RemoteHost {
         this.machines = machines;
         this.workspaces = workspaces;
         this.agents = agents;
+        agents.pulls.remote = new RemoteSource() {
+            @Override
+            public boolean isRemote(String agentId) {
+                return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+            }
+
+            @Override
+            public Piece read(String agentId, PieceRequest request) {
+                return checkoutRead(agentId, request);
+            }
+        };
         agents.secrets.machine = new MachineSecrets() {
             @Override
             public boolean isRemote(String agentId) {
@@ -975,6 +991,16 @@ public final class RemoteAgents implements RemoteHost {
             }
         }
         if (l != null
+                && l.protocol >= SUB_AGENT_FETCH_PROTOCOL
+                && (s.parentAgentId != null || s.isBackground)) {
+            // A sub-agent fetches the workspace's GitHub repository through this backend.
+            Path wsRepo = workspaces.repositoryPath(s.workspaceId);
+            String remoteUrl = wsRepo == null ? null : githubRemoteUrl(wsRepo);
+            if (remoteUrl != null) {
+                launch.put("forgeFetch", Map.of("remoteUrl", remoteUrl));
+            }
+        }
+        if (l != null
                 && l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL
                 && s.parentAgentId == null
                 && !s.isBackground
@@ -1158,7 +1184,7 @@ public final class RemoteAgents implements RemoteHost {
         if (repo == null) {
             return null;
         }
-        String origin = git(repo, "remote", "get-url", "origin");
+        String origin = git(repo, "config", "--get", "remote.origin.url");
         var ref = origin == null ? null : GitRemoteUrl.github(origin.strip());
         if (ref == null) {
             return null;
@@ -1181,6 +1207,256 @@ public final class RemoteAgents implements RemoteHost {
                 + ".git");
         forge.put("branch", branch);
         return forge;
+    }
+
+    // ---- sub-agent fetch through the backend (nodeProtocol 17) ----------------------------------------
+
+    static final int SUB_AGENT_FETCH_PROTOCOL = 17;
+    static final long FORGE_FETCH_TIMEOUT_MS = 30_000;
+    static final long FORGE_REUSE_MS = 5_000;
+    static final String FORGE_NS = "refs/namespaces/" + NodeGit.FORGE_NAMESPACE + "/";
+
+    /**
+     * One workspace repository's refresh: the one running, and when the last
+     * good one ended.
+     */
+    private static final class ForgeRefresh {
+        CompletableFuture<Boolean> running;
+        long okAt;
+    }
+
+    private final Map<String, ForgeRefresh> forgeRefreshes = new ConcurrentHashMap<>();
+
+    /**
+     * The workspace origin as {@code https://github.com/<owner>/<repo>.git}, or
+     * null.
+     */
+    static String githubRemoteUrl(Path repo) {
+        String origin = git(repo, "config", "--get", "remote.origin.url");
+        var ref = origin == null ? null : GitRemoteUrl.github(origin.strip());
+        return ref == null ? null : "https://github.com/"
+                + ref.owner()
+                + "/"
+                + ref.name()
+                + ".git";
+    }
+
+    /**
+     * Refreshes the {@code intent-forge} namespace from GitHub with this
+     * backend's token; OPENs close together share one fetch, and one within
+     * 5 s after a good fetch reuses it. True when the fetch succeeded.
+     */
+    boolean refreshForge(Path repo, String remoteUrl) {
+        String key = repo.toAbsolutePath()
+                         .normalize()
+                         .toString();
+        var state = forgeRefreshes.computeIfAbsent(key, k -> new ForgeRefresh());
+        CompletableFuture<Boolean> run;
+        boolean mine = false;
+        synchronized (state) {
+            if (state.running != null) {
+                run = state.running;
+            } else if (state.okAt != 0 && System.nanoTime() - state.okAt < TimeUnit.MILLISECONDS.toNanos(FORGE_REUSE_MS)) {
+                return true;
+            } else {
+                run = state.running = new CompletableFuture<>();
+                mine = true;
+            }
+        }
+        if (mine) {
+            boolean ok = false;
+            try {
+                ok = fetchForge(repo, remoteUrl);
+            } finally {
+                synchronized (state) {
+                    if (ok) {
+                        state.okAt = System.nanoTime();
+                    }
+                    state.running = null;
+                }
+                run.complete(ok);
+            }
+            return ok;
+        }
+        try {
+            return run.get(FORGE_FETCH_TIMEOUT_MS + 5_000, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * {@code git fetch --prune --no-tags} into the namespace, then the default
+     * branch as its HEAD.
+     */
+    private boolean fetchForge(Path repo, String remoteUrl) {
+        var settings = GitCredential.settings;
+        String source = settings != null && settings.effective("sourceControl.github.tokenSource") instanceof String x
+                ? x
+                : "auto";
+        String token = GitHub.usableToken(GitHub.resolve(source, secrets, new ArrayList<>()));
+        var base = new ArrayList<String>(List.of("git", "-c", "core.hooksPath=/dev/null", "-c", "credential.helper="));
+        if (token != null) {
+            // The token reaches git only through this process's environment, read by the helper.
+            base.addAll(List.of("-c", "credential.https://github.com.helper=!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=$INTENT_FORGE_TOKEN\"; }; f"));
+        }
+        var fetch = new ArrayList<String>(base);
+        fetch.addAll(List.of("fetch", "--prune", "--no-tags", remoteUrl, "+refs/heads/*:" + FORGE_NS + "refs/heads/*",
+                "+refs/tags/*:" + FORGE_NS + "refs/tags/*"));
+        if (forgeGit(repo, fetch, token) == null) {
+            return false;
+        }
+        var lsRemote = new ArrayList<String>(base);
+        lsRemote.addAll(List.of("ls-remote", "--symref", remoteUrl, "HEAD"));
+        String head = forgeGit(repo, lsRemote, token);
+        if (head != null) {
+            for (String line : head.split("\n")) {
+                if (line.startsWith("ref: refs/heads/") && line.endsWith("\tHEAD")) {
+                    String branch = line.substring("ref: ".length(), line.length() - "\tHEAD".length());
+                    git(repo, "symbolic-ref", FORGE_NS + "HEAD", FORGE_NS + branch);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static String forgeGit(Path repo, List<String> argv, String token) {
+        try {
+            var pb = new ProcessBuilder(argv)
+                    .directory(repo.toFile())
+                    .redirectError(Redirect.DISCARD);
+            pb.environment().put("GIT_CONFIG_NOSYSTEM", "1");
+            pb.environment().put("GIT_CONFIG_GLOBAL", "/dev/null");
+            pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+            pb.environment().remove("INTENT_FORGE_TOKEN");
+            if (token != null) {
+                pb.environment().put("INTENT_FORGE_TOKEN", token);
+            }
+            Process p = pb.start();
+            var out = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    return "";
+                }
+            });
+            if (!p.waitFor(FORGE_FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            return p.exitValue() == 0 ? out.get(5, TimeUnit.SECONDS) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static boolean hasForgeRefs(Path repo) {
+        String refs = git(repo, "for-each-ref", "--count=1", "--format=%(refname)", FORGE_NS + "refs/");
+        return refs != null && !refs.isBlank();
+    }
+
+    /**
+     * Before the first good fetch: the workspace's origin branches, origin/HEAD
+     * and tags.
+     */
+    private static void seedForgeRefs(Path repo) {
+        String refs = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin/", "refs/tags/");
+        if (refs == null) {
+            return;
+        }
+        for (String line : refs.split("\n")) {
+            int sp = line.indexOf(' ');
+            if (sp < 0) {
+                continue;
+            }
+            String sha = line.substring(0, sp);
+            String ref = line.substring(sp + 1);
+            if (ref.equals("refs/remotes/origin/HEAD")) {
+                continue;
+            }
+            String target = ref.startsWith("refs/tags/") ? FORGE_NS + ref : FORGE_NS + "refs/heads/" + ref.substring("refs/remotes/origin/".length());
+            git(repo, "update-ref", target, sha);
+        }
+        String head = git(repo, "symbolic-ref", "-q", "refs/remotes/origin/HEAD");
+        if (head != null && head.strip().startsWith("refs/remotes/origin/")) {
+            git(repo, "symbolic-ref", FORGE_NS + "HEAD",
+                    FORGE_NS + "refs/heads/" + head.strip().substring("refs/remotes/origin/".length()));
+        }
+    }
+
+    // ---- checkout files (nodeProtocol 16) -------------------------------------------------------------
+
+    static final int CHECKOUT_FILES_PROTOCOL = 16;
+    static final long CHECKOUT_READ_WAIT_MS = 60_000;
+
+    /**
+     * One piece of a remote agent's checkout, read on its machine ({@code
+     * checkoutRead}); below protocol 16 {@code file-pull-unsupported}.
+     */
+    Piece checkoutRead(String agentId, PieceRequest read) {
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id WHERE r.agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            throw CheckoutTransfer.refused("source-unavailable", "the agent's machine no longer serves it");
+        }
+        String nodeId = (String) rows.getFirst().get("node_id");
+        String name = String.valueOf(rows.getFirst().get("name"));
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        NodeLink l;
+        try {
+            c.ensure();
+            l = c.link;
+        } catch (RuntimeException e) {
+            throw CheckoutTransfer.refused("source-unavailable", "the machine " + name + " is offline; retry later");
+        }
+        if (l == null) {
+            throw CheckoutTransfer.refused("source-unavailable", "the machine " + name + " is offline; retry later");
+        }
+        if (l.protocol < CHECKOUT_FILES_PROTOCOL) {
+            throw CheckoutTransfer.refused("unsupported", "the machine "
+                    + name
+                    + " runs node-link protocol "
+                    + l.protocol
+                    + "; update Intent on it to pull files from its agents (protocol "
+                    + CHECKOUT_FILES_PROTOCOL
+                    + ")");
+        }
+        String requestId = UUID.randomUUID().toString();
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "checkoutRead");
+        frame.put("requestId", requestId);
+        frame.put("agentId", agentId);
+        frame.put("path", read.path());
+        if (read.transferId() != null) {
+            frame.put("transferId", read.transferId());
+        }
+        frame.put("offset", read.offset());
+        frame.put("length", Math.min(read.length(), CheckoutTransfer.MAX_PIECE_BYTES));
+        var reply = new CompletableFuture<Map<String, Object>>();
+        c.checkoutReplies.put(requestId, reply);
+        Map<String, Object> got;
+        try {
+            if (!l.send(frame)) {
+                throw new IllegalStateException("link closed");
+            }
+            got = reply.get(CHECKOUT_READ_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            throw CheckoutTransfer.refused("source-unavailable", "the machine " + name + " did not answer; retry later");
+        } finally {
+            c.checkoutReplies.remove(requestId);
+        }
+        if (got == null) {
+            throw CheckoutTransfer.refused("source-unavailable", "the link to the machine " + name + " closed; retry later");
+        }
+        if (!"ok".equals(got.get("outcome"))) {
+            String error = got.get("error") instanceof String e ? e : "file-pull-source-unavailable: the machine refused";
+            throw RpcException.invalidParams(error);
+        }
+        var piece = Piece.of(got.get("piece"));
+        if (piece == null) {
+            l.close(1008, "node-link-protocol");
+            throw CheckoutTransfer.refused("source-unavailable", "the machine sent a malformed piece");
+        }
+        return piece;
     }
 
     // ---- secrets on the machine (nodeProtocol 14) ----------------------------------------------------
@@ -1355,6 +1631,7 @@ public final class RemoteAgents implements RemoteHost {
         private final Map<String, CompletableFuture<String>> pushWipReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> secretReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> forgeReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> checkoutReplies = new ConcurrentHashMap<>();
 
         /**
          * The SHA-256 of the token the machine last confirmed ("" for none), or
@@ -1487,6 +1764,9 @@ public final class RemoteAgents implements RemoteHost {
                         p.lost();
                     }
                 }
+                for (var f : checkoutReplies.values()) {
+                    f.complete(null);
+                }
                 var ms = machineScripts;
                 if (ms != null) {
                     Thread.ofVirtual().start(() -> ms.lost(machineId));
@@ -1542,7 +1822,17 @@ public final class RemoteAgents implements RemoteHost {
                         token, binding, RemoteMachines.ATTEMPT_MS, NodeLink.MAX_FRAME_BYTES);
                 Thread.ofVirtual()
                         .name("node-git-" + machineId)
-                        .start(() -> NodeGit.serve(git, this::repository));
+                        .start(() -> NodeGit.serve(git, new Access() {
+                            @Override
+                            public Path repository(Remote remote, String service) throws Refused {
+                                return Connector.this.repository(remote, service);
+                            }
+
+                            @Override
+                            public ForgeOpen forge(Remote remote, String service) throws Refused {
+                                return Connector.this.forge(remote, service);
+                            }
+                        }));
             } catch (DialException e) {
                 // The link works without it until a launch needs git; the next bind retries.
             }
@@ -1579,6 +1869,40 @@ public final class RemoteAgents implements RemoteHost {
                 throw new Refused("node-git-unavailable");
             }
             return repo;
+        }
+
+        /**
+         * A sub-agent's forge session (nodeProtocol 17): the agent on this
+         * lease, a sub-agent, in a workspace whose origin is on GitHub; the
+         * repository refreshed from GitHub, or its last fetched refs with a
+         * warning.
+         */
+        ForgeOpen forge(Remote remote, String service) throws Refused {
+            var l = link;
+            if (l == null || l.protocol < SUB_AGENT_FETCH_PROTOCOL) {
+                throw new Refused("node-git-invalid");
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT r.checkout_of FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+                    remote.agentId(), remote.workspaceId(), machineId));
+            if (rows.isEmpty()) {
+                throw new Refused("node-git-denied");
+            }
+            var session = agents.load(remote.agentId());
+            boolean sub = session != null
+                    && (session.parentAgentId != null || session.isBackground || rows.getFirst().get("checkout_of") != null);
+            Path repo = workspaces.repositoryPath(remote.workspaceId());
+            String remoteUrl = repo == null ? null : githubRemoteUrl(repo);
+            if (!sub || remoteUrl == null) {
+                throw new Refused("node-git-denied");
+            }
+            boolean refreshed = refreshForge(repo, remoteUrl);
+            if (!refreshed && !hasForgeRefs(repo)) {
+                seedForgeRefs(repo);
+            }
+            if (!hasForgeRefs(repo)) {
+                throw new Refused("node-git-unavailable");
+            }
+            return new ForgeOpen(repo, refreshed ? null : "forge-refresh-failed");
         }
 
         /**
@@ -1662,6 +1986,16 @@ public final class RemoteAgents implements RemoteHost {
                     var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                case "checkoutReadReply" -> {
+                    if (l.protocol < CHECKOUT_FILES_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = checkoutReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
                     }
                 }
                 case "forgeTokenReply" -> {
@@ -1813,6 +2147,16 @@ public final class RemoteAgents implements RemoteHost {
                 }
                 case RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD, RemoteRouting.MCP_PROXY_CALL_TOOL_METHOD -> {
                     return mcpProxy(l, session, method, args);
+                }
+                case RemoteRouting.PULL_DATA_METHOD -> {
+                    try {
+                        Map<?, ?> am = args instanceof Map<?, ?> m ? m : Map.of();
+                        var read = FilePulls.pullDataRequest(am);
+                        var piece = agents.pulls.piece(session.workspaceId, session.id, (String) am.get("fromAgentId"), read);
+                        return Map.of("ok", piece.toMap());
+                    } catch (RpcException e) {
+                        return refusal(INVALID_PARAMS, e.getMessage());
+                    }
                 }
                 case RemoteRouting.ATTACHMENTS_METHOD -> {
                     // Forwarded calls register their cards here already (the bindings run on this daemon).

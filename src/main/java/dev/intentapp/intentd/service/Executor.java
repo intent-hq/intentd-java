@@ -49,7 +49,7 @@ public final class Executor implements NodeEndpoints {
     /** The link versions this daemon speaks. */
     static final int PROTOCOL_MIN = 7;
 
-    static final int PROTOCOL_MAX = 15;
+    static final int PROTOCOL_MAX = 17;
     static final long DEFAULT_EXPIRES_SECS = 86_400;
     static final long MIN_EXPIRES_SECS = 300;
     static final long MAX_EXPIRES_SECS = 604_800;

@@ -3902,9 +3902,16 @@ final class AgentBindings implements Bindings {
                 throw new HostError("unsupported: ws.file.getAttachment is not available in this daemon yet");
             }
             case "pull" -> {
-                reqStr(a, "fromAgentId", "fromAgentId and path are required");
-                reqStr(a, "path", "fromAgentId and path are required");
-                throw new HostError("unsupported: ws.file.pull needs remote agents, which this daemon does not run");
+                String from = reqStr(a, "fromAgentId", "fromAgentId and path are required");
+                String path = reqStr(a, "path", "fromAgentId and path are required");
+                String to = optStr(a, "to");
+                try {
+                    var out = runtime.service.pulls.pullHere(session.workspaceId, session.id, from, path, to);
+                    trackMutation(String.valueOf(out.get("path")), "create");
+                    return out;
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
             }
             default -> throw new HostError("host: unknown method `file." + method + "`");
         }

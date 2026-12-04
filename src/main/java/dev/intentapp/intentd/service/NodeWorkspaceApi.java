@@ -17,6 +17,7 @@ import java.util.function.Function;
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.CheckoutTransfer.Piece;
 
 /**
  * A remote agent's {@code workspace_api} on the machine (intentd {@code
@@ -48,14 +49,24 @@ final class NodeWorkspaceApi implements Bindings {
      */
     private final Function<String, String> secrets;
 
-    NodeWorkspaceApi(String workspaceId, Path checkout, Forwarder head,
-                     AgentRuntime runtime, BooleanSupplier push, Function<String, String> secrets) {
+    /** The calling agent. */
+    private final String agentId;
+
+    NodeWorkspaceApi(
+            String workspaceId,
+            Path checkout,
+            Forwarder head,
+            AgentRuntime runtime,
+            BooleanSupplier push,
+            String agentId,
+            Function<String, String> secrets) {
         this.workspaceId = workspaceId;
         this.checkout = checkout;
         this.head = head;
         this.runtime = runtime;
         this.push = push;
         this.secrets = secrets;
+        this.agentId = agentId;
     }
 
     @Override
@@ -132,12 +143,45 @@ final class NodeWorkspaceApi implements Bindings {
                 }
                 case "host.exec" -> hostExec(a);
                 case "git.commit" -> commit(a);
-                case "file.getAttachment", "file.pull" -> throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": `" + method + "` is not supported on remote agents yet (the attachment and checkout transfer frames are not ported)");
+                case "file.getAttachment" -> throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": `" + method + "` is not supported on remote agents yet (the attachment frames are not ported)");
+                case "file.pull" -> pull(a);
                 default -> file(method.substring("file.".length()), a);
             });
         } catch (RpcException e) {
             throw new HostError(AgentBindings.errorText(e));
         }
+    }
+
+    /**
+     * {@code ws.file.pull} on the machine: {@code to} is checked against the
+     * checkout first, then each piece comes from the backend with the internal
+     * {@code file.pullData} frame.
+     */
+    private Object pull(Map<?, ?> a) {
+        String from = AgentBindings.reqStr(a, "fromAgentId", "fromAgentId and path are required");
+        String path = AgentBindings.reqStr(a, "path", "fromAgentId and path are required");
+        String to = AgentBindings.optStr(a, "to");
+        return CheckoutTransfer.pullInto(
+                checkout,
+                to == null ? path : to,
+                from.equals(agentId) ? path : null,
+                CheckoutTransfer.MAX_PULL_BYTES,
+                (offset, transferId) -> {
+                    var args = new LinkedHashMap<String, Object>();
+                    args.put("fromAgentId", from);
+                    args.put("path", path);
+                    if (transferId != null) {
+                        args.put("transferId", transferId);
+                    }
+                    args.put("offset", offset);
+                    args.put("length", CheckoutTransfer.MAX_PIECE_BYTES);
+                    Object got = head.call(RemoteRouting.PULL_DATA_METHOD, args);
+                    var piece = Piece.of(got);
+                    if (piece == null) {
+                        throw CheckoutTransfer.mismatch("the backend sent a malformed piece");
+                    }
+                    return piece;
+                });
     }
 
     private Object rpc(String method, Map<String, Object> params) {

@@ -1553,6 +1553,9 @@ public final class AgentService {
     /** Agent secret requests (§5.56): memory-only values for ws.host.exec. */
     final SecretRequests secrets = new SecretRequests(this);
 
+    /** {@code ws.file.pull}'s pieces and transfers on this backend. */
+    final FilePulls pulls = new FilePulls(this);
+
     /** The Assistant's ws.rpc surface. */
     volatile AgentRpc rpc;
 
@@ -4122,6 +4125,7 @@ public final class AgentService {
         runtime.stop(id);
         queue.drop(id);
         secrets.clearAgent(id);
+        pulls.forget(id);
         if (runtime.hooks != null) {
             runtime.hooks.abortAgentTasks(id);
         }
