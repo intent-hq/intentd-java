@@ -16,7 +16,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
 
@@ -142,17 +144,39 @@ final class CloudMachines {
 
     /** {@code key_rejected_by}: the provider's own words for a rejected key. */
     static RpcException keyRejectedBy(String provider, Integer status, String entry) {
-        if (provider.equals(E2B)) {
-            return keyRejected(status, entry);
-        }
-        String name = providerName(provider);
-        return unavailable("key-rejected", false, status, name
-                + " rejected the saved "
-                + (provider.equals(VercelClient.KIND) ? "access token" : "API key")
-                + ": save a working one for this "
-                + name
-                + " entry in Settings → Nodes.",
+        String message = switch (provider) {
+            case "northflank" -> "Northflank rejected the saved API token: save a working token for this Northflank entry in Settings → Nodes.";
+            case "agent37" -> "Agent37 rejected the saved API key: save a working key for this Agent37 entry in Settings → Nodes.";
+            case "vercel" -> "Vercel rejected the saved access token: save a working token for this Vercel entry in Settings → Nodes.";
+            default -> "E2B rejected the saved API key: save a working key for this E2B entry in Settings → Nodes.";
+        };
+        return unavailable("key-rejected", false, status, message, entry, provider);
+    }
+
+    /**
+     * {@code project_missing}: the Northflank or Vercel project does not exist
+     * or the token cannot see it.
+     */
+    static RpcException projectMissing(String provider, Integer status, String entry) {
+        return unavailable("project-missing", false, status, provider.equals(VercelClient.KIND) ? "Vercel has no project with this entry's project id in its team, or the token cannot see it: check the team and project ids in Settings → Nodes." : "Northflank has no project with this entry's project id, or the token cannot see it: check the project id in Settings → Nodes.",
                 entry, provider);
+    }
+
+    /** {@code permission_denied}: the provider refused {@code action} for the key. */
+    static RpcException permissionDenied(String provider, String action, Integer status,
+            String entry) {
+        String message = switch (provider) {
+            case "agent37" -> "Agent37 refused " + action + " for the saved key: its IP allowlist does not include this backend's address. Allow it at Agent37, or save another key in Settings → Nodes.";
+            case "vercel" -> "Vercel refused " + action + " for the saved token: give it access to the entry's team and the sandboxes of its project, then save it in Settings → Nodes.";
+            default -> "The Northflank token lacks the permission for " + action + ": give it access to the project's services, volumes, tags and command execution, then save it in Settings → Nodes.";
+        };
+        var e = unavailable("permission-denied", false, status, message, entry, provider);
+        if (e.data() instanceof Map<?, ?> d) {
+            @SuppressWarnings("unchecked")
+            var m = (Map<String, Object>) d;
+            m.put("action", action);
+        }
+        return e;
     }
 
     static String providerName(String provider) {
@@ -285,6 +309,104 @@ final class CloudMachines {
                 (String) v.get("projectId"), id);
     }
 
+    /**
+     * {@code northflank_client}: entry {@code entry}'s Northflank client with
+     * {@code key}.
+     */
+    @SuppressWarnings("unchecked")
+    static NorthflankClient northflankClient(Map<String, Object> entry, String key, String id) {
+        var nf = (Map<String, Object>) entry.get("northflank");
+        var plans = new LinkedHashMap<String, String>();
+        if (nf.get("plans") instanceof Map<?, ?> m) {
+            m.forEach((k, v) -> plans.put(String.valueOf(k), String.valueOf(v)));
+        }
+        int disk = nf.get("diskGiB") instanceof Number n ? n.intValue() : NorthflankClient.DEFAULT_DISK_GIB;
+        return new NorthflankClient(key, (String) nf.get("projectId"), plans, disk,
+                id);
+    }
+
+    /**
+     * The deployment plan of {@code size} on a Northflank entry: the owner's,
+     * else the default.
+     */
+    @SuppressWarnings("unchecked")
+    static String northflankPlan(Map<String, Object> nf, String size) {
+        if (nf.get("plans") instanceof Map<?, ?> m && m.get(size) instanceof String plan) {
+            return plan;
+        }
+        return NorthflankClient.DEFAULT_PLANS.get(size);
+    }
+
+    /**
+     * {@code check_northflank}: the project (reading its region), each size's
+     * plan (it exists with the size's vCPU and memory), the image tag, and the
+     * service list the reaper needs.
+     */
+    @SuppressWarnings("unchecked")
+    private static void checkNorthflank(Map<String, Object> next, String key, String id) {
+        var nf = (Map<String, Object>) next.get("northflank");
+        var client = northflankClient(next, key, id);
+        nf.put("region", client.projectRegion());
+        var available = client.plans();
+        for (String size : NorthflankClient.SIZES) {
+            String plan = northflankPlan(nf, size);
+            double[] info = available.get(plan);
+            if (info == null || Math.abs(info[0] - vcpu(size)) >= 0.01 || (long) info[1] != memoryMib(size)) {
+                throw RpcException.invalidParams("plans."
+                        + size
+                        + ": Northflank has no deployment plan "
+                        + plan
+                        + " with "
+                        + vcpu(size)
+                        + " vCPU and "
+                        + memoryMib(size) / 1024
+                        + " GiB");
+            }
+        }
+        String ref = nf.get("image") + ":" + Version.DAEMON;
+        if (!client.imageExists(ref)) {
+            throw unavailable("template-missing", false, null, "The image " + ref + " for this backend's Intent version does not exist or is not public; no service was started. Update Intent, or set another image.",
+                    id, NorthflankClient.KIND);
+        }
+        client.checkServices();
+    }
+
+    /**
+     * {@code check_agent37}: the template for this backend's version (imported
+     * when missing), then the instance list.
+     */
+    private static void checkAgent37(String key, String id) {
+        var client = new Agent37Client(key, "default", "us", Agent37Client.DEFAULT_DISK_GIB, id);
+        String image = Agent37Client.imageRef(Version.DAEMON);
+        if (!client.imageReady(image)) {
+            throw unavailable("template-missing", false, null, "Agent37 could not import the image " + image + " for this backend's Intent version; no instance was started. Update Intent.",
+                    id, Agent37Client.KIND);
+        }
+        client.checkKey();
+    }
+
+    /**
+     * What a create asks the provider to start: the template, except on Agent37
+     * (the image it imports).
+     */
+    static String startImage(Map<String, Object> entry, String size) {
+        return entry.get("agent37") instanceof Map<?, ?> ? Agent37Client.imageRef(Version.DAEMON) : wireTemplate(entry, size);
+    }
+
+    private static String pick(Map<String, Object> p, String name, List<String> allowed) {
+        Object v = p.get(name);
+        if (v == null) {
+            return null;
+        }
+        if (v instanceof String s && allowed.contains(s)) {
+            return s;
+        }
+        throw RpcException.invalidParams(name + " must be one of " + String.join(", ",
+                allowed.stream()
+                       .map(a -> "\"" + a + "\"")
+                       .toList()));
+    }
+
     /** A row's saved json (a retired key's row too), or null. */
     @SuppressWarnings("unchecked")
     Map<String, Object> rawEntry(String rowId) {
@@ -300,11 +422,24 @@ final class CloudMachines {
      */
     @SuppressWarnings("unchecked")
     static String wireTemplate(Map<String, Object> entry, String size) {
+        if (entry.get("northflank") instanceof Map<?, ?> nf) {
+            return nf.get("image") + ":" + Version.DAEMON;
+        }
+        if (entry.get("agent37") instanceof Map<?, ?>) {
+            return Agent37Client.templateName(Agent37Client.imageRef(Version.DAEMON));
+        }
         return entry.get("vercel") instanceof Map<?, ?> v ? v.get("image") + ":" + Version.DAEMON : template(entry, size);
     }
 
     /** The cloud API of entry {@code entry} with {@code key}. */
     static CloudApi client(Map<String, Object> entry, String key, String id) {
+        if (entry != null && entry.get("northflank") instanceof Map<?, ?>) {
+            return northflankClient(entry, key, id);
+        }
+        if (entry != null && entry.get("agent37") instanceof Map<?, ?> a) {
+            return new Agent37Client(key, String.valueOf(a.get("instanceType")), String.valueOf(a.get("region")),
+                    a.get("diskGiB") instanceof Number n ? n.intValue() : Agent37Client.DEFAULT_DISK_GIB, id);
+        }
         return entry != null && entry.get("vercel") instanceof Map<?, ?>
                 ? vercelClient(entry, key, id)
                 : new E2bClient(key, id);
@@ -417,15 +552,24 @@ final class CloudMachines {
         m.put("state", entry.getOrDefault("state", "ready"));
         String size = (String) entry.getOrDefault("size", DEFAULT_SIZE);
         var vercel = entry.get("vercel") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
+        var nf = entry.get("northflank") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
+        var a37 = entry.get("agent37") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
         m.put("template", wireTemplate(entry, size));
         m.put("agentProviders", agentProviders());
         var sizes = new ArrayList<Object>();
         for (Object s : (List<Object>) entry.getOrDefault("sizes", E2B_SIZES)) {
-            if (vercel != null) {
+            if (vercel != null || nf != null || a37 != null) {
                 var info = new LinkedHashMap<String, Object>();
                 info.put("id", s);
                 info.put("vcpu", (long) vcpu((String) s));
                 info.put("memoryMiB", memoryMib((String) s));
+                if (nf != null) {
+                    String plan = northflankPlan(nf, (String) s);
+                    if (plan == null) {
+                        continue;
+                    }
+                    info.put("deploymentPlan", plan);
+                }
                 sizes.add(info);
             } else {
                 sizes.add(sizeInfo((String) s));
@@ -436,7 +580,26 @@ final class CloudMachines {
         m.put("idlePauseMinutes", entry.getOrDefault("idlePauseMinutes", 10L));
         m.put("pausedDeleteDays", entry.getOrDefault("pausedDeleteDays", 7L));
         m.put("configuredAt", entry.get("configuredAt"));
-        if (vercel != null) {
+        if (a37 != null) {
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("instanceType", a37.get("instanceType"));
+            settings.put("region", a37.get("region"));
+            settings.put("diskGiB", a37.get("diskGiB"));
+            m.put("agent37", settings);
+        } else if (nf != null) {
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("projectId", nf.get("projectId"));
+            settings.put("region", nf.getOrDefault("region", ""));
+            settings.put("image", nf.get("image"));
+            var plans = new LinkedHashMap<String, Object>();
+            for (String sz : NorthflankClient.SIZES) {
+                plans.put(sz, northflankPlan(nf, sz));
+            }
+            settings.put("plans", plans);
+            long disk = nf.get("diskGiB") instanceof Number n ? n.longValue() : NorthflankClient.DEFAULT_DISK_GIB;
+            settings.put("diskGiB", Math.max(disk, NorthflankClient.MIN_DISK_GIB));
+            m.put("northflank", settings);
+        } else if (vercel != null) {
             var settings = new LinkedHashMap<String, Object>();
             settings.put("teamId", vercel.get("teamId"));
             settings.put("projectId", vercel.get("projectId"));
@@ -520,10 +683,8 @@ final class CloudMachines {
         if (provider != null && !List.of(E2B, "northflank", "agent37", VercelClient.KIND).contains(provider)) {
             throw RpcException.invalidParams("provider must be \"e2b\", \"northflank\", \"agent37\" or \"vercel\"");
         }
-        if ("northflank".equals(provider) || "agent37".equals(provider)) {
-            // Port difference: this backend has no Northflank or Agent37 adapter yet.
-            throw RpcException.invalidParams("this backend configures only E2B and Vercel entries, not " + providerName((String) provider));
-        }
+        String instanceType = pick(p, "instanceType", Agent37Client.INSTANCE_TYPES);
+        String a37Region = pick(p, "region", Agent37Client.REGIONS);
         String apiKey = null;
         if (p.get("apiKey") != null) {
             if (!(p.get("apiKey") instanceof String k)
@@ -602,37 +763,78 @@ final class CloudMachines {
                 ? (String) saved.getOrDefault("provider", E2B)
                 : provider != null ? (String) provider : E2B;
         boolean vercel = kind.equals(VercelClient.KIND);
+        boolean northflank = kind.equals(NorthflankClient.KIND);
+        boolean agent37 = kind.equals(Agent37Client.KIND);
         String providerLabel = providerName(kind);
         String teamId = null;
         String projectId = null;
         String image = null;
+        Map<String, String> plans = null;
+        if (northflank) {
+            projectId = vercelParam(p, "projectId", NorthflankClient::validId, "a Northflank id: 3-100 letters, digits and single hyphens");
+            if (p.get("plans") != null) {
+                if (!(p.get("plans") instanceof Map<?, ?> given)) {
+                    throw RpcException.invalidParams("plans must be an object from size to plan id");
+                }
+                plans = new LinkedHashMap<>();
+                for (var e : given.entrySet()) {
+                    String sz = String.valueOf(e.getKey());
+                    if (!NorthflankClient.SIZES.contains(sz)) {
+                        throw RpcException.invalidParams("plans: Northflank entries offer the sizes \"2x4\", \"4x8\" and \"8x16\", not \"" + sz + "\"");
+                    }
+                    if (!(e.getValue() instanceof String plan) || plan.length() > 64 || !NorthflankClient.validId(plan)) {
+                        throw RpcException.invalidParams("plans." + sz + ": a Northflank deployment plan id");
+                    }
+                    plans.put(sz, plan);
+                }
+            }
+            if (p.get("image") != null) {
+                if (!(p.get("image") instanceof String i) || !NorthflankClient.validRepository(i)) {
+                    throw RpcException.invalidParams("image must be an image repository without a tag or digest");
+                }
+                image = i;
+            }
+        }
         if (vercel) {
             teamId = vercelParam(p, "teamId", VercelClient::validTeamId, "a Vercel team id: team_ and then 1-64 letters or digits");
             projectId = vercelParam(p, "projectId", VercelClient::validProjectId, "a Vercel project id: prj_ and then 1-64 letters or digits");
             image = "".equals(p.get("image")) ? VercelClient.DEFAULT_IMAGE : vercelParam(p, "image", VercelClient::validImage, "a Vercel Container Registry repository without a tag: <team>/<project>/<repository>, or <repository>");
         }
+        Long diskGiB = null;
+        if (p.get("diskGiB") != null && agent37) {
+            diskGiB = rangeParam(p, "diskGiB", Agent37Client.MIN_DISK_GIB, Agent37Client.MAX_DISK_GIB);
+        } else if (p.get("diskGiB") != null) {
+            if (!northflank) {
+                throw RpcException.invalidParams("diskGiB is a Northflank or Agent37 setting; a"
+                        + (kind.equals(E2B) ? "n " : " ")
+                        + providerLabel
+                        + " entry has none");
+            }
+            if (!(p.get("diskGiB") instanceof Long d) || d < NorthflankClient.MIN_DISK_GIB || d > NorthflankClient.MAX_DISK_GIB) {
+                throw RpcException.invalidParams("diskGiB must be an integer 6-500: a Northflank volume is at least 6 GiB");
+            }
+            diskGiB = d;
+        }
         if (!kind.equals(E2B) && project != null) {
             throw RpcException.invalidParams("templateProject is an E2B setting; a " + providerLabel + " entry has none");
         }
-        if (p.get("plans") != null) {
+        if (!northflank && p.get("plans") != null) {
             throw RpcException.invalidParams("plans is a Northflank setting; a " + providerLabel + " entry has none");
         }
-        if (!vercel && (p.get("projectId") != null || p.get("image") != null)) {
+        if (!vercel
+                && !northflank
+                && (p.get("projectId") != null || p.get("image") != null)) {
             throw RpcException.invalidParams("projectId and image are Northflank or Vercel settings; a " + providerLabel + " entry has none");
         }
         if (!vercel && p.get("teamId") != null) {
             throw RpcException.invalidParams("teamId is a Vercel setting; a " + providerLabel + " entry has none");
         }
-        if (p.get("instanceType") != null || p.get("region") != null) {
+        if (!agent37 && (instanceType != null || a37Region != null)) {
             throw RpcException.invalidParams("instanceType and region are Agent37 settings; a " + providerLabel + " entry has none");
         }
-        if (p.get("diskGiB") != null) {
-            throw RpcException.invalidParams("diskGiB is a Northflank or Agent37 setting; a"
-                    + (kind.equals(E2B) ? "n " : " ")
-                    + providerLabel
-                    + " entry has none");
-        }
-        List<String> offered = vercel ? VercelClient.SIZES : E2B_SIZES;
+        List<String> offered = vercel
+                ? VercelClient.SIZES
+                : northflank ? NorthflankClient.SIZES : agent37 ? Agent37Client.SIZES : E2B_SIZES;
         if (size != null && !offered.contains(size)) {
             throw RpcException.invalidParams(providerLabel
                     + " entries offer the sizes "
@@ -645,6 +847,9 @@ final class CloudMachines {
                     + "\"");
         }
         boolean creating = saved == null;
+        if (creating && northflank && projectId == null) {
+            throw RpcException.invalidParams("a new Northflank entry needs projectId");
+        }
         if (creating && vercel && (teamId == null || projectId == null)) {
             throw RpcException.invalidParams("a new Vercel entry needs teamId and projectId");
         }
@@ -698,7 +903,56 @@ final class CloudMachines {
         next.putIfAbsent("size", DEFAULT_SIZE);
         next.putIfAbsent("idlePauseMinutes", 10L);
         next.putIfAbsent("pausedDeleteDays", 7L);
-        next.putIfAbsent("templateProject", vercel ? "" : DEFAULT_TEMPLATE_PROJECT);
+        next.putIfAbsent("templateProject", vercel || northflank || agent37
+                ? ""
+                : DEFAULT_TEMPLATE_PROJECT);
+        if (agent37) {
+            var old = next.get("agent37") instanceof Map<?, ?> v ? (Map<String, Object>) v : Map.<String, Object>of();
+            if (creating) {
+                next.put("sizes", Agent37Client.SIZES);
+                next.put("sizesVerified", true);
+            }
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("instanceType", instanceType != null ? instanceType : old.getOrDefault("instanceType", "default"));
+            settings.put("region", a37Region != null ? a37Region : old.getOrDefault("region", "us"));
+            settings.put("diskGiB", diskGiB != null ? diskGiB : old.getOrDefault("diskGiB", (long) Agent37Client.DEFAULT_DISK_GIB));
+            if (!Agent37Client.regionAllows((String) settings.get("instanceType"), (String) settings.get("region"))) {
+                throw RpcException.invalidParams("Agent37 runs "
+                        + settings.get("instanceType")
+                        + " instances only in \"us\"; region \""
+                        + settings.get("region")
+                        + "\" needs instanceType \"vm\"");
+            }
+            next.put("agent37", settings);
+        }
+        if (northflank) {
+            var old = next.get("northflank") instanceof Map<?, ?> v ? (Map<String, Object>) v : Map.<String, Object>of();
+            if (creating) {
+                next.put("sizes", NorthflankClient.SIZES);
+                next.put("sizesVerified", true);
+            }
+            if (!creating
+                    && projectId != null
+                    && !projectId.equals(old.get("projectId"))
+                    && starts != null) {
+                int running = starts.entryMachines(id).size() + starts.entryStarts(id);
+                if (running > 0) {
+                    throw RemoteMachines.coded(false, "machine-in-use", running + " remote agent(s) still run on " + name + "; stop them or pass stopAgents: true.",
+                            Map.of("runningAgents", (long) running));
+                }
+            }
+            var settings = new LinkedHashMap<String, Object>();
+            settings.put("projectId", projectId != null ? projectId : old.get("projectId"));
+            settings.put("region", old.getOrDefault("region", ""));
+            settings.put("image", image != null ? image : old.getOrDefault("image", NorthflankClient.DEFAULT_IMAGE));
+            var mergedPlans = new TreeMap<String, Object>(old.get("plans") instanceof Map<?, ?> op ? (Map<String, Object>) op : Map.of());
+            if (plans != null) {
+                mergedPlans.putAll(plans);
+            }
+            settings.put("plans", mergedPlans);
+            settings.put("diskGiB", diskGiB != null ? diskGiB : old.getOrDefault("diskGiB", (long) NorthflankClient.DEFAULT_DISK_GIB));
+            next.put("northflank", settings);
+        }
         next.putIfAbsent("state", "ready");
         if (vercel) {
             var old = next.get("vercel") instanceof Map<?, ?> v ? (Map<String, Object>) v : Map.<String, Object>of();
@@ -742,7 +996,22 @@ final class CloudMachines {
             throw notConfigured(id);
         }
         // The key is tested before anything is saved, whenever one is given or with validateOnly.
-        if (vercel) {
+        if (agent37) {
+            if (creating || validateOnly || given != null) {
+                checkAgent37(key, id);
+                next.put("checkedAt", Ids.now());
+            }
+        } else if (northflank) {
+            if (creating
+                    || validateOnly
+                    || given != null
+                    || projectId != null
+                    || plans != null
+                    || image != null) {
+                checkNorthflank(next, key, id);
+                next.put("checkedAt", Ids.now());
+            }
+        } else if (vercel) {
             if (creating
                     || validateOnly
                     || given != null
@@ -756,11 +1025,12 @@ final class CloudMachines {
             checkKey(key, id);
             next.put("checkedAt", Ids.now());
         }
-        boolean checkTemplate = !vercel && validateOnly
-                || given != null
-                || size != null
-                || project != null
-                || !vercel && creating;
+        boolean checkTemplate = kind.equals(E2B)
+                && (validateOnly
+                        || given != null
+                        || size != null
+                        || project != null
+                        || creating);
         if (checkTemplate) {
             var published = publishedSizes();
             if (published != null) {
@@ -783,10 +1053,11 @@ final class CloudMachines {
         }
         String newId = id != null
                 ? id
-                : vercel ? "vercel-" + UUID.randomUUID()
-                        .toString()
-                        .replace("-", "")
-                        .substring(0, 12)
+                : vercel || northflank || agent37
+                        ? kind + "-" + UUID.randomUUID()
+                                           .toString()
+                                           .replace("-", "")
+                                           .substring(0, 12)
                         : "e2b-" + UUID.randomUUID()
                                        .toString()
                                        .substring(0, 8);
@@ -828,10 +1099,28 @@ final class CloudMachines {
             machines.add(RemoteMachines.machineJson(row));
         }
         out.put("machines", machines);
-        // Port difference: only the kinds this backend can configure (no Northflank or Agent37 adapter yet),
-        // so no diskSettings either.
-        out.put("providerKinds", List.of(E2B, VercelClient.KIND));
-        out.put("diskSettings", new LinkedHashMap<>());
+        out.put("providerKinds", List.of(E2B, NorthflankClient.KIND, Agent37Client.KIND, VercelClient.KIND));
+        var disk = new LinkedHashMap<String, Object>();
+        disk.put("minGiB", (long) NorthflankClient.MIN_DISK_GIB);
+        disk.put("maxGiB", (long) NorthflankClient.MAX_DISK_GIB);
+        disk.put("defaultGiB", (long) NorthflankClient.DEFAULT_DISK_GIB);
+        var settings = new LinkedHashMap<String, Object>();
+        settings.put(NorthflankClient.KIND, disk);
+        var a37Disk = new LinkedHashMap<String, Object>();
+        a37Disk.put("minGiB", (long) Agent37Client.MIN_DISK_GIB);
+        a37Disk.put("maxGiB", (long) Agent37Client.MAX_DISK_GIB);
+        a37Disk.put("defaultGiB", (long) Agent37Client.DEFAULT_DISK_GIB);
+        var caps = new LinkedHashMap<String, Object>();
+        for (String type : Agent37Client.INSTANCE_TYPES) {
+            var bySize = new LinkedHashMap<String, Object>();
+            for (String sz : Agent37Client.SIZES) {
+                bySize.put(sz, (long) Agent37Client.diskFor(Agent37Client.MAX_DISK_GIB, type, sz));
+            }
+            caps.put(type, bySize);
+        }
+        a37Disk.put("sizeMaxGiB", caps);
+        settings.put(Agent37Client.KIND, a37Disk);
+        out.put("diskSettings", settings);
         return out;
     }
 
@@ -883,6 +1172,10 @@ final class CloudMachines {
         // hidden for the reaper while E2B still has a sandbox of the entry.
         String key = secrets.load(account(id));
         String gone = id;
+        if (saved != null) {
+            // The entry's sandboxes are stopped and deleted below with its settings.
+            removing.put(id, saved);
+        }
         store.tx(db -> store.exec(db, "DELETE FROM cloud_provider WHERE id = ?", gone));
         if (s != null) {
             s.waitEntryStarts(id);
@@ -915,6 +1208,7 @@ final class CloudMachines {
         } catch (IOException e) {
             throw RpcException.internal("could not forget the entry's key: " + e.getMessage());
         }
+        removing.remove(id);
         changed(new LinkedHashMap<>(Map.of("providerId", id, "removed", true)));
         var m = machines;
         if (m != null) {
@@ -941,4 +1235,19 @@ final class CloudMachines {
 
     /** The sandbox lifecycle (set by RemoteAgents.useCloudMachines). */
     volatile CloudStarts starts;
+
+    /**
+     * The settings of entries whose removal is stopping and deleting their
+     * sandboxes.
+     */
+    private final Map<String, Map<String, Object>> removing = new ConcurrentHashMap<>();
+
+    /**
+     * Entry {@code id}'s settings, also while its removal deletes its
+     * sandboxes; null when unknown.
+     */
+    Map<String, Object> settingsFor(String id) {
+        var saved = find(id);
+        return saved != null ? saved : removing.get(id);
+    }
 }

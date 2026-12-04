@@ -131,6 +131,11 @@ final class VercelClient implements CloudApi {
     }
 
     @Override
+    public boolean capsRun() {
+        return false;
+    }
+
+    @Override
     public boolean keepsMemory() {
         return false;
     }
@@ -215,12 +220,10 @@ final class VercelClient implements CloudApi {
             return CloudMachines.keyRejectedBy(KIND, status, entry);
         }
         if (status == 403) {
-            return CloudMachines.unavailable("permission-denied", false, status, "Vercel refused " + action + " for the saved token: give it access to the entry's team and the sandboxes of its project, then save it in Settings → Nodes.",
-                    entry, KIND);
+            return CloudMachines.permissionDenied(KIND, action, status, entry);
         }
         if (status == 404 && message.startsWith("Could not find project")) {
-            return CloudMachines.unavailable("project-missing", false, status, "Vercel has no project with this entry's project id in its team, or the token cannot see it: check the team and project ids in Settings → Nodes.",
-                    entry, KIND);
+            return CloudMachines.projectMissing(KIND, status, entry);
         }
         if (status == 404 || status == 410) {
             if (action.equals("create-sandbox")) {
@@ -361,7 +364,10 @@ final class VercelClient implements CloudApi {
         body.put("resources", Map.of("vcpus", vcpus(size)));
         body.put("timeout", timeoutSecs * 1000L);
         body.put("tags", tags);
-        body.put("keepLastSnapshots", Map.of("count", 1, "deleteEvicted", true));
+        var keep = new LinkedHashMap<String, Object>();
+        keep.put("count", 1);
+        keep.put("deleteEvicted", true);
+        body.put("keepLastSnapshots", keep);
         body.put("snapshotExpiration", SNAPSHOT_EXPIRATION_MS);
         var created = json("POST", "/v3/sandboxes", body, "create-sandbox");
         if (!"running".equals(session(created).get("status"))) {

@@ -48,6 +48,22 @@ interface CloudApi {
      * Whether a resume keeps memory and processes (E2B), or starts a new
      * session from the disk.
      */
+    /**
+     * Whether the provider pauses a machine itself once {@link #setTimeout}
+     * stops being renewed (E2B's lease).
+     */
+    default boolean hasLease() {
+        return true;
+    }
+
+    /**
+     * Whether the provider stops a machine that ran too long without a pause
+     * (E2B), so the backend pauses it before that.
+     */
+    default boolean capsRun() {
+        return hasLease();
+    }
+
     default boolean keepsMemory() {
         return true;
     }

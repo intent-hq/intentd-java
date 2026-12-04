@@ -460,7 +460,8 @@ final class CloudStarts {
         metadata.put("intentdVersion", Version.DAEMON);
         Sandbox sandbox;
         try {
-            sandbox = client.create(template, size, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(owner));
+            sandbox = client.create(CloudMachines.startImage(saved, size), size, SANDBOX_TIMEOUT_SECS, metadata,
+                    idempotencyKey(owner));
         } catch (RpcException e) {
             if (e.data() instanceof Map<?, ?> d && "key-rejected".equals(d.get("reason"))) {
                 cloud.noteKeyRejected(entryId);
@@ -699,6 +700,30 @@ final class CloudStarts {
         return new LinkedHashMap<>((Map<String, Object>) Json.parse((String) row.get("cloud_json")));
     }
 
+    /**
+     * Whether the row's provider keeps a lease the backend renews ({@code
+     * has_lease}).
+     */
+    private boolean hasLease(Map<String, Object> cloudRecord) {
+        try {
+            return clientFor(cloudRecord).hasLease();
+        } catch (RpcException e) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether the row's provider stops a machine that runs too long ({@code
+     * caps_run}).
+     */
+    private boolean capsRun(Map<String, Object> cloudRecord) {
+        try {
+            return clientFor(cloudRecord).capsRun();
+        } catch (RpcException e) {
+            return true;
+        }
+    }
+
     private CloudApi clientFor(Map<String, Object> cloudRecord) {
         String entryId = (String) cloudRecord.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);
         var saved = cloud.find(entryId);
@@ -706,10 +731,11 @@ final class CloudStarts {
             throw CloudMachines.keyRejectedBy((String) saved.getOrDefault("provider", CloudMachines.E2B), null, entryId);
         }
         String key = cloud.savedKey(entryId);
-        if (key == null || saved == null) {
+        var settings = cloud.settingsFor(entryId);
+        if (key == null || settings == null) {
             throw CloudMachines.notConfigured(entryId);
         }
-        return CloudMachines.client(saved, key, entryId);
+        return CloudMachines.client(settings, key, entryId);
     }
 
     /**
@@ -1112,7 +1138,7 @@ final class CloudStarts {
             var a = activity.computeIfAbsent(machineId, k -> new Activity());
             switch (String.valueOf(c.get("state"))) {
                 case "running" -> {
-                    if (now - a.lastRenew >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * RENEW_MINUTES)) {
+                    if (hasLease(c) && now - a.lastRenew >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * RENEW_MINUTES)) {
                         a.lastRenew = now;
                         try {
                             clientFor(c).setTimeout((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
@@ -1131,7 +1157,7 @@ final class CloudStarts {
                     }
                     long idleMinutes = saved.get("idlePauseMinutes") instanceof Number n ? n.longValue() : 10;
                     boolean idle = now - a.lastBusy >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * idleMinutes);
-                    boolean capped = since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
+                    boolean capped = capsRun(c) && since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
                     if (idle && !pushedBeforePause(machineId)) {
                         a.lastBusy = now;
                         continue;
