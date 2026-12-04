@@ -7,6 +7,7 @@ import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +24,7 @@ import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.HostAddresses;
@@ -90,6 +92,28 @@ public final class RemoteMachines {
                 (p, c) -> {
                     Executor.requireOwner(c, "remoteMachines.remove");
                     return remove(p.raw());
+                });
+        router.register("remoteMachines.models",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.models");
+                    return models(p.raw());
+                });
+        router.register("remoteMachines.order",
+                (p, c) -> {
+                    requireOwnerOrMember(c, "remoteMachines.order");
+                    synchronized (orderLock) {
+                        return orderResult(currentOrder(), strategy());
+                    }
+                });
+        router.register("remoteMachines.setOrder",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.setOrder");
+                    return setOrder(p.raw());
+                });
+        router.register("remoteMachines.setStrategy",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.setStrategy");
+                    return setStrategy(p.raw());
                 });
         router.register("remoteMachines.refresh",
                 (p, c) -> {
@@ -243,6 +267,368 @@ public final class RemoteMachines {
 
     private void publish(Map<String, Object> data) {
         events.publish("remoteMachine:changed", "", data);
+    }
+
+    // ---- ordered list and strategy (nodes.md "Ordered machine list", "Machine strategy") ----------
+
+    /** The settings-table key holding the saved order (a JSON array of keys). */
+    static final String ORDER_KEY = "remoteMachines.order";
+
+    /**
+     * The settings-table key holding the saved strategy ({@code order} or
+     * {@code leastBusy}, bare).
+     */
+    static final String STRATEGY_KEY = "remoteMachines.strategy";
+
+    /**
+     * Every change of the list takes this lock, so the last announced list is
+     * never an older one.
+     */
+    private final Object orderLock = new Object();
+
+    private void requireOwnerOrMember(Connection c, String what) {
+        if (c != null && c.principalId() != null) {
+            String principal = c.principalId();
+            boolean member = !store.tx(db -> store.rows(db, "SELECT 1 FROM host_member WHERE principal_id = ?", principal)).isEmpty();
+            if (!member) {
+                throw RpcException.forbidden(what + " requires the machine owner or a host member");
+            }
+        } else if (c == null) {
+            throw RpcException.forbidden(what + " requires the machine owner or a host member");
+        }
+    }
+
+    private String setting(String key) {
+        var rows = store.tx(db -> store.rows(db, "SELECT value FROM settings WHERE key = ?", key));
+        return rows.isEmpty() ? null : (String) rows.getFirst().get("value");
+    }
+
+    private void saveSetting(String key, String value) {
+        store.tx(db -> store.exec(db, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                key, value));
+    }
+
+    /**
+     * One key of the list: {@code {kind:"local"}}, {@code {kind:"machine",
+     * nodeId}} or {@code {kind:"cloud", cloudMachineId}}.
+     */
+    static Map<String, Object> orderKey(Object raw) {
+        if (!(raw instanceof Map<?, ?> m) || !(m.get("kind") instanceof String kind)) {
+            return null;
+        }
+        var key = new LinkedHashMap<String, Object>();
+        key.put("kind", kind);
+        switch (kind) {
+            case "local" -> {
+                if (m.size() != 1) {
+                    return null;
+                }
+            }
+            case "machine" -> {
+                if (m.size() != 2 || !(m.get("nodeId") instanceof String id)) {
+                    return null;
+                }
+                key.put("nodeId", id);
+            }
+            case "cloud" -> {
+                if (m.size() != 2 || !(m.get("cloudMachineId") instanceof String id)) {
+                    return null;
+                }
+                key.put("cloudMachineId", id);
+            }
+            default -> {
+                return null;
+            }
+        }
+        return key;
+    }
+
+    /**
+     * The saved keys; an entry that does not parse is skipped on its own, an
+     * unreadable value is none.
+     */
+    List<Map<String, Object>> savedOrder() {
+        var out = new ArrayList<Map<String, Object>>();
+        String raw = setting(ORDER_KEY);
+        Object parsed;
+        try {
+            parsed = raw == null ? null : Json.parse(raw);
+        } catch (RuntimeException e) {
+            parsed = null;
+        }
+        if (parsed instanceof List<?> list) {
+            for (Object entry : list) {
+                var key = orderKey(entry);
+                if (key != null) {
+                    out.add(key);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, Object> keyOf(Map<String, Object> row) {
+        var key = new LinkedHashMap<String, Object>(row);
+        key.remove("name");
+        return key;
+    }
+
+    /**
+     * The ordered list: saved keys that still name a row, in saved order, then
+     * the rest ("This computer", machines by {@code addedAt}). A missing
+     * "This computer" goes first. Cloud entries are not ported, so there are none.
+     */
+    List<Map<String, Object>> currentOrder() {
+        var pending = new ArrayList<Map<String, Object>>();
+        var local = new LinkedHashMap<String, Object>();
+        local.put("kind", "local");
+        local.put("name", backendName());
+        pending.add(local);
+        for (var row : store.tx(db -> store.rows(db, "SELECT id, name FROM exposed_machine ORDER BY added_at, id"))) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("kind", "machine");
+            m.put("nodeId", row.get("id"));
+            m.put("name", row.get("name"));
+            pending.add(m);
+        }
+        var saved = savedOrder();
+        var out = new ArrayList<Map<String, Object>>();
+        if (saved.stream().noneMatch(k -> "local".equals(k.get("kind")))) {
+            out.add(pending.removeFirst());
+        }
+        for (var key : saved) {
+            for (int i = 0; i < pending.size(); i++) {
+                if (keyOf(pending.get(i)).equals(key)) {
+                    out.add(pending.remove(i));
+                    break;
+                }
+            }
+        }
+        out.addAll(pending);
+        return out;
+    }
+
+    /** What the backend's links know about a machine now. */
+    interface Live {
+        /** Whether the machine's link is open. */
+        boolean connected(String machineId);
+
+        /** This backend's live agents on the machine. */
+        int liveAgents(String machineId);
+    }
+
+    /**
+     * Set by the backend's remote agents; without it every machine is not
+     * connected.
+     */
+    volatile Live live;
+
+    private boolean connected(String id) {
+        var l = live;
+        return l != null && l.connected(id);
+    }
+
+    /**
+     * {@code remoteMachines.models}: each exposed machine's state and, from its
+     * last report, its providers and full model lists, in the ordered list's
+     * order with its rank. Reads the saved rows only (no connect, no refresh);
+     * {@code nodeId}, {@code provider} and {@code model} filter by exact match.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> models(Map<String, Object> p) {
+        String nodeId = text(p, "nodeId", false);
+        String provider = text(p, "provider", false);
+        String model = text(p, "model", false);
+        var all = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine ORDER BY added_at, id"));
+        if (nodeId != null && all.stream().noneMatch(r -> nodeId.equals(r.get("id")))) {
+            throw coded(false, "machine-unknown", "No exposed machine has id " + nodeId + ".", Map.of());
+        }
+        var machines = new ArrayList<Object>();
+        int rank = 0;
+        for (var listed : currentOrder()) {
+            if (!"machine".equals(listed.get("kind"))) {
+                continue;
+            }
+            var row = all.stream()
+                         .filter(r -> r.get("id").equals(listed.get("nodeId")))
+                         .findFirst()
+                         .orElse(null);
+            if (row == null || "revoked".equals(row.get("state"))) {
+                continue;
+            }
+            rank++;
+            if (nodeId != null && !nodeId.equals(row.get("id"))) {
+                continue;
+            }
+            String id = (String) row.get("id");
+            boolean connected = connected(id);
+            Map<String, Object> caps = row.get("capabilities_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> cm
+                    ? (Map<String, Object>) cm
+                    : null;
+            var providers = new ArrayList<Object>();
+            if (caps != null && caps.get("providers") instanceof List<?> list) {
+                for (Object o : list) {
+                    if (!(o instanceof Map<?, ?> e)) {
+                        continue;
+                    }
+                    if (provider != null && !provider.equals(e.get("id"))) {
+                        continue;
+                    }
+                    List<?> models = e.get("models") instanceof List<?> ml ? ml : List.of();
+                    if (model != null && !models.contains(model)) {
+                        continue;
+                    }
+                    var entry = new LinkedHashMap<String, Object>();
+                    entry.put("id", e.get("id"));
+                    entry.put("status", e.get("status"));
+                    entry.put("models", models);
+                    entry.put("modelsStale", Boolean.TRUE.equals(e.get("modelsStale")));
+                    if (e.get("modelLabels") instanceof Map<?, ?> labels && !labels.isEmpty()) {
+                        entry.put("modelLabels", labels);
+                    }
+                    providers.add(entry);
+                }
+            }
+            if (providers.isEmpty() && (provider != null || model != null)) {
+                continue;
+            }
+            var m = new LinkedHashMap<String, Object>();
+            m.put("nodeId", id);
+            m.put("name", row.get("name"));
+            if (row.get("platform_json") instanceof String pj) {
+                m.put("platform", Json.parse(pj));
+            }
+            m.put("state", connected ? "connected" : row.get("state"));
+            if (row.get("last_connected_at") != null) {
+                m.put("lastConnectedAt", row.get("last_connected_at"));
+            }
+            if (row.get("observed_at") != null) {
+                m.put("observedAt", row.get("observed_at"));
+            }
+            var l = live;
+            m.put("runningAgents", (long) (l == null ? 0 : l.liveAgents(id)));
+            if (connected && caps != null && caps.get("resources") instanceof Map<?, ?> resources) {
+                m.put("load", load(caps, (Map<String, Object>) resources));
+            }
+            m.put("providers", providers);
+            if (caps != null && caps.get("disabledProviders") instanceof List<?> disabled && !disabled.isEmpty()) {
+                m.put("disabledProviders", disabled);
+            }
+            m.put("kind", "machine");
+            m.put("rank", (long) rank);
+            machines.add(m);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("machines", machines);
+        var local = localCapabilities();
+        Map<String, Object> resources = local.get("resources") instanceof Map<?, ?> r ? (Map<String, Object>) r : null;
+        out.put("local", load(local, resources));
+        return out;
+    }
+
+    /**
+     * {@code MachineLoad}: running agents against the cap, and the host's CPU
+     * and memory when known.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> load(Map<String, Object> caps, Map<String, Object> resources) {
+        var capacity = caps.get("capacity") instanceof Map<?, ?> c ? (Map<String, Object>) c : Map.<String, Object>of();
+        var load = new LinkedHashMap<String, Object>();
+        load.put("runningAgents", capacity.getOrDefault("runningAgents", 0L));
+        load.put("agentCap", capacity.getOrDefault("agentCap", 0L));
+        if (resources != null) {
+            if (resources.get("cpuPercent") != null) {
+                load.put("cpuPercent", resources.get("cpuPercent"));
+            }
+            load.put("memoryUsedBytes", resources.get("memoryUsedBytes"));
+            load.put("memoryTotalBytes", resources.get("memoryTotalBytes"));
+            if (resources.get("loadAveragePercent") != null) {
+                load.put("loadAveragePercent", resources.get("loadAveragePercent"));
+            }
+        }
+        return load;
+    }
+
+    /**
+     * "This computer"'s capabilities report (capacity and host sample), for the
+     * walk's load ranking.
+     */
+    Map<String, Object> localCapabilities() {
+        return executor.capabilities();
+    }
+
+    /** The saved strategy; a missing or unknown value is {@code order}. */
+    String strategy() {
+        String raw = setting(STRATEGY_KEY);
+        return raw != null && raw.strip().equals("leastBusy")
+                ? "leastBusy"
+                : "order";
+    }
+
+    private static Map<String, Object> orderResult(List<Map<String, Object>> order, String strategy) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("order", order);
+        out.put("strategy", strategy);
+        return out;
+    }
+
+    private Map<String, Object> setStrategy(Map<String, Object> p) {
+        if (!(p.get("strategy") instanceof String chosen)) {
+            throw RpcException.invalidParams("strategy is required and must be a string");
+        }
+        if (!chosen.equals("order") && !chosen.equals("leastBusy")) {
+            throw RpcException.invalidParams("strategy must be \"order\" or \"leastBusy\"");
+        }
+        synchronized (orderLock) {
+            saveSetting(STRATEGY_KEY, chosen);
+            var out = orderResult(currentOrder(), chosen);
+            publish(out);
+            return out;
+        }
+    }
+
+    private Map<String, Object> setOrder(Map<String, Object> p) {
+        if (!(p.get("order") instanceof List<?> raw)) {
+            throw RpcException.invalidParams("order is required and must be an array");
+        }
+        var order = new ArrayList<Map<String, Object>>();
+        for (Object entry : raw) {
+            var key = orderKey(entry);
+            if (key == null) {
+                throw RpcException.invalidParams("order: each entry must be {kind: \"local\"}, {kind: \"machine\", nodeId} or {kind: \"cloud\", cloudMachineId}");
+            }
+            order.add(key);
+        }
+        synchronized (orderLock) {
+            var now = currentOrder();
+            var keys = now.stream()
+                          .map(RemoteMachines::keyOf)
+                          .toList();
+            if (order.size() != keys.size() || new HashSet<>(order).size() != order.size() || !keys.containsAll(order)) {
+                throw coded(false, "order-stale", "The machine list changed; reload it and reorder again.",
+                        Map.of("order", now));
+            }
+            saveSetting(ORDER_KEY, Json.write(order));
+            var out = orderResult(currentOrder(), strategy());
+            publish(out);
+            return out;
+        }
+    }
+
+    /**
+     * Announces the list after a machine was added; after a removal its key
+     * leaves the saved order first.
+     */
+    void announceOrder(String removedNodeId) {
+        synchronized (orderLock) {
+            if (removedNodeId != null) {
+                var saved = savedOrder();
+                if (saved.removeIf(k -> "machine".equals(k.get("kind")) && removedNodeId.equals(k.get("nodeId")))) {
+                    saveSetting(ORDER_KEY, Json.write(saved));
+                }
+            }
+            publish(orderResult(currentOrder(), strategy()));
+        }
     }
 
     // ---- add -----------------------------------------------------------------------------------------
@@ -411,6 +797,7 @@ public final class RemoteMachines {
             var row = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", p.machineId())).getFirst();
             var machine = machineJson(row);
             publish(Map.of("machine", machine));
+            announceOrder(null);
             var out = new LinkedHashMap<String, Object>();
             out.put("machine", machine);
             if (replaced != null) {
@@ -724,6 +1111,7 @@ public final class RemoteMachines {
             removed.put("machineId", machineId);
             removed.put("removed", true);
             publish(removed);
+            announceOrder(machineId);
             out.put("credentialId", rows.getFirst().get("credential_id"));
             return out;
         }

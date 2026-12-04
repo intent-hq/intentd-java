@@ -25,6 +25,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.HostAddresses;
@@ -617,9 +618,31 @@ public final class Executor implements NodeEndpoints {
         }
     }
 
+    private volatile LinkTraffic traffic;
+
+    /**
+     * The owner's link-traffic capture, which records the links backends hold
+     * to this machine.
+     */
+    public void useTraffic(LinkTraffic traffic) {
+        this.traffic = traffic;
+    }
+
+    /**
+     * The capture's peer for a credential's links: its backend, by daemon id
+     * and name.
+     */
+    private Peer trafficPeer(String credentialId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT backend_id, backend_name FROM executor_credential WHERE id = ?", credentialId));
+        return rows.isEmpty() ? new Peer("backend", "?", null) : new Peer("backend", (String) rows.getFirst().get("backend_id"),
+                (String) rows.getFirst().get("backend_name"));
+    }
+
     @Override
     public void serveLink(String credentialId, NodeSocket socket) {
         Map<String, Object> hello;
+        var t = traffic;
+        Peer tp = t == null ? null : trafficPeer(credentialId);
         socket.readTimeout(10_000);
         try {
             Message m = socket.read();
@@ -627,6 +650,9 @@ public final class Executor implements NodeEndpoints {
                 return;
             }
             hello = NodeLink.decode(m.data());
+            if (t != null && hello != null) {
+                t.observe(tp, "in", hello, m.data().length);
+            }
             if (m.opcode() != NodeSocket.OP_BINARY || hello == null || !"hello".equals(hello.get("type"))) {
                 socket.close(1008, "node-link-protocol");
                 return;
@@ -724,12 +750,19 @@ public final class Executor implements NodeEndpoints {
                 welcome.put("tcAddress", routes.get("tcAddress"));
             }
             try {
-                socket.sendBinary(NodeLink.encode(welcome));
+                byte[] encoded = NodeLink.encode(welcome);
+                socket.sendBinary(encoded);
+                if (t != null) {
+                    t.observe(tp, "out", welcome, encoded.length);
+                }
             } catch (IOException e) {
                 socket.close(1001, "");
                 return;
             }
             var link = new NodeLink(socket, protocol);
+            if (t != null) {
+                link.tap(t, tp);
+            }
             link.onFrame(frame -> {
                 if (!runner.onFrame(link, frame)) {
                     onFrame(link, frame);

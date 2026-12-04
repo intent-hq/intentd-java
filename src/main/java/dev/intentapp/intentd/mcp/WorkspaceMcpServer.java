@@ -79,6 +79,31 @@ public final class WorkspaceMcpServer {
     private final boolean plainFolder;
     private final boolean compactToolDescriptions;
     private final boolean v310Docs;
+
+    /**
+     * Whether this daemon serves {@code remoteMachines.models} (it advertises
+     * {@code remoteMachines: 1}): then every bridge installs {@code
+     * ws.agent.machineModels} unless {@link #machineModels(boolean)} says
+     * otherwise (a remote agent's bridge on its machine).
+     */
+    public static volatile boolean remoteMachinesCapability;
+
+    private volatile Boolean machineModels;
+
+    /**
+     * Sets whether this bridge installs {@code ws.agent.machineModels},
+     * whatever the daemon serves.
+     */
+    public WorkspaceMcpServer machineModels(boolean on) {
+        this.machineModels = on;
+        return this;
+    }
+
+    boolean installsMachineModels() {
+        Boolean own = machineModels;
+        return own != null ? own : remoteMachinesCapability;
+    }
+
     private final Duration timeout;
     private final Supplier<Bindings> bindings;
 
@@ -133,8 +158,15 @@ public final class WorkspaceMcpServer {
     }
 
     Inputs inputs() {
-        return new Inputs(isChief, effective(), modelOptions, isSubAgent, plainFolder,
-                null, compactToolDescriptions, List.of());
+        return new Inputs(
+                isChief,
+                effective(),
+                modelOptions,
+                isSubAgent,
+                plainFolder,
+                null,
+                compactToolDescriptions,
+                installsMachineModels() ? List.of("agent.machineModels") : List.of());
     }
 
     /** The {@code workspace_api} tool description for this bridge. */
@@ -251,7 +283,7 @@ public final class WorkspaceMcpServer {
         }
         Features f = effective();
         Bindings b = bindings.get();
-        String prelude = Preludes.forAgentBridge(f, isSubAgent, isChief, false);
+        String prelude = Preludes.forAgentBridge(f, isSubAgent, isChief, installsMachineModels());
         if (b.offersSetupRetry()) {
             prelude += Preludes.retrySetupPrelude();
         }
@@ -324,7 +356,7 @@ public final class WorkspaceMcpServer {
     public Object evalScript(String body, Duration budget, Function<Supplier<Object>, Object> around) throws JsError {
         Features f = effective();
         Bindings b = bindings.get();
-        String prelude = Preludes.forAgentBridge(f, isSubAgent, isChief, false);
+        String prelude = Preludes.forAgentBridge(f, isSubAgent, isChief, installsMachineModels());
         long deadline = System.nanoTime() + budget.toNanos();
         return JsEngine.eval(
                 prelude + "\n" + body,

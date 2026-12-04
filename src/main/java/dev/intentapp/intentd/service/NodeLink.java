@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.Message;
 
@@ -27,10 +28,21 @@ final class NodeLink {
     private volatile Consumer<Map<String, Object>> handler = f -> {};
     private volatile Runnable onClose = () -> {};
     private volatile boolean closed;
+    private volatile LinkTraffic traffic;
+    private volatile Peer peer;
 
     NodeLink(NodeSocket socket, int protocol) {
         this.socket = socket;
         this.protocol = protocol;
+    }
+
+    /**
+     * Records this link's frames, against {@code peer}, while the owner's
+     * capture is on.
+     */
+    void tap(LinkTraffic traffic, Peer peer) {
+        this.peer = peer;
+        this.traffic = traffic;
     }
 
     void onFrame(Consumer<Map<String, Object>> handler) {
@@ -89,6 +101,10 @@ final class NodeLink {
                     close(1008, "node-link-protocol");
                     return;
                 }
+                var t = traffic;
+                if (t != null) {
+                    t.observe(peer, "in", frame, m.data().length);
+                }
                 Object type = frame.get("type");
                 if ("heartbeat".equals(type)) {
                     var reply = new LinkedHashMap<String, Object>();
@@ -142,6 +158,10 @@ final class NodeLink {
         }
         try {
             socket.sendBinary(bytes);
+            var t = traffic;
+            if (t != null) {
+                t.observe(peer, "out", frame, bytes.length);
+            }
             return true;
         } catch (IOException e) {
             close(1001, "");

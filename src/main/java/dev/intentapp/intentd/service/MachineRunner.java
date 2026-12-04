@@ -625,7 +625,8 @@ final class MachineRunner {
                 a.compactToolDescriptions,
                 AgentRuntime.v310Docs(a.harnessVersion),
                 WorkspaceMcpServer.defaultTimeout(),
-                () -> bindings);
+                () -> bindings)
+                .machineModels(false);
         McpBridge bridge;
         try {
             bridge = McpBridge.serve(server::handle, McpBridge.effectiveDispatchTimeout(server.timeout()));

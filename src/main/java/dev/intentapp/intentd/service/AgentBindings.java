@@ -3256,7 +3256,23 @@ final class AgentBindings implements Bindings {
                 v.putIfAbsent("ok", true);
                 return v;
             }
-            case "machineModels" -> throw new HostError("host: unknown method `agent.machineModels`");
+            case "machineModels" -> {
+                var remote = runtime.service.remoteAgents;
+                if (remote == null) {
+                    throw new HostError("host: unknown method `agent.machineModels`");
+                }
+                var params = new LinkedHashMap<String, Object>();
+                for (String k : List.of("nodeId", "provider", "model")) {
+                    if (a.get(k) != null) {
+                        params.put(k, a.get(k));
+                    }
+                }
+                try {
+                    return remote.machines().models(params);
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+            }
             case "diagnostics" -> {
                 Long stale = a.get("staleRespondingAfterMs") instanceof Long l ? l : null;
                 Map<String, Object> v;

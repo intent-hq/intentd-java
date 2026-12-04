@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,10 +33,12 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
+import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.service.NodeGit.Refused;
 import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
 import dev.intentapp.intentd.service.RemoteMachines.Linked;
+import dev.intentapp.intentd.service.RemoteMachines.Live;
 import dev.intentapp.intentd.service.RemoteRouting.Route;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.NodeSocket;
@@ -73,6 +76,25 @@ public final class RemoteAgents implements RemoteHost {
         this.machines = machines;
         this.workspaces = workspaces;
         this.agents = agents;
+        machines.live = new Live() {
+            @Override
+            public boolean connected(String machineId) {
+                var c = connectors.get(machineId);
+                return c != null && c.link != null && !c.link.isClosed();
+            }
+
+            @Override
+            public int liveAgents(String machineId) {
+                var c = connectors.get(machineId);
+                int n = 0;
+                for (var p : proxies.values()) {
+                    if (c != null && p.connector == c) {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        };
         agents.runtime.remoteHost = this;
         agents.remoteAgents = this;
     }
@@ -89,6 +111,20 @@ public final class RemoteAgents implements RemoteHost {
         }
     }
 
+    RemoteMachines machines() {
+        return machines;
+    }
+
+    private volatile LinkTraffic traffic;
+
+    /**
+     * The owner's link-traffic capture, which records the links this backend
+     * dials.
+     */
+    public void useTraffic(LinkTraffic traffic) {
+        this.traffic = traffic;
+    }
+
     // ---- placement ----------------------------------------------------------------------------------
 
     /**
@@ -99,7 +135,8 @@ public final class RemoteAgents implements RemoteHost {
     @SuppressWarnings("unchecked")
     Map<String, Object> admit(String ws, Object raw) {
         if (raw == null) {
-            return null;
+            // An open placement without constraints walks the ordered list too.
+            return walk(ws, null, null, false);
         }
         if (!(raw instanceof Map<?, ?> m)) {
             throw RpcException.invalidParams("invalid params: placement must be an object");
@@ -128,6 +165,18 @@ public final class RemoteAgents implements RemoteHost {
         String nodeId = m.get("nodeId") instanceof String n ? n : null;
         String os = m.get("os") instanceof String o ? o : null;
         String arch = m.get("arch") instanceof String a ? a : null;
+        if (nodeId == null) {
+            return walk(ws, os, arch, "remote".equals(target));
+        }
+        requireRepository(ws);
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')", nodeId));
+        if (!rows.isEmpty() && platformMatches(rows.getFirst(), os, arch)) {
+            return rows.getFirst();
+        }
+        throw unavailable(true);
+    }
+
+    private void requireRepository(String ws) {
         Path repo = workspaces.repositoryPath(ws);
         if (repo == null) {
             throw RpcException.invalidParams("invalid params: placement: the workspace has no git repository to start a remote agent from");
@@ -135,25 +184,161 @@ public final class RemoteAgents implements RemoteHost {
         if (git(repo, "rev-parse", "--verify", "HEAD") == null) {
             throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
         }
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE state NOT IN ('revoked', 'update-required') ORDER BY added_at, id"));
-        for (var row : rows) {
-            if (nodeId != null && !nodeId.equals(row.get("id"))) {
-                continue;
-            }
-            Map<String, Object> platform = row.get("platform_json") instanceof String pj && Json.parse(pj) instanceof Map<?, ?> pm
-                    ? (Map<String, Object>) pm
-                    : Map.of();
-            if (os != null && !os.equals(platform.get("os"))
-                    || arch != null && !arch.equals(platform.get("arch"))) {
-                continue;
-            }
-            return row;
-        }
+    }
+
+    private static RpcException unavailable(boolean explicitNode) {
         var data = new LinkedHashMap<String, Object>();
         data.put("code", "placement-unavailable");
-        data.put("reason", nodeId != null ? "unknown-node" : "no-capacity");
-        data.put("retryable", nodeId == null);
-        throw new RpcException(RpcException.INVALID_PARAMS, "placement-unavailable: no exposed machine can run this agent", data);
+        data.put("reason", explicitNode ? "unknown-node" : "no-capacity");
+        data.put("retryable", !explicitNode);
+        return new RpcException(RpcException.INVALID_PARAMS, "placement-unavailable: no exposed machine can run this agent", data);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean platformMatches(Map<String, Object> row, String os, String arch) {
+        Map<String, Object> platform = row.get("platform_json") instanceof String pj && Json.parse(pj) instanceof Map<?, ?> pm
+                ? (Map<String, Object>) pm
+                : Map.of();
+        return (os == null || os.equals(platform.get("os")))
+                && (arch == null || arch.equals(platform.get("arch")));
+    }
+
+    /**
+     * An open placement (none, or only {@code os}, {@code arch} and {@code
+     * target: "remote"}) walks the ordered machine list in the strategy's
+     * order and takes the first row that can run the agent: null for "This
+     * computer", else the machine row. When no row passes, the first refusal
+     * met is the error (nodes.md "Placement walks the list").
+     */
+    private Map<String, Object> walk(String ws, String os, String arch,
+            boolean remoteOnly) {
+        RpcException first = null;
+        var localPlatform = Executor.platform();
+        for (var key : walkOrder()) {
+            if ("local".equals(key.get("kind"))) {
+                if (remoteOnly
+                        || os != null && !os.equals(localPlatform.get("os"))
+                        || arch != null && !arch.equals(localPlatform.get("arch"))) {
+                    continue;
+                }
+                return null;
+            }
+            if (!"machine".equals(key.get("kind"))) {
+                continue;
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')",
+                    key.get("nodeId")));
+            if (rows.isEmpty() || !platformMatches(rows.getFirst(), os, arch)) {
+                continue;
+            }
+            try {
+                requireRepository(ws);
+            } catch (RpcException e) {
+                if (first == null) {
+                    first = e;
+                }
+                continue;
+            }
+            return rows.getFirst();
+        }
+        throw first != null ? first : unavailable(false);
+    }
+
+    /**
+     * The list's keys in the saved strategy's order (nodes.md "Machine
+     * strategy").
+     */
+    List<Map<String, Object>> walkOrder() {
+        var keys = new ArrayList<Map<String, Object>>();
+        for (var row : machines.currentOrder()) {
+            var key = new LinkedHashMap<String, Object>(row);
+            key.remove("name");
+            keys.add(key);
+        }
+        if (!"leastBusy".equals(machines.strategy())) {
+            return keys;
+        }
+        record Ranked(int group, long a, long b,
+                      int index, Map<String, Object> key) {}
+        var ranked = new ArrayList<Ranked>();
+        for (int i = 0; i < keys.size(); i++) {
+            var key = keys.get(i);
+            long[] load = "cloud".equals(key.get("kind")) ? null : load(key);
+            if ("cloud".equals(key.get("kind"))) {
+                ranked.add(new Ranked(2, 0, 0, i, key));
+            } else if (load == null) {
+                ranked.add(new Ranked(1, 0, 0, i, key));
+            } else if (load[2] != 0) {
+                ranked.add(new Ranked(3, load[0], load[1], i, key));
+            } else {
+                ranked.add(new Ranked(0, load[0] / 10, load[1], i, key));
+            }
+        }
+        ranked.sort(Comparator.comparingInt(Ranked::group)
+                .thenComparingLong(Ranked::a)
+                .thenComparingLong(Ranked::b)
+                .thenComparingInt(Ranked::index));
+        return ranked.stream()
+                     .map(Ranked::key)
+                     .toList();
+    }
+
+    /**
+     * A row's {@code [pressure, slotsPercent, busy ? 1 : 0]}, or null when its
+     * load is unknown: "This computer" from its own registry and host sample,
+     * a machine from its cached report while it is connected and the report
+     * has {@code resources}.
+     */
+    @SuppressWarnings("unchecked")
+    private long[] load(Map<String, Object> key) {
+        Map<String, Object> caps;
+        long attached = 0;
+        if ("local".equals(key.get("kind"))) {
+            caps = machines.localCapabilities();
+        } else {
+            String id = (String) key.get("nodeId");
+            var c = connectors.get(id);
+            if (c == null || c.link == null || c.link.isClosed()) {
+                return null;
+            }
+            for (var p : proxies.values()) {
+                if (p.connector == c) {
+                    attached++;
+                }
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT capabilities_json FROM exposed_machine WHERE id = ?", id));
+            caps = !rows.isEmpty() && rows.getFirst().get("capabilities_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> cm
+                    ? (Map<String, Object>) cm
+                    : null;
+            if (caps == null || !(caps.get("resources") instanceof Map<?, ?>)) {
+                return null;
+            }
+        }
+        var capacity = caps.get("capacity") instanceof Map<?, ?> cp ? (Map<String, Object>) cp : Map.<String, Object>of();
+        long running = Math.max(num(capacity.get("runningAgents")), attached);
+        long reclaimable = num(capacity.get("reclaimableAgents"));
+        long cap = num(capacity.get("agentCap"));
+        long slots = cap == 0 ? 100 : Math.max(0, running - reclaimable) * 100 / cap;
+        long pressure = slots;
+        boolean memoryLow = false;
+        if (caps.get("resources") instanceof Map<?, ?> r) {
+            long total = num(r.get("memoryTotalBytes"));
+            long used = num(r.get("memoryUsedBytes"));
+            if (total > 0) {
+                pressure = Math.max(pressure, Math.min(100, Math.min(used, total) * 100 / total));
+                memoryLow = total - Math.min(used, total) < Math.min(total / 10, 2L * 1024 * 1024 * 1024);
+            }
+            Object cpu = r.get("loadAveragePercent") != null ? r.get("loadAveragePercent") : r.get("cpuPercent");
+            if (cpu != null) {
+                pressure = Math.max(pressure, num(cpu));
+            }
+        }
+        return new long[] {pressure, slots,
+                pressure >= 90 || memoryLow ? 1 : 0};
+    }
+
+    private static long num(Object o) {
+        return o instanceof Number n ? n.longValue() : 0;
     }
 
     /**
@@ -404,6 +589,8 @@ public final class RemoteAgents implements RemoteHost {
             long acked = Long.parseLong((String) row.get("acked_seq"));
             String leaseId = (String) row.get("lease_id");
             Linked linked;
+            @SuppressWarnings("unchecked")
+            Map<String, Object>[] sentHello = new Map[1];
             try {
                 linked = machines.connect(
                         machineId,
@@ -416,6 +603,7 @@ public final class RemoteAgents implements RemoteHost {
                             store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), machineId));
                             var hello = machines.hello(machineId, leaseId, generation[0]);
                             hello.put("ackedSeq", Long.toString(acked));
+                            sentHello[0] = hello;
                             return hello;
                         });
             } catch (ConnectFailure f) {
@@ -423,6 +611,15 @@ public final class RemoteAgents implements RemoteHost {
             }
             var welcome = linked.welcome();
             var l = new NodeLink(linked.socket(), (int) (long) (Long) welcome.get("protocol"));
+            var t = traffic;
+            if (t != null) {
+                var peer = new Peer("machine", machineId, name);
+                if (sentHello[0] != null) {
+                    t.observe(peer, "out", sentHello[0], NodeLink.encode(sentHello[0]).length);
+                }
+                t.observe(peer, "in", welcome, NodeLink.encode(welcome).length);
+                l.tap(t, peer);
+            }
             l.onFrame(frame -> onFrame(l, frame));
             l.onClose(() -> {
                 synchronized (Connector.this) {

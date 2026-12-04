@@ -287,6 +287,10 @@ public final class SystemService {
         // workspace.create does not start an initial agent in this port.
         capabilities.put("remoteMachines", 1L);
         capabilities.put("remoteMachineClaim", 1L);
+        capabilities.put("machineOrder", 1L);
+        capabilities.put("machineStrategy", 1L);
+        capabilities.put("remoteMachineModels", 1L);
+        capabilities.put("remoteLinkTraffic", 1L);
         server.put("capabilities", capabilities);
         return server;
     }
