@@ -1329,6 +1329,37 @@ public final class Store implements AutoCloseable {
             PRIMARY KEY (app_id, name)
         );
 """,
+        // intent-store 0115 + 0117 + 0197 (browser tab registry, client host identity, native tabs).
+        // Columns of intentd's client table on client_identity; host_client_id references it.
+        """
+        ALTER TABLE client_identity ADD COLUMN capabilities TEXT;
+        ALTER TABLE client_identity ADD COLUMN hostname TEXT;
+        ALTER TABLE client_identity ADD COLUMN pretty_hostname TEXT;
+        ALTER TABLE client_identity ADD COLUMN device_kind TEXT;
+        ALTER TABLE client_identity ADD COLUMN last_hello_at TEXT;
+        UPDATE client_identity SET last_hello_at = last_seen WHERE last_hello_at IS NULL AND name IS NOT NULL;
+        CREATE TABLE browser_tab (
+          tab_id           TEXT PRIMARY KEY,
+          workspace_id     TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          host_client_id   TEXT NOT NULL REFERENCES client_identity(client_id) ON DELETE CASCADE,
+          url              TEXT NOT NULL,
+          requested_url    TEXT,
+          title            TEXT,
+          owner_agent_id   TEXT,
+          owner_agent_name TEXT,
+          visibility       TEXT NOT NULL DEFAULT 'visible',
+          emulated_width   INTEGER,
+          emulated_height  INTEGER,
+          created_at       TEXT NOT NULL,
+          updated_at       TEXT NOT NULL,
+          closed_at        TEXT,
+          navigation_only  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_browser_tab_workspace_open
+          ON browser_tab(workspace_id, created_at, tab_id) WHERE closed_at IS NULL;
+        CREATE INDEX idx_browser_tab_host ON browser_tab(host_client_id, created_at, tab_id);
+        CREATE INDEX idx_browser_tab_workspace ON browser_tab(workspace_id);
+""",
     };
 
     /**
@@ -2822,6 +2853,35 @@ public final class Store implements AutoCloseable {
             ps.setString(4, now);
             ps.executeUpdate();
         }
+    }
+
+    /**
+     * {@code upsert_client} for a {@code client.hello}: a re-hello replaces
+     * (never merges) the name, capabilities and device triple, and stamps
+     * {@code last_hello_at}.
+     */
+    public void helloClient(
+            Connection c,
+            String clientId,
+            String name,
+            String capabilities,
+            String hostname,
+            String prettyHostname,
+            String deviceKind,
+            String now)
+            throws SQLException {
+        exec(
+                c,
+                "INSERT INTO client_identity(client_id,name,first_seen,last_seen,capabilities,hostname,pretty_hostname,device_kind,last_hello_at) " + "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(client_id) DO UPDATE SET name=excluded.name, capabilities=excluded.capabilities, " + "hostname=excluded.hostname, pretty_hostname=excluded.pretty_hostname, device_kind=excluded.device_kind, " + "last_seen=excluded.last_seen, last_hello_at=excluded.last_hello_at",
+                clientId,
+                name,
+                now,
+                now,
+                capabilities,
+                hostname,
+                prettyHostname,
+                deviceKind,
+                now);
     }
 
     private static List<String> stringList(String json) {

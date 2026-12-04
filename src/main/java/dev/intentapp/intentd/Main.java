@@ -23,6 +23,8 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
+import dev.intentapp.intentd.service.BrowserTabs;
+import dev.intentapp.intentd.service.Clients;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.CrossWorkspace;
 import dev.intentapp.intentd.service.DraftService;
@@ -199,8 +201,14 @@ public final class Main {
             setup.register(router);
             workspaces.onCreated(setup::afterCreate);
             new RepoConfigService(store).register(router);
-            new SystemService(store, uds::clientCount, stopped::countDown, wss,
-                    cert).register(router);
+            var system = new SystemService(store, uds::clientCount, stopped::countDown, wss,
+                    cert);
+            system.register(router);
+            var clients = new Clients(store, events);
+            clients.register(router);
+            var browserTabs = new BrowserTabs(store, events, clients);
+            browserTabs.register(router);
+            system.useClients(clients, browserTabs);
             var server = new ServerService(config, tokens, cert, wss);
             server.register(router);
             var pins = new LinkedHashMap<String, Pin>();

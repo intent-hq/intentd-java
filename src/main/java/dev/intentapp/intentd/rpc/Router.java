@@ -46,6 +46,11 @@ public final class Router {
 
         String clientId();
 
+        /** When the connection was accepted (ISO-8601), or null when unknown. */
+        default String connectedAt() {
+            return null;
+        }
+
         void setClientId(String clientId);
 
         /**
@@ -79,6 +84,22 @@ public final class Router {
         <T> T runAs(Connection connection, Supplier<T> body);
 
         Object principalMe(Connection connection);
+    }
+
+    /**
+     * Routes a client's reply to a daemon-initiated reverse request ({@code
+     * reverse.rs} {@code route_response}): a frame with a string id and no
+     * {@code method}. Returns whether it was consumed.
+     */
+    @FunctionalInterface
+    public interface Replies {
+        boolean route(Connection connection, Map<String, Object> envelope);
+    }
+
+    private volatile Replies replies;
+
+    public void useReplies(Replies replies) {
+        this.replies = replies;
     }
 
     private volatile AppGate appGate;
@@ -173,6 +194,14 @@ public final class Router {
         var envelope = (Map<String, Object>) rawEnvelope;
         boolean isNotification = !envelope.containsKey("id");
         Object id = envelope.get("id");
+        Replies r = replies;
+        if (r != null
+                && connection != null
+                && !envelope.containsKey("method")
+                && id instanceof String
+                && r.route(connection, envelope)) {
+            return null;
+        }
         if (id != null && !(id instanceof String) && !(id instanceof Number)) {
             return error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: id must be a string, number, or null", null));
         }

@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.lang.System.Logger.Level;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -7,10 +8,12 @@ import java.util.UUID;
 import java.util.function.IntSupplier;
 
 import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Clients.Identity;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.WssController;
@@ -79,18 +82,71 @@ public final class SystemService {
                 });
     }
 
+    private volatile Clients clients;
+    private volatile BrowserTabs browserTabs;
+
+    /**
+     * The reverse registry a hello binds into, and the tab registry its
+     * superseded-id rehome moves.
+     */
+    public void useClients(Clients clients, BrowserTabs browserTabs) {
+        this.clients = clients;
+        this.browserTabs = browserTabs;
+    }
+
+    /**
+     * {@code client.hello} ({@code client.rs} {@code handle}): an omitted
+     * {@code clientId} mints a fresh UUID; the row's name, capabilities and
+     * device triple are replaced (omitted fields clear), open tabs of
+     * superseded ids are re-homed, then the connection's identity binds into
+     * the registry.
+     */
     private Map<String, Object> hello(Params p, Connection connection) {
-        String clientId = p.optString("clientId");
-        if (clientId == null) {
-            clientId = connection.clientId() != null ? connection.clientId() : Ids.random("cli-", 6);
+        Map<String, Object> raw = p.raw();
+        Object presented = raw.get("clientId");
+        if (presented != null && !(presented instanceof String)) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "clientId must be a string", null);
         }
-        String name = p.optString("name");
+        String clientId = presented instanceof String s ? s : UUID.randomUUID().toString();
+        String name = raw.get("name") instanceof String s ? s : null;
+        String hostname = raw.get("hostname") instanceof String s ? s : null;
+        String prettyHostname = raw.get("prettyHostname") instanceof String s ? s : null;
+        String deviceKind = raw.get("deviceKind") instanceof String s ? s : null;
+        Object capabilities = raw.get("capabilities");
+        String caps = capabilities == null ? null : Json.write(capabilities);
         String id = clientId;
-        store.tx(db -> {
-            store.touchClient(db, id, name, Ids.now());
-            return null;
-        });
-        connection.setClientId(clientId);
+        try {
+            store.tx(db -> {
+                store.helloClient(db, id, name, caps, hostname, prettyHostname,
+                        deviceKind, Ids.now());
+                return null;
+            });
+        } catch (RuntimeException e) {
+            throw new RpcException(RpcException.INTERNAL, e.getMessage(), null);
+        }
+        BrowserTabs tabs = browserTabs;
+        if (tabs != null) {
+            try {
+                tabs.rehomeSuperseded(clientId);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.clients").log(Level.WARNING, "client.hello: rehoming browser tabs from superseded client ids failed", e);
+            }
+        }
+        if (connection != null) {
+            connection.setClientId(clientId);
+        }
+        Clients registry = clients;
+        if (registry != null) {
+            var identity = new Identity(
+                    clientId,
+                    name,
+                    capabilities == null ? new LinkedHashMap<String, Object>() : capabilities,
+                    hostname,
+                    prettyHostname,
+                    deviceKind);
+            // As intentd: the roster binds (and its client:* events go out) after the reply.
+            Router.afterReply(() -> registry.bind(connection, identity));
+        }
 
         var result = new LinkedHashMap<String, Object>();
         result.put("clientId", clientId);

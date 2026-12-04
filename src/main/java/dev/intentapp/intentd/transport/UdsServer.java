@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Ids;
 
 /**
  * Unix-domain socket transport with newline-delimited JSON-RPC framing
@@ -167,6 +168,12 @@ public final class UdsServer implements AutoCloseable {
         private final List<Runnable> closeActions = new ArrayList<>();
         private boolean ended;
         private volatile String clientId;
+        private final String connectedAt = Ids.now();
+
+        @Override
+        public String connectedAt() {
+            return connectedAt;
+        }
 
         LocalConnection(OutputStream out, Object writeLock) {
             this.out = out;

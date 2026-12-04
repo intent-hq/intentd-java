@@ -18,6 +18,7 @@ import java.util.List;
 
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.service.Ids;
 
 /**
  * One RFC 6455 server connection carrying JSON-RPC text messages (protocol §1,
@@ -50,6 +51,13 @@ final class WsConnection implements Connection {
     private volatile long lastPongNanos = System.nanoTime();
     private volatile boolean closed;
     private volatile String clientId;
+    private final String connectedAt = Ids.now();
+
+    @Override
+    public String connectedAt() {
+        return connectedAt;
+    }
+
     private final List<Runnable> closeActions = new ArrayList<>();
     private boolean ended;
 
