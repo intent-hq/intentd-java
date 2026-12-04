@@ -1697,7 +1697,7 @@ check 'after a kill the agent'"'"'s next message starts a new sandbox' '"afterKi
 check 'a sandbox E2B lost is sandbox-lost: its row goes and the agent is unlinked with that error' '"lost": ["sandbox-lost", [], "", "sandbox-lost"]' "$clf"
 check 'after a lost sandbox the agent'"'"'s next message starts another' '"afterLost": [3, "sbx3", [8, "Cloud reply."]]' "$clf"
 check 'cloudMachines.pause and kill of an unknown machine id are not-found after the lifecycle' '"unknown": [{"code": "not-found"}, {"code": "not-found"}]' "$clf"
-check 'a cloud agent'"'"'s first turn on each launch opens with the remote preamble; on a new sandbox after a kill it is told it is on a new machine' '"firstTurnNotices": [[true, false, null], [true, false, null], [true, false, "E2B \u00b7 Lively"]]' "$clf"
+check 'a cloud agent'"'"'s first turn opens with the remote preamble; the agent stays attached across an E2B pause and resume (no new launch); on a new sandbox after a kill it is told it is on a new machine' '"firstTurnNotices": [[true, false, null], [false, false, null], [true, false, "E2B \u00b7 Lively"]]' "$clf"
 cid="$(timed python3 -I "$root/scripts/cloudidleprobe.py" "$bin" "$(mktemp -d)/scratch" 2>&1 || true)"
 check 'the supervisor pauses an idle sandbox, then deletes it once paused longer than pausedDeleteDays' '"states": ["running", true, null]' "$cid"
 check 'a running sandbox'"'"'s timeout is renewed (30 min) every 10 minutes' '"renewed": [true, [1800], true]' "$cid"

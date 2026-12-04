@@ -1948,16 +1948,25 @@ public final class RemoteAgents implements RemoteHost {
      * use).
      */
     void closeLink(String machineId) {
-        var c = connectors.remove(machineId);
-        if (c != null && c.link != null) {
-            c.link.close(1000, "");
+        var c = connectors.get(machineId);
+        if (c == null) {
+            return;
         }
-        // A paused sandbox never answers the close: its agents' processes end here, so their next
-        // message launches them again once the machine resumes.
+        // A paused sandbox never answers the close: its agents are parked here. The next message
+        // dials again (resuming the sandbox); a machine that kept its memory still runs them and they
+        // stay attached, one that kept only its disk does not, and they launch again.
         for (var p : proxies.values()) {
-            if (c != null && p.connector == c) {
-                p.lost();
+            if (p.connector == c) {
+                p.parked = true;
             }
+        }
+        NodeLink l;
+        synchronized (c) {
+            l = c.link;
+            c.link = null;
+        }
+        if (l != null) {
+            l.close(1000, "");
         }
     }
 
@@ -2823,10 +2832,20 @@ public final class RemoteAgents implements RemoteHost {
                             var now = connectors.get(machineId);
                             return now != null && now.link != null && !now.link.isClosed();
                         });
+                        // node-link.md "At bind": the agents stay attached over a link drop. A turn in
+                        // flight waits for a new link up to the grace; at the next bind each agent the
+                        // machine still runs (welcome.runningAgents) is kept, the others end.
+                        boolean turnInFlight = false;
                         for (var p : proxies.values()) {
                             if (p.connector == this) {
-                                p.lost();
+                                p.parked = true;
+                                turnInFlight |= p.pendingPrompt != null;
                             }
+                        }
+                        if (turnInFlight) {
+                            Thread.ofVirtual()
+                                    .name("node-relink-" + machineId)
+                                    .start(this::relinkForTurns);
                         }
                         for (var f : checkoutReplies.values()) {
                             f.complete(null);
@@ -2842,6 +2861,19 @@ public final class RemoteAgents implements RemoteHost {
             link = l;
             lease = leaseId;
             l.start();
+            var runningNow = welcome.get("runningAgents") instanceof List<?> ra ? ra : List.of();
+            for (var p : List.copyOf(proxies.values())) {
+                if (p.connector == this && p.parked) {
+                    if (runningNow.contains(p.agentId)) {
+                        // Kept: the journal replays whatever the turn did meanwhile.
+                        p.parked = false;
+                    } else {
+                        // The machine no longer runs it (a restart): its process ends, so a turn
+                        // that streamed nothing is redriven on a new launch.
+                        p.end();
+                    }
+                }
+            }
             if (l.protocol >= Homes.HOMES_PROTOCOL) {
                 // A machine's homes are opened again after each bind (it answers ready at once for one it holds).
                 Thread.ofVirtual().start(() -> homes.afterBind(machineId));
@@ -3056,6 +3088,53 @@ public final class RemoteAgents implements RemoteHost {
         boolean send(Map<String, Object> frame) {
             var l = link;
             return l != null && l.send(frame);
+        }
+
+        /**
+         * {@code link_within}: the current link, dialing for one until the
+         * link-loss grace ends; false when none came up.
+         */
+        boolean linkWithin(long graceMs) {
+            long deadline = System.nanoTime() + graceMs * 1_000_000L;
+            long backoff = 250;
+            while (true) {
+                var l = link;
+                if (l != null && !l.isClosed()) {
+                    return true;
+                }
+                try {
+                    ensure();
+                    continue;
+                } catch (RuntimeException e) {
+                    // Down still: retry until the grace ends.
+                }
+                long left = (deadline - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    return false;
+                }
+                try {
+                    Thread.sleep(Math.min(backoff, left));
+                } catch (InterruptedException e) {
+                    return false;
+                }
+                backoff = Math.min(backoff * 2, 5_000);
+            }
+        }
+
+        /**
+         * A link dropped during a turn: dial again within the grace; a turn
+         * whose link stays down past it ends ({@code node-link-unavailable}).
+         */
+        private void relinkForTurns() {
+            if (linkWithin(Homes.linkLossGraceMs())) {
+                return;
+            }
+            for (var p : List.copyOf(proxies.values())) {
+                if (p.connector == this && p.parked) {
+                    LOG.warning("node-link-unavailable: the link to the node was lost during the turn: " + p.agentId);
+                    p.end();
+                }
+            }
         }
 
         private void onFrame(NodeLink l, Map<String, Object> frame) {
@@ -3518,6 +3597,9 @@ public final class RemoteAgents implements RemoteHost {
         private final CompletableFuture<Integer> exit = new CompletableFuture<>();
         private volatile Object pendingPrompt;
 
+        /** The link dropped and no bind has confirmed the agent since. */
+        volatile boolean parked;
+
         Proxy(String agentId, String workspaceId, Connector connector) {
             this.agentId = agentId;
             this.workspaceId = workspaceId;
@@ -3573,8 +3655,18 @@ public final class RemoteAgents implements RemoteHost {
                     prompt.put("turnId", UUID.randomUUID().toString());
                     prompt.put("prompt", params.get("prompt") instanceof List<?> l ? l : List.of());
                     if (!connector.send(prompt)) {
-                        pendingPrompt = null;
-                        error(id, -32603, "node-link-closed: the link to the machine closed");
+                        // A prompt during a reconnect waits for the link, up to the grace.
+                        Thread.ofVirtual()
+                                .name("node-prompt-" + agentId)
+                                .start(() -> {
+                                    if (connector.linkWithin(Homes.linkLossGraceMs()) && !exit.isDone() && connector.send(prompt)) {
+                                        return;
+                                    }
+                                    if (!exit.isDone()) {
+                                        LOG.warning("node-link-unavailable: the prompt was not delivered to the node: " + agentId);
+                                        end();
+                                    }
+                                });
                     }
                 }
                 case "session/cancel" -> {
@@ -3613,6 +3705,19 @@ public final class RemoteAgents implements RemoteHost {
          * next prompt launches the agent again over a new link (the machine may
          * have restarted and no longer runs it; its checkout is reused).
          */
+        /**
+         * The machine no longer runs the agent, or its link stayed down past the
+         * grace: the process ends with no reply to a pending prompt, which the
+         * runtime sees as a closed transport (a turn with no output is redriven
+         * on a new launch).
+         */
+        void end() {
+            pendingPrompt = null;
+            proxies.remove(agentId, this);
+            exit.complete(0);
+            stdout.offer(new byte[0]);
+        }
+
         void lost() {
             Object id = pendingPrompt;
             pendingPrompt = null;

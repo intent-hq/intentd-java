@@ -5,7 +5,7 @@ also answers pause and connect: a paused sandbox's daemon is stopped with SIGSTO
 real pause keeps memory. Proves: cloudMachines.pause pauses an idle agent's sandbox (state paused, counting stops);
 the agent's next message resumes it (connect) and its turn runs there; cloudMachines.kill sends the agent's final
 stop, deletes the sandbox and its row and leaves the agent without a machine, so its next message starts a new
-sandbox, whose first turn is told it is on a new machine (E2B keeps memory, so its resume carries no disk notice);
+sandbox, whose first turn is told it is on a new machine (E2B keeps memory: the agent stays attached across the pause and resume, with no new launch);
 a sandbox E2B lost (connect 404) is sandbox-lost: its row goes and the agent's next message starts another;
 pause / kill of an unknown machine are not-found. Args: binary, scratch dir."""
 import json
