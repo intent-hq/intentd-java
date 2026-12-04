@@ -92,6 +92,37 @@ final class Homes {
         return out;
     }
 
+    static final long PUSH_WAIT_MS = 120_000L;
+
+    /**
+     * {@code push_home}: one synchronous push of the home's {@code home/head}
+     * and {@code home/wip}; a success moves {@code lastBackupAt}. Returns
+     * whether it pushed.
+     */
+    boolean push(Home h) {
+        if (h.nodeId() == null || h.nodeId().isEmpty()) {
+            return true;
+        }
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "homePush");
+        frame.put("requestId", UUID.randomUUID().toString());
+        frame.put("workspaceId", h.workspaceId());
+        frame.put("homeId", h.homeId());
+        Map<String, Object> reply;
+        try {
+            reply = remote.homeRequest(h.nodeId(), frame, PUSH_WAIT_MS);
+        } catch (RuntimeException e) {
+            reply = null;
+        }
+        boolean pushed = reply != null && "pushed".equals(reply.get("outcome"));
+        if (pushed) {
+            store.tx(db -> store.exec(db, "UPDATE workspace_home SET last_backup_at = ?, backup_warning = 0 WHERE workspace_id = ? AND home_id = ?",
+                    Ids.now(), h.workspaceId(), h.homeId()));
+            changed(h.workspaceId());
+        }
+        return pushed;
+    }
+
     /** {@code WorkspaceHome} for the workspace rows; null without a home. */
     Map<String, Object> wire(String ws) {
         var h = get(ws);

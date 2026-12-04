@@ -43,6 +43,7 @@ import dev.intentapp.intentd.service.CheckoutTransfer.Piece;
 import dev.intentapp.intentd.service.CheckoutTransfer.PieceRequest;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.FilePulls.RemoteSource;
+import dev.intentapp.intentd.service.Homes.Home;
 import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.service.MachineScripts.Link;
 import dev.intentapp.intentd.service.NodeGit.Access;
@@ -1718,6 +1719,14 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = ?, node_id = '', lease_id = '' WHERE agent_id = ?",
                 Json.write(cloud), Json.write(error), agentId));
         agentUpdated(ws, agentId);
+    }
+
+    List<Home> homesOn(String machineId) {
+        return homes.onMachine(machineId);
+    }
+
+    boolean pushHome(Home h) {
+        return homes.push(h);
     }
 
     /** The turns running on agents placed on {@code machineId}. */

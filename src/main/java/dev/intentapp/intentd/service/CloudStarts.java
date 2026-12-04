@@ -809,6 +809,36 @@ final class CloudStarts {
 
     private final Map<String, Activity> activity = new ConcurrentHashMap<>();
 
+    static final int MAX_SKIPPED_PAUSES = 2;
+    private final Map<String, Integer> skippedPauses = new ConcurrentHashMap<>();
+
+    /**
+     * {@code pushed_before_pause}: each home the machine holds pushes first. A
+     * failed push skips this pause (the idle time starts again), up to {@link
+     * #MAX_SKIPPED_PAUSES} in a row; then it pauses anyway.
+     */
+    private boolean pushedBeforePause(String machineId) {
+        var homes = agents.homesOn(machineId);
+        boolean failed = false;
+        for (var h : homes) {
+            if (!agents.pushHome(h)) {
+                LOG.warning("cloud machine: the home did not push before the idle pause");
+                failed = true;
+            }
+        }
+        if (!failed) {
+            skippedPauses.remove(machineId);
+            return true;
+        }
+        int skipped = skippedPauses.merge(machineId, 1, Integer::sum);
+        if (skipped > MAX_SKIPPED_PAUSES) {
+            LOG.warning("cloud machine: its homes keep failing to push; pausing anyway");
+            skippedPauses.remove(machineId);
+            return true;
+        }
+        return false;
+    }
+
     static final int REAP_MINUTES = 10;
     static final int REAP_GRACE_MINUTES = 15;
     private volatile long lastReap;
@@ -971,6 +1001,10 @@ final class CloudStarts {
                     long idleMinutes = saved.get("idlePauseMinutes") instanceof Number n ? n.longValue() : 10;
                     boolean idle = now - a.lastBusy >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * idleMinutes);
                     boolean capped = since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
+                    if (idle && !pushedBeforePause(machineId)) {
+                        a.lastBusy = now;
+                        continue;
+                    }
                     if (idle || capped) {
                         try {
                             pause(machineId);
