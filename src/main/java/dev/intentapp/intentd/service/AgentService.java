@@ -5005,8 +5005,22 @@ public final class AgentService {
         var message = runtime.appendMessage(id, messageId, "user", blocks, metadata, now);
         store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
         runtime.publishMessageEvents(s.workspaceId, id, message, turnId);
+        // note_reference_blocks: each noteIds entry by reference, after the attachments.
+        attached = new ArrayList<>(attached);
+        attached.addAll(TurnContext.noteReferenceBlocks(store, s.workspaceId, p.get("noteIds")));
         if (!attached.isEmpty()) {
             runtime.pendingAttachments.put(id, attached);
+        }
+        // Only the first turn of a send carries its hints (queued turns run without them).
+        var hints = new LinkedHashMap<String, Object>();
+        if (p.get("stdinContext") instanceof String ctx) {
+            hints.put("stdinContext", ctx);
+        }
+        if (p.get("contextReferences") != null) {
+            hints.put("contextReferences", p.get("contextReferences"));
+        }
+        if (!hints.isEmpty()) {
+            runtime.pendingTurnOptions.put(id, hints);
         }
         runtime.startTurn(s, content, turnId);
         var out = new LinkedHashMap<String, Object>();

@@ -20,6 +20,9 @@
         "pattern": "dev/intentapp/intentd/agent-instructions/.*"
       },
       {
+        "pattern": "dev/intentapp/intentd/assistant/.*"
+      },
+      {
         "pattern": "dev/intentapp/intentd/acp/.*"
       },
       {

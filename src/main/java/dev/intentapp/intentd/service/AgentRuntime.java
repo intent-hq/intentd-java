@@ -171,7 +171,8 @@ final class AgentRuntime {
         String naming = namingNudge(cur);
         String lineage = lineageNote(cur);
         String goal = cur.goal == null ? null : h.conversationGoalBlock(cur.goal);
-        return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, null, naming, lineage,
+        String stdin = TurnContext.stdinContext(cur.workspaceId, pendingTurnOptions.remove(s.id));
+        return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, stdin, naming, lineage,
                 null, goal, body));
     }
 
@@ -437,6 +438,12 @@ final class AgentRuntime {
      * prompt is built.
      */
     final Map<String, List<Object>> pendingAttachments = new ConcurrentHashMap<>();
+
+    /**
+     * The next direct turn's prompt hints ({@code stdinContext}, {@code
+     * contextReferences}).
+     */
+    final Map<String, Map<String, Object>> pendingTurnOptions = new ConcurrentHashMap<>();
 
     /**
      * Unarchives a turn's archived workspace (set by the agent service); true
