@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "wsapi-prsnap",
+   "response": "snapshotted",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "pr snapshot",
+      "code": "const out = {};\nout.implicit = await ws.pr.snapshot(7);\nout.degraded = await ws.pr.snapshot(8, { repo: ' o/snap ' });\nfor (const [k, f] of [['notFound', () => ws.pr.snapshot(9)], ['zero', () => ws.pr.snapshot(0)], ['slug', () => ws.pr.snapshot(7, { repo: 'nope' })], ['repoType', () => ws.pr.snapshot(7, { repo: 5 })], ['addressed', () => ws.pr.snapshot(7, { gitRootId: 'g' })]]) {\n  try { await f(); out[k] = 'ok'; } catch (e) { out[k] = String(e && e.message || e); }\n}\nawait ws.note.create('pr snapshot result', JSON.stringify(out), []);\nreturn 'saved';"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "EXPLICIT DISCUSSION MESSAGE",
    "response": "replied",
    "emitToolBlocks": true,

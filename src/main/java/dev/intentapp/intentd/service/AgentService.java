@@ -1646,6 +1646,9 @@ public final class AgentService {
         new HostMethods(settings, this, secrets).register(router);
     }
 
+    /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */
+    volatile PrSnapshot prSnapshot;
+
     /**
      * The {@code github.*} methods; {@code cacheParent} is the repo cache's
      * parent folder.
@@ -1654,6 +1657,7 @@ public final class AgentService {
                           Router router) {
         new GitHubMethods(secrets, settings, cacheParent, events).register(router);
         new PrRefresh(store, events, secrets).register(router);
+        prSnapshot = new PrSnapshot(store, secrets);
     }
 
     /** accept-changes.* (§5.18). */

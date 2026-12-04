@@ -85,6 +85,7 @@ final class AgentBindings implements Bindings {
             case "rpc" -> rpc(rest, args);
             case "secret" -> secret(rest, a);
             case "discussion" -> discussion(rest, a);
+            case "pr" -> pr(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -96,6 +97,41 @@ final class AgentBindings implements Bindings {
     }
 
     // ---- discussion (bindings/discussion.rs) -------------------------------------------------------
+
+    /**
+     * {@code bindings/pr.rs}: {@code ws.pr.snapshot} (the monitor is not ported
+     * yet).
+     */
+    private Object pr(String method, Map<?, ?> a) {
+        var reader = runtime.service.prSnapshot;
+        if (reader == null || !method.equals("snapshot")) {
+            throw new HostError("host: unknown method `pr." + method + "`");
+        }
+        if (a.get("gitRootId") != null
+                || a.get("target") != null
+                || a.containsKey("gitRootId")
+                || a.containsKey("target")) {
+            throw new HostError("unsupported: Addressed review monitoring unavailable");
+        }
+        long number = switch (a.get("prNumber")) {
+            case Long l -> l;
+            case Double d when d == Math.rint(d) && !Double.isInfinite(d) ->
+                    (long) d.doubleValue();
+            case null, default -> throw new HostError("prNumber is required and must be a number");
+        };
+        if (number <= 0) {
+            throw new HostError("prNumber is required and must be a number");
+        }
+        Object repo = a.get("repo");
+        if (repo != null && !(repo instanceof String)) {
+            throw new HostError("repo must be an \"owner/name\" string");
+        }
+        try {
+            return reader.snapshot(session.workspaceId, number, (String) repo);
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
 
     private Object discussion(String method, Map<?, ?> a) {
         var d = runtime.service.discussions;
