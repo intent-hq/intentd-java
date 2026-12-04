@@ -7,7 +7,8 @@ with a 429 quota error, the second backup replies. A turn on Main fails over thr
 and the second backup answers the same message; with every backup failing the last failure is terminal and
 agent:failed carries errorCode quota-exceeded and the providerId; a non-quota failure neither fails over nor carries the
 code; a configuration marked out of quota by another conversation is skipped ahead of the next turn (shared
-quota state); after the reported reset the next message starts on the home profile again (agent:updated, one
+quota state); a failed attempt keeps its partial output and the backup continues the cut-short turn; after the
+reported reset the next message starts on the home profile again (agent:updated, one
 provider_returned row before the reply); a provider switch replaces a live process. The claude-code adapter is a test stand-in (a scratch node wrapper and
 npx that run the mock ACP agent, and a claude script that only prints a version); every key is fake. Args: binary,
 scratch dir."""
@@ -65,7 +66,7 @@ def main():
         env.pop(k, None)
     env.update({"PATH": fake + ":/usr/bin:/bin", "HOME": home, "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
                 "MOCK_AGENT_BEHAVIOR": json.dumps({"response": "Default reply."}), "ANTHROPIC_API_KEY": "inherited-fake",
-                "INTENTD_FILE_WATCH": "0"})
+                "INTENTD_FILE_WATCH": "0", "MOCK_AGENT_PROMPT_LOG": os.path.join(scratch, "prompts.log")})
     proc, sock = start(binary, d, env, log)
     try:
         call = lambda m, **p: res(Conn(sock).call(m, p))
@@ -117,6 +118,12 @@ def main():
         call("providers.profiles.update", profileId=b2, env=behavior({"response": "Backup reply."}, "Backup Two"))
         skip = ids["AGENT5"] = call("agent.create", workspaceId=ws, provider="claude-code@" + main_id, name="Skipper", model="mock-model")["agent"]["id"]
         out["skipAhead"] = summary(skip, turn(skip, "start elsewhere"))
+        # A failed attempt that already did work: its partial row is kept and the backup continues the
+        # cut-short turn instead of getting the message again.
+        partial = dict(QUOTA, streamBeforeErrorText="Partial work done.")
+        main2 = ids["MAIN2P"] = mk("Main Two", partial, False)
+        cut = ids["AGENT6"] = call("agent.create", workspaceId=ws, provider="claude-code@" + main2, name="Cutter", model="mock-model")["agent"]["id"]
+        out["cutShort"] = summary(cut, turn(cut, "cut short please"))["rows"]
         plain = ids["AGENT3"] = call("agent.create", workspaceId=ws, provider="claude-code@" + other, name="Plain", model="mock-model")["agent"]["id"]
         out["nonQuota"] = summary(plain, turn(plain, "not a quota problem"))
         # Return home: Main reports a reset 3 s out; the next message after it starts on Main again.
@@ -138,6 +145,10 @@ def main():
         out["switchedLive"] = summary(a, turn(a, "after a switch"))["rows"][-1]
     finally:
         stop(binary, d, proc)
+    logged = [json.loads(line).get("text") or "" for line in open(os.path.join(scratch, "prompts.log"))]
+    redrive = next((t for t in logged if "<current_turn_cut_short>" in t), "")
+    out["cutShortPrompt"] = [bool(redrive), "<text>cut short please</text>" in redrive, "<text>Partial work done.</text>" in redrive,
+                             redrive.endswith("Continue that reply from where it stopped. The tool calls and results shown above have already happened: do not repeat them.")]
     text = json.dumps(out)
     for k, v in sorted(ids.items(), key=lambda kv: -len(kv[1])):
         text = text.replace(v, k)

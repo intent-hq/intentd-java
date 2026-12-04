@@ -21,6 +21,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -121,9 +122,80 @@ final class AgentRuntime {
      */
     interface QuotaFailover {
         String trySwitch(Session s, List<String> tried, String error);
+
+        /** {@code has_quota_failover_candidate}: a backup is left for this turn. */
+        default boolean hasCandidate(Session s, List<String> tried) {
+            return false;
+        }
     }
 
     volatile QuotaFailover quotaFailover = (s, tried, error) -> null;
+
+    static final int MAX_SPAWN_ATTEMPTS = 3;
+    static final int MAX_TRANSIENT_PROMPT_FETCH_RETRIES = 2;
+
+    /**
+     * {@code transient_prompt_retry_base_ms}: {@code
+     * INTENTD_TRANSIENT_PROMPT_RETRY_BASE_MS}, else 1 s.
+     */
+    static long transientPromptRetryBaseMs() {
+        String v = System.getenv("INTENTD_TRANSIENT_PROMPT_RETRY_BASE_MS");
+        if (v != null) {
+            try {
+                return Long.parseUnsignedLong(v);
+            } catch (NumberFormatException e) {
+                // the default
+            }
+        }
+        return 1000;
+    }
+
+    static final List<Long> DEFAULT_RETRY_BACKOFF_MS = List.of(5000L, 15000L);
+
+    /**
+     * {@code is_retryable_spawn_error}: only explicitly known transient
+     * failures (a session setup or handshake failure, a closed stdout, a
+     * timeout).
+     */
+    static boolean retryableSpawn(String msg) {
+        if (msg == null) {
+            return false;
+        }
+        return msg.contains("session/new failed")
+                || msg.contains("session/load failed")
+                || msg.contains("handshake failed")
+                || msg.contains("agent stdout closed")
+                || msg.contains("timed out");
+    }
+
+    /**
+     * {@code retry_backoff_ms}: {@code INTENTD_SPAWN_RETRY_BACKOFF_MS}
+     * ("a,b") verbatim, else 5 s and 15 s jittered to 50-150 %.
+     */
+    static long spawnBackoffMs(int attempt) {
+        String env = System.getenv("INTENTD_SPAWN_RETRY_BACKOFF_MS");
+        List<Long> delays = null;
+        if (env != null) {
+            try {
+                var parsed = new ArrayList<Long>();
+                for (String part : env.split(",", -1)) {
+                    parsed.add(Long.parseUnsignedLong(part.strip()));
+                }
+                delays = parsed;
+            } catch (NumberFormatException e) {
+                delays = null;
+            }
+        }
+        boolean jitter = delays == null;
+        if (delays == null) {
+            delays = DEFAULT_RETRY_BACKOFF_MS;
+        }
+        if (attempt - 1 >= delays.size()) {
+            return 0;
+        }
+        long d = delays.get(attempt - 1);
+        return jitter ? (long) (d * (0.5 + ThreadLocalRandom.current().nextDouble())) : d;
+    }
 
     /** The timed return to the home provider (provider_return.rs). */
     interface ProviderReturnHooks {
@@ -150,6 +222,63 @@ final class AgentRuntime {
 
     /** Per-agent failover chain of the user turn in flight (references tried). */
     private final Map<String, List<String>> failoverChains = new ConcurrentHashMap<>();
+
+    /**
+     * Agents whose current message is a turn a quota failover cut short after
+     * it did work.
+     */
+    final Set<String> failoverReplays = ConcurrentHashMap.newKeySet();
+
+    static final int MAX_CONSECUTIVE_IDLE_TIMEOUT_REDRIVES = 3;
+
+    /** Back-to-back prompt idle timeouts of the current worker run. */
+    private final Map<String, Integer> idleTimeoutStreak = new ConcurrentHashMap<>();
+
+    /** The pending warning turn after an idle timeout: {@code [text, turnId]}. */
+    private final Map<String, String[]> idleWarnings = new ConcurrentHashMap<>();
+
+    /** Agents whose current turn already used its one silent redrive. */
+    private final Set<String> silentRedrives = ConcurrentHashMap.newKeySet();
+
+    /** {@code agent_has_assistant_after_last_user}. */
+    boolean assistantAfterLastUser(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM agent_message WHERE agent_id = ? AND role = 'assistant' AND seq > COALESCE((SELECT MAX(seq) FROM agent_message WHERE agent_id = ? AND role = 'user'), -1) LIMIT 1",
+                agentId, agentId));
+        return !rows.isEmpty();
+    }
+
+    /**
+     * {@code attempt_did_work}: an assistant row after the newest user row
+     * that is not just empty or a short quota notice (each failed hop leaves
+     * its own row).
+     */
+    boolean attemptDidWork(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT content FROM agent_message WHERE agent_id = ? AND role = 'assistant' AND seq > COALESCE((SELECT MAX(seq) FROM agent_message WHERE agent_id = ? AND role = 'user'), -1)",
+                agentId, agentId));
+        for (var r : rows) {
+            Object content = SerdeJson.parse((String) r.get("content"));
+            if (!(content instanceof List<?> blocks)) {
+                return true;
+            }
+            var text = new StringBuilder();
+            boolean onlyText = true;
+            for (Object o : blocks) {
+                if (o instanceof Map<?, ?> b && "text".equals(b.get("type"))) {
+                    text.append(b.get("text") instanceof String t ? t : "");
+                } else {
+                    onlyText = false;
+                    break;
+                }
+            }
+            String trimmed = text.toString().strip();
+            boolean notice = onlyText
+                    && (trimmed.isEmpty() || (trimmed.codePointCount(0, trimmed.length()) <= 400 && QuotaErrors.messageIsQuotaExceeded(trimmed)));
+            if (!notice) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /** The RPC router the workspace_api bindings call into. */
     volatile Router router;
@@ -196,8 +325,14 @@ final class AgentRuntime {
         Session cur = fresh != null ? fresh : s;
         var h = Harness.latest();
         String prepend = null;
+        // Quota failover mid-turn (§5.54): when the failed attempt already persisted work after the
+        // current user row, the backup continues that turn instead of getting the message again.
+        boolean failoverReplay = failoverReplays.contains(s.id);
         if (recreated.remove(s.id)) {
-            body = HistoryXml.replayPrompt(store, s.id, body, replayToolChars.getAsInt());
+            String cut = failoverReplay ? HistoryXml.cutShortPrompt(store, s.id, replayToolChars.getAsInt()) : null;
+            body = cut != null ? cut : HistoryXml.replayPrompt(store, s.id, body, replayToolChars.getAsInt());
+        } else if (failoverReplay && assistantAfterLastUser(s.id)) {
+            body = HistoryXml.QUOTA_FAILOVER_CONTINUATION;
         }
         boolean armed = prependPending.remove(s.id);
         if (armed) {
@@ -977,12 +1112,20 @@ final class AgentRuntime {
         beginWorkers(s, l);
         try {
             boolean requestsWorkers = Boolean.TRUE.equals(cfg.get("requestsAgentWorkers"));
-            var init = initialize(l.conn, requestsWorkers);
-            negotiateWorkers(s, l, init, requestsWorkers);
-            if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
-                var auth = new LinkedHashMap<String, Object>();
-                auth.put("methodId", "none");
-                l.conn.request("authenticate", auth);
+            Map<String, Object> init;
+            try {
+                init = initialize(l.conn, requestsWorkers);
+                negotiateWorkers(s, l, init, requestsWorkers);
+                if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
+                    var auth = new LinkedHashMap<String, Object>();
+                    auth.put("methodId", "none");
+                    l.conn.request("authenticate", auth);
+                }
+            } catch (AcpConnection.Failure f) {
+                // intentd's handshake error wrap (and a spawn-retry signal).
+                var wrapped = new AcpConnection.Failure(f.kind, "handshake failed: " + f.getMessage(), f.rpcCode);
+                wrapped.rpcMessage = f.rpcMessage;
+                throw wrapped;
             }
             // resume_acp_session: an existing provider session is reopened; else session/new.
             String storedSession = storedAcpSession(s.id);
@@ -2383,6 +2526,9 @@ final class AgentRuntime {
             currentTurns.put(s.id, turnId);
         }
         failoverChains.put(s.id, new ArrayList<>());
+        failoverReplays.remove(s.id);
+        silentRedrives.remove(s.id);
+        idleTimeoutStreak.remove(s.id);
         try {
             // Timed return to the home provider at the start of every new turn (never on a redrive).
             try {
@@ -2397,17 +2543,32 @@ final class AgentRuntime {
             outcome = turnBody(s, text, turnId);
             // A quota failover swallowed the failed attempt: the same message runs again on the
             // backup (bounded: every reference tried is never picked again for this turn).
-            while (outcome.equals("failover")) {
+            while (outcome.equals("failover") || outcome.equals("redrive") || outcome.equals("idle-warn")) {
                 Session next = loadSession.apply(s.id);
                 if (next == null) {
                     outcome = "failed";
                     break;
                 }
                 s = next;
+                if (outcome.equals("idle-warn")) {
+                    // The warning is a new user turn with its own id.
+                    String[] warning = idleWarnings.remove(s.id);
+                    text = warning[0];
+                    if (turnId != null) {
+                        currentTurns.remove(s.id, turnId);
+                    }
+                    turnId = warning[1];
+                    currentTurns.put(s.id, turnId);
+                    failoverChains.put(s.id, new ArrayList<>());
+                    failoverReplays.remove(s.id);
+                    silentRedrives.remove(s.id);
+                }
                 outcome = turnBody(s, text, turnId);
             }
         } finally {
             failoverChains.remove(s.id);
+            failoverReplays.remove(s.id);
+            silentRedrives.remove(s.id);
             if (turnId != null) {
                 currentTurns.remove(s.id, turnId);
             }
@@ -2446,7 +2607,13 @@ final class AgentRuntime {
             return false;
         }
         try {
-            return quotaFailover.trySwitch(s, tried, error) != null;
+            if (quotaFailover.trySwitch(s, tried, error) == null) {
+                return false;
+            }
+            if (attemptDidWork(s.id)) {
+                failoverReplays.add(s.id);
+            }
+            return true;
         } catch (RuntimeException e) {
             LOG.warning("quota failover failed: " + e.getMessage());
             return false;
@@ -2458,15 +2625,55 @@ final class AgentRuntime {
         var hintsBefore = pendingTurnOptions.get(s.id);
         Instant attemptStarted = Instant.now();
         var attachedBefore = pendingAttachments.get(s.id);
-        Live l;
-        try {
-            l = ensureLive(s);
-        } catch (Failure f) {
-            if (failover(s, f.getMessage())) {
-                return "failover";
+        Live l = null;
+        for (int attempt = 1; l == null; attempt++) {
+            try {
+                l = ensureLive(s);
+            } catch (Failure f) {
+                String msg = f.getMessage();
+                List<String> tried = failoverChains.get(s.id);
+                // A quota-rejected setup with a backup left fails over at once (a spent quota stays spent).
+                boolean willRetry = retryableSpawn(msg) && attempt < MAX_SPAWN_ATTEMPTS && !(QuotaErrors.messageIsQuotaExceeded(msg) && tried != null && quotaFailover.hasCandidate(s, tried));
+                LOG.warning("agent spawn attempt "
+                        + attempt
+                        + "/"
+                        + MAX_SPAWN_ATTEMPTS
+                        + " failed: "
+                        + s.id
+                        + ": "
+                        + msg);
+                if (!willRetry) {
+                    if (failover(s, msg)) {
+                        return "failover";
+                    }
+                    failed(s, msg, turnId);
+                    return "failed";
+                }
+                String kind = msg.contains("timed out")
+                        ? "timed out"
+                        : msg.contains("agent stdout closed") ? "stdout closed" : "failed";
+                var status = new LinkedHashMap<String, Object>();
+                status.put("agentId", s.id);
+                status.put("workspaceId", s.workspaceId);
+                status.put("phase", "spawn-retry");
+                status.put("message", "Agent spawn "
+                        + kind
+                        + " — retrying (attempt "
+                        + (attempt + 1)
+                        + "/"
+                        + MAX_SPAWN_ATTEMPTS
+                        + ")\u2026");
+                status.put("level", "warning");
+                status.put("timestamp", System.currentTimeMillis());
+                events.publishAgent("agent:stream:status", s.workspaceId, s.id, status);
+                try {
+                    Thread.sleep(spawnBackoffMs(attempt));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failed(s, msg, turnId);
+                    return "failed";
+                }
             }
-            failed(s, f.getMessage(), turnId);
-            return "failed";
         }
         l.turn.lock();
         try {
@@ -2537,7 +2744,42 @@ final class AgentRuntime {
             events.publishAgent("agent:stream:status", s.workspaceId, s.id, status);
             PromptOutcome outcome;
             try {
-                outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity);
+                // In-place retries after a transient provider fetch failure (monorepo#3007): only
+                // output-free attempts are retried, at most twice, 1 s then 2 s apart.
+                int fetchRetry = 0;
+                while (true) {
+                    try {
+                        outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity);
+                        break;
+                    } catch (AcpConnection.Failure retryable) {
+                        boolean noOutput = t.blocks.isEmpty()
+                                && t.text.length() == 0
+                                && !l.conn.stdoutClosed()
+                                && l.transcript == t;
+                        if (fetchRetry >= MAX_TRANSIENT_PROMPT_FETCH_RETRIES || !noOutput || !QuotaErrors.isTransientProviderFetchFailure(retryable.kind, retryable.rpcCode, retryable.rpcMessage, retryable.getMessage())) {
+                            throw retryable;
+                        }
+                        fetchRetry++;
+                        long delay = transientPromptRetryBaseMs() << (fetchRetry - 1);
+                        LOG.warning("transient provider fetch failure — retrying session/prompt (attempt "
+                                + fetchRetry
+                                + ", "
+                                + delay
+                                + " ms): "
+                                + s.id
+                                + ": "
+                                + retryable.getMessage());
+                        try {
+                            Thread.sleep(delay);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw retryable;
+                        }
+                        if (!t.blocks.isEmpty() || t.text.length() > 0 || l.transcript != t) {
+                            throw retryable; // output arrived during the backoff: the retry is abandoned
+                        }
+                    }
+                }
             } catch (AcpConnection.Failure f) {
                 if (!release(l, t)) {
                     return "aborted";
@@ -2545,6 +2787,71 @@ final class AgentRuntime {
                 if (shuttingDown) {
                     // Cut by a graceful shutdown: left in flight for the next start's heal.
                     return "aborted";
+                }
+                // Silent redrive (monorepo#764): the transport closed before the turn streamed
+                // anything, so the prompt provably produced nothing; it is redriven once on a fresh
+                // child with nothing user-visible. Once the budget is spent the failure is terminal.
+                t.flushText();
+                boolean transportClosed = "transport".equals(f.kind)
+                        || (f.rpcCode != null && f.rpcCode == 0 && "agent stdout closed".equals(f.rpcMessage));
+                boolean preOutput = transportClosed && t.blocks.isEmpty();
+                if (preOutput && silentRedrives.add(s.id)) {
+                    LOG.warning("transport closed before output — redriving the prompt once on a fresh child: " + s.id + ": " + f.getMessage());
+                    if (hintsBefore != null) {
+                        pendingTurnOptions.put(s.id, hintsBefore);
+                    }
+                    if (attachedBefore != null) {
+                        pendingAttachments.put(s.id, attachedBefore);
+                    }
+                    turnBookkeeping(s, t, null, false);
+                    return "redrive";
+                }
+                String failureText = preOutput ? "session/prompt transport closed before output: " + f.getMessage() : f.getMessage();
+                // The failed attempt's partial output is persisted like any turn end (each failed
+                // hop leaves its own row).
+                if (!t.blocks.isEmpty()) {
+                    String ended = Ids.now();
+                    var meta = new LinkedHashMap<String, Object>();
+                    meta.put("turnStartedAt", t.startedAt);
+                    meta.put("turnEndedAt", ended);
+                    try {
+                        var message = appendMessage(s.id, t.messageId, "assistant", t.blocks, meta, ended);
+                        publishMessageEvents(s.workspaceId, s.id, message, turnId);
+                    } catch (RuntimeException e) {
+                        LOG.warning("persisting the failed turn's partial output failed: " + e.getMessage());
+                    }
+                }
+                // Prompt idle timeout, warn-and-continue: the turn went the whole idle window silent.
+                // Up to 3 back-to-back timeouts each get a persisted warning turn on a fresh child
+                // (output in between restarts the count); the 4th is terminal.
+                if ("idle".equals(f.kind) && (turnId == null || !turnId.startsWith("discussion:"))) {
+                    int streak = t.blocks.isEmpty() ? idleTimeoutStreak.merge(s.id, 1, Integer::sum) : 1;
+                    idleTimeoutStreak.put(s.id, streak);
+                    if (streak <= MAX_CONSECUTIVE_IDLE_TIMEOUT_REDRIVES) {
+                        try {
+                            AcpSession.cancel(l.conn, l.acpSessionId);
+                        } catch (RuntimeException e) {
+                            // the transport already closed
+                        }
+                        McpService.reapProcess(l.process);
+                        Duration window = AcpSession.promptIdleTimeout();
+                        double secs = window.toMillis() / 1000.0;
+                        String rendered = secs == Math.rint(secs) ? Long.toString(window.toSeconds()) : Double.toString(secs);
+                        String warning = Harness.latest().idleTimeoutWarning(rendered);
+                        String warningTurn = "user-msg-" + UUID.randomUUID();
+                        LOG.warning("prompt idle timeout — injecting a warning turn and continuing: " + s.id + " streak " + streak);
+                        var warningBlock = new LinkedHashMap<String, Object>();
+                        warningBlock.put("type", "text");
+                        warningBlock.put("text", warning);
+                        var warningBlocks = new ArrayList<Map<String, Object>>();
+                        warningBlocks.add(warningBlock);
+                        var row = appendMessage(s.id, warningTurn, "user", warningBlocks, null,
+                                Ids.now());
+                        publishMessageEvents(s.workspaceId, s.id, row, warningTurn);
+                        idleWarnings.put(s.id, new String[] {warning, warningTurn});
+                        turnBookkeeping(s, t, null, false);
+                        return "idle-warn";
+                    }
                 }
                 boolean quotaClassifiable = "rpc".equals(f.kind) || "auth".equals(f.kind);
                 if (quotaClassifiable && failover(s, f.getMessage())) {
@@ -2562,7 +2869,7 @@ final class AgentRuntime {
                     pending.attachments.finishTurn(s.id);
                 }
                 turnBookkeeping(s, t, null, false);
-                failed(s, f.getMessage(), turnId, quotaClassifiable);
+                failed(s, failureText, turnId, quotaClassifiable);
                 return "failed";
             }
             if (!release(l, t)) {

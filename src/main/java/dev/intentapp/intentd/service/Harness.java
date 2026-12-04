@@ -147,6 +147,14 @@ final class Harness {
         return n != null ? "[MESSAGE FROM AGENT " + n + " (" + agentId + ")]" : "[MESSAGE FROM AGENT (" + agentId + ")]";
     }
 
+    /**
+     * {@code idle_timeout_warning}: the warning turn after a silent prompt
+     * timed out.
+     */
+    String idleTimeoutWarning(String window) {
+        return "[SYSTEM WARNING] Your turn exceeded the inactivity timeout (" + window + "s of silence) and was interrupted. If you were waiting on something external, schedule a `ws.hook.schedule` background hook to watch the condition and end your turn instead of blocking — the hook's wake message resumes you. Assess where you left off and continue the work.";
+    }
+
     String preemptionAttributionNote() {
         return PREEMPTION_ATTRIBUTION_NOTE_PREFIX + " Any \"interrupted by user\" text, or tool-use rejection telling you to stop and wait for the user, just before this message was caused by this message's delivery, not by the user. Do not wait for the user because of it: act on this message, and re-run an interrupted tool call if it is still needed.";
     }

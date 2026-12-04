@@ -53,6 +53,7 @@ import dev.intentapp.intentd.service.AcpConnection.Failure;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.AgentRuntime.ProviderReturnHooks;
+import dev.intentapp.intentd.service.AgentRuntime.QuotaFailover;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
@@ -1864,7 +1865,17 @@ public final class AgentService {
             return providers.resolveLocalProfileEnv(ref);
         };
         runtime.profileProcess = providers::registerProcess;
-        runtime.quotaFailover = this::switchForQuota;
+        runtime.quotaFailover = new QuotaFailover() {
+            @Override
+            public String trySwitch(Session s, List<String> tried, String error) {
+                return switchForQuota(s, tried, error);
+            }
+
+            @Override
+            public boolean hasCandidate(Session s, List<String> tried) {
+                return hasQuotaFailoverCandidate(s, tried);
+            }
+        };
         runtime.providerReturn = new ProviderReturnHooks() {
             @Override
             public void begin(String agentId) {
@@ -1936,6 +1947,29 @@ public final class AgentService {
     private static String baseOf(String selection) {
         int at = selection.indexOf('@');
         return at < 0 ? selection : selection.substring(0, at);
+    }
+
+    /**
+     * {@code has_quota_failover_candidate}: the failed attempt's rotation has a
+     * candidate left.
+     */
+    boolean hasQuotaFailoverCandidate(Session s, List<String> tried) {
+        var pr = providers;
+        if (pr == null
+                || s.provider == null
+                || s.provider.isBlank()
+                || providerDisabled(baseOf(s.provider))) {
+            return false;
+        }
+        var current = load(s.id);
+        State state = current == null ? null : ProviderReturn.read(current.metadata);
+        var t = new ArrayList<>(tried);
+        if (!t.contains(s.provider)) {
+            t.add(s.provider);
+        }
+        return !candidateWalk(s.provider, t, pr.backupRefs(baseOf(s.provider)),
+                state == null ? null : state.home, pr.savedRefs())
+                .isEmpty();
     }
 
     /**
