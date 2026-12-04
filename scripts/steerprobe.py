@@ -2,7 +2,8 @@
 """Steering a running turn (PROTOCOL §5.5; intentd agent_manager/steer.rs, intent-acp steering.rs) on second daemons of
 the binary under test with the mock ACP agent behind a fake npx: an adapter that advertises _session/steering makes
 the agent steerable; agent.sendMessage priority "steer" during a turn sends the content with _session/steering, stores
-a user row with messageMetadata.delivery "steer" (queued false) and the running turn continues with it;
+a user row with messageMetadata.delivery "steer" (queued false) between the turn's output so far (persisted as its
+own row) and the rest of the turn;
 agent.sendQueuedMessageNow mode "steer" steers a queued entry the same way; a steer to an idle agent is an ordinary
 send; a busy session whose adapter does not advertise steering refuses with steer-unsupported. Args: binary, scratch
 dir."""

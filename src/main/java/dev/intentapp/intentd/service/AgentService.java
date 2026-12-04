@@ -121,6 +121,7 @@ public final class AgentService {
         WorkspaceService.backgroundTasksRunning = runtime::seedBackgroundTasks;
         runtime.watches = new CompletionWatches(store, events, this, runtime);
         runtime.watches.healOnStartup();
+        runtime.watches.rehydrateGroups();
     }
 
     /** Late wiring: {@code ws.script.monitor}. */
@@ -1065,6 +1066,9 @@ public final class AgentService {
             metadata.put("fromAgentName", cn.isEmpty() ? null : cn.getFirst().get("name"));
         }
         message = annotateSender(message, metadata);
+        if ("steer".equals(priority) && runtime.steerTarget(target).equals("live")) {
+            runtime.splitTurnForSteer(target);
+        }
         if ("steer".equals(priority) && runtime.steerTarget(target).equals("live") && runtime.deliverSteer(target, steerPrompt(s.workspaceId, message, null))) {
             return persistSteerRow(s, messageId, message, null, null, metadata);
         }
@@ -2323,18 +2327,26 @@ public final class AgentService {
         }
     }
 
+    /** Starts the idle agent reaper (after the settings are wired). */
+    public void startIdleReaper() {
+        runtime.startIdleReaper();
+    }
+
     /** The provider profiles (set by {@link #useApps}); null in tests. */
     volatile ProviderService providers;
 
     /**
      * {@code rehydrate_after_import}: the imported agents' queues, then the
      * idempotent boot loaders (completion watches, event subscriptions,
-     * hooks); PR monitors are read from the store by their ticker. Delegation
-     * groups are not rehydrated by this port.
+     * hooks); PR monitors are read from the store by their ticker; undelivered
+     * delegation groups are rehydrated and reconciled.
      */
     Map<String, Object> rehydrateImported(Collection<String> agentIds, String workspaceId) {
         int queues = runtime.queue == null ? 0 : runtime.queue.rehydrateFor(agentIds);
         int watches = runtime.watches == null ? 0 : runtime.watches.healOnStartup();
+        if (runtime.watches != null) {
+            runtime.watches.rehydrateGroups();
+        }
         int subs = runtime.subscriptions == null ? 0 : runtime.subscriptions.healOnStartup();
         int hooks = runtime.hooks == null ? 0 : runtime.hooks.rehydrate();
         long monitors = store.tx(db -> store.rows(db, "SELECT COUNT(*) AS n FROM pr_monitor WHERE workspace_id = ? AND state = 'active'", workspaceId))
@@ -5528,6 +5540,7 @@ public final class AgentService {
                     hints.put("contextReferences", p.get("contextReferences"));
                 }
                 String steerText = steerPrompt(s.workspaceId, content, hints);
+                runtime.splitTurnForSteer(id);
                 if (runtime.deliverSteer(id, steerText)) {
                     return persistSteerRow(s, messageId, content, imageBlocks, fileBlocks, metadata);
                 }
@@ -6004,6 +6017,9 @@ public final class AgentService {
                 var steered = queue.take(id, messageId);
                 if (steered == null) {
                     throw RpcException.invalidParams("invalid params: queued message not found: " + messageId);
+                }
+                if (!steered.persisted) {
+                    runtime.splitTurnForSteer(id);
                 }
                 if (!steered.persisted && runtime.deliverSteer(id, steerPrompt(s.workspaceId, steered.content, null))) {
                     queue.finishDraining(id);

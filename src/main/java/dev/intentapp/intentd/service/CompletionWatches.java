@@ -288,6 +288,114 @@ public final class CompletionWatches {
         return loaded;
     }
 
+    /**
+     * {@code rehydrate_delegation_groups}: undelivered groups come back sealed
+     * (the parent turn that opened them is gone); a group whose parent is gone
+     * or retired is pruned; each expected child not yet recorded is reconciled
+     * against its session (deleted / missing, retired, failed, completed, or
+     * idle with a completion report and not interrupted), then the group fires
+     * when complete. Idempotent.
+     */
+    @SuppressWarnings("unchecked")
+    public int rehydrateGroups() {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM delegation_group WHERE delivered = 0 ORDER BY created_at"));
+        int loaded = 0;
+        for (var r : rows) {
+            String groupId = (String) r.get("group_id");
+            if (groups.stream().anyMatch(g -> g.groupId.equals(groupId))) {
+                continue;
+            }
+            String parent = (String) r.get("parent_agent_id");
+            var pr = store.tx(db -> store.rows(db, "SELECT status, retired_at FROM agent_session WHERE id = ?", parent));
+            if (pr.isEmpty() || "deleted".equals(pr.getFirst().get("status")) || pr.getFirst().get("retired_at") != null) {
+                LOG.log(Level.INFO, "pruning persisted delegation group — parent agent gone or retired: " + groupId);
+                store.tx(db -> store.exec(db, "DELETE FROM delegation_group WHERE group_id = ?", groupId));
+                continue;
+            }
+            var g = new Group(groupId, (String) r.get("workspace_id"), parent,
+                    String.valueOf(r.get("created_at")));
+            for (var pair : List.of(
+                    new Object[] {g.expected, "expected_agent_ids"},
+                    new Object[] {g.completed, "completed_agent_ids"},
+                    new Object[] {g.deleted, "deleted_agent_ids"},
+                    new Object[] {g.summaries, "event_summaries"})) {
+                if (r.get((String) pair[1]) instanceof String text && Json.parse(text) instanceof List<?> list) {
+                    for (Object o : list) {
+                        if (o instanceof String str) {
+                            ((List<String>) pair[0]).add(str);
+                        }
+                    }
+                }
+            }
+            if (r.get("raw_events") instanceof String text && Json.parse(text) instanceof List<?> list) {
+                for (Object o : list) {
+                    if (o instanceof Map<?, ?> m) {
+                        g.rawEvents.add((Map<String, Object>) m);
+                    }
+                }
+            }
+            g.sealed = true;
+            groups.add(g);
+            loaded++;
+            reconcileGroup(g);
+            tryFireGroup(groupId);
+        }
+        return loaded;
+    }
+
+    /** {@code reconcile_group_on_rehydration} (STAB-108). */
+    private void reconcileGroup(Group g) {
+        for (String child : List.copyOf(g.expected)) {
+            if (g.completed.contains(child) || g.deleted.contains(child)) {
+                continue;
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT name, status, retired_at, completion_report, stop_reason FROM agent_session WHERE id = ?", child));
+            String type;
+            String name = null;
+            String report = null;
+            String error = null;
+            if (rows.isEmpty() || "deleted".equals(rows.getFirst().get("status"))) {
+                type = "agent:deleted";
+                if (!rows.isEmpty()) {
+                    name = (String) rows.getFirst().get("name");
+                }
+            } else {
+                var row = rows.getFirst();
+                name = (String) row.get("name");
+                report = row.get("completion_report") instanceof String rep && !rep.isEmpty()
+                        ? rep
+                        : null;
+                String status = String.valueOf(row.get("status"));
+                boolean interrupted = !store.tx(db -> store.rows(db, "SELECT 1 FROM interrupted_agent WHERE agent_id = ?", child)).isEmpty();
+                if (row.get("retired_at") != null) {
+                    type = "agent:retired";
+                } else if (status.equals("error")) {
+                    type = "agent:failed";
+                    error = row.get("stop_reason") instanceof String sr ? sr : null;
+                } else if (status.equals("completed")
+                        || (status.equals("idle") && report != null && !interrupted)) {
+                    type = "agent:idle";
+                } else {
+                    continue;
+                }
+            }
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", child);
+            data.put("agentName", name);
+            if (report != null) {
+                data.put("completionReport", report);
+            }
+            if (error != null) {
+                data.put("error", error);
+            }
+            var event = new LinkedHashMap<String, Object>();
+            event.put("type", type);
+            event.put("data", data);
+            recordGroupChildCompletion(g.groupId, child, type.equals("agent:deleted"), groupChildLine(child, name, type, report, null, error),
+                    event);
+        }
+    }
+
     private static boolean flag(Object v) {
         return v instanceof Number n && n.longValue() != 0;
     }
@@ -362,12 +470,18 @@ public final class CompletionWatches {
         boolean delivered;
         final List<String> summaries = new ArrayList<>();
         final List<Map<String, Object>> rawEvents = new ArrayList<>();
-        final String createdAt = Ids.now();
+        final String createdAt;
 
         Group(String groupId, String workspaceId, String parentAgentId) {
+            this(groupId, workspaceId, parentAgentId, Ids.now());
+        }
+
+        Group(String groupId, String workspaceId, String parentAgentId,
+              String createdAt) {
             this.groupId = groupId;
             this.workspaceId = workspaceId;
             this.parentAgentId = parentAgentId;
+            this.createdAt = createdAt;
         }
 
         boolean complete() {

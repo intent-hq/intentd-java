@@ -468,6 +468,167 @@ final class AgentRuntime {
         return at != null && (System.nanoTime() - at) / 1_000_000 <= STALE_CANCEL_WINDOW_MS;
     }
 
+    // ---- idle agent reaping (§5.6/§6.7; intentd spawn_idle_reap_loop, evict_idle_older_than) ----
+
+    static final long GB = 1024L * 1024 * 1024;
+    static final long WORKER_KEEPALIVE_CAP_MS = 24L * 60 * 60 * 1000;
+
+    /** Total RAM from /proc/meminfo, or 0 when unknown. */
+    static long totalMemoryBytes() {
+        try {
+            for (String line : Files.readAllLines(Path.of("/proc/meminfo"))) {
+                if (line.startsWith("MemTotal:")) {
+                    return Long.parseLong(line.substring(9)
+                            .replace("kB", "")
+                            .strip())
+                            * 1024;
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            // unknown
+        }
+        return 0;
+    }
+
+    /**
+     * {@code compute_process_cap}: (RAM - 8 GB) per GB, 4..100, lower on a
+     * small host.
+     */
+    static int computeProcessCap(long total) {
+        long budgetGb = Math.max(0, total - 8 * GB) / GB;
+        int today = (int) Math.min(100, Math.max(4, budgetGb));
+        if (total > 0 && total < 12 * GB) {
+            long reserve = Math.min(8 * GB, Math.max(GB, total / 2));
+            int small = (int) Math.min(100, Math.max(2, (total - reserve) / GB));
+            return Math.min(today, small);
+        }
+        return today;
+    }
+
+    /**
+     * The process cap: {@code agents.maxConcurrent} when positive, else the
+     * RAM-based default.
+     */
+    int processCap() {
+        if (setting.apply("agents.maxConcurrent") instanceof Number n && n.longValue() > 0) {
+            return (int) n.longValue();
+        }
+        long total = totalMemoryBytes();
+        return total == 0 ? 8 : computeProcessCap(total);
+    }
+
+    /**
+     * {@code reap_timings}: {@code INTENTD_IDLE_REAP_MS} (TTL and interval),
+     * else the TTL from {@code agents.idleReapMinutes} (0 = off) with an
+     * interval of a quarter of it, 30 s to 5 min.
+     */
+    static long[] reapTimings(long minutes) {
+        String env = System.getenv("INTENTD_IDLE_REAP_MS");
+        if (env != null) {
+            try {
+                long ms = Long.parseLong(env.strip());
+                if (ms > 0) {
+                    return new long[] {ms, ms};
+                }
+            } catch (NumberFormatException e) {
+                // the setting
+            }
+        }
+        if (minutes <= 0) {
+            return null;
+        }
+        long ttl = minutes * 60_000;
+        return new long[] {ttl, Math.min(300_000, Math.max(30_000, ttl / 4))};
+    }
+
+    /** {@code spawn_idle_reap_loop}: the TTL sweep, off when the TTL is 0. */
+    void startIdleReaper() {
+        Object m = setting.apply("agents.idleReapMinutes");
+        long[] timings = reapTimings(m instanceof Number n ? n.longValue() : 10);
+        if (timings == null) {
+            LOG.info("idle agent reaping disabled (agents.idleReapMinutes = 0)");
+            return;
+        }
+        Thread.ofVirtual()
+                .name("idle-reaper")
+                .start(() -> {
+                    while (!shuttingDown) {
+                        try {
+                            Thread.sleep(timings[1]);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            int reaped = reapIdleOlderThan(timings[0]);
+                            if (reaped > 0) {
+                                LOG.info("idle agent sweep evicted " + reaped + " idle agents");
+                            }
+                        } catch (RuntimeException e) {
+                            LOG.warning("idle agent sweep failed: " + e.getMessage());
+                        }
+                    }
+                });
+    }
+
+    /**
+     * {@code evict_idle_older_than}: every idle local process quiet for {@code
+     * ttlMs} is killed (claim-before-kill: the turn slot is claimed first, so
+     * no turn can start on it mid-kill) and {@code agent:process:evicted}
+     * ({@code reason: "idle-ttl"}) is published; an agent with running provider
+     * workers is kept up to 24 h. The next turn starts a fresh process.
+     */
+    int reapIdleOlderThan(long ttlMs) {
+        int evicted = 0;
+        for (var e : new ArrayList<>(live.entrySet())) {
+            String id = e.getKey();
+            Live l = e.getValue();
+            if (l.provider == null || l.transcript != null || isBusy(id)) {
+                continue; // a remote or busy agent, or a turn in flight
+            }
+            long idle = l.activity.idleMs();
+            if (idle < ttlMs || (workers.hasRunningWorkers(id) && idle < WORKER_KEEPALIVE_CAP_MS)) {
+                continue;
+            }
+            if (!tryBegin(id)) {
+                continue;
+            }
+            try {
+                if (live.get(id) != l || l.transcript != null) {
+                    continue;
+                }
+                int used = live.size();
+                LOG.info("process registry: idle process evicted (TTL sweep): " + id);
+                Session s = l.session;
+                if (s != null) {
+                    var data = new LinkedHashMap<String, Object>();
+                    data.put("agentId", id);
+                    data.put("used", (long) used);
+                    data.put("cap", (long) processCap());
+                    data.put("reason", "idle-ttl");
+                    events.publishAgent("agent:process:evicted", s.workspaceId, id, data);
+                }
+                McpService.reapProcess(l.process);
+                l.cleanup.run();
+                live.remove(id, l);
+                evicted++;
+            } finally {
+                busy.remove(id);
+            }
+        }
+        if (evicted > 0) {
+            for (var e : List.copyOf(live.keySet())) {
+                // a queued send may now drain (post-sweep kick)
+                if (queue.hasReadyToSend(e) && !isBusy(e)) {
+                    Session s = loadSession.apply(e);
+                    if (s != null) {
+                        drain(s);
+                    }
+                }
+            }
+        }
+        return evicted;
+    }
+
     // ---- steering a running turn (PROTOCOL §5.5; intentd agent_manager/steer.rs) -------------
 
     static final String STEERING_METHOD = "_session/steering";
@@ -535,6 +696,55 @@ final class AgentRuntime {
      * falls back to an ordinary (queued) send. Port difference: the running
      * turn is not split, so its assistant row lands after the steered row.
      */
+    /**
+     * {@code split_turn_for_steer}: before a steer, the running turn persists
+     * its output so far as its own assistant row and continues in a new one,
+     * so the steered user row lands between them. Skipped (one row) while a
+     * tool call or a proposal is open: a staged block would move.
+     */
+    void splitTurnForSteer(String agentId) {
+        Live l = live.get(agentId);
+        Transcript t = l == null ? null : l.transcript;
+        Session s = l == null ? null : l.session;
+        if (t == null || s == null) {
+            return;
+        }
+        List<Map<String, Object>> blocks;
+        String rowId;
+        String segmentStart;
+        synchronized (t) {
+            if (t.aborted
+                    || l.transcript != t
+                    || !t.openToolCalls.isEmpty()
+                    || !t.proposalIndex.isEmpty()) {
+                return;
+            }
+            t.flushText();
+            if (t.blocks.isEmpty()) {
+                return;
+            }
+            blocks = new ArrayList<>(t.blocks);
+            rowId = t.messageId;
+            segmentStart = t.startedAt;
+            t.messageId = EventBus.uuidV7();
+            t.blocks.clear();
+            t.toolUse.clear();
+            t.toolResult.clear();
+            t.proposalIndex.clear();
+            t.startedAt = Ids.now();
+        }
+        String ended = Ids.now();
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put("turnStartedAt", segmentStart);
+        meta.put("turnEndedAt", ended);
+        try {
+            var message = appendMessage(s.id, rowId, "assistant", blocks, meta, ended);
+            publishMessageEvents(s.workspaceId, s.id, message, currentTurns.get(s.id));
+        } catch (RuntimeException e) {
+            LOG.warning("steer split persist failed: " + s.id + ": " + e.getMessage());
+        }
+    }
+
     boolean deliverSteer(String agentId, String text) {
         Live l = live.get(agentId);
         if (l == null || l.acpSessionId == null) {
@@ -2135,7 +2345,12 @@ final class AgentRuntime {
 
     /** The assistant message being built ({@code Transcript}). */
     static final class Transcript {
-        final String messageId;
+        /**
+         * The current assistant row's id (a steer split moves the rest of the
+         * turn to a new one).
+         */
+        volatile String messageId;
+
         final List<Map<String, Object>> blocks = new ArrayList<>();
         final StringBuilder text = new StringBuilder();
         boolean pendingThought;
