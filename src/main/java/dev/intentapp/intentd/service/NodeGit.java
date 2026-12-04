@@ -123,7 +123,11 @@ final class NodeGit {
      * An agent remote: {@code intent://ws/<ws>/agents/<agent>} (no modules on
      * protocol 7).
      */
-    record Remote(String workspaceId, String agentId) {
+    record Remote(String workspaceId, String agentId, String moduleKey) {
+        Remote(String workspaceId, String agentId) {
+            this(workspaceId, agentId, null);
+        }
+
         static Remote parse(String url) {
             if (!url.startsWith("intent://ws/")) {
                 return null;
@@ -135,10 +139,19 @@ final class NodeGit {
             }
             String ws = rest.substring(0, at);
             String agent = rest.substring(at + "/agents/".length());
+            String module = null;
+            int m = agent.indexOf("/modules/");
+            if (m >= 0) {
+                module = agent.substring(m + "/modules/".length());
+                agent = agent.substring(0, m);
+                if (!valid(module)) {
+                    return null;
+                }
+            }
             if (!valid(ws) || !valid(agent)) {
                 return null;
             }
-            return new Remote(ws, agent);
+            return new Remote(ws, agent, module);
         }
 
         static boolean valid(String id) {
@@ -148,7 +161,11 @@ final class NodeGit {
         }
 
         String url() {
-            return "intent://ws/" + workspaceId + "/agents/" + agentId;
+            return "intent://ws/"
+                    + workspaceId
+                    + "/agents/"
+                    + agentId
+                    + (moduleKey == null ? "" : "/modules/" + moduleKey);
         }
 
         String prefix() {

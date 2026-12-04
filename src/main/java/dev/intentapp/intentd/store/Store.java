@@ -1554,6 +1554,10 @@ public final class Store implements AutoCloseable {
         );
         ALTER TABLE remote_agent ADD COLUMN repo_path TEXT;
 """,
+        // Prepared checkout (nodeProtocol 10): the agent's submodule pins, captured at placement.
+        """
+        ALTER TABLE remote_agent ADD COLUMN pins_json TEXT;
+""",
     };
 
     /**

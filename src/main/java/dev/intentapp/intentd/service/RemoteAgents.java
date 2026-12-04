@@ -124,6 +124,12 @@ public final class RemoteAgents implements RemoteHost {
         return machines;
     }
 
+    /**
+     * nodeProtocol 10: prepared checkouts (submodule pins, the setup script on
+     * the machine).
+     */
+    static final int PREPARED_CHECKOUT_PROTOCOL = 10;
+
     // ---- final stop (node-link.md "Final stop (nodeProtocol 9)") ------------------------------------
 
     /** Reasons after whose ack the {@code remote_agent} row goes too. */
@@ -535,6 +541,7 @@ public final class RemoteAgents implements RemoteHost {
         String repoPath = common != null && !common.isBlank()
                 ? common.strip()
                 : repo.toString();
+        String pins = Json.write(capturePins(repo, ws, agentId));
         var resolved = new LinkedHashMap<String, Object>();
         resolved.put("target", "remote");
         resolved.put("checkout", "isolated");
@@ -542,7 +549,7 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(
                 db -> store.exec(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
                         machine.get("id"),
@@ -550,7 +557,8 @@ public final class RemoteAgents implements RemoteHost {
                         base,
                         Json.write(resolved),
                         Ids.now(),
-                        repoPath));
+                        repoPath,
+                        pins));
         return fields(agentId);
     }
 
@@ -692,13 +700,50 @@ public final class RemoteAgents implements RemoteHost {
 
     String repoKey(String ws) {
         Path repo = workspaces.repositoryPath(ws);
+        // From the common git dir, so every workspace of one repository shares one cache on the machine.
+        String common = repo == null ? null : git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        return "r" + shortHash(common != null && !common.isBlank()
+                ? common.strip()
+                : String.valueOf(repo));
+    }
+
+    private static String shortHash(String text) {
         try {
-            byte[] d = MessageDigest.getInstance("SHA-256").digest(String.valueOf(repo)
-                    .getBytes(StandardCharsets.UTF_8));
-            return "r" + HexFormat.of().formatHex(d, 0, 12);
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(d, 0, 12);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /**
+     * Submodule pins (node-link.md "Submodule pins"): every populated submodule
+     * of the worktree, recursively and parents first, at its {@code HEAD}, with
+     * the agent's {@code base} ref written in the submodule's own repository.
+     * {@code moduleKey} comes from the submodule's common git dir.
+     */
+    List<Map<String, Object>> capturePins(Path worktree, String ws, String agentId) {
+        var pins = new ArrayList<Map<String, Object>>();
+        String out = git(worktree, "submodule", "foreach", "--recursive", "--quiet", "printf '%s\\t%s\\t%s\\t%s\\n' \"$displaypath\" \"$name\" \"$(git rev-parse HEAD)\" \"$(git rev-parse --path-format=absolute --git-common-dir)\"");
+        if (out == null) {
+            return pins;
+        }
+        for (String line : out.split("\n")) {
+            String[] f = line.split("\t");
+            if (f.length != 4 || !f[2].matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
+                continue;
+            }
+            if (git(worktree.resolve(f[0]), "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/base", f[2]) == null) {
+                throw RpcException.internal("remote-launch-failed: could not write the base ref of submodule " + f[0]);
+            }
+            var pin = new LinkedHashMap<String, Object>();
+            pin.put("path", f[0]);
+            pin.put("name", f[1]);
+            pin.put("commit", f[2]);
+            pin.put("moduleKey", "m" + shortHash(f[3]));
+            pins.add(pin);
+        }
+        return pins;
     }
 
     private void fail(String ws, String agentId, String code,
@@ -863,6 +908,9 @@ public final class RemoteAgents implements RemoteHost {
                 }
                 return repo;
             }
+            if (remote.moduleKey() != null) {
+                return moduleRepository(remote);
+            }
             var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (rows.isEmpty()) {
@@ -873,6 +921,57 @@ public final class RemoteAgents implements RemoteHost {
                 throw new Refused("node-git-unavailable");
             }
             return repo;
+        }
+
+        /**
+         * A module session (node-link.md "Module repositories and git
+         * sessions"): the key must name one of the agent's stored pins, the
+         * pinned path must still be that submodule of the worktree with no
+         * symlinked step, and the repository there must still be the pinned one.
+         */
+        @SuppressWarnings("unchecked")
+        Path moduleRepository(Remote remote) throws Refused {
+            var l = link;
+            if (l == null || l.protocol < PREPARED_CHECKOUT_PROTOCOL) {
+                throw new Refused("node-git-invalid");
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT r.pins_json FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+                    remote.agentId(), remote.workspaceId(), machineId));
+            if (rows.isEmpty() || !(rows.getFirst().get("pins_json") instanceof String pj) || !(Json.parse(pj) instanceof List<?> pins)) {
+                throw new Refused("node-git-denied");
+            }
+            Map<String, Object> pin = null;
+            for (Object p : pins) {
+                if (p instanceof Map<?, ?> m && remote.moduleKey().equals(m.get("moduleKey"))) {
+                    pin = (Map<String, Object>) m;
+                }
+            }
+            if (pin == null) {
+                throw new Refused("node-git-denied");
+            }
+            Path worktree = workspaces.repositoryPath(remote.workspaceId());
+            if (worktree == null) {
+                throw new Refused("node-git-unavailable");
+            }
+            Path at = worktree;
+            for (String step : ((String) pin.get("path")).split("/")) {
+                at = at.resolve(step);
+                if (Files.isSymbolicLink(at)) {
+                    throw new Refused("node-git-denied");
+                }
+            }
+            if (!Files.exists(at.resolve(".git"))) {
+                throw new Refused("node-git-unavailable");
+            }
+            String common = git(at, "rev-parse", "--path-format=absolute", "--git-common-dir");
+            String top = git(at, "rev-parse", "--show-toplevel");
+            if (common == null
+                    || top == null
+                    || !Path.of(top.strip()).equals(at)
+                    || !("m" + shortHash(common.strip())).equals(remote.moduleKey())) {
+                throw new Refused("node-git-denied");
+            }
+            return at;
         }
 
         boolean send(Map<String, Object> frame) {
