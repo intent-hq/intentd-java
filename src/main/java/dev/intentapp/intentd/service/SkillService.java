@@ -7,6 +7,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -177,6 +178,119 @@ public final class SkillService {
             rows.add(m.toWire());
         }
         return page(rows, raw, wsId);
+    }
+
+    // ---- the skills watcher (events/skills_watcher.rs) ---------------------------------------
+
+    private final Map<String, Long> watchPrints = new ConcurrentHashMap<>();
+
+    /**
+     * {@code SkillsWatcher}: a change of a SKILL.md in a scan root (the four
+     * user tiers and each active workspace's four project tiers), or a tier
+     * folder appearing or going, rescans that workspace and publishes {@code
+     * skills:changed} when its catalog changed. Port difference: a fingerprint
+     * of the roots is compared every 2 s instead of OS file events with a 500
+     * ms debounce.
+     */
+    public void startWatcher() {
+        if (FileWatchers.disabled()) {
+            return;
+        }
+        Thread.ofVirtual()
+                .name("skills-watcher")
+                .start(() -> {
+                    while (true) {
+                        try {
+                            Thread.sleep(2000);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            watchTick();
+                        } catch (RuntimeException e) {
+                            // The next tick tries again.
+                        }
+                    }
+                });
+    }
+
+    void watchTick() {
+        long user = fingerprint(null, "user");
+        var live = new HashSet<String>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM workspace WHERE archived = 0 AND lower(status) NOT IN ('deleted', 'archived')"))) {
+            String ws = (String) r.get("id");
+            String path;
+            try {
+                path = normalize(workspacePath(ws));
+            } catch (RuntimeException e) {
+                continue;
+            }
+            live.add(ws);
+            long print = 31 * user + fingerprint(path, "project");
+            Long old = watchPrints.put(ws, print);
+            if (old != null && old != print) {
+                rescan(ws, path);
+            }
+        }
+        watchPrints.keySet().retainAll(live);
+    }
+
+    /**
+     * The scan roots' SKILL.md files (path, size, modification time) and which
+     * roots exist.
+     */
+    static long fingerprint(String workspace, String scope) {
+        long h = 1125899906842597L;
+        for (Target t : targets(workspace, null)) {
+            if (!t.scope().equals(scope)) {
+                continue;
+            }
+            boolean exists = Files.isDirectory(t.root());
+            h = 31 * h
+                + t.root().hashCode()
+                + (exists ? 1 : 0);
+            if (!exists) {
+                continue;
+            }
+            try (var walk = Files.walk(t.root(), 4, FileVisitOption.FOLLOW_LINKS)) {
+                for (Path f : walk.filter(p -> p.getFileName() != null && p.getFileName()
+                                          .toString()
+                                          .equals("SKILL.md"))
+                                  .sorted()
+                                  .toList()) {
+                    try {
+                        h = 31 * h + f.hashCode();
+                        h = 31 * h + Files.size(f);
+                        h = 31 * h + Files.getLastModifiedTime(f).toMillis();
+                    } catch (IOException ignored) {
+                        h = 31 * h + 7;
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                h = 31 * h + 3;
+            }
+        }
+        return h;
+    }
+
+    /**
+     * Rescan workspace {@code ws} into the cache, publishing {@code
+     * skills:changed} when its catalog changed.
+     */
+    private void rescan(String ws, String normalized) {
+        String key = normalized == null ? NO_WORKSPACE_CACHE_KEY : normalized;
+        boolean changed;
+        synchronized (cache) {
+            List<Meta> old = cache.get(key);
+            List<Meta> skills = scan(normalized, null);
+            cache.put(key, skills);
+            changed = old == null || !old.equals(skills);
+        }
+        if (changed) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", ws);
+            events.publish("skills:changed", ws, data);
+        }
     }
 
     /** A remote agent's skills, set by the remote agents (null: not on a machine). */

@@ -168,6 +168,10 @@ def main():
             time.sleep(1)
         home = call("workspace.get", workspaceId=ws)["workspace"]["home"]
         out["again"] = [(got if isinstance(got, str) else (got or {}).get("content")), home.get("state"), bool(home.get("nodeId")) and home.get("nodeId") != ids["MACHINE1"], len(fake.creates)]
+        notes = [n for n in call("note.list", workspaceId=ws)["notes"] if n.get("title") == "The home was rebuilt"]
+        note = call("note.get", workspaceId=ws, noteId=notes[0]["id"])["note"] if notes else {}
+        out["rebuiltNotice"] = [len(notes), note.get("id") == ids["HOME2"], note.get("tags"),
+                                (note.get("content") or "").startswith("The cloud sandbox that held this workspace's home on E2B was deleted. A new sandbox now holds the home, restored from")]
     finally:
         stop(binary, d, proc)
         for sid in sorted(os.listdir(fake.root)) if os.path.isdir(fake.root) else []:

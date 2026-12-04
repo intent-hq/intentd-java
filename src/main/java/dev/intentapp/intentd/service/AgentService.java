@@ -1846,7 +1846,9 @@ public final class AgentService {
 
     /** accept-changes.* (§5.18). */
     public void useAcceptChanges(SecretStore secrets, Router router) {
-        new AcceptChanges(store, events, this, secrets).register(router);
+        var accept = new AcceptChanges(store, events, this, secrets);
+        accept.register(router);
+        accept.startStatusRefresher();
     }
 
     UsageStats usageStats() {

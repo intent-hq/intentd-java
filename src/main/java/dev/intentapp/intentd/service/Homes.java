@@ -584,8 +584,15 @@ final class Homes {
                 }
             }
             setups.remove(h.homeId());
-            store.tx(db -> store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = NULL, state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ?",
-                    fresh, Ids.now(), ws, h.homeId()));
+            store.tx(db -> {
+                store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = NULL, state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ?",
+                        fresh, Ids.now(), ws, h.homeId());
+                // The rebuilt home's notice is posted at its first open.
+                store.exec(db, "INSERT OR IGNORE INTO home_rebuild (workspace_id, home_id, from_home_id, recorded_at) VALUES (?, ?, ?, ?)",
+                        ws, fresh, h.homeId(), Ids.now());
+                return null;
+            });
+            LOG.info("cloud home: its sandbox is gone; the home is rebuilt at its next use");
             changed(ws);
         }
     }
@@ -681,11 +688,46 @@ final class Homes {
                     setups.put(homeId, new LinkedHashMap<>(Map.of("state", "completed")));
                     changed(ws);
                 }
+                rebuilt(ws, homeId);
                 return null;
             }
             return reply.get("error") instanceof String e ? e : "node-checkout-failed: the home did not open";
         } catch (RuntimeException e) {
             return String.valueOf(e.getMessage());
+        }
+    }
+
+    private final Set<String> postingRebuilds = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code cloud::home::rebuilt}: home {@code homeId} opened; when it rebuilt
+     * a cloud home whose sandbox was deleted, the workspace gets its notice,
+     * once (the note's id is the home's, and the rebuild is recorded as done
+     * only after the notice is posted).
+     */
+    void rebuilt(String ws, String homeId) {
+        if (!postingRebuilds.add(homeId)) {
+            return;
+        }
+        try {
+            if (store.tx(db -> store.rows(db, "SELECT 1 FROM home_rebuild WHERE workspace_id = ? AND home_id = ?", ws, homeId)).isEmpty()) {
+                return;
+            }
+            var h = get(ws);
+            if (h == null || !h.homeId().equals(homeId)) {
+                return;
+            }
+            String backup = h.lastBackupAt() == null ? "the workspace's last saved work" : "its last backup (" + h.lastBackupAt() + ")";
+            if (store.tx(db -> store.rows(db, "SELECT 1 FROM note WHERE workspace_id = ? AND id = ?", ws, homeId)).isEmpty()) {
+                postNotice(ws, homeId, "The home was rebuilt", "The cloud sandbox that held this workspace's home on " + h.name() + " was deleted. A new sandbox now holds the home, restored from " + backup + ".\n\nChanges made after that backup are not on the new home.\n");
+                if (store.tx(db -> store.rows(db, "SELECT 1 FROM note WHERE workspace_id = ? AND id = ?", ws, homeId)).isEmpty()) {
+                    return;
+                }
+            }
+            LOG.info("cloud home: rebuilt from its backup");
+            store.tx(db -> store.exec(db, "DELETE FROM home_rebuild WHERE workspace_id = ? AND home_id = ?", ws, homeId));
+        } finally {
+            postingRebuilds.remove(homeId);
         }
     }
 

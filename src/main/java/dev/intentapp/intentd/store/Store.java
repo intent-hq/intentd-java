@@ -1625,6 +1625,16 @@ public final class Store implements AutoCloseable {
           started_at TEXT NOT NULL
         );
 """,
+        // A cloud home renewed after its sandbox was deleted: its notice is posted at its first open.
+        """
+        CREATE TABLE IF NOT EXISTS home_rebuild (
+          workspace_id TEXT NOT NULL,
+          home_id TEXT NOT NULL,
+          from_home_id TEXT NOT NULL,
+          recorded_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, home_id)
+        );
+""",
     };
 
     /**

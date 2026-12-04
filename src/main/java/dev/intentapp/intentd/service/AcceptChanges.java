@@ -11,7 +11,9 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -293,6 +295,78 @@ final class AcceptChanges {
             out.add(m);
         }
         return out;
+    }
+
+    // ---- the git status refresher (events/git_status_refresher.rs) ----------------------------
+
+    /** Workspaces with a refresh scheduled. */
+    private final Set<String> refreshDue = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code GitStatusRefresher}: file:* events and .git metadata changes
+     * ({@link FileWatchers}) schedule one recompute per workspace 1 s after the
+     * first trigger of a burst, published as {@code changes:git-status}.
+     */
+    void startStatusRefresher() {
+        if (FileWatchers.disabled()) {
+            return;
+        }
+        events.listen(e -> {
+            if (e.get("type") instanceof String type
+                    && (type.equals("file:created") || type.equals("file:changed") || type.equals("file:deleted"))
+                    && e.get("workspaceId") instanceof String ws
+                    && !ws.isEmpty()) {
+                triggerRefresh(ws);
+            }
+        });
+        FileWatchers.onGitMetadata = this::triggerRefresh;
+    }
+
+    void triggerRefresh(String ws) {
+        if (!refreshDue.add(ws)) {
+            return;
+        }
+        Thread.ofVirtual()
+                .name("git-status-refresh")
+                .start(() -> {
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } finally {
+                        refreshDue.remove(ws);
+                    }
+                    try {
+                        refreshWorkspace(ws);
+                    } catch (RuntimeException e) {
+                        Logger.getLogger(AcceptChanges.class.getName()).warning("git-status refresh failed: " + e.getMessage());
+                    }
+                });
+    }
+
+    /**
+     * {@code refresh_workspace}: remote, plain-folder and checkout-less
+     * workspaces are skipped; a checkout missing on disk keeps its last
+     * published status.
+     */
+    private void refreshWorkspace(String ws) {
+        var w = store.tx(db -> store.findWorkspace(db, ws)).orElse(null);
+        if (w == null || w.flag("is_remote") || w.flag("plain_folder")) {
+            return;
+        }
+        Path wt = GitService.worktreePath(w);
+        if (wt == null || !Files.isDirectory(wt)) {
+            return;
+        }
+        var status = statusValue(wt, w);
+        if (!Files.isDirectory(wt)) {
+            return;
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", ws);
+        data.put("status", status);
+        events.publish("changes:git-status", ws, data);
     }
 
     /** {@code build_git_status_value}. */

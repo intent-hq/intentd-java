@@ -17,6 +17,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
 
@@ -99,6 +100,12 @@ public final class FileWatchers {
             ".env",
             ".env.local",
             ".augment/*");
+
+    /**
+     * The git status refresher's trigger for a workspace whose .git metadata
+     * changed.
+     */
+    static volatile Consumer<String> onGitMetadata = ws -> {};
 
     private final Store store;
     private final EventBus events;
@@ -399,6 +406,49 @@ public final class FileWatchers {
         final Matcher matcher;
         long burstUntil;
         volatile boolean closed;
+        Path gitDir;
+        Path commonDir;
+        private boolean gitTouched;
+
+        private void registerRefs(Path dir) {
+            if (closed || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+                return;
+            }
+            register(dir);
+            try (Stream<Path> s = Files.list(dir)) {
+                for (Path child : s.toList()) {
+                    if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                        registerRefs(child);
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Gone meanwhile.
+            }
+        }
+
+        /**
+         * Whether {@code abs} is metadata a git command changes; new ref
+         * folders are watched.
+         */
+        private boolean gitMetadata(Path dir, Path abs, boolean created) {
+            if (gitDir == null) {
+                return false;
+            }
+            String name = abs.getFileName() == null ? "" : abs.getFileName().toString();
+            if (dir.equals(gitDir) && (name.equals("HEAD") || name.equals("index"))) {
+                return true;
+            }
+            if (dir.equals(commonDir) && name.equals("packed-refs")) {
+                return true;
+            }
+            if (dir.startsWith(commonDir.resolve("refs"))) {
+                if (created && Files.isDirectory(abs, LinkOption.NOFOLLOW_LINKS)) {
+                    registerRefs(abs);
+                }
+                return true;
+            }
+            return false;
+        }
 
         Watch(String ws, Path root) throws IOException {
             this.ws = ws;
@@ -416,6 +466,16 @@ public final class FileWatchers {
                         if (gitDir != null) {
                             // info/exclude edits rebuild the rules; nothing under it is a workspace path.
                             register(Matcher.excludeFile(gitDir).getParent());
+                            // git_metadata_watcher: HEAD and index of this checkout's git dir, and the refs and
+                            // packed-refs of the repository's common dir, trigger a git status refresh.
+                            this.gitDir = gitDir.normalize();
+                            this.commonDir = Matcher.excludeFile(gitDir)
+                                    .getParent()
+                                    .getParent()
+                                    .normalize();
+                            register(this.gitDir);
+                            register(this.commonDir);
+                            registerRefs(this.commonDir.resolve("refs"));
                         }
                         loop();
                     });
@@ -498,6 +558,10 @@ public final class FileWatchers {
                     ingest(key);
                     key = service.poll();
                 }
+                if (gitTouched) {
+                    gitTouched = false;
+                    onGitMetadata.accept(ws);
+                }
                 flushDue();
             }
             flushAll();
@@ -510,6 +574,10 @@ public final class FileWatchers {
                     continue;
                 }
                 Path abs = dir.resolve((Path) e.context());
+                if ((!abs.startsWith(root) || abs.startsWith(root.resolve(".git"))) && gitMetadata(dir, abs, e.kind() == ENTRY_CREATE)) {
+                    gitTouched = true;
+                    continue;
+                }
                 String action = e.kind() == ENTRY_CREATE
                         ? "create"
                         : e.kind() == ENTRY_DELETE ? "delete" : "modify";

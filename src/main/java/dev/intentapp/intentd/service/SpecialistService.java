@@ -12,6 +12,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -19,8 +20,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.config.Toml;
+import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
@@ -992,6 +995,106 @@ public final class SpecialistService {
             throw raw("unknown provider: " + p);
         }
         return p;
+    }
+
+    // ---- the specialists watcher (events/specialists_watcher.rs) ------------------------------
+
+    private final Map<String, long[]> watchPrints = new ConcurrentHashMap<>();
+
+    /**
+     * {@code SpecialistsWatcher}: a change in the user tier ({@code
+     * ~/.intent/specialists}, Claude user agents) or a workspace's project tier
+     * ({@code .intent/specialists}, {@code .claude/agents}) re-resolves that
+     * workspace's set and publishes {@code specialists:changed} when it
+     * changed. Port difference: a fingerprint of the folders is compared every
+     * 2 s instead of OS file events with a 500 ms debounce.
+     */
+    public void startWatcher(EventBus events) {
+        if (FileWatchers.disabled()) {
+            return;
+        }
+        Thread.ofVirtual()
+                .name("specialists-watcher")
+                .start(() -> {
+                    while (true) {
+                        try {
+                            Thread.sleep(2000);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            watchTick(events);
+                        } catch (RuntimeException e) {
+                            // The next tick tries again.
+                        }
+                    }
+                });
+    }
+
+    void watchTick(EventBus events) {
+        Tiers t = tiers();
+        Path claudeUser = t.userDir() == null ? null : homeForUserDir(t.userDir())
+                .resolve(".claude")
+                .resolve("agents");
+        long user = dirPrint(t.userDir(), claudeUser);
+        var live = new HashSet<String>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM workspace WHERE archived = 0 AND lower(status) NOT IN ('deleted', 'archived')"))) {
+            String ws = (String) r.get("id");
+            Path path;
+            try {
+                path = workspacePathOf(ws);
+            } catch (RuntimeException e) {
+                continue;
+            }
+            live.add(ws);
+            long dirs = 31 * user + dirPrint(path == null ? null : path.resolve(".intent").resolve("specialists"),
+                    path == null ? null : path.resolve(".claude").resolve("agents"));
+            long[] old = watchPrints.get(ws);
+            if (old != null && old[0] == dirs) {
+                continue;
+            }
+            long set = Json.write(listRaw(path)).hashCode();
+            watchPrints.put(ws, new long[] {dirs, set});
+            if (old != null && old[1] != set) {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("workspaceId", ws);
+                events.publish("specialists:changed", ws, data);
+            }
+        }
+        watchPrints.keySet().retainAll(live);
+    }
+
+    /**
+     * The folders' entries (names, sizes, modification times) and which folders
+     * exist.
+     */
+    static long dirPrint(Path... dirs) {
+        long h = 17;
+        for (Path dir : dirs) {
+            if (dir == null) {
+                continue;
+            }
+            boolean exists = Files.isDirectory(dir);
+            h = 31 * h
+                + dir.hashCode()
+                + (exists ? 1 : 0);
+            if (!exists) {
+                continue;
+            }
+            try (var list = Files.list(dir)) {
+                for (Path f : list.sorted().toList()) {
+                    h = 31 * h + f.hashCode();
+                    try {
+                        h = 31 * h + Files.size(f) + 7 * Files.getLastModifiedTime(f).toMillis();
+                    } catch (IOException ignored) {
+                        h = 31 * h + 3;
+                    }
+                }
+            } catch (IOException | RuntimeException ignored) {
+                h = 31 * h + 5;
+            }
+        }
+        return h;
     }
 
     private Path workspacePathOf(String id) {

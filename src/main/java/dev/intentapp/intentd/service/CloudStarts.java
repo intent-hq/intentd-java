@@ -90,6 +90,149 @@ final class CloudStarts {
      * intentd's {@code MINT_SCRIPT}, unchanged: wait for the daemon (and its
      * tunnel), then mint.
      */
+    /**
+     * intentd's {@code RELAY_SCRIPT}, unchanged: with {@code
+     * INTENT_RELAY_APPLY} move the tunnel to the relay ({@code
+     * INTENT_RELAY_PARAMS}); wait for a starting daemon; start the tunnel when
+     * it has no address (exit 4 when the relay check fails); print the status.
+     */
+    static final String RELAY_SCRIPT =
+            """
+            set -u
+            export INTENTD_DATA_DIR="${INTENTD_DATA_DIR:-$HOME/.intent}"
+            errf=$(mktemp)
+            trap 'rm -f "$errf"' EXIT
+            update() {
+              i=0
+              until intentd call settings.update --params "$1" >/dev/null 2>"$errf"; do
+                # A daemon that answers its status may still be starting its services.
+                i=$((i + 1))
+                if [ "$i" -ge 30 ] || ! grep -qi 'not ready' "$errf"; then
+                  { grep -o '"data": *"[^"]*"' "$errf" || grep -o '"message": *"[^"]*"' "$errf"; } | head -n 1 | sed 's/^"[a-z]*": *"//; s/"$//' >&2
+                  return 1
+                fi
+                sleep 1
+              done
+              return 0
+            }
+            if [ -n "${INTENT_RELAY_APPLY:-}" ]; then
+              update '{"changes":[{"path":"server.tunnel.enabled","value":false}]}' || exit 3
+              update "$INTENT_RELAY_PARAMS" || exit 3
+            fi
+            status=$(intentd call system.status 2>/dev/null) || status=""
+            # A daemon that is not ready yet is still starting its tunnel: wait for that
+            # start rather than restart a tunnel that is about to come up.
+            i=0
+            while printf '%s' "$status" | grep -q '"ready": *false'; do
+              i=$((i + 1))
+              [ "$i" -ge 120 ] && break
+              sleep 1
+              status=$(intentd call system.status 2>/dev/null) || status=""
+            done
+            if ! printf '%s' "$status" | grep -q '"tcAddress"'; then
+              # An unchanged setting runs no hook: turn the tunnel off, then on.
+              update '{"changes":[{"path":"server.tunnel.enabled","value":false}]}' || exit 3
+              if ! update '{"changes":[{"path":"server.tunnel.enabled","value":true}]}'; then
+                grep -qF "$INTENT_RELAY_MARKER" "$errf" && exit 4
+                exit 3
+              fi
+              status=$(intentd call system.status 2>/dev/null) || status=""
+              if ! printf '%s' "$status" | grep -q '"tcAddress"'; then
+                echo "the tunnel started but reports no address." >&2
+                exit 3
+              fi
+            fi
+            printf '%s\n' "$status"
+            """;
+
+    /**
+     * What a failed relay check in the sandbox's intentd says (its tunnel
+     * module's {@code RELAY_UNREACHABLE}).
+     */
+    static final String RELAY_MARKER = "the self-hosted relay is unreachable";
+
+    /**
+     * {@code wanted_relay}: the backend's own {@code server.tunnel.derpUrl},
+     * null when empty.
+     */
+    static String wantedRelay() {
+        var settings = GitCredential.settings;
+        Object v = settings == null ? null : settings.effective("server.tunnel.derpUrl");
+        return v instanceof String url && !url.strip().isEmpty()
+                ? url.strip()
+                : null;
+    }
+
+    /** {@code relay_unreachable}. */
+    static RpcException relayUnreachable(String url, boolean start, String detail) {
+        String outcome = start ? "The sandbox was deleted; no machine was added." : "The sandbox stays paused until the relay answers or the setting changes.";
+        var e = CloudMachines.unavailable("relay-unreachable", true, null, "The sandbox could not use the self-hosted relay "
+                + url
+                + " set in Settings (server.tunnel.derpUrl)"
+                + (detail.isEmpty() ? "" : " (" + detail + ")")
+                + ". It never falls back to the default relay. "
+                + outcome,
+                null);
+        if (e.data() instanceof Map<?, ?> d) {
+            @SuppressWarnings("unchecked")
+            var m = (Map<String, Object>) d;
+            m.put("relayUrl", url);
+        }
+        return e;
+    }
+
+    /** {@code check_relay_url}: an http(s) URL the sandbox scripts can carry. */
+    static void checkRelayUrl(String url, boolean start) {
+        boolean usable = (url.startsWith("https://") || url.startsWith("http://")) && url.chars().noneMatch(c ->
+                c == '"'
+                        || c == '\\'
+                        || Character.isWhitespace(c)
+                        || Character.isISOControl(c));
+        if (!usable) {
+            throw relayUnreachable(url, start, "it is not an http or https URL");
+        }
+    }
+
+    /**
+     * {@code ensure_relay}: make the sandbox's tunnel use {@code relay}; the
+     * tunnel address, or null.
+     */
+    private String ensureRelay(CloudApi client, Sandbox sandbox, String relay,
+            boolean apply, boolean start) {
+        if (relay != null) {
+            checkRelayUrl(relay, start);
+        }
+        var envs = new LinkedHashMap<String, String>();
+        envs.put(
+                "INTENT_RELAY_PARAMS",
+                Json.write(Map.of("changes", List.of(Map.of("path", "server.tunnel.derpUrl", "value",
+                        relay == null ? "" : relay)))));
+        envs.put("INTENT_RELAY_MARKER", RELAY_MARKER);
+        if (apply) {
+            envs.put("INTENT_RELAY_APPLY", "1");
+        }
+        var ran = client.run(sandbox, "/bin/sh", List.of("-c", RELAY_SCRIPT), envs,
+                Duration.ofSeconds(240));
+        if (!ran.success()) {
+            String why = tail(ran.stderr());
+            if (relay != null && ran.exitCode() == 4) {
+                throw relayUnreachable(relay, start, why);
+            }
+            String message = "the sandbox's tunnel did not start (exit " + ran.exitCode() + "): " + why;
+            throw start ? failed(message) : CloudMachines.unavailable("bootstrap-failed", true, null, message, null);
+        }
+        try {
+            return Json.parse(new String(ran.stdout(), StandardCharsets.UTF_8).strip()) instanceof Map<?, ?> st && st.get("tcAddress") instanceof String a && !a.isEmpty()
+                    ? a
+                    : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Machines whose last relay step failed: the next resume tries it again. */
+    private final Set<String> relayUnsettled = ConcurrentHashMap.newKeySet();
+
     static final String MINT_SCRIPT =
             """
             set -u
@@ -488,6 +631,9 @@ final class CloudStarts {
             row.put("startedAt", now);
             row.put("runningSeconds", 0L);
             row.put("runningSince", now);
+            if (minted.get("relayUrl") != null) {
+                row.put("relayUrl", minted.get("relayUrl"));
+            }
             @SuppressWarnings("unchecked")
             var hosts = (List<String>) minted.get("hosts");
             machines.addMachine(
@@ -531,10 +677,17 @@ final class CloudStarts {
      * backend's credential.
      */
     private Map<String, Object> bootstrap(CloudApi client, Sandbox sandbox) {
-        var started = client.run(sandbox, "/bin/sh", List.of("-c", START_SCRIPT), Map.of("INTENT_RELAY_URL", ""),
-                Duration.ofSeconds(120));
+        String relay = wantedRelay();
+        if (relay != null) {
+            checkRelayUrl(relay, true);
+        }
+        var started = client.run(sandbox, "/bin/sh", List.of("-c", START_SCRIPT),
+                Map.of("INTENT_RELAY_URL", relay == null ? "" : relay), Duration.ofSeconds(120));
         if (!started.success()) {
             throw failed("intentd could not start in the sandbox (exit " + started.exitCode() + "): " + tail(started.stderr()));
+        }
+        if (relay != null) {
+            ensureRelay(client, sandbox, relay, false, true);
         }
         String direct = System.getenv("INTENTD_E2B_DIRECT_HOST");
         direct = direct == null || direct.isEmpty()
@@ -563,7 +716,11 @@ final class CloudStarts {
         if (!minted.success()) {
             throw failed("the sandbox's intentd did not mint a credential (exit " + minted.exitCode() + "): " + tail(minted.stderr()));
         }
-        return parse(minted.stdout(), direct);
+        var out = parse(minted.stdout(), direct);
+        if (relay != null) {
+            out.put("relayUrl", relay);
+        }
+        return out;
     }
 
     /** {@code parse}: the mint result ({@code { credentialId, token, machine }}). */
@@ -742,6 +899,28 @@ final class CloudStarts {
      * {@code set_state} with {@code apply_state}'s running-time bookkeeping;
      * announces the row.
      */
+    /**
+     * {@code record_relay}: the relay the sandbox now uses, and a moved tunnel
+     * address.
+     */
+    private void recordRelay(String machineId, String relay, String address) {
+        var r = row(machineId);
+        if (r == null) {
+            return;
+        }
+        if (address != null && !address.equals(r.get("tc_address"))) {
+            store.tx(db -> store.exec(db, "UPDATE exposed_machine SET tc_address = ? WHERE id = ?", address, machineId));
+        }
+        var c = cloudOf(r);
+        if (relay == null) {
+            c.remove("relayUrl");
+        } else {
+            c.put("relayUrl", relay);
+        }
+        store.tx(db -> store.exec(db, "UPDATE exposed_machine SET cloud_json = ? WHERE id = ?",
+                Json.write(c), machineId));
+    }
+
     private void setState(String machineId, String state) {
         var r = row(machineId);
         if (r == null) {
@@ -856,10 +1035,21 @@ final class CloudStarts {
             setState(machineId, "resuming");
             try {
                 client.connect((String) c.get("sandboxId"), SANDBOX_TIMEOUT_SECS);
+                String relay = wantedRelay();
+                if (relay != null) {
+                    try {
+                        checkRelayUrl(relay, false);
+                    } catch (RpcException bad) {
+                        client.pause((String) c.get("sandboxId"));
+                        throw bad;
+                    }
+                }
+                boolean restarted = false;
                 if (!client.keepsMemory()) {
                     // A machine that keeps only its disk runs no intentd after a resume: start it again.
+                    restarted = true;
                     var started = client.run(new Sandbox((String) c.get("sandboxId"), null), "/bin/sh", List.of("-c", START_SCRIPT),
-                            Map.of("INTENT_RELAY_URL", ""), Duration.ofSeconds(120));
+                            Map.of("INTENT_RELAY_URL", relay == null ? "" : relay), Duration.ofSeconds(120));
                     if (!started.success()) {
                         throw failed("intentd could not start in the sandbox (exit " + started.exitCode() + "): " + tail(started.stderr()));
                     }
@@ -868,6 +1058,29 @@ final class CloudStarts {
                             .anyMatch(l -> l.strip().equals("started"))) {
                         LOG.info("cloud machine: intentd started again from the machine's disk");
                     }
+                }
+                // The backend's relay setting reaches the sandbox at each resume (a paused one here): its
+                // tunnel is moved to it and the relay checked.
+                Object had = c.get("relayUrl");
+                if (relay != null || had != null || relayUnsettled.contains(machineId)) {
+                    try {
+                        String address = ensureRelay(client, new Sandbox((String) c.get("sandboxId"), null),
+                                relay, true, false);
+                        relayUnsettled.remove(machineId);
+                        recordRelay(machineId, relay, address);
+                    } catch (RpcException failure) {
+                        relayUnsettled.add(machineId);
+                        LOG.warning("cloud machine: the sandbox could not use the backend's relay");
+                        try {
+                            client.pause((String) c.get("sandboxId"));
+                        } catch (RuntimeException ignored) {
+                            // It stays as it is; the next resume tries again.
+                        }
+                        throw failure;
+                    }
+                }
+                if (restarted) {
+                    LOG.fine("cloud machine: resumed from its disk");
                 }
             } catch (Lost e) {
                 lost(machineId);

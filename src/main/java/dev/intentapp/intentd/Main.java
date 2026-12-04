@@ -283,7 +283,10 @@ public final class Main {
             var specialists = new SpecialistService(store);
             specialists.useSettings(settings);
             specialists.register(router);
-            new SkillService(store, events).register(router);
+            specialists.startWatcher(events);
+            var skillService = new SkillService(store, events);
+            skillService.register(router);
+            skillService.startWatcher();
             var agents = new AgentService(store, events);
             agents.useSettings(settings);
             agents.useNotes(notes);
