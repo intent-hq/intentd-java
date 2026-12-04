@@ -2451,6 +2451,50 @@ public final class AgentService {
         if (!"user".equals(target.get("role"))) {
             throw RpcException.invalidParams("invalid params: agent.editAndRegenerate: messageId " + messageId + " is not a user message (role: " + target.get("role") + ")");
         }
+        // resolve_image_block_references: an image kept from the edited message names its block; it is
+        // read before the transcript is cut.
+        Object imageBlocks = p.get("imageBlocks");
+        if (imageBlocks instanceof List<?> imgs) {
+            var resolved = new ArrayList<Object>();
+            for (int i = 0; i < imgs.size(); i++) {
+                Object o = imgs.get(i);
+                if (!(o instanceof Map<?, ?> img) || !img.containsKey("messageId") && !img.containsKey("blockId")) {
+                    resolved.add(o);
+                    continue;
+                }
+                String refMessage = img.get("messageId") instanceof String m && !m.isEmpty()
+                        ? m
+                        : null;
+                String refBlock = img.get("blockId") instanceof String b && !b.isEmpty()
+                        ? b
+                        : null;
+                if (refMessage == null
+                        || refBlock == null
+                        || img.containsKey("data")
+                        || img.containsKey("attachmentId")) {
+                    throw RpcException.invalidParams("agent.editAndRegenerate: imageBlocks[" + i + "] block reference needs a non-empty `messageId` and `blockId` and no `data` or `attachmentId`");
+                }
+                Object block = new Conversation(store, runtime).fullBlock(id, refMessage, refBlock);
+                String notImage = "agent.editAndRegenerate: imageBlocks[" + i + "] references block " + refBlock + ", which is not an image with stored bytes";
+                if (!(block instanceof Map<?, ?> b) || !"image".equals(b.get("type"))) {
+                    throw RpcException.invalidParams(notImage);
+                }
+                var out = new LinkedHashMap<String, Object>();
+                out.put("type", "image");
+                if (b.get("data") instanceof String d && !d.isBlank()) {
+                    out.put("data", d);
+                } else if (b.get("attachmentId") instanceof String a2 && !a2.isBlank()) {
+                    out.put("attachmentId", a2);
+                } else {
+                    throw RpcException.invalidParams(notImage);
+                }
+                if (b.get("mimeType") instanceof String mime && !mime.isBlank()) {
+                    out.put("mimeType", mime);
+                }
+                resolved.add(out);
+            }
+            imageBlocks = resolved;
+        }
         // Arm force_recreate before stop: the regenerated turn opens a fresh session.
         runtime.forceRecreate.add(id);
         if (runtime.isBusy(id)) {
@@ -2481,8 +2525,8 @@ public final class AgentService {
         send.put("agentId", id);
         send.put("workspaceId", ws);
         send.put("content", content);
-        if (p.get("imageBlocks") != null) {
-            send.put("imageBlocks", p.get("imageBlocks"));
+        if (imageBlocks != null) {
+            send.put("imageBlocks", imageBlocks);
         }
         if (p.get("fileBlocks") != null) {
             send.put("fileBlocks", p.get("fileBlocks"));
@@ -3870,8 +3914,18 @@ public final class AgentService {
                 }
                 case "initialMessage" -> s.initialMessage = optionalString(v, "initialMessage");
                 case "contextReferences" -> s.contextReferences = v;
-                case "imageBlocks" -> s.imageBlocks = v;
-                case "fileBlocks" -> s.fileBlocks = v;
+                case "imageBlocks" -> {
+                    if (v != null) {
+                        Attachments.validate("agent.update", v, null);
+                    }
+                    s.imageBlocks = v;
+                }
+                case "fileBlocks" -> {
+                    if (v != null) {
+                        Attachments.validate("agent.update", null, v);
+                    }
+                    s.fileBlocks = v;
+                }
                 case "isBackground" -> s.isBackground = bool(v, "isBackground");
                 case "notificationsMuted" -> s.notificationsMuted = bool(v, "notificationsMuted");
                 case "pinned" -> s.pinned = bool(v, "pinned");
@@ -4921,16 +4975,15 @@ public final class AgentService {
         String messageId = p.get("messageId") instanceof String m ? m : "user-msg-" + UUID.randomUUID();
         Map<String, Object> metadata = stampPrincipalAttribution(p.get("messageMetadata"));
         metadata = stampDirectCorrelation(metadata, messageId);
-        var block = new LinkedHashMap<String, Object>();
-        block.put("type", "text");
-        block.put("text", content);
-        var blocks = new ArrayList<Map<String, Object>>();
-        blocks.add(block);
+        Object imageBlocks = p.get("imageBlocks");
+        Object fileBlocks = p.get("fileBlocks");
+        Attachments.validate("agent.sendMessage", imageBlocks, fileBlocks);
+        var blocks = Attachments.userBlocks(content, imageBlocks, fileBlocks);
         String now = Ids.now();
         queue.nextSubmissionOrder();
         if (!runtime.tryBegin(id)) {
             // send_message_claimed: the slot is taken, so the send queues.
-            var queued = queue.enqueue(id, messageId, content, null, null, metadata,
+            var queued = queue.enqueue(id, messageId, content, imageBlocks, fileBlocks, metadata,
                     false, true);
             var out = new LinkedHashMap<String, Object>();
             out.put("success", true);
@@ -4942,9 +4995,19 @@ public final class AgentService {
             return out;
         }
         String turnId = "user-msg-" + UUID.randomUUID();
+        List<Object> attached;
+        try {
+            attached = Attachments.promptBlocks(store, imageBlocks, fileBlocks);
+        } catch (RuntimeException e) {
+            runtime.releaseClaim(id);
+            throw e;
+        }
         var message = runtime.appendMessage(id, messageId, "user", blocks, metadata, now);
         store.tx(db -> store.exec(db, "UPDATE agent_session SET updated_at = ? WHERE id = ?", now, id));
         runtime.publishMessageEvents(s.workspaceId, id, message, turnId);
+        if (!attached.isEmpty()) {
+            runtime.pendingAttachments.put(id, attached);
+        }
         runtime.startTurn(s, content, turnId);
         var out = new LinkedHashMap<String, Object>();
         out.put("success", true);
@@ -5215,12 +5278,13 @@ public final class AgentService {
             throw RpcException.invalidParams("invalid params: agent " + id + " is retired; restore it with agent.restore before interacting");
         }
         Map<String, Object> metadata = stampPrincipalAttribution(rawMetadata);
+        Attachments.validate("agent.queueMessage", p.get("imageBlocks"), p.get("fileBlocks"));
         var queued = queue.enqueue(
                 id,
                 messageId != null ? messageId : "user-msg-" + UUID.randomUUID(),
                 content,
-                null,
-                null,
+                p.get("imageBlocks"),
+                p.get("fileBlocks"),
                 metadata,
                 false,
                 true);

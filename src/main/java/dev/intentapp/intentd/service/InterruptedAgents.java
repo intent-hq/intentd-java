@@ -10,7 +10,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -169,6 +171,13 @@ public final class InterruptedAgents {
         };
     }
 
+    /**
+     * {@code startup_resume_candidates}: rows the boot sweep is resuming;
+     * agent.listInterrupted hides them so they never show as manual work
+     * meanwhile.
+     */
+    private final Set<String> reserved = ConcurrentHashMap.newKeySet();
+
     /** The boot sweep: resume every pending row in the background. */
     void startupResume(Object setting) {
         if (!shouldResumeOnStart(setting)) {
@@ -178,6 +187,9 @@ public final class InterruptedAgents {
         if (pending.isEmpty()) {
             return;
         }
+        for (var r : pending) {
+            reserved.add((String) r.get("agent_id"));
+        }
         Thread.ofVirtual()
                 .name("resume-interrupted")
                 .start(() -> {
@@ -186,6 +198,8 @@ public final class InterruptedAgents {
                             resume((String) r.get("agent_id"));
                         } catch (RuntimeException e) {
                             LOG.log(Level.WARNING, "resume-on-start failed for " + r.get("agent_id") + ": " + e.getMessage());
+                        } finally {
+                            reserved.remove((String) r.get("agent_id"));
                         }
                     }
                 });
@@ -195,9 +209,14 @@ public final class InterruptedAgents {
 
     /** {@code agent_list_interrupted}. */
     Map<String, Object> list() {
+        // Snapshot the reservations before reading: a resume may release one meanwhile.
+        var hidden = Set.copyOf(reserved);
         var rows = store.tx(db -> store.rows(db, "SELECT ia.agent_id, ia.workspace_id, ia.prev_status, ia.interrupted_at, ag.name AS agent_name, w.title AS workspace_name " + "FROM interrupted_agent ia INNER JOIN agent_session ag ON ia.agent_id = ag.id LEFT JOIN workspace w ON ia.workspace_id = w.id WHERE ia.resolution = 'pending'"));
         var agentsOut = new ArrayList<Object>();
         for (var r : rows) {
+            if (hidden.contains(r.get("agent_id"))) {
+                continue;
+            }
             var m = new LinkedHashMap<String, Object>();
             m.put("agentId", r.get("agent_id"));
             m.put("workspaceId", r.get("workspace_id"));

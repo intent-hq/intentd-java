@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -395,6 +397,75 @@ final class AgentBindings implements Bindings {
     }
 
     // ---- file attribution (record_agent_file_mutation, monorepo#939) --------------------------------
+
+    static final long ATTACHMENT_COPY_MAX_BYTES = 200L * 1024 * 1024;
+
+    /**
+     * {@code file_get_attachment} / {@code file_ops::get_attachment}: copy a
+     * registered attachment of this workspace from its store into the agent's
+     * checkout under {@code destDir} (default {@code .intent/attachments},
+     * git-ignored), skipped when an identical copy is there; {@code {path,
+     * fileName, size, uploadedAt, mimeType?}} with the path relative to the
+     * checkout.
+     */
+    private Map<String, Object> getAttachment(String attachmentId, String destDir) {
+        var record = runtime.store.tx(db -> runtime.store.findAttachment(db, attachmentId)).orElse(null);
+        if (record == null || !record.workspaceId().equals(session.workspaceId)) {
+            throw RpcException.notFound("unknown attachment id: " + attachmentId);
+        }
+        Path root = workspaceRoot();
+        if (root == null) {
+            throw RpcException.internal("workspace has no resolved filesystem root");
+        }
+        Path src = FileService.resolveWithin(root.toString(), record.storedPath());
+        long srcLen;
+        try {
+            if (!Files.isRegularFile(src)) {
+                throw new IOException("gone");
+            }
+            srcLen = Files.size(src);
+        } catch (IOException e) {
+            throw RpcException.internal("attachment file was deleted from the workspace store: \""
+                    + record.fileName()
+                    + "\" (uploaded "
+                    + record.uploadedAt()
+                    + ") no longer exists on disk. Continue without this file — do not retry the download.");
+        }
+        if (srcLen > ATTACHMENT_COPY_MAX_BYTES) {
+            throw RpcException.invalidParams("attachment-exceeds-cap: " + srcLen + " bytes; limit " + ATTACHMENT_COPY_MAX_BYTES);
+        }
+        String dir = destDir == null ? ".intent/attachments" : destDir;
+        Path dirFull = FileService.resolveWithin(root.toString(), dir);
+        String rel = dir.replaceAll("/+$", "") + "/" + record.fileName();
+        Path dest = FileService.resolveWithin(root.toString(), rel);
+        try {
+            Files.createDirectories(dirFull);
+            Path marker = dirFull.resolve(".gitignore");
+            if (!Files.exists(marker)) {
+                Files.writeString(marker, "*\n");
+            }
+            boolean identical = Files.isRegularFile(dest) && Files.size(dest) == srcLen && Arrays.equals(Files.readAllBytes(src), Files.readAllBytes(dest));
+            if (!identical) {
+                try {
+                    Files.copy(src, dest, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
+                    Files.deleteIfExists(dest);
+                    throw RpcException.internal("failed to copy attachment \"" + record.fileName() + "\": " + e.getMessage());
+                }
+            }
+            var out = new LinkedHashMap<String, Object>();
+            out.put("path", rel);
+            out.put("fileName", record.fileName());
+            out.put("size", Files.size(dest));
+            out.put("uploadedAt", record.uploadedAt());
+            if (record.mimeType() != null) {
+                out.put("mimeType", record.mimeType());
+            }
+            return out;
+        } catch (IOException e) {
+            throw RpcException.internal(e.getMessage());
+        }
+    }
 
     private Path workspaceRoot() {
         var w = runtime.store.tx(db -> runtime.store.findWorkspace(db, session.workspaceId)).orElse(null);
@@ -3925,8 +3996,13 @@ final class AgentBindings implements Bindings {
                 return out;
             }
             case "getAttachment" -> {
-                reqStr(a, "attachmentId", "attachmentId is required");
-                throw new HostError("unsupported: ws.file.getAttachment is not available in this daemon yet");
+                String attachmentId = reqStr(a, "attachmentId", "attachmentId is required");
+                try {
+                    return getAttachment(attachmentId, optStr(a, "destDir"));
+                } catch (RpcException e) {
+                    boolean notFound = e.data() instanceof Map<?, ?> d && "not-found".equals(d.get("code"));
+                    throw new HostError(notFound ? "not found: " + e.getMessage() : errorText(e));
+                }
             }
             case "pull" -> {
                 String from = reqStr(a, "fromAgentId", "fromAgentId and path are required");

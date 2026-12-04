@@ -6,6 +6,7 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.WatchEvent;
 import java.nio.file.WatchKey;
 import java.nio.file.WatchService;
 import java.util.ArrayList;
@@ -16,6 +17,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
@@ -109,6 +111,91 @@ public final class FileWatchers {
 
     private final Store store;
     private final EventBus events;
+
+    /**
+     * One watch service for every workspace (one inotify instance; Linux allows
+     * 128 per user by default), as intentd's shared watch hub; each key's
+     * directory and the watches that registered it.
+     */
+    private WatchService shared;
+
+    private final Map<WatchKey, Set<Watch>> owners = new ConcurrentHashMap<>();
+    private final Map<WatchKey, Path> keyDirs = new ConcurrentHashMap<>();
+
+    private synchronized WatchService shared() throws IOException {
+        if (shared == null) {
+            shared = FileSystems.getDefault().newWatchService();
+            Thread.ofVirtual()
+                    .name("file-watch")
+                    .start(this::dispatch);
+        }
+        return shared;
+    }
+
+    /**
+     * Drop {@code w}'s use of {@code key}; the key is cancelled when no watch
+     * uses it.
+     */
+    private void release(WatchKey key, Watch w) {
+        var set = owners.get(key);
+        if (set != null) {
+            set.remove(w);
+            if (set.isEmpty()) {
+                owners.remove(key);
+                keyDirs.remove(key);
+                key.cancel();
+            }
+        }
+    }
+
+    /** The dispatcher: raw events to their watches, then each watch's due flush. */
+    private void dispatch() {
+        while (true) {
+            long next = Long.MAX_VALUE;
+            for (Watch w : watches.values()) {
+                next = Math.min(next, w.nextDeadline());
+            }
+            long wait = next == Long.MAX_VALUE ? 1000 : Math.max(1, next - System.currentTimeMillis());
+            WatchKey key;
+            try {
+                key = shared.poll(wait, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException | ClosedWatchServiceException e) {
+                return;
+            }
+            while (key != null) {
+                var events = key.pollEvents();
+                Path dir = keyDirs.get(key);
+                var set = owners.get(key);
+                if (set != null && dir != null) {
+                    for (Watch w : set) {
+                        try {
+                            w.ingest(dir, events);
+                        } catch (RuntimeException e) {
+                            LOG.warning("file watcher: an event could not be handled: " + e.getMessage());
+                        }
+                    }
+                }
+                if (!key.reset()) {
+                    var gone = owners.remove(key);
+                    keyDirs.remove(key);
+                    if (gone != null) {
+                        for (Watch w : gone) {
+                            w.keys.remove(key);
+                        }
+                    }
+                }
+                key = shared.poll();
+            }
+            for (Watch w : watches.values()) {
+                try {
+                    w.afterBatch();
+                } catch (RuntimeException e) {
+                    LOG.warning("file watcher: a flush failed: " + e.getMessage());
+                }
+            }
+        }
+    }
+
     private final Map<String, Watch> watches = new ConcurrentHashMap<>();
 
     /**
@@ -225,13 +312,9 @@ public final class FileWatchers {
             if (old != null) {
                 old.close();
             }
-            try {
-                var w = new Watch(ws, root);
-                watches.put(ws, w);
-                w.begin();
-            } catch (IOException e) {
-                LOG.warning("file watcher: could not watch a workspace: " + e.getMessage());
-            }
+            var w = new Watch(ws, root);
+            watches.put(ws, w);
+            w.begin();
         }
     }
 
@@ -400,8 +483,7 @@ public final class FileWatchers {
     private final class Watch {
         final String ws;
         final Path root;
-        final WatchService service;
-        final Map<WatchKey, Path> dirs = new ConcurrentHashMap<>();
+        final List<WatchKey> keys = new CopyOnWriteArrayList<>();
         final Map<String, Pending> pending = new HashMap<>();
         final Matcher matcher;
         long burstUntil;
@@ -450,10 +532,9 @@ public final class FileWatchers {
             return false;
         }
 
-        Watch(String ws, Path root) throws IOException {
+        Watch(String ws, Path root) {
             this.ws = ws;
             this.root = root;
-            this.service = FileSystems.getDefault().newWatchService();
             this.matcher = new Matcher(root);
         }
 
@@ -477,27 +558,28 @@ public final class FileWatchers {
                             register(this.commonDir);
                             registerRefs(this.commonDir.resolve("refs"));
                         }
-                        loop();
                     });
         }
 
         void close() {
             closed = true;
-            try {
-                service.close();
-            } catch (IOException ignored) {
-                // Closed.
+            for (WatchKey key : keys) {
+                release(key, this);
             }
+            keys.clear();
         }
 
         private void register(Path dir) {
-            if (dir == null || !Files.isDirectory(dir)) {
+            if (closed || dir == null || !Files.isDirectory(dir)) {
                 return;
             }
             try {
-                dirs.put(dir.register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY), dir);
+                WatchKey key = dir.register(shared(), ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);
+                keyDirs.put(key, dir);
+                owners.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet()).add(this);
+                keys.add(key);
             } catch (IOException | ClosedWatchServiceException e) {
-                // A directory that cannot be watched (gone, or the inotify limit) is skipped.
+                // A directory that cannot be watched (gone, or the inotify watch limit) is skipped.
             }
         }
 
@@ -537,39 +619,31 @@ public final class FileWatchers {
             return String.join("/", parts);
         }
 
-        private void loop() {
-            while (!closed) {
-                long wait;
-                synchronized (pending) {
-                    long next = pending.values()
-                                       .stream()
-                                       .mapToLong(Pending::deadline)
-                                       .min()
-                                       .orElse(Long.MAX_VALUE);
-                    wait = next == Long.MAX_VALUE ? 1000 : Math.max(1, next - System.currentTimeMillis());
-                }
-                WatchKey key;
-                try {
-                    key = service.poll(wait, TimeUnit.MILLISECONDS);
-                } catch (InterruptedException | ClosedWatchServiceException e) {
-                    break;
-                }
-                while (key != null) {
-                    ingest(key);
-                    key = service.poll();
-                }
-                if (gitTouched) {
-                    gitTouched = false;
-                    onGitMetadata.accept(ws);
-                }
-                flushDue();
+        /** The earliest pending debounce deadline, or Long.MAX_VALUE. */
+        long nextDeadline() {
+            synchronized (pending) {
+                return pending.values()
+                              .stream()
+                              .mapToLong(Pending::deadline)
+                              .min()
+                              .orElse(Long.MAX_VALUE);
             }
-            flushAll();
         }
 
-        private void ingest(WatchKey key) {
-            Path dir = dirs.get(key);
-            for (var e : key.pollEvents()) {
+        /** After a batch of raw events: the git trigger, then the due paths. */
+        void afterBatch() {
+            if (gitTouched) {
+                gitTouched = false;
+                onGitMetadata.accept(ws);
+            }
+            flushDue();
+        }
+
+        void ingest(Path dir, List<WatchEvent<?>> events) {
+            if (closed) {
+                return;
+            }
+            for (var e : events) {
                 if (e.kind() == OVERFLOW || dir == null) {
                     continue;
                 }
@@ -604,9 +678,6 @@ public final class FileWatchers {
                             : action;
                     pending.put(rel, new Pending(merged, deadline));
                 }
-            }
-            if (!key.reset()) {
-                dirs.remove(key);
             }
         }
 
@@ -647,18 +718,6 @@ public final class FileWatchers {
             }
             for (var e : byDir.entrySet()) {
                 publishBurst(e.getKey(), e.getValue());
-            }
-        }
-
-        private void flushAll() {
-            List<Entry<String, Pending>> all;
-            synchronized (pending) {
-                all = new ArrayList<>(pending.entrySet());
-                pending.clear();
-            }
-            for (var e : all) {
-                publish(e.getKey(),
-                        e.getValue().action());
             }
         }
 

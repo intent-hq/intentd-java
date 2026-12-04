@@ -433,6 +433,12 @@ final class AgentRuntime {
     final Set<String> prependPending = ConcurrentHashMap.newKeySet();
 
     /**
+     * The next turn's attachment blocks (images, file notices), taken when its
+     * prompt is built.
+     */
+    final Map<String, List<Object>> pendingAttachments = new ConcurrentHashMap<>();
+
+    /**
      * Unarchives a turn's archived workspace (set by the agent service); true
      * when it flipped it.
      */
@@ -526,6 +532,14 @@ final class AgentRuntime {
     /** {@code try_begin_turn}: claim the agent's turn slot; false when busy. */
     boolean tryBegin(String agentId) {
         return busy.add(agentId);
+    }
+
+    /**
+     * Give back a slot {@link #tryBegin} claimed when the send fails before its
+     * turn starts.
+     */
+    void releaseClaim(String agentId) {
+        busy.remove(agentId);
     }
 
     /** The agents with a claimed turn slot. */
@@ -2354,6 +2368,10 @@ final class AgentRuntime {
             block.put("type", "text");
             block.put("text", buildTurnPrompt(s, text));
             prompt.add(block);
+            var attached = pendingAttachments.remove(s.id);
+            if (attached != null) {
+                prompt.addAll(attached);
+            }
             if (unarchivedNow) {
                 // The one-shot prompt notice of the turn that unarchived its workspace.
                 var notice = new LinkedHashMap<String, Object>();
@@ -2688,6 +2706,7 @@ final class AgentRuntime {
         }
         queue.finishDraining(s.id);
         queue.publishUpdated(s.id, s.workspaceId);
+        queueAttachments(s.id, List.of(next));
         startTurn(s, next.content, next.turnId);
     }
 
@@ -2713,7 +2732,26 @@ final class AgentRuntime {
         }
         queue.finishDraining(s.id);
         queue.publishUpdated(s.id, s.workspaceId);
+        queueAttachments(s.id, entries);
         startTurn(s, combinedPrompt(entries), combinedTurn);
+    }
+
+    /**
+     * The drained entries' attachments for the turn's prompt; an unreadable one
+     * is dropped with a warning.
+     */
+    private void queueAttachments(String agentId, List<QueuedMessage> entries) {
+        var all = new ArrayList<Object>();
+        for (var e : entries) {
+            try {
+                all.addAll(Attachments.promptBlocks(store, e.imageBlocks, e.fileBlocks));
+            } catch (RuntimeException ex) {
+                LOG.warning("a queued message's attachment could not be read: " + ex.getMessage());
+            }
+        }
+        if (!all.isEmpty()) {
+            pendingAttachments.put(agentId, all);
+        }
     }
 
     /** {@code flush_combined_prompt}: wire-only, never stored. */
@@ -2847,6 +2885,9 @@ final class AgentRuntime {
         }
         var blocks = new ArrayList<Map<String, Object>>();
         blocks.add(block);
+        // The queued attachments stay on the stored row.
+        var attachmentBlocks = Attachments.userBlocks(m.content, m.imageBlocks, m.fileBlocks);
+        blocks.addAll(attachmentBlocks.subList(1, attachmentBlocks.size()));
         String now = Ids.now();
         var message = appendMessage(s.id, "user-msg-" + UUID.randomUUID(), "user", blocks,
                 m.messageMetadata instanceof Map<?, ?> md ? (Map<String, Object>) md : null, now);
