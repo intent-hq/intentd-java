@@ -12,9 +12,14 @@ import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -22,13 +27,17 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
+import dev.intentapp.intentd.rpc.Router.Handler;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitLabAuth.Host;
+import dev.intentapp.intentd.service.WorkspaceService.Qualified;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -44,11 +53,18 @@ import dev.intentapp.intentd.store.Store;
  * {status: "unavailable", reason}}; a stale or foreign reference is -32003
  * "Repository checkout unavailable".
  *
- * <p>Port differences: there is no GitLab repository cache yet, so a {@code
- * cached: true} branch page reads the provider (as intentd does on a cache
- * miss). The settled-connection and lifecycle fences of intentd are reduced
- * to a recheck of the caller's host role and the configured instance on
- * each bound request.
+ * <p>{@code warm} fetches an observed selection into the qualified cache
+ * ({@code <cache root>/qualified/<digest>}); {@code workspace.create} with
+ * {@code repositoryCheckout} checks the selection out at {@code
+ * <root>/<id>/<project>} (direct clone or from that cache) on the workspace
+ * branch; {@code git.fetch} / {@code git.push} of such a workspace use the
+ * native credential. Transfers use git over HTTPS with a one-shot {@code
+ * oauth2} credential helper, no redirects and no inherited helpers.
+ *
+ * <p>Port differences: intentd speaks the smart HTTP protocol itself; the
+ * port runs git with the credential helper. intentd's settled-connection and
+ * lifecycle fences are reduced to a recheck of the caller's host role and
+ * the configured instance on each bound request.
  */
 final class GitLabCheckout {
     static final long TTL_MS = 600_000;
@@ -65,9 +81,12 @@ final class GitLabCheckout {
             .followRedirects(Redirect.NEVER)
             .build();
 
-    GitLabCheckout(Store store, GitLabAuth gitlab) {
+    private final Supplier<Path> cacheParent;
+
+    GitLabCheckout(Store store, GitLabAuth gitlab, Supplier<Path> cacheParent) {
         this.store = store;
         this.gitlab = gitlab;
+        this.cacheParent = cacheParent;
     }
 
     // ---- errors and outcomes -----------------------------------------------------------------
@@ -181,6 +200,14 @@ final class GitLabCheckout {
                         throw RpcException.invalidParams("invalid type: " + serdeKind(v) + ", expected a boolean");
                     }
                 }
+                case 'm' -> {
+                    if (!(v instanceof String mode)) {
+                        throw RpcException.invalidParams("invalid type: " + serdeKind(v) + ", expected string or map");
+                    }
+                    if (!mode.equals("direct") && !mode.equals("cached")) {
+                        throw RpcException.invalidParams("unknown variant `" + mode + "`, expected `direct` or `cached`");
+                    }
+                }
                 default -> {
                     if (v instanceof Long l) {
                         if (l < 0 || l > 0xFFFF_FFFFL) {
@@ -243,6 +270,18 @@ final class GitLabCheckout {
 
         /** The provider page a cursor names: it must belong to this scope. */
         synchronized Integer page(String scope, String cursor) {
+            Object v = cursorValue(scope, cursor);
+            if (v != null && !(v instanceof Integer)) {
+                throw RpcException.invalidParams("invalid params: checkout cursor belongs to another connection, project or search");
+            }
+            return (Integer) v;
+        }
+
+        /**
+         * The stored value of a cursor of this scope (a page number or a cache
+         * position).
+         */
+        synchronized Object cursorValue(String scope, String cursor) {
             if (cursor == null) {
                 return null;
             }
@@ -250,10 +289,10 @@ final class GitLabCheckout {
             if (c == null || !c[0].equals(scope)) {
                 throw RpcException.invalidParams("invalid params: checkout cursor belongs to another connection, project or search");
             }
-            return (Integer) c[1];
+            return c[1];
         }
 
-        synchronized String nextCursor(String scope, Integer page) {
+        synchronized String nextCursor(String scope, Object page) {
             if (page == null) {
                 return null;
             }
@@ -329,6 +368,22 @@ final class GitLabCheckout {
         router.register("sourceControl.checkout.release", (p, c) -> release(p, c));
         router.register("sourceControl.checkout.namespaces", (p, c) -> namespaces(p, c));
         router.register("sourceControl.checkout.repoConfig", (p, c) -> repoConfig(p, c));
+        router.register("sourceControl.checkout.warm", (p, c) -> warm(p, c));
+        for (String method : List.of("git.fetch", "git.push")) {
+            Handler original = router.handler(method);
+            if (original != null) {
+                router.register(method,
+                        (p, c) -> {
+                            String token = nativeToken(p);
+                            return token == null ? original.handle(p, c) : ScopedValue.where(GitRemoteOps.NATIVE_TOKEN, token).call(() -> original.handle(p, c));
+                        });
+            }
+        }
+        Handler create = router.handler("workspace.create");
+        if (create != null) {
+            router.register("workspace.create",
+                    (p, c) -> p.raw().get("repositoryCheckout") == null ? create.handle(p, c) : qualifiedCreate(p, c, create));
+        }
         router.register("sourceControl.checkout.createProject", (p, c) -> createProject(p, c));
     }
 
@@ -529,7 +584,17 @@ final class GitLabCheckout {
         }
         boolean cached = Boolean.TRUE.equals(q.get("cached"));
         String[] scope = pageScope(path, q.get("query"), q.get("limit"), cached);
-        Integer page = lease.page(scope[0], (String) q.get("cursor"));
+        Object position = lease.cursorValue(scope[0], (String) q.get("cursor"));
+        if (cached && (position == null || position instanceof String)) {
+            var page = cachedBranches(lease, path, project, scope, (String) position);
+            if (page != null) {
+                return ready(page);
+            }
+            if (position != null) {
+                throw RpcException.invalidParams("invalid params: cached branch cursor has expired");
+            }
+        }
+        Integer page = position instanceof Integer n ? n : null;
         var params = new ArrayList<String[]>();
         if (!scope[1].isEmpty()) {
             params.add(new String[] {"search", "^" + scope[1]});
@@ -750,6 +815,528 @@ final class GitLabCheckout {
         return new LinkedHashMap<>();
     }
 
+    // ---- the qualified repository cache ---------------------------------------------------------
+
+    static final Field[] SELECTION = {
+        new Field("checkoutId", 's', true),
+        new Field("revision", 's', true),
+        new Field("projectPath", 's', true),
+        new Field("branch", 's', true),
+        new Field("commitSha", 's', true),
+        new Field("mode", 'm', true)
+    };
+
+    /**
+     * {@code NativeCheckoutSource::https}: an HTTPS clone URL without
+     * credentials or ambiguous segments.
+     */
+    static void httpsSource(String url) {
+        String lower = url.toLowerCase(Locale.ROOT);
+        boolean bad = !url.startsWith("https://") || url.chars().anyMatch(ch ->
+                Character.isISOControl(ch)
+                        || Character.isWhitespace(ch)
+                        || ch == '@'
+                        || ch == '?'
+                        || ch == '#'
+                        || ch == '\\')
+                || List.of("%2e", "%2f", "%5c", "%25", "%00")
+                .stream()
+                .anyMatch(lower::contains);
+        if (!bad) {
+            String path = URI.create(url).getRawPath();
+            for (String seg : path.substring(path.isEmpty() ? 0 : 1).split("/", -1)) {
+                if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) {
+                    bad = true;
+                }
+            }
+        }
+        if (bad) {
+            throw unavailable();
+        }
+    }
+
+    /**
+     * {@code QualifiedRepositoryCache::new}: {@code <cache
+     * root>/qualified/<sha-256 of the connection and URL>}.
+     */
+    Path qualifiedCache(Lease lease, String url, String token) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            digest.update("intent-qualified-repository-cache-v1".getBytes(StandardCharsets.UTF_8));
+            String key = lease.instance + "\n" + Sharing.hashSecret(token);
+            for (String v : List.of(key, url)) {
+                byte[] b = v.getBytes(StandardCharsets.UTF_8);
+                digest.update(ByteBuffer.allocate(8)
+                        .putLong(b.length)
+                        .array());
+                digest.update(b);
+            }
+            String name = HexFormat.of().formatHex(digest.digest());
+            return RepoCache.cacheRoot(cacheParent.get())
+                    .resolve("qualified")
+                    .resolve(name);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * The one-shot helper answering {@code oauth2} and the token in {@code
+     * INTENT_GITLAB_CHECKOUT_TOKEN}.
+     */
+    static final String CREDENTIAL_HELPER = "credential.helper=!f() { test \"$1\" = get || exit 0; printf 'username=oauth2\\npassword=%s\\n' \"$INTENT_GITLAB_CHECKOUT_TOKEN\"; }; f";
+
+    /** A git result: exit code and the error text. */
+    record Git(int code, String out, String err) {}
+
+    /**
+     * Runs git with the original GitLab credential through a one-shot
+     * helper ({@code oauth2} and the token), no prompts, no redirects and
+     * no inherited helpers.
+     */
+    static Git git(Path dir, String token, String... args) {
+        var cmd = new ArrayList<String>(
+                List.of(
+                        "git",
+                        "-C",
+                        dir.toString(),
+                        "-c",
+                        "credential.helper=",
+                        "-c",
+                        CREDENTIAL_HELPER,
+                        "-c",
+                        "http.followRedirects=false",
+                        "-c",
+                        "protocol.allow=never",
+                        "-c",
+                        "protocol.https.allow=always",
+                        "-c",
+                        "protocol.file.allow=always"));
+        cmd.addAll(List.of(args));
+        var pb = new ProcessBuilder(cmd);
+        pb.environment().put("LC_ALL", "C");
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        pb.environment().remove("GIT_ASKPASS");
+        pb.environment().remove("SSH_ASKPASS");
+        if (token != null) {
+            pb.environment().put("INTENT_GITLAB_CHECKOUT_TOKEN", token);
+        }
+        try {
+            Process proc = pb.start();
+            proc.getOutputStream().close();
+            var err = new String[1];
+            Thread t = Thread.ofVirtual().start(() -> {
+                try {
+                    err[0] = new String(proc.getErrorStream().readAllBytes(), StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    err[0] = "";
+                }
+            });
+            String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            boolean done = proc.waitFor(300, TimeUnit.SECONDS);
+            if (!done) {
+                proc.destroyForcibly();
+            }
+            t.join();
+            return new Git(done ? proc.exitValue() : -1, out,
+                    err[0] == null ? "" : err[0]);
+        } catch (IOException e) {
+            return new Git(-1, "", e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new Git(-1, "", "interrupted");
+        }
+    }
+
+    /**
+     * {@code reject_transport_overrides}: URL rewrites, extra headers, proxies
+     * or TLS overrides refuse.
+     */
+    static void rejectTransportOverrides(Path dir) {
+        var r = git(dir, null, "config", "--list");
+        for (String line : r.out().split("\n")) {
+            String name = line.contains("=") ? line.substring(0, line.indexOf('=')).toLowerCase(Locale.ROOT) : line.toLowerCase(Locale.ROOT);
+            if (name.startsWith("url.") && (name.endsWith(".insteadof") || name.endsWith(".pushinsteadof"))
+                    || name.startsWith("http.")
+                            && (name.endsWith("extraheader") || name.endsWith("proxy") || name.endsWith("sslverify"))) {
+                throw unavailable();
+            }
+        }
+    }
+
+    /** A failed native transfer: a refused credential, else the generic refusal. */
+    static RpcException transferFailure(Git r) {
+        String e = r.err();
+        if (e.contains("Authentication failed") || e.contains("could not read Username") || e.contains("The requested URL returned error: 40")) {
+            return RpcException.internal("The original repository connection was refused");
+        }
+        return RpcException.internal("Qualified repository cache unavailable");
+    }
+
+    /**
+     * {@code fetch_exact} into {@code repo}: the selected branch from the
+     * original source, which must still carry the selected commit.
+     */
+    static void fetchExact(Path repo, String url, String branch,
+                           String sha, String token) {
+        rejectTransportOverrides(repo);
+        var r = git(repo, token, "fetch", "--no-tags", "--prune", url,
+                "+refs/heads/" + branch + ":refs/remotes/origin/" + branch);
+        if (r.code() != 0) {
+            throw transferFailure(r);
+        }
+        if (git(repo, null, "cat-file", "-e", sha + "^{commit}").code() != 0) {
+            throw unavailable();
+        }
+    }
+
+    /**
+     * {@code QualifiedRepositoryCache::ensure}: clone or refresh the cache to
+     * hold the selection.
+     */
+    void ensureCache(Path cache, String url, String branch,
+                     String sha, String token) {
+        RepoCache.withLock(cache, () -> {
+            try {
+                if (Files.isDirectory(cache.resolve("objects")) || Files.isDirectory(cache.resolve(".git"))) {
+                    String origin = git(cache, null, "config", "--get", "remote.origin.url")
+                            .out()
+                            .strip();
+                    if (!origin.equals(url)) {
+                        throw unavailable();
+                    }
+                    boolean valid = git(cache, null, "cat-file", "-e", sha + "^{commit}").code() == 0 && git(cache, null, "rev-parse", "refs/remotes/origin/" + branch)
+                            .out()
+                            .strip()
+                            .equals(sha);
+                    if (valid && RepoCache.isFresh(cache, RepoCache.freshTtl())) {
+                        return null;
+                    }
+                    fetchExact(cache, url, branch, sha, token);
+                } else {
+                    Files.createDirectories(cache);
+                    if (git(cache, null, "init", "--bare", "-q").code() != 0 || git(cache, null, "remote", "add", "origin", url).code() != 0) {
+                        RepoCache.removeTree(cache);
+                        throw unavailable();
+                    }
+                    try {
+                        fetchExact(cache, url, branch, sha, token);
+                    } catch (RuntimeException e) {
+                        RepoCache.removeTree(cache);
+                        throw e;
+                    }
+                }
+                RepoCache.markFresh(cache);
+                return null;
+            } catch (IOException e) {
+                throw unavailable();
+            }
+        });
+    }
+
+    /**
+     * {@code warm}: the selection observed on this lease, fetched into the
+     * qualified cache.
+     */
+    private Object warm(Params p, Connection c) {
+        var q = dto(p.raw(), SELECTION);
+        Lease lease = bind(c, (String) q.get("checkoutId"),
+                (String) q.get("revision"));
+        String path = (String) q.get("projectPath");
+        Map<String, Object> project;
+        try {
+            project = loadProject(lease, path);
+        } catch (Failed f) {
+            return unavailable(f.reason);
+        }
+        String branch = (String) q.get("branch");
+        String sha = (String) q.get("commitSha");
+        checkedSelection(lease, path, branch, sha);
+        String url = (String) project.get("cloneUrl");
+        httpsSource(url);
+        String token;
+        try {
+            token = gitlab.proofToken(lease.host);
+        } catch (RpcException e) {
+            return unavailable("not-connected");
+        }
+        ensureCache(qualifiedCache(lease, url, token), url, branch, sha, token);
+        bind(c, (String) q.get("checkoutId"),
+                (String) q.get("revision"));
+        var value = new LinkedHashMap<String, Object>();
+        value.put("projectPath", path);
+        value.put("branch", branch);
+        value.put("commitSha", sha);
+        value.put("cached", true);
+        return ready(value);
+    }
+
+    // ---- qualified workspace creation ----------------------------------------------------------
+
+    /**
+     * The native credential for {@code git.fetch} / {@code git.push} of a
+     * workspace created from a qualified checkout whose origin is still the
+     * recorded HTTPS source under the configured instance; null otherwise.
+     */
+    private String nativeToken(Params p) {
+        if (!(p.raw().get("workspaceId") instanceof String id)) {
+            return null;
+        }
+        var w = store.tx(db -> store.findWorkspace(db, id));
+        if (w.isEmpty()) {
+            return null;
+        }
+        Path wt = GitService.worktreePath(w.get());
+        if (wt == null || !Files.isDirectory(wt)) {
+            return null;
+        }
+        String source = git(wt, null, "config", "--get", "intent.nativeCheckoutSource")
+                .out()
+                .strip();
+        String origin = git(wt, null, "config", "--get", "remote.origin.url")
+                .out()
+                .strip();
+        if (source.isEmpty() || !source.equals(origin)) {
+            return null;
+        }
+        String instance;
+        Host host;
+        try {
+            instance = gitlab.checkoutInstance();
+            host = gitlab.resolve(null, null);
+        } catch (RpcException e) {
+            return null;
+        }
+        if (!source.startsWith(instance.replaceAll("/+$", "") + "/")) {
+            return null;
+        }
+        try {
+            return gitlab.proofToken(host);
+        } catch (RpcException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@code create::shape}: no other repository source, checkout path or
+     * isolation flag.
+     */
+    static void shape(Map<String, Object> raw) {
+        for (String k : List.of(
+                "githubUrl",
+                "repositoryPath",
+                "repositoryOwner",
+                "repositoryName",
+                "worktreePath",
+                "clonePath",
+                "baseRef",
+                "baseCommitSha",
+                "remote",
+                "path")) {
+            if (raw.get(k) != null) {
+                throw RpcException.invalidParams("invalid params: repositoryCheckout cannot be combined with another repository source or checkout path");
+            }
+        }
+        for (String k : List.of("isRemote", "isNewRepo", "skipIsolation", "skipWorktree")) {
+            if (Boolean.TRUE.equals(raw.get(k))) {
+                throw RpcException.invalidParams("invalid params: repositoryCheckout cannot be combined with another repository source or checkout path");
+            }
+        }
+        if (raw.get("branch") instanceof String b) {
+            try {
+                validSelection(b, "0".repeat(40));
+            } catch (RpcException e) {
+                throw RpcException.invalidParams("invalid params: invalid workspace branch");
+            }
+        }
+    }
+
+    /**
+     * {@code workspace.create} with {@code repositoryCheckout}: the selection
+     * must match this connection's capture; the workspace checkout is the
+     * selected branch and commit (direct clone, or from the qualified cache),
+     * on the workspace branch. A service failure is refused as -32003
+     * "Repository checkout unavailable".
+     */
+    private Object qualifiedCreate(Params p, Connection c, Handler create) {
+        if (!(p.raw().get("repositoryCheckout") instanceof Map<?, ?> rc)) {
+            throw RpcException.invalidParams("invalid params: invalid type: " + serdeKind(p.raw().get("repositoryCheckout")) + ", expected struct CheckoutSelection");
+        }
+        @SuppressWarnings("unchecked")
+        var q = dto((Map<String, Object>) rc, SELECTION);
+        shape(p.raw());
+        Lease lease = bind(c, (String) q.get("checkoutId"),
+                (String) q.get("revision"));
+        String path = (String) q.get("projectPath");
+        String branch = (String) q.get("branch");
+        String sha = (String) q.get("commitSha");
+        boolean cached = "cached".equals(q.get("mode"));
+        Map<String, Object> project;
+        try {
+            project = loadProject(lease, path);
+        } catch (Failed f) {
+            throw unavailable();
+        }
+        checkedSelection(lease, path, branch, sha);
+        String url = (String) project.get("cloneUrl");
+        String name = (String) project.get("name");
+        var params = new LinkedHashMap<String, Object>(p.raw());
+        params.remove("repositoryCheckout");
+        if (params.get("idempotencyKey") instanceof String key) {
+            params.put("idempotencyKey", idempotencyKey(lease, path, branch, sha, cached, key));
+        }
+        var plan = new Qualified() {
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public String branch() {
+                return branch;
+            }
+
+            @Override
+            public String sha() {
+                return sha;
+            }
+
+            @Override
+            public void provision(Path checkout, String workspaceBranch, CreateProgress progress) {
+                bind(c, lease.id, lease.revision);
+                checkedSelection(lease, path, branch, sha);
+                httpsSource(url);
+                String token;
+                try {
+                    token = gitlab.proofToken(lease.host);
+                } catch (RpcException e) {
+                    throw unavailable();
+                }
+                if (progress != null) {
+                    progress.milestone("receiving", 5, cached ? "Preparing repository cache..." : "Cloning repository...");
+                }
+                provisionCheckout(lease, checkout, url, branch, sha, cached,
+                        token);
+                bind(c, lease.id, lease.revision);
+                if (progress != null) {
+                    progress.milestone("checkout", 88, "Checking out selected branch...");
+                }
+                workspaceBranch(checkout, workspaceBranch, sha, url);
+                bind(c, lease.id, lease.revision);
+            }
+        };
+        try {
+            return ScopedValue.where(WorkspaceService.QUALIFIED, plan).call(() -> create.handle(new Params(params), c));
+        } catch (RpcException e) {
+            if (e.code() == RpcException.INVALID_PARAMS) {
+                throw e;
+            }
+            throw unavailable();
+        }
+    }
+
+    /**
+     * {@code Plan::idempotency_key}: the caller's key bound to this lease and
+     * selection.
+     */
+    static String idempotencyKey(Lease lease, String path, String branch,
+            String sha, boolean cached, String key) {
+        try {
+            var digest = MessageDigest.getInstance("SHA-256");
+            for (String part : List.of(lease.id, lease.revision, path, branch, sha, key)) {
+                byte[] b = part.getBytes(StandardCharsets.UTF_8);
+                digest.update(ByteBuffer.allocate(8)
+                        .putLong(b.length)
+                        .array());
+                digest.update(b);
+            }
+            digest.update((byte) (cached ? 1 : 0));
+            return "native-checkout:" + Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString(digest.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * {@code clone_exact} (direct) or the qualified cache's {@code checkout}:
+     * a new repository at {@code checkout} on the selected branch at the
+     * selected commit, with {@code origin} the clone URL.
+     */
+    void provisionCheckout(
+            Lease lease,
+            Path checkout,
+            String url,
+            String branch,
+            String sha,
+            boolean cached,
+            String token) {
+        if (Files.exists(checkout)) {
+            throw unavailable();
+        }
+        try {
+            Files.createDirectories(checkout);
+        } catch (IOException e) {
+            throw unavailable();
+        }
+        if (git(checkout, null, "init", "-q").code() != 0 || git(checkout, null, "remote", "add", "origin", url).code() != 0) {
+            throw unavailable();
+        }
+        if (cached) {
+            var cache = qualifiedCache(lease, url, token);
+            ensureCache(cache, url, branch, sha, token);
+            RepoCache.withLock(cache,
+                    () -> {
+                        var r = git(checkout, null, "fetch", "-q", "--no-tags",
+                                cache.toString(), "+refs/remotes/origin/" + branch + ":refs/remotes/origin/" + branch);
+                        if (r.code() != 0) {
+                            throw unavailable();
+                        }
+                        return null;
+                    });
+            if (git(checkout, null, "cat-file", "-e", sha + "^{commit}").code() != 0) {
+                throw unavailable();
+            }
+        } else {
+            fetchExact(checkout, url, branch, sha, token);
+        }
+        if (git(checkout, null, "update-ref", "refs/heads/" + branch, sha).code() != 0
+                || git(checkout, null, "symbolic-ref", "HEAD", "refs/heads/" + branch).code() != 0
+                || git(checkout, null, "reset", "-q", "--hard").code() != 0
+                || !git(checkout, null, "rev-parse", "HEAD")
+                        .out()
+                        .strip()
+                        .equals(sha)) {
+            throw unavailable();
+        }
+    }
+
+    /**
+     * The workspace branch at the selected commit, checked out, and the native
+     * source recorded.
+     */
+    static void workspaceBranch(Path checkout, String workspaceBranch, String sha,
+            String url) {
+        var existing = git(checkout, null, "rev-parse", "--verify", "-q",
+                "refs/heads/" + workspaceBranch);
+        if (existing.code() == 0) {
+            if (!existing.out()
+                         .strip()
+                         .equals(sha)) {
+                throw unavailable();
+            }
+        } else if (git(checkout, null, "branch", workspaceBranch, sha).code() != 0) {
+            throw unavailable();
+        }
+        if (git(checkout, null, "symbolic-ref", "HEAD", "refs/heads/" + workspaceBranch).code() != 0 || git(checkout, null, "config", "intent.nativeCheckoutSource", url).code() != 0 || !git(checkout, null, "rev-parse", "HEAD")
+                .out()
+                .strip()
+                .equals(sha)) {
+            throw unavailable();
+        }
+    }
+
     /** {@code require_owner}: creation acts with the owner's GitLab credential. */
     private static void requireOwner(Lease lease) {
         if (!lease.role.equals("owner")) {
@@ -909,6 +1496,114 @@ final class GitLabCheckout {
         }
         lease.remember(project);
         return ready(Map.of("project", project));
+    }
+
+    /**
+     * The {@code cached: true} branch page from the qualified cache: remote
+     * branches sorted by name, filtered by the query prefix, paged by a
+     * cursor bound to the cache's branch set; null on a cache miss or a busy
+     * cache.
+     */
+    private Map<String, Object> cachedBranches(Lease lease, String path, Map<String, Object> project,
+            String[] scope, String position) {
+        String url = (String) project.get("cloneUrl");
+        String token;
+        try {
+            token = gitlab.proofToken(lease.host);
+        } catch (RpcException e) {
+            return null;
+        }
+        Path cache = qualifiedCache(lease, url, token);
+        var lock = RepoCache.lockFor(cache);
+        if (!Files.isDirectory(cache) || !lock.tryLock()) {
+            return null;
+        }
+        var branches = new ArrayList<String[]>();
+        try {
+            if (!url.equals(git(cache, null, "config", "--get", "remote.origin.url")
+                    .out()
+                    .strip())) {
+                throw unavailable();
+            }
+            var refs = git(cache, null, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin");
+            if (refs.code() != 0) {
+                return null;
+            }
+            for (String line : refs.out().split("\n")) {
+                String[] parts = line.split(" ");
+                if (parts.length == 2 && parts[0].startsWith("refs/remotes/origin/") && !parts[0].equals("refs/remotes/origin/HEAD")) {
+                    branches.add(new String[] {parts[0].substring("refs/remotes/origin/".length()), parts[1]});
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+        branches.sort((a, b) -> a[0].compareTo(b[0]));
+        String digest;
+        try {
+            var d = MessageDigest.getInstance("SHA-256");
+            for (String[] br : branches) {
+                byte[] name = br[0].getBytes(StandardCharsets.UTF_8);
+                d.update(ByteBuffer.allocate(8)
+                        .putLong(name.length)
+                        .array());
+                d.update(name);
+                d.update(br[1].getBytes(StandardCharsets.UTF_8));
+            }
+            digest = Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString(d.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+        int start = 0;
+        if (position != null) {
+            String prefix = "cache:" + digest + ":";
+            if (!position.startsWith(prefix)) {
+                throw RpcException.invalidParams("invalid params: cached branch cursor is no longer current");
+            }
+            try {
+                start = Integer.parseInt(position.substring(prefix.length()));
+            } catch (NumberFormatException e) {
+                throw RpcException.invalidParams("invalid params: cached branch cursor is no longer current");
+            }
+        }
+        var matching = branches.stream()
+                               .filter(b -> b[0].startsWith(scope[1]))
+                               .toList();
+        if (start > matching.size()) {
+            throw RpcException.invalidParams("invalid params: invalid cached branch cursor");
+        }
+        int end = Math.min(matching.size(), start + Integer.parseInt(scope[2]));
+        var items = new ArrayList<Object>();
+        synchronized (lease) {
+            if (lease.branches.size() + end - start > MAX_RECORDS) {
+                lease.branches.clear();
+            }
+            for (String[] b : matching.subList(start, end)) {
+                String key = path + "\u0000" + b[0];
+                var known = lease.branches.get(key);
+                var item = new LinkedHashMap<String, Object>();
+                item.put("name", b[0]);
+                item.put("commitSha", b[1]);
+                if (known != null && b[1].equals(known.get("commitSha")) && known.get("protected") != null) {
+                    item.put("protected", known.get("protected"));
+                }
+                lease.branches.put(key, item);
+                items.add(item);
+            }
+        }
+        var value = new LinkedHashMap<String, Object>();
+        value.put("items", items);
+        String next = lease.nextCursor(scope[0], end < matching.size() ? "cache:" + digest + ":" + end : null);
+        if (next != null) {
+            value.put("nextCursor", next);
+        }
+        if (project.get("defaultBranch") != null) {
+            value.put("defaultBranch", project.get("defaultBranch"));
+        }
+        value.put("cached", true);
+        return value;
     }
 
     // ---- projects --------------------------------------------------------------------------------

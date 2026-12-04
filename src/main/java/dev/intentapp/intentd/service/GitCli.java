@@ -55,6 +55,11 @@ final class GitCli {
     }
 
     /** {@link #run} with extra environment and optional stdin. */
+    static Result runEnvTimeout(Path dir, Duration timeout, Map<String, String> env,
+            String... args) {
+        return exec(dir, timeout, null, env, args);
+    }
+
     static Result runEnv(Path dir, Map<String, String> env, String input,
                          String... args) {
         return exec(dir, Duration.ofSeconds(60), input, env, args);

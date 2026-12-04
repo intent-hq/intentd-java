@@ -3,8 +3,10 @@ package dev.intentapp.intentd.service;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import dev.intentapp.intentd.rpc.RpcException;
@@ -31,11 +33,28 @@ final class GitRemoteOps {
      * {@code fetch}: {@code +refs/heads/<b>:refs/remotes/<remote>/<b>};
      * failures are internal errors.
      */
+    /**
+     * The native GitLab credential of a qualified checkout's workspace
+     * (§5.53): bound while {@code git.fetch} / {@code git.push} run for it.
+     */
+    static final ScopedValue<String> NATIVE_TOKEN = ScopedValue.newInstance();
+
+    /** A remote transfer: with the native credential helper when one is bound. */
+    private static Result remote(Path repo, Duration timeout, String... args) {
+        if (!NATIVE_TOKEN.isBound()) {
+            return GitCli.run(repo, timeout, args);
+        }
+        var all = new ArrayList<String>(List.of("-c", "credential.helper=", "-c", GitLabCheckout.CREDENTIAL_HELPER, "-c", "http.followRedirects=false"));
+        all.addAll(List.of(args));
+        return GitCli.runEnvTimeout(repo, timeout, Map.of("INTENT_GITLAB_CHECKOUT_TOKEN", NATIVE_TOKEN.get(), "GIT_TERMINAL_PROMPT", "0"),
+                all.toArray(String[]::new));
+    }
+
     static void fetch(Path repo, String remote, String branch) {
         if (branch.isEmpty()) {
             throw RpcException.internal("cannot fetch: empty branch name");
         }
-        Result r = GitCli.run(repo, FETCH_TIMEOUT, "fetch", remote, "+refs/heads/" + branch + ":refs/remotes/" + remote + "/" + branch);
+        Result r = remote(repo, FETCH_TIMEOUT, "fetch", remote, "+refs/heads/" + branch + ":refs/remotes/" + remote + "/" + branch);
         if (r.ok()) {
             return;
         }
@@ -67,7 +86,7 @@ final class GitRemoteOps {
             throw RpcException.internal("remote '" + remote + "' does not exist");
         }
         String ref = "refs/heads/" + branch;
-        Result r = GitCli.run(repo, PUSH_TIMEOUT, "push", "--porcelain", "--no-verify", remote,
+        Result r = remote(repo, PUSH_TIMEOUT, "push", "--porcelain", "--no-verify", remote,
                 (force ? "+" : "") + ref + ":" + ref);
         if (!r.ok()) {
             String all = r.out() + r.err();

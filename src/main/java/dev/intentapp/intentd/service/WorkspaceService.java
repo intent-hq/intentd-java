@@ -897,6 +897,24 @@ public final class WorkspaceService {
      * the rest runs under the idempotency key (a replay returns the stored
      * result) and reports {@code progressId} milestones.
      */
+    /**
+     * A qualified GitLab checkout ({@code workspace.create.repositoryCheckout},
+     * §5.53): the selected project, branch and commit, provisioned into the
+     * workspace's {@code <root>/<id>/<slug>} instead of a clone or worktree.
+     */
+    public interface Qualified {
+        String name();
+
+        String branch();
+
+        String sha();
+
+        void provision(Path checkout, String workspaceBranch, CreateProgress progress);
+    }
+
+    /** Bound while {@code workspace.create} runs for a qualified checkout. */
+    public static final ScopedValue<Qualified> QUALIFIED = ScopedValue.newInstance();
+
     private Map<String, Object> create(Params p) {
         Map<String, Object> raw = p.raw();
         for (String key : List.of("title", "statusMessage", "branch", "baseRef", "baseCommitSha")) {
@@ -1035,11 +1053,23 @@ public final class WorkspaceService {
             }
             // Repository source: an existing repository, a new one (isNewRepo), or a GitHub clone.
             boolean newRepoDirect = false;
+            Qualified qualified = QUALIFIED.isBound() ? QUALIFIED.get() : null;
+            if (qualified != null) {
+                repositoryPath = root.resolve(id)
+                                     .resolve(GitCli.folderSlug(qualified.name()))
+                                     .toString();
+                repositoryName = qualified.name();
+                baseRef = qualified.branch();
+                baseCommitSha = qualified.sha();
+                if (Files.exists(Path.of(repositoryPath))) {
+                    throw GitLabCheckout.unavailable();
+                }
+            }
             Path cacheHydration = null;
             String hydrationUrl = null;
             boolean existingRepo = nonEmpty(repositoryPath) != null && Files.exists(Path.of(repositoryPath).resolve(".git"));
             boolean hasGithubUrl = githubUrl != null && !SetContentRules.trimUnicode(githubUrl).isEmpty();
-            if (plain == null && !existingRepo) {
+            if (plain == null && !existingRepo && qualified == null) {
                 if (hasGithubUrl) {
                     String url = SetContentRules.trimUnicode(githubUrl);
                     String clonePath = createString(raw, "clonePath");
@@ -1346,7 +1376,27 @@ public final class WorkspaceService {
         WorkspaceRow row = newRow(id, title == null ? "" : title.strip(),
                 branch, tags, now)
                 .with(cols);
-        if (cacheHydration != null) {
+        if (QUALIFIED.isBound()) {
+            // repositoryCheckout: the selected GitLab branch and commit, checked out natively.
+            Path checkout = Path.of(repositoryPath);
+            Path wsDir = root.resolve(id);
+            try {
+                Files.createDirectories(wsDir);
+                QUALIFIED.get().provision(checkout, branch, progress);
+            } catch (IOException e) {
+                removeDirIfEmpty(wsDir);
+                throw GitLabCheckout.unavailable();
+            } catch (RuntimeException e) {
+                RepoCache.removeTree(checkout);
+                removeDirIfEmpty(wsDir);
+                throw e;
+            }
+            var native_ = new LinkedHashMap<String, Object>();
+            native_.put("worktree_path", checkout.toString());
+            native_.put("checkout_mode", "direct");
+            native_.put("base_commit_sha", QUALIFIED.get().sha());
+            row = row.with(native_);
+        } else if (cacheHydration != null) {
             // githubUrl: hydrate <root>/<id>/<slug> from the repository cache (CoW copy, else a local clone).
             Path checkout = Path.of(repositoryPath);
             Path wsDir = root.resolve(id);

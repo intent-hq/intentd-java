@@ -245,6 +245,9 @@ public final class SystemService {
                 "workspaceGuestRoles",
                 "invitationAccountSearch",
                 "personalPairing",
+                "gitlabCheckout",
+                "gitlabCheckoutRepoConfig",
+                "gitlabCheckoutOwnerAvatar",
                 "agentRetire",
                 "scriptLifecycle")) {
             capabilities.put(k, 1L);
