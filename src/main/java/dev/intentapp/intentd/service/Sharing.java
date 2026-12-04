@@ -1770,7 +1770,21 @@ public final class Sharing {
     static final int NONCES_TOTAL = 256;
     static final long NONCE_TTL_MS = 10 * 60 * 1000;
     static final int START_BURST = 8;
-    static final long START_REFILL_NANOS = 5_000_000_000L;
+
+    /**
+     * One /invite start token per 5 s; INTENTD_TEST_INVITE_REFILL_MS shortens
+     * it for the e2e only.
+     */
+    static final long START_REFILL_NANOS = refillNanos(System.getenv("INTENTD_TEST_INVITE_REFILL_MS"));
+
+    static long refillNanos(String override) {
+        try {
+            long ms = override == null ? 0 : Long.parseLong(override.strip());
+            return ms > 0 ? ms * 1_000_000L : 5_000_000_000L;
+        } catch (NumberFormatException e) {
+            return 5_000_000_000L;
+        }
+    }
 
     private int throttleTokens = START_BURST;
     private long throttleRefill = System.nanoTime();

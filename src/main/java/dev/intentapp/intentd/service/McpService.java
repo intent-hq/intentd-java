@@ -1141,6 +1141,49 @@ public final class McpService {
         return name;
     }
 
+    /**
+     * The user servers a remote agent of {@code workspaceId} gets proxied
+     * (nodeProtocol 11): what a local agent's spawn merges (user servers on,
+     * enabled, not disabled, a usable command or url, not the reserved
+     * {@code workspace-mcp}), less those disabled for the workspace and
+     * {@code sse} ones; {@code [{ name, serverId }]} by name.
+     */
+    @SuppressWarnings("unchecked")
+    List<Object> proxiesFor(String workspaceId) {
+        if (!enableUserServers()) {
+            return List.of();
+        }
+        var disabled = disabledServers();
+        List<String> off = workspaceId == null ? List.of() : store.tx(db -> store.workspaceMcpDisabled(db, workspaceId));
+        var named = new TreeMap<String, String>();
+        for (Object c : readAllConfigs(disabled).values()) {
+            if (!(c instanceof Map<?, ?> cm)) {
+                continue;
+            }
+            var config = (Map<String, Object>) cm;
+            String id = configId(config);
+            String transport = config.get("transport") instanceof String t ? t : "stdio";
+            boolean usable = transport.equals("stdio")
+                    ? config.get("command") instanceof String cmd && !cmd.isEmpty()
+                    : transport.equals("http") && config.get("url") instanceof String u && !u.isEmpty();
+            if (!Boolean.TRUE.equals(config.get("enabled"))
+                    || disabled.contains(id)
+                    || off.contains(id)
+                    || !usable) {
+                continue;
+            }
+            String name = config.get("name") instanceof String n && !n.isEmpty()
+                    ? n
+                    : id;
+            if (!name.equals("workspace-mcp")) {
+                named.put(name, id);
+            }
+        }
+        var out = new ArrayList<Object>();
+        named.forEach((name, id) -> out.add(Map.of("name", name, "serverId", id)));
+        return out;
+    }
+
     /** RpcException of a hub failure, as the bindings render it. */
     static RpcException asRpc(RuntimeException e) {
         if (e instanceof Fail f) {

@@ -154,6 +154,10 @@ class Invite:
         return res(self.raw(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})))
 
 
+# The /invite start throttle refills one token per INTENTD_TEST_INVITE_REFILL_MS (5 s without it); wait one refill.
+REFILL = int(os.environ.get("INTENTD_TEST_INVITE_REFILL_MS", "5000")) / 1000 + 0.2
+
+
 def main():
     binary, scratch = sys.argv[1], sys.argv[2]
     os.makedirs(scratch, exist_ok=True)
@@ -205,40 +209,40 @@ def main():
         out["proveErrors"] = [inv.call("invite.prove", **pin(nonce="x", login="bad login", gistId="g1")),
                               inv.call("invite.prove", **pin(nonce="x", login="guest-one", gistId="g1", proofId="g1"))]
         out["throttled"] = inv.call("invite.inspect", **pin())
-        inv.idle(5.2)
+        inv.idle(REFILL)
         GISTS["g1"] = gist("Guest-One", "not the nonce")
         out["wrongNonceLine"] = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g1"))
-        inv.idle(5.2)
+        inv.idle(REFILL)
         out["spentNonce"] = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g1"))
-        inv.idle(5.2)
+        inv.idle(REFILL)
         ch = inv.call("invite.challenge", **pin())
         GISTS["g2"] = gist("Guest-One", ch["nonce"])
-        inv.idle(5.2)
+        inv.idle(REFILL)
         joined = inv.call("invite.prove", **pin(nonce=ch["nonce"], login="guest-one", gistId="g2"))
         if isinstance(joined, dict):
             ids["GUEST1"] = joined["principalId"]
             ids["TOKEN1"] = joined["token"]
         out["joined"] = joined
-        inv.idle(5.2)
+        inv.idle(REFILL)
         out["pinnedAgain"] = inv.call("invite.inspect", **pin())
         opn = lambda **p: {"inviteId": ids["OPEN"], "secret": ids["OPEN_SECRET"], **p}
-        inv.idle(5.2)
+        inv.idle(REFILL)
         ch = inv.call("invite.challenge", **opn())
         GISTS["g3"] = gist("guest-two", ch["nonce"])
-        inv.idle(5.2)
+        inv.idle(REFILL)
         two = inv.call("invite.prove", **opn(nonce=ch["nonce"], login="guest-two", proofId="g3"))
         if isinstance(two, dict):
             ids["GUEST2"] = two["principalId"]
             ids["TOKEN2"] = two["token"]
         out["reusableJoin"] = two
-        inv.idle(5.2)
+        inv.idle(REFILL)
         out["accept"] = [inv.call("invite.accept", **opn(credential="nope"))]
-        inv.idle(5.2)
+        inv.idle(REFILL)
         out["accept"].append(inv.call("invite.accept", **opn(credential=ids.get("TOKEN2", "x"))))
-        inv.idle(5.2)
+        inv.idle(REFILL)
         hst = lambda **p: {"inviteId": ids["HOSTINV"], "secret": ids["HOSTINV_SECRET"], "scope": "host", **p}
         out["hostInspect"] = inv.call("invite.inspect", **hst())
-        inv.idle(5.2)
+        inv.idle(REFILL)
         out["hostAccept"] = inv.call("invite.accept", **hst(credential=ids.get("TOKEN1", "x")))
         out["owner"] = {
             "principals": call("principal.list"),

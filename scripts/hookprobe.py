@@ -30,15 +30,16 @@ def main():
                     return True
         return False
 
-    # The first turn, then the queued "Immediate" dispatch wake turn.
+    # The first turn, then the queued "Immediate" dispatch wake turn. The wake turn starts as the first ends,
+    # so the pair ends with one agent:idle (a queue that drains at once emits no interim idle).
     idles = lambda: sum(1 for e in seen if e["type"] == "agent:idle" and e["data"].get("agentId") == agent)
-    wait(lambda e: idles() >= 2, 60)
+    wait(lambda e: idles() >= 1, 60)
     listed = call("hook.list", workspaceId=ws)["result"]
     counter = [h for h in listed["hooks"] if h["name"] == "Counter"]
     bad_ws = call("hook.list").get("error", {}).get("message")
     bad_limit = call("hook.list", workspaceId=ws, limit=0).get("error", {}).get("message")
     run_now = call("hook.runNow", workspaceId=ws, hookId=counter[0]["hookId"])["result"] if counter else None
-    wait(lambda e: idles() >= 3, 60)
+    wait(lambda e: idles() >= 2, 60)
     after = call("hook.list", workspaceId=ws, includeRetired=True)["result"]["hooks"]
     conv = call("agent.getConversation", agentId=agent)["result"]
     wakes = [b.get("text", "") for m in conv["messages"] if m["role"] == "user"

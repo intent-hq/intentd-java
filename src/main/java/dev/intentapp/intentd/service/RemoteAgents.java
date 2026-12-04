@@ -696,6 +696,13 @@ public final class RemoteAgents implements RemoteHost {
                 setSetup(s.workspaceId, s.id, Map.of("state", "pending"));
             }
         }
+        var hub = agents.runtime.mcp;
+        if (l != null && l.protocol >= MachineRunner.MCP_PROXY_PROTOCOL && hub != null) {
+            var proxiesList = hub.proxiesFor(s.workspaceId);
+            if (!proxiesList.isEmpty()) {
+                launch.put("mcpProxies", proxiesList);
+            }
+        }
         launch.values().removeIf(v -> v == null);
         if (!connector.send(launch)) {
             proxies.remove(s.id, proxy);
@@ -1055,6 +1062,41 @@ public final class RemoteAgents implements RemoteHost {
             }
         }
 
+        /**
+         * A remote agent's proxied MCP request (nodeProtocol 11), run in this
+         * hub as the agent.
+         */
+        private Map<String, Object> mcpProxy(NodeLink l, Session session, String method,
+                Object args) {
+            if (l.protocol < MachineRunner.MCP_PROXY_PROTOCOL) {
+                return refusal(FORBIDDEN, RemoteRouting.forwardRefusal(method));
+            }
+            var hub = agents.runtime.mcp;
+            if (hub == null || !(args instanceof Map<?, ?> a) || !(a.get("serverId") instanceof String serverId)) {
+                return refusal(INVALID_PARAMS, method + " needs a string `serverId`");
+            }
+            try {
+                String name = hub.requireProxyServer(session.workspaceId, serverId);
+                Object result;
+                if (method.equals(RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD)) {
+                    result = hub.listTools(serverId);
+                } else {
+                    if (!(a.get("name") instanceof String tool)) {
+                        return refusal(INVALID_PARAMS, method + " needs a string `name`");
+                    }
+                    result = hub.callTool(serverId, tool, a.get("arguments"), McpService.PROXY_TOOL_TIMEOUT);
+                    if (Json.write(result).getBytes(StandardCharsets.UTF_8).length > NodeLink.MAX_FRAME_BYTES - 4096) {
+                        return refusal(CALL_FAILED, "mcp-proxy-result-too-large: " + name + "." + tool + " returned more than 8 MiB; the backend could not send it to this machine.");
+                    }
+                }
+                var ok = new LinkedHashMap<String, Object>();
+                ok.put("ok", result);
+                return ok;
+            } catch (RuntimeException e) {
+                return refusal(CALL_FAILED, AgentBindings.errorText(McpService.asRpc(e)));
+            }
+        }
+
         /** Answers one of the machine's forwarded {@code workspace_api} calls. */
         private void answer(NodeLink l, Map<String, Object> frame) {
             if (!(frame.get("requestId") instanceof String requestId)) {
@@ -1112,6 +1154,9 @@ public final class RemoteAgents implements RemoteHost {
                     var help = new LinkedHashMap<String, Object>();
                     help.put("help", null);
                     return Map.of("ok", help);
+                }
+                case RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD, RemoteRouting.MCP_PROXY_CALL_TOOL_METHOD -> {
+                    return mcpProxy(l, session, method, args);
                 }
                 case RemoteRouting.ATTACHMENTS_METHOD -> {
                     // Forwarded calls register their cards here already (the bindings run on this daemon).

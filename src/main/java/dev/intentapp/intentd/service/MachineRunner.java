@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -116,6 +117,11 @@ final class MachineRunner {
 
         volatile long setupSeq;
         volatile Process setupProcess;
+
+        /** The launch's {@code mcpProxies} (nodeProtocol 11) and their listeners. */
+        volatile List<Object> mcpProxies = List.of();
+
+        final List<McpBridge> proxyBridges = new CopyOnWriteArrayList<>();
 
         Hosted(String agentId, String workspaceId) {
             this.agentId = agentId;
@@ -323,12 +329,17 @@ final class MachineRunner {
      * the call's budget.
      */
     Object forward(String agentId, String method, Object args) {
+        Duration left = WorkspaceMcpServer.remainingBudget();
+        return forward(agentId, method, args, Math.max(1000, (left != null ? left : WorkspaceMcpServer.defaultTimeout()).toMillis()));
+    }
+
+    /** {@link #forward(String, String, Object)} with an explicit link budget. */
+    Object forward(String agentId, String method, Object args,
+                   long timeoutMs) {
         NodeLink l = link;
         if (l == null) {
             throw new HostError("node-link-unavailable: head is not connected to this node; try again shortly");
         }
-        Duration left = WorkspaceMcpServer.remainingBudget();
-        long timeoutMs = Math.max(1000, (left != null ? left : WorkspaceMcpServer.defaultTimeout()).toMillis());
         String id = UUID.randomUUID().toString();
         var answer = new CompletableFuture<Map<?, ?>>();
         calls.put(id, answer);
@@ -467,7 +478,25 @@ final class MachineRunner {
             prepared = preparedCheckout(f.get("checkout"));
             preparedError = pinPathError(prepared);
         }
+        List<Object> proxies = List.of();
+        if (f.containsKey("mcpProxies")) {
+            if (protocol() < MCP_PROXY_PROTOCOL || !(f.get("mcpProxies") instanceof List<?> list)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            for (Object o : list) {
+                if (!(o instanceof Map<?, ?> m)
+                        || m.size() != 2
+                        || !(m.get("name") instanceof String n)
+                        || n.isEmpty()
+                        || !(m.get("serverId") instanceof String sid)
+                        || sid.isEmpty()) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+            }
+            proxies = new ArrayList<>(list);
+        }
         var a = new Hosted(agentId, ws);
+        a.mcpProxies = proxies;
         a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
         a.isSubAgent = Boolean.TRUE.equals(f.get("isSubAgent"));
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
@@ -547,6 +576,83 @@ final class MachineRunner {
                             started.put("baseCommit", base);
                             journal(a, null, started);
                         });
+    }
+
+    // ---- user MCP servers (node-link.md "User MCP servers (nodeProtocol 11)") ---------------------
+
+    static final int MCP_PROXY_PROTOCOL = 11;
+
+    /**
+     * A proxied frame's link budget: the backend's 10-minute tool call plus
+     * room for the gates and the reply.
+     */
+    static final Duration MCP_PROXY_LINK_TIMEOUT = Duration.ofSeconds(630);
+
+    /**
+     * A proxy listener: answers initialize and ping itself, sends tools/list
+     * and tools/call to the backend, refuses everything else. A failed
+     * tools/call is an error tool result the agent can read; a failed
+     * tools/list is a JSON-RPC error.
+     */
+    private Object proxyHandle(Hosted a, String name, String serverId,
+            Object message) {
+        if (!(message instanceof Map<?, ?> m) || !(m.get("method") instanceof String method) || !m.containsKey("id")) {
+            return null;
+        }
+        Object id = m.get("id");
+        var params = m.get("params") instanceof Map<?, ?> pm ? pm : Map.of();
+        try {
+            return switch (method) {
+                case "initialize" -> {
+                    var result = new LinkedHashMap<String, Object>();
+                    result.put("protocolVersion", params.get("protocolVersion") instanceof String v ? v : "2024-11-05");
+                    result.put("capabilities", Map.of("tools", new LinkedHashMap<String, Object>()));
+                    result.put("serverInfo", Map.of("name", name, "version", Version.DAEMON));
+                    yield rpcResult(id, result);
+                }
+                case "ping" -> rpcResult(id, new LinkedHashMap<String, Object>());
+                case "tools/list" -> rpcResult(
+                        id,
+                        forward(a.agentId, RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD, Map.of("serverId", serverId),
+                                Duration.ofSeconds(45).toMillis()));
+                case "tools/call" -> {
+                    var args = new LinkedHashMap<String, Object>();
+                    args.put("serverId", serverId);
+                    args.put("name", params.get("name"));
+                    args.put("arguments",
+                            params.get("arguments") == null ? new LinkedHashMap<String, Object>() : params.get("arguments"));
+                    try {
+                        yield rpcResult(
+                                id,
+                                forward(a.agentId, RemoteRouting.MCP_PROXY_CALL_TOOL_METHOD, args, MCP_PROXY_LINK_TIMEOUT.toMillis()));
+                    } catch (HostError e) {
+                        var result = new LinkedHashMap<String, Object>();
+                        result.put("content", List.of(Map.of("type", "text", "text", e.getMessage())));
+                        result.put("isError", true);
+                        yield rpcResult(id, result);
+                    }
+                }
+                default -> rpcError(id, -32601, "Method not found: " + method);
+            };
+        } catch (HostError e) {
+            return rpcError(id, -32603, e.getMessage());
+        }
+    }
+
+    private static Map<String, Object> rpcResult(Object id, Object result) {
+        var r = new LinkedHashMap<String, Object>();
+        r.put("jsonrpc", "2.0");
+        r.put("id", id);
+        r.put("result", result);
+        return r;
+    }
+
+    private static Map<String, Object> rpcError(Object id, long code, String message) {
+        var r = new LinkedHashMap<String, Object>();
+        r.put("jsonrpc", "2.0");
+        r.put("id", id);
+        r.put("error", Map.of("code", code, "message", message));
+        return r;
     }
 
     // ---- prepared checkout (node-link.md "Prepared checkout (nodeProtocol 10)") ------------------
@@ -1019,6 +1125,10 @@ final class MachineRunner {
             if (bridge != null && a.process == p) {
                 a.bridge = null;
                 bridge.close();
+                for (var proxyBridge : a.proxyBridges) {
+                    proxyBridge.close();
+                }
+                a.proxyBridges.clear();
             }
             if (!a.stopping && a.process == p) {
                 exited(a, p.exitValue(), null);
@@ -1070,7 +1180,26 @@ final class MachineRunner {
         if (old != null) {
             old.close();
         }
-        return McpConfig.toAcpSession(McpConfig.workspaceServers(binary, bridge.connectAddr(), bridge.authToken()));
+        var servers = McpConfig.workspaceServers(binary, bridge.connectAddr(), bridge.authToken());
+        // nodeProtocol 11: the user's MCP servers, each a local proxy whose tools/list and tools/call run in the backend's hub.
+        for (Object o : a.mcpProxies) {
+            var proxy = (Map<?, ?>) o;
+            String name = (String) proxy.get("name");
+            String serverId = (String) proxy.get("serverId");
+            if (servers.containsKey(name)) {
+                continue;
+            }
+            McpBridge pb;
+            try {
+                pb = McpBridge.serve(message -> proxyHandle(a, name, serverId, message), MCP_PROXY_LINK_TIMEOUT.plusSeconds(30));
+            } catch (IOException e) {
+                continue;
+            }
+            a.proxyBridges.add(pb);
+            var entry = McpConfig.workspaceServers(binary, pb.connectAddr(), pb.authToken()).get("workspace-mcp");
+            servers.put(name, entry);
+        }
+        return McpConfig.toAcpSession(servers);
     }
 
     /**
