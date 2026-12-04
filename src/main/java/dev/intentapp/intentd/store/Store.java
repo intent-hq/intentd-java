@@ -1613,6 +1613,18 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE workspace_home ADD COLUMN backup_failing_since TEXT;
 """,
+        // Moving the home (nodes.md "Moving the home"): kept so a restart goes on with it.
+        """
+        CREATE TABLE IF NOT EXISTS home_move (
+          workspace_id TEXT PRIMARY KEY,
+          target_json TEXT NOT NULL,
+          from_home_id TEXT NOT NULL,
+          from_state TEXT NOT NULL,
+          from_since TEXT NOT NULL,
+          pushed INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL
+        );
+""",
     };
 
     /**

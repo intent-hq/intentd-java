@@ -63,8 +63,9 @@ final class HostMethods {
                     }
                     throw new RpcException(RpcException.INVALID_PARAMS, "Retry setup is for a remote agent's checkout on its machine; this agent has no setup there.", Map.of("code", "setup-retry-not-remote"));
                 });
-        // workspace.setHome: homes exist only on an orchestrator, which this port never is.
-        router.register("workspace.setHome",
+        // workspace.setHome (nodes.md "Moving the home"): homes exist only on an orchestrator.
+        router.register(
+                "workspace.setHome",
                 (p, c) -> {
                     String id = WorkspaceService.workspaceIdParam(p);
                     if (agents.store()
@@ -72,7 +73,15 @@ final class HostMethods {
                               .isEmpty()) {
                         throw RpcException.notFound("Workspace not found");
                     }
-                    throw new RpcException(-32602, "This backend doesn't keep workspace homes.", Map.of("code", "homes-unsupported"));
+                    var homes = WorkspaceService.homes;
+                    if (!DaemonMode.orchestrator() || homes == null) {
+                        throw new RpcException(-32602, "This backend doesn't keep workspace homes.", Map.of("code", "homes-unsupported"));
+                    }
+                    if (c != null && c.principalId() != null) {
+                        // Port difference: only the host owner moves a home (workspace managers are not checked here).
+                        throw new RpcException(-32003, "Forbidden", new LinkedHashMap<>(Map.of("code", "forbidden", "detail", "workspace.setHome is for the workspace owner")));
+                    }
+                    return homes.setHome(id, p.raw());
                 });
         var autocomplete = new Autocomplete(settings, secrets);
         router.register("input.autocomplete", (p, c) -> autocomplete.complete(p.raw()));

@@ -96,6 +96,7 @@ public final class RemoteAgents implements RemoteHost {
         CompleteOnce.machines = this::quickComplete;
         this.homes = new Homes(store, events, this, workspaces);
         homes.resumeWarnings();
+        homes.resumeMoves();
         ScriptService.homeRuns = homes::openScript;
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
@@ -1925,6 +1926,36 @@ public final class RemoteAgents implements RemoteHost {
         return fields(agentId);
     }
 
+    /**
+     * {@code leave_moved_home}: agents that shared a moved-away home stay on
+     * their machine; at their next start each runs in a checkout of its own
+     * made from the last home refs (its base and wip are written from home/head
+     * and home/wip). No agent moves between machines.
+     */
+    void leaveMovedHome(String ws, String oldHomeId) {
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            return;
+        }
+        String head = git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/head");
+        String wip = git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/wip");
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ? AND checkout_of = ?",
+                ws, "home:" + oldHomeId))) {
+            String agentId = (String) r.get("agent_id");
+            if (head != null) {
+                git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/base",
+                        head.strip());
+            }
+            if (wip != null) {
+                git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/wip",
+                        wip.strip());
+            }
+            store.tx(db -> store.exec(db, "UPDATE remote_agent SET checkout_of = NULL, pins_json = '[]', base_commit = COALESCE(?, base_commit) WHERE agent_id = ?",
+                    head == null ? null : head.strip(), agentId));
+            agentUpdated(ws, agentId);
+        }
+    }
+
     // ---- quick actions on a machine (nodeProtocol 18) ------------------------------------------------
 
     static final int QUICK_ACTIONS_PROTOCOL = 18;
@@ -2726,6 +2757,10 @@ public final class RemoteAgents implements RemoteHost {
                 }
                 var h = homes.get(remote.workspaceId());
                 boolean current = h != null && h.homeId().equals(remote.agentId()) && machineId.equals(h.nodeId());
+                // A move's new home fetches home/head and home/wip before the switch (it writes only after it).
+                if (!current && !String.valueOf(service).contains("receive-pack") && homes.isMoveTarget(remote.workspaceId(), remote.agentId(), machineId)) {
+                    current = true;
+                }
                 // A pending home stop authorizes the home's last push, also after the workspace was archived.
                 if (!current && !(String.valueOf(service).contains("receive-pack") && homes.stopPending(remote.workspaceId(), remote.agentId(), machineId))) {
                     throw new Refused("node-git-denied");

@@ -220,6 +220,9 @@ final class MachineRunner {
         try {
             checkout = checkoutHome(ws, homeId, (String) f.get("baseCommit"),
                     (String) f.get("repoKey"), h);
+            if (f.get("restore") instanceof Map<?, ?> restore && restore.get("wip") instanceof String wip) {
+                restoreHomeWip(ws, homeId, h, checkout, wip);
+            }
         } catch (IOException | RuntimeException e) {
             reply.put("outcome", "failed");
             reply.put("error", CHECKOUT + ": " + e.getMessage());
@@ -286,6 +289,29 @@ final class MachineRunner {
         git(cache, "worktree", "add", "-q", "--detach",
                 checkout.toString(), base);
         return checkout;
+    }
+
+    /**
+     * {@code homeOpen.restore.wip}: the new checkout gets the old home's
+     * uncommitted work (home/wip, a commit whose tree is its working tree) as
+     * unstaged changes over {@code home/head}. A wip that does not apply leaves
+     * the checkout at its head; the backup stays in the hub's {@code home/wip}.
+     */
+    private void restoreHomeWip(String ws, String homeId, Hosted h,
+            Path checkout, String wip) {
+        if (!wip.matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
+            return;
+        }
+        try {
+            var remote = Remote.home(ws, homeId, null);
+            String prefix = remote.prefix();
+            git(h.cache, "fetch", "-q", "--no-tags", remote.url(),
+                    "+" + prefix + "wip:" + prefix + "wip");
+            git(checkout, "read-tree", "-u", "--reset", wip);
+            git(checkout, "reset", "-q");
+        } catch (IOException | RuntimeException e) {
+            System.getLogger("intentd.machine").log(Level.WARNING, "the home's uncommitted work did not apply: " + e.getMessage());
+        }
     }
 
     /**

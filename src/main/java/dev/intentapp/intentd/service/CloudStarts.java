@@ -365,6 +365,25 @@ final class CloudStarts {
      * workspace's cloud home {@code homeId}; its start registers under {@code
      * home-<ws>}.
      */
+    /**
+     * {@code start_move_home}: the new home-only sandbox of a home move to
+     * entry {@code entryId}; its machine id (the move opens the home there).
+     */
+    String startMoveHome(String ws, String entryId) {
+        if (cloud.find(entryId) == null) {
+            throw CloudMachines.notConfigured(entryId);
+        }
+        String[] made = new String[1];
+        startSandbox(
+                ws,
+                "home-" + ws,
+                entryId,
+                step -> {},
+                name -> machineName(name, "home"),
+                machineId -> made[0] = machineId);
+        return made[0];
+    }
+
     boolean homeStartInFlight(String ws) {
         var f = starts.get("home-" + ws);
         return f != null && !f.isDone();
