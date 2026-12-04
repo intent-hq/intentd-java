@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -7,11 +8,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ScriptMonitors.Options;
 import dev.intentapp.intentd.service.ScriptService.RuntimeState;
 import dev.intentapp.intentd.store.Store.ScriptDef;
 
@@ -126,8 +129,10 @@ final class MachineScripts {
             case "output" -> output(ws, agentId, scriptId(a),
                     a.get("maxLines") instanceof Long n ? n : null);
             case "run" -> run(ws, agentId, nodeId, scriptId(a), a);
-            case "monitor", "monitors", "unmonitor", "monitorDetails", "monitorsPage" ->
-                    throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": script monitors on machine runs are not available in this backend yet; poll ws.script.status instead");
+            case "monitor" -> monitor(ws, agentId, scriptId(a), a);
+            case "monitors", "monitorsPage" -> monitorList(ws, agentId);
+            case "monitorDetails" -> monitorRow(ws, agentId, monitorId(a));
+            case "unmonitor" -> unmonitor(ws, agentId, monitorId(a));
             default -> null;
         };
     }
@@ -151,6 +156,230 @@ final class MachineScripts {
             };
         } catch (HostError e) {
             throw RpcException.invalidParams(e.getMessage());
+        }
+    }
+
+    // ---- monitors on machine runs (scripts.md "Wakes of machine-run monitors") -------------------
+
+    /**
+     * Delivers a machine-run monitor's wake to its owner as an ordinary queued
+     * message.
+     */
+    interface Waker {
+        void wake(String workspaceId, String agentId, String text,
+                  Map<String, Object> metadata);
+    }
+
+    volatile Waker waker;
+
+    /**
+     * A machine-run monitor, in memory only: one per run, owned by the run's
+     * agent.
+     */
+    private final class Monitor {
+        final Map<String, Object> row = new LinkedHashMap<>();
+        final Run run;
+        final Pattern pattern;
+        final Long lineCount;
+        long observed;
+        volatile boolean ended;
+        Thread timer;
+
+        Monitor(Run run, Pattern pattern, Long lineCount) {
+            this.run = run;
+            this.pattern = pattern;
+            this.lineCount = lineCount;
+        }
+    }
+
+    private final Map<String, Monitor> monitors = new ConcurrentHashMap<>();
+
+    private static String monitorId(Map<?, ?> a) {
+        if (a.get("monitorId") instanceof String id && !id.isEmpty()) {
+            return id;
+        }
+        throw new HostError("monitorId is required");
+    }
+
+    private Map<String, Object> monitor(String ws, String agentId, String id,
+            Map<?, ?> a) {
+        Options options;
+        try {
+            options = ScriptMonitors.parseOptions(a);
+        } catch (RpcException e) {
+            throw new HostError(e.getMessage());
+        }
+        var r = run(ws, agentId, id);
+        for (var m : monitors.values()) {
+            if (m.run == r && !m.ended) {
+                if (options.run() != null && !options.run().equals(m.row.get("runId"))) {
+                    throw new HostError("runId differs from the active monitor");
+                }
+                return Map.of("ok", true, "monitor", new LinkedHashMap<>(m.row));
+            }
+        }
+        if (options.run() != null && !options.run().equals(r.state.runId)) {
+            throw new HostError("runId is unavailable");
+        }
+        if (!r.live()) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("ok", false);
+            out.put("refused", true);
+            out.put("reason", "run-finished");
+            out.put("scriptId", id);
+            out.put("runId", r.state.runId);
+            return out;
+        }
+        var m = new Monitor(r, options.pattern(), options.count());
+        String now = Ids.now();
+        m.row.put("monitorId", "monitor-" + UUID.randomUUID());
+        m.row.put("workspaceId", ws);
+        m.row.put("agentId", agentId);
+        m.row.put("scriptId", id);
+        m.row.put("runId", r.state.runId);
+        m.row.put("scriptName", r.def.name());
+        m.row.put("mode", r.def.mode());
+        m.row.put("remoteAgentId", agentId);
+        m.row.put("nodeId", r.nodeId);
+        m.row.put("state", "active");
+        m.row.put("createdAt", now);
+        m.row.put("expiresAt",
+                Ids.iso(Instant.now().plusMillis(options.ttl())));
+        if (options.text() != null) {
+            m.row.put("outputPattern", options.text());
+        }
+        monitors.put((String) m.row.get("monitorId"), m);
+        m.timer = Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(options.ttl());
+            } catch (InterruptedException e) {
+                return;
+            }
+            end(m, "ttl-expired", "expired", null);
+        });
+        return Map.of("ok", true, "monitor", new LinkedHashMap<>(m.row));
+    }
+
+    private Map<String, Object> monitorList(String ws, String agentId) {
+        var rows = new ArrayList<Object>();
+        for (var m : monitors.values()) {
+            if (!m.ended && m.row.get("workspaceId").equals(ws) && m.row.get("agentId").equals(agentId)) {
+                rows.add(new LinkedHashMap<>(m.row));
+            }
+        }
+        return Map.of("monitors", rows);
+    }
+
+    private Map<String, Object> monitorRow(String ws, String agentId, String monitorId) {
+        var m = monitors.get(monitorId);
+        if (m == null || !m.row.get("workspaceId").equals(ws) || !m.row.get("agentId").equals(agentId)) {
+            throw new HostError("not found: script monitor " + monitorId);
+        }
+        return new LinkedHashMap<>(m.row);
+    }
+
+    private Map<String, Object> unmonitor(String ws, String agentId, String monitorId) {
+        monitorRow(ws, agentId, monitorId);
+        var m = monitors.remove(monitorId);
+        boolean cancelled = m != null && !m.ended;
+        if (m != null) {
+            m.ended = true;
+            if (m.timer != null) {
+                m.timer.interrupt();
+            }
+        }
+        return Map.of("ok", true, "cancelled", cancelled);
+    }
+
+    /**
+     * Ends a monitor once with its wake: {@code finished}, {@code ttl-expired}
+     * or {@code output-match}.
+     */
+    private void end(Monitor m, String reason, String state,
+                     Map<String, Object> trigger) {
+        synchronized (m) {
+            if (m.ended) {
+                return;
+            }
+            m.ended = true;
+        }
+        monitors.remove((String) m.row.get("monitorId"));
+        if (m.timer != null && Thread.currentThread() != m.timer) {
+            m.timer.interrupt();
+        }
+        m.row.put("state", state);
+        m.row.put("reason", reason);
+        m.row.put("settledAt", Ids.now());
+        if (reason.equals("finished")) {
+            var r = m.run;
+            var result = new LinkedHashMap<String, Object>();
+            synchronized (r) {
+                result.put("outcome",
+                        r.stoppedByUser
+                                ? "cancelled"
+                                : r.state.exitCode != null && r.state.exitCode == 0
+                                        ? "succeeded"
+                                        : "failed");
+                if (r.state.exitCode != null) {
+                    result.put("exitCode", r.state.exitCode);
+                }
+                if (r.state.startedAt != null) {
+                    result.put("startedAt", r.state.startedAt);
+                }
+                if (r.state.stoppedAt != null) {
+                    result.put("stoppedAt", r.state.stoppedAt);
+                }
+            }
+            m.row.put("result", result);
+        }
+        if (trigger != null) {
+            m.row.put("trigger", trigger);
+        }
+        var w = waker;
+        if (w != null) {
+            var md = ScriptMonitors.wakeMetadata(m.row);
+            md.put("remoteAgentId", m.row.get("remoteAgentId"));
+            md.put("nodeId", m.row.get("nodeId"));
+            String text = ScriptMonitors.wakeText(m.row).replace("Script " + m.row.get("scriptName"), "Script " + m.row.get("scriptName") + " on machine " + m.row.get("nodeId"));
+            w.wake((String) m.row.get("workspaceId"), (String) m.row.get("agentId"),
+                    text, md);
+        }
+    }
+
+    /** New output of a run: an output-pattern monitor matches it line by line. */
+    private void observeOutput(Run r, String data) {
+        for (var m : monitors.values()) {
+            if (m.run != r || m.ended) {
+                continue;
+            }
+            for (String line : data.split("\n")) {
+                m.observed++;
+                if (m.pattern != null && m.pattern.matcher(line).find()) {
+                    var trigger = new LinkedHashMap<String, Object>();
+                    trigger.put("observedLineCount", m.observed);
+                    trigger.put("matchedLine", line.length() > 4096 ? line.substring(0, 4096) : line);
+                    end(m, "output-match", "triggered", trigger);
+                    break;
+                }
+                if (m.lineCount != null && m.observed >= m.lineCount) {
+                    var trigger = new LinkedHashMap<String, Object>();
+                    trigger.put("observedLineCount", m.observed);
+                    end(m, "output-match", "triggered", trigger);
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * The run ended (exit, stop, restart, removal): its monitor wakes once with
+     * {@code finished}.
+     */
+    private void runEnded(Run r) {
+        for (var m : List.copyOf(monitors.values())) {
+            if (m.run == r) {
+                end(m, "finished", "finished", null);
+            }
         }
     }
 
@@ -289,6 +518,7 @@ final class MachineScripts {
                             r.state.detectedUrl = ScriptRuns.findLocalUrl(data);
                         }
                     }
+                    observeOutput(r, data);
                 }
             }
             case "scriptExited" -> exited(r, spawnId, f.get("exitCode") instanceof Long code ? code : null,
@@ -337,6 +567,9 @@ final class MachineScripts {
             r.notifyAll();
         }
         changed(r);
+        if (!restart) {
+            runEnded(r);
+        }
         if (restart) {
             Thread.ofVirtual().start(() -> {
                 try {

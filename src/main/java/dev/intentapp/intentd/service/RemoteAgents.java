@@ -253,7 +253,23 @@ public final class RemoteAgents implements RemoteHost {
     private volatile MachineScripts machineScripts;
 
     public void useScripts(ScriptService scripts) {
-        this.machineScripts = new MachineScripts(scripts, events, new Link() {
+        this.machineScripts = newMachineScripts(scripts);
+        this.machineScripts.waker = (ws, agentId, text, metadata) -> {
+            try {
+                // Name the machine for the agent; the metadata keeps its id.
+                var named = store.tx(db -> store.rows(db, "SELECT name FROM exposed_machine WHERE id = ?", metadata.get("nodeId")));
+                if (!named.isEmpty()) {
+                    text = text.replace("on machine " + metadata.get("nodeId") + " ", "on machine " + named.getFirst().get("name") + " ");
+                }
+                agents.deliverWake(ws, agentId, text, metadata, null);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.remote").log(Level.WARNING, "machine-run monitor wake failed: " + e.getMessage());
+            }
+        };
+    }
+
+    private MachineScripts newMachineScripts(ScriptService scripts) {
+        return new MachineScripts(scripts, events, new Link() {
             @Override
             public int protocol(String nodeId) {
                 var c = connectors.computeIfAbsent(nodeId, Connector::new);
@@ -1190,12 +1206,20 @@ public final class RemoteAgents implements RemoteHost {
          * The link dropped: a running turn fails (the journal replays on the
          * next bind).
          */
+        /**
+         * The link dropped: the running turn fails and this process ends, so the
+         * next prompt launches the agent again over a new link (the machine may
+         * have restarted and no longer runs it; its checkout is reused).
+         */
         void lost() {
             Object id = pendingPrompt;
             pendingPrompt = null;
             if (id != null) {
                 error(id, -32603, "node-link-closed: the link to the machine closed during the turn");
             }
+            proxies.remove(agentId, this);
+            exit.complete(0);
+            stdout.offer(new byte[0]);
         }
 
         void exited(String error) {

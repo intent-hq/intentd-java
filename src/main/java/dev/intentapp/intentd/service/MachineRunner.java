@@ -195,6 +195,12 @@ final class MachineRunner {
         helper.toFile().setExecutable(true, true);
         this.gitSocket = gitSocketPath(dataDir.resolve("executor"), credentialId, runtimeBase());
         NodeGit.serveHelpers(gitSocket, url -> git);
+        try {
+            seq = Math.max(seq, Long.parseLong(Files.readString(dir.resolve("journal.seq"))
+                    .strip()));
+        } catch (IOException | NumberFormatException ignored) {
+            // No saved seq yet.
+        }
         if (Files.exists(journalFile)) {
             for (String line : Files.readAllLines(journalFile)) {
                 if (!line.isBlank() && Json.parse(line) instanceof Map<?, ?> m) {
@@ -243,6 +249,11 @@ final class MachineRunner {
 
     private void rewrite() {
         try {
+            // The journal is truncated on acks, so the last seq is kept beside it: after a restart the
+            // numbering continues and the backend does not drop new records as already ingested.
+            Path seqTmp = dir.resolve("journal.seq.tmp");
+            Files.writeString(seqTmp, Long.toString(seq));
+            Files.move(seqTmp, dir.resolve("journal.seq"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             var sb = new StringBuilder();
             for (var r : pending) {
                 sb.append(Json.write(r)).append('\n');
@@ -261,6 +272,8 @@ final class MachineRunner {
      */
     synchronized void attach(NodeLink l, long ackedSeq) {
         link = l;
+        // A backend that acknowledged more than this machine remembers (a lost journal) still gets new seqs.
+        seq = Math.max(seq, ackedSeq);
         ack(ackedSeq);
         for (var r : pending) {
             l.send(r);
