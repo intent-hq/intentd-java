@@ -29,6 +29,9 @@
         "pattern": "dev/intentapp/intentd/js/.*"
       },
       {
+        "pattern": "dev/intentapp/intentd/voice/.*"
+      },
+      {
         "pattern": "dev/intentapp/intentd/mcp/.*"
       },
       {

@@ -940,6 +940,38 @@ final class GitLabAuth {
         return NOT_CONFIGURED;
     }
 
+    /**
+     * {@code gitlab_proof_token_owned}: the stored token of the bound host
+     * after the proactive refresh; never {@code GITLAB_TOKEN}.
+     */
+    String proofToken(Host h) {
+        gate.lock();
+        try {
+            if (!bound(h)) {
+                throw IdentityProofs.notConnected(false);
+            }
+            Cred c = storedCredential();
+            if (c.needsRefresh()) {
+                switch (refresh(h)) {
+                    case NONE -> c = storedCredential();
+                    case UNRECOVERABLE -> {
+                        deleteStored();
+                        publishChanged(h.host, "expired");
+                        throw IdentityProofs.notConnected(false);
+                    }
+                    case TRANSIENT -> {}
+                }
+            }
+            String t = c.kind == 0 ? null : storedToken();
+            if (t == null) {
+                throw IdentityProofs.notConnected(false);
+            }
+            return t;
+        } finally {
+            gate.unlock();
+        }
+    }
+
     // ------------------------------------------------------------- methods
 
     static RpcException unauthorized(String host) {

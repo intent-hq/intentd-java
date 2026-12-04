@@ -1721,8 +1721,11 @@ public final class AgentService {
         githubMethods.register(router);
         var gitlabAuth = new GitLabAuth(secrets, settings, events);
         new SourceControlMethods(secrets, settings, githubMethods, gitlabAuth).register(router);
-        new Collaboration(store, secrets, settings, events, gitlabAuth, new PrincipalService(store))
-                .register(router);
+        var collaboration = new Collaboration(store, secrets, settings, events, gitlabAuth,
+                new PrincipalService(store));
+        collaboration.register(router);
+        new IdentityProofs(secrets, gitlabAuth, collaboration).register(router);
+        new Voice(store, secrets, settings).register(router);
         new PrRefresh(store, events, secrets).register(router);
         prSnapshot = new PrSnapshot(store, secrets);
         prMonitors = new PrMonitors(store, events, secrets, settings, this);

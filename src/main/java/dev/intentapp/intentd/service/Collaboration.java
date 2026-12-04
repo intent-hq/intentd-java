@@ -33,6 +33,7 @@ import dev.intentapp.intentd.service.GitHub.ScError;
 import dev.intentapp.intentd.service.GitHubAuth.Slot;
 import dev.intentapp.intentd.service.GitLabAuth.Grant;
 import dev.intentapp.intentd.service.GitLabAuth.Host;
+import dev.intentapp.intentd.service.IdentityProofs.Created;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -1064,6 +1065,103 @@ final class Collaboration {
         List<String> scopes = v.scopes() != null ? v.scopes() : x.scopes;
         checkScopes(t, scopes);
         return gitlabAccount(t, v.user(), scopes, "device", client);
+    }
+
+    record ProofResult(Host host, Created created) {}
+
+    /** {@code collaboration_proof_create}. */
+    ProofResult proofCreate(String provider, String host, String nonce,
+                            String label, Map<String, Object> expected) {
+        Target requested = target(provider, host);
+        Entry e = entry(requested);
+        String n = IdentityProofs.proofLine("nonce", nonce);
+        String l = IdentityProofs.proofLine("hostLabel", label);
+        if (!requested.provider().equals(expected.get("provider")) || !requested.hostName().equals(expected.get("host"))) {
+            throw mismatch();
+        }
+        long credentialGeneration;
+        synchronized (e) {
+            credentialGeneration = e.generation;
+        }
+        e.gate.lock();
+        try {
+            Probed p = probe(e, requested);
+            if (p == null) {
+                throw requested.notConnected();
+            }
+            if (!p.account.identity.equals(expected)) {
+                throw mismatch();
+            }
+            Target t = p.target;
+            boolean github = t.github();
+            Created created = IdentityProofs.withProof(github, () -> IdentityProofs.create(t.host(), p.token, n, l));
+            RuntimeException failure = null;
+            try {
+                Account again = verify(t, p.token, p.account.method);
+                if (!again.identity.equals(expected)) {
+                    failure = mismatch();
+                }
+            } catch (RuntimeException ex) {
+                failure = ex;
+            }
+            if (failure == null) {
+                transition.lock();
+                try {
+                    boolean stale;
+                    synchronized (e) {
+                        stale = e.generation != credentialGeneration;
+                    }
+                    if (stale || created.externalUserId() != null && !created.externalUserId().equals(expected.get("externalUserId"))) {
+                        failure = mismatch();
+                    } else {
+                        try {
+                            write(e, "identity.proof." + created.proofId(), p.account.generation);
+                        } catch (RuntimeException ex) {
+                            failure = ex;
+                        }
+                    }
+                } finally {
+                    transition.unlock();
+                }
+            }
+            if (failure != null) {
+                try {
+                    IdentityProofs.delete(t.host(), p.token, created.proofId());
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup, as in the original.
+                }
+                throw failure;
+            }
+            return new ProofResult(t.host(), created);
+        } finally {
+            e.gate.unlock();
+        }
+    }
+
+    /** {@code collaboration_proof_delete}: only proofs this account made. */
+    void proofDelete(String provider, String host, String proofId) {
+        Target requested = target(provider, host);
+        Entry e = entry(requested);
+        if (!IdentityProofs.validProofId(requested.host(), proofId)) {
+            throw RpcException.invalidParams("invalid params: invalid proofId");
+        }
+        e.gate.lock();
+        try {
+            Probed p = probe(e, requested);
+            if (p == null) {
+                throw requested.notConnected();
+            }
+            String receipt = e.store.load("identity.proof." + proofId);
+            if (!p.account.generation.equals(receipt)) {
+                throw mismatch();
+            }
+            IdentityProofs.withProof(p.target.github(), () -> {
+                IdentityProofs.delete(p.target.host(), p.token, proofId);
+                return null;
+            });
+        } finally {
+            e.gate.unlock();
+        }
     }
 
     /**
