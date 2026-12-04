@@ -332,6 +332,14 @@ final class GitLabAuth {
         }
     }
 
+    /**
+     * The configured instance a checkout capture binds ({@code
+     * logical_instance}).
+     */
+    String checkoutInstance() {
+        return logicalInstance();
+    }
+
     /** {@code logical_instance} of the settings. */
     private String logicalInstance() {
         Host bare;
