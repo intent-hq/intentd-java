@@ -147,6 +147,16 @@ final class Harness {
         return n != null ? "[MESSAGE FROM AGENT " + n + " (" + agentId + ")]" : "[MESSAGE FROM AGENT (" + agentId + ")]";
     }
 
+    /** {@code empty_wake_redrive_nudge} (monorepo#3262). */
+    String emptyWakeRedriveNudge() {
+        return "[SYSTEM NOTE] Automatic recovery (monorepo#3262): your previous turn ended unexpectedly mid-response, and the follow-up wake produced no output. Assess where you left off and continue the work; if the work is already complete, say so explicitly.";
+    }
+
+    /** {@code empty_wake_attention_reason} (monorepo#3262). */
+    String emptyWakeAttentionReason() {
+        return "Turn ended unexpectedly: the last turn stopped mid-response and the automatic recovery wake produced no output. The agent is idle and needs a fresh message to continue.";
+    }
+
     /**
      * {@code truncation_redrive_nudge}: the auto-redrive turn after a suspected
      * truncation.

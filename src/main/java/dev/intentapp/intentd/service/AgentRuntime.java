@@ -1018,6 +1018,12 @@ final class AgentRuntime {
          * e.g. remote).
          */
         String provider;
+
+        /**
+         * An interrupted prompt has not answered yet: its stragglers are not a
+         * harness wake (the cancelled prompt's response is the boundary).
+         */
+        volatile boolean settling;
     }
 
     static final class Failure extends RuntimeException {
@@ -2407,12 +2413,192 @@ final class AgentRuntime {
         l.activity.touch();
         Transcript t = l.transcript;
         if (t == null) {
+            harnessWake(s, l, note);
             return;
         }
         synchronized (t) {
             if (!t.aborted) {
                 route(s, t, note);
             }
+        }
+    }
+
+    /**
+     * {@code HARNESS_WAKE_SETTLE}: an implicit turn finalizes after this much
+     * quiet.
+     */
+    static final long HARNESS_WAKE_SETTLE_MS = 2000;
+
+    /**
+     * Implicit agent-initiated turns (monorepo#855): an out-of-turn {@code
+     * session/update} that materializes content (a chunk, or a tool call with a
+     * name) while no turn owns the agent opens a harness-wake turn: {@code
+     * agent:stream:start} ({@code reason: "harness-wake"}), the burst streams
+     * like a prompt turn, and quiescence ({@link #HARNESS_WAKE_SETTLE_MS}, or
+     * the open-tool budget while a tool call is open) or a queued send
+     * finalizes it: the assistant row, {@code agent:stream:end}, {@code
+     * agent:idle} ({@code reason: "harness_wake_complete"}). An empty response
+     * (whitespace only) is recovered (monorepo#3262): a delegated in-task
+     * agent gets the empty-wake nudge queued, others a blocker. Port
+     * difference: a wake racing a starting prompt turn is dropped (intentd
+     * streams it with a zero settle window).
+     */
+    private void harnessWake(Session s, Live l, Map<String, Object> note) {
+        if (shuttingDown || live.get(s.id) != l || l.settling) {
+            return;
+        }
+        var mapped = AcpMapping.map((String) note.get("method"), note.get("params"));
+        boolean opens = mapped instanceof Chunk
+                || (mapped instanceof ToolCall tc && tc.toolName() != null && !tc.toolName().isBlank());
+        if (!opens) {
+            return;
+        }
+        Session fresh = loadSession.apply(s.id);
+        if (fresh == null || fresh.retiredAt != null) {
+            return;
+        }
+        if (!tryBegin(s.id)) {
+            return;
+        }
+        var t = new Transcript(EventBus.uuidV7());
+        String started = Ids.now();
+        t.startedAt = started;
+        t.lastActivityAt = started;
+        synchronized (t) {
+            l.transcript = t;
+            var start = new LinkedHashMap<String, Object>();
+            start.put("agentId", s.id);
+            start.put("messageId", t.messageId);
+            start.put("reason", "harness-wake");
+            events.publishAgent("agent:stream:start", s.workspaceId, s.id, start);
+            route(fresh, t, note);
+        }
+        Thread.ofVirtual()
+                .name("harness-wake-" + s.id)
+                .start(() -> finishHarnessWake(fresh, l, t));
+    }
+
+    private void finishHarnessWake(Session s, Live l, Transcript t) {
+        try {
+            while (true) {
+                Thread.sleep(50);
+                if (l.transcript != t || t.aborted) {
+                    return; // agent.stop / an interrupt took the turn over
+                }
+                if (queue.hasReadyToSend(s.id)) {
+                    break;
+                }
+                long quiet = l.activity.idleMs();
+                if (quiet >= (t.openToolCalls.isEmpty() ? HARNESS_WAKE_SETTLE_MS : openToolCallTerminalMs())) {
+                    break;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        List<Map<String, Object>> blocks;
+        synchronized (t) {
+            if (l.transcript != t || t.aborted) {
+                return;
+            }
+            l.transcript = null;
+            t.flushText();
+            blocks = new ArrayList<>(t.blocks);
+        }
+        var end = new LinkedHashMap<String, Object>();
+        end.put("agentId", s.id);
+        if (!blocks.isEmpty()) {
+            String ended = Ids.now();
+            var meta = new LinkedHashMap<String, Object>();
+            meta.put("turnStartedAt", t.startedAt);
+            meta.put("turnEndedAt", ended);
+            try {
+                var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
+                publishMessageEvents(s.workspaceId, s.id, message, null);
+                end.put("messageId", t.messageId);
+            } catch (RuntimeException e) {
+                LOG.warning("harness-wake turn persist failed: " + s.id + ": " + e.getMessage());
+            }
+        }
+        events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
+        boolean empty = blocks.stream().allMatch(b ->
+                ("text".equals(b.get("type")) || "thinking".equals(b.get("type")))
+                        && (!(b.get("text") instanceof String tx) || tx.isBlank()));
+        if (empty) {
+            recoverEmptyHarnessWake(s);
+        }
+        busy.remove(s.id);
+        if (!queue.hasReadyToSend(s.id)) {
+            var svc = service;
+            if (svc != null) {
+                svc.flushDeferredAttention(s.id);
+            }
+            var idle = new LinkedHashMap<String, Object>();
+            idle.put("agentId", s.id);
+            idle.put("reason", "harness_wake_complete");
+            idle.put("status", "idle");
+            if (empty) {
+                idle.put("emptyWakeResponse", true);
+            }
+            stampSessionSummary(s.id, idle);
+            idle.put("isWaitingForOtherAgents", watches != null && !watches.waitingForParent(s.id).isEmpty());
+            if (hooks != null) {
+                var waitingOnHooks = hooks.waitingOnHooks(s.id);
+                if (!waitingOnHooks.isEmpty()) {
+                    idle.put("waitingOnHooks", waitingOnHooks);
+                }
+            }
+            events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
+        } else {
+            drain(s);
+        }
+    }
+
+    /**
+     * {@code recover_empty_harness_wake}: skipped with a queued send or a
+     * pending attention request; a delegated in-task agent gets the empty-wake
+     * nudge queued (shared streak with the truncation redrive, 3 in a row);
+     * otherwise a blocker is raised.
+     */
+    private void recoverEmptyHarnessWake(Session s) {
+        if (queue.hasReadyToSend(s.id)) {
+            return;
+        }
+        Session fresh = loadSession.apply(s.id);
+        if (fresh != null && fresh.attentionRequestKind != null) {
+            return;
+        }
+        var svc = service;
+        if (svc == null) {
+            return;
+        }
+        if (svc.truncationRedriveEligible(s.id)) {
+            int streak = truncationStreak.merge(s.id, 1, Integer::sum);
+            if (streak <= MAX_CONSECUTIVE_TRUNCATION_REDRIVES) {
+                LOG.warning("empty harness-wake response on a delegated in-task agent — enqueueing recovery nudge: " + s.id);
+                var md = new LinkedHashMap<String, Object>();
+                md.put("type", "empty_wake_redrive");
+                queue.nextSubmissionOrder();
+                queue.enqueue(
+                        s.id,
+                        "user-msg-" + UUID.randomUUID(),
+                        Harness.latest().emptyWakeRedriveNudge(),
+                        null,
+                        null,
+                        md,
+                        false,
+                        false);
+                queue.persistAndPublish(s.id, s.workspaceId);
+                return;
+            }
+        }
+        try {
+            CallerAgent.runAs(
+                    s.id,
+                    () -> svc.requestAttention(s.workspaceId, "blocker",
+                            Harness.latest().emptyWakeAttentionReason(), s.id));
+        } catch (RuntimeException e) {
+            LOG.warning("empty harness-wake recovery: attention request failed: " + e.getMessage());
         }
     }
 
@@ -3216,6 +3402,7 @@ final class AgentRuntime {
             }
             return "done";
         } finally {
+            l.settling = false;
             l.turn.unlock();
         }
     }
@@ -3345,6 +3532,9 @@ final class AgentRuntime {
             publishMessageEvents(s.workspaceId, s.id, message, null);
             interruptedId = t.messageId;
             texts.addAll(AgentPreview.textBlocks(blocks));
+        }
+        if (blocks != null) {
+            l.settling = true;
         }
         try {
             AcpSession.cancel(l.conn, l.acpSessionId);
