@@ -75,6 +75,14 @@ public final class WssController {
         return t.start(port, derp);
     }
 
+    /** {@code recycle}: a host resume restarts the running sidecar at once. */
+    public void recycleTunnel() {
+        var t = tunnel;
+        if (t != null) {
+            t.recycle();
+        }
+    }
+
     public void stopTunnel() {
         var t = tunnel;
         if (t != null) {

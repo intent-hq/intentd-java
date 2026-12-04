@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -279,8 +280,68 @@ public final class AgentService {
      * register {@code agent.listInterrupted} / {@code
      * agent.resolveInterrupted}, and run the resume-on-start policy.
      */
+    /** The interrupted-agent recovery, once {@link #startInterrupted} ran. */
+    private volatile InterruptedAgents interruptedAgents;
+
+    /**
+     * {@code resume_suspend_interrupted_agents}: resumes only the pending
+     * {@code system_suspend} rows (never ones a user left pending for another
+     * reason); a session with no provider session id stays pending for a
+     * manual retry. A concurrent resume of the same row is the expected dedupe.
+     */
+    public int resumeSuspendInterrupted() {
+        var ia = interruptedAgents;
+        if (ia == null) {
+            return 0;
+        }
+        int resumed = 0;
+        for (var r : store.tx(db -> store.rows(db, "SELECT i.agent_id, s.acp_session_id FROM interrupted_agent i LEFT JOIN agent_session s ON s.id = i.agent_id WHERE i.resolution = 'pending' AND i.reason = 'system_suspend' ORDER BY i.interrupted_at"))) {
+            String id = (String) r.get("agent_id");
+            if (r.get("acp_session_id") == null) {
+                Logger.getLogger(AgentService.class.getName()).info("wake-resume: no resumable acpSessionId; leaving pending for manual retry: " + id);
+                continue;
+            }
+            try {
+                ia.resume(id);
+                resumed++;
+                Logger.getLogger(AgentService.class.getName()).info("wake-resume: resumed suspend-interrupted agent " + id);
+            } catch (RuntimeException e) {
+                Logger.getLogger(AgentService.class.getName()).fine("wake-resume: resume skipped (already resolved or transient failure): " + id + ": " + e.getMessage());
+            }
+        }
+        return resumed;
+    }
+
+    /**
+     * The host suspend detector ({@code wakeResume.enabled}): sleep-induced
+     * turn failures enroll for resume, and each wake (debounced 2 s) resumes
+     * them.
+     */
+    public void useSuspendTracker(SuspendTracker tracker) {
+        runtime.suspend = tracker;
+        var pending = new AtomicBoolean();
+        tracker.onResume(len -> {
+            if (!pending.compareAndSet(false, true)) {
+                return; // a sweep is already scheduled: wake flaps coalesce
+            }
+            Thread.ofVirtual()
+                    .name("wake-resume")
+                    .start(() -> {
+                        try {
+                            Thread.sleep(2000);
+                        } catch (InterruptedException e) {
+                            return;
+                        } finally {
+                            pending.set(false);
+                        }
+                        resumeSuspendInterrupted();
+                    });
+        });
+    }
+
     public void startInterrupted(Router router) {
         var interrupted = new InterruptedAgents(store, events, this, runtime);
+        interruptedAgents = interrupted;
         int healed = interrupted.healOnStartup();
         if (healed > 0) {
             System.getLogger("intentd.interrupted").log(Level.INFO, "healed " + healed + " interrupted agent session(s)");

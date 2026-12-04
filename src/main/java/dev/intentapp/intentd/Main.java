@@ -68,6 +68,7 @@ import dev.intentapp.intentd.service.SetupService;
 import dev.intentapp.intentd.service.Sharing;
 import dev.intentapp.intentd.service.SkillService;
 import dev.intentapp.intentd.service.SpecialistService;
+import dev.intentapp.intentd.service.SuspendTracker;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskPush;
 import dev.intentapp.intentd.service.TaskService;
@@ -362,6 +363,14 @@ public final class Main {
             new FileWatchers(store, events).start();
             new EventRetention(store, settings).start();
             agents.startMemorySampler();
+            // Host suspend/wake detection (wakeResume.*): sleep-induced turn failures enroll for resume, and
+            // each wake resumes them and restarts the Tailcat sidecar (a thawed process keeps stale state).
+            if (!Boolean.FALSE.equals(settings.effective("wakeResume.enabled"))) {
+                long threshold = settings.effective("wakeResume.thresholdSeconds") instanceof Number n ? n.longValue() : 10;
+                var tracker = SuspendTracker.start(threshold);
+                agents.useSuspendTracker(tracker);
+                tracker.onResume(len -> wss.recycleTunnel());
+            }
             agents.startIdleReaper();
             system.useStatusExtras(agents::memoryStatus);
             var executor = new Executor(store, agents, settings, cert, wss);

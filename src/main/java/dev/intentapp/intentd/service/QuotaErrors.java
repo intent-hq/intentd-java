@@ -74,6 +74,31 @@ final class QuotaErrors {
         return false;
     }
 
+    /**
+     * {@code message_is_transient_upstream_disconnect}: a disconnect marker and
+     * no terminal or quota marker.
+     */
+    static boolean messageIsTransientUpstreamDisconnect(String message) {
+        if (message == null) {
+            return false;
+        }
+        String msg = asciiLower(message);
+        for (String m : TERMINAL_MESSAGE_MARKERS) {
+            if (msg.contains(m)) {
+                return false;
+            }
+        }
+        if (messageIsQuotaExceeded(msg)) {
+            return false;
+        }
+        for (String m : TRANSIENT_DISCONNECT_MARKERS) {
+            if (msg.contains(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** {@code TRANSIENT_DISCONNECT_MARKERS}. */
     static final List<String> TRANSIENT_DISCONNECT_MARKERS = List.of(
             "connection reset",

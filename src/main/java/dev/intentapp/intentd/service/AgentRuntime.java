@@ -1207,6 +1207,101 @@ final class AgentRuntime {
         return outcome;
     }
 
+    /** The host suspend detector, or null while {@code wakeResume} is off. */
+    volatile SuspendTracker suspend;
+
+    /**
+     * {@code is_transient_upstream_disconnect} or {@code
+     * is_transient_provider_fetch_failure}: a cancel, an auth, protocol or
+     * idle-timeout failure and a provider stall never count.
+     */
+    static boolean transientUpstreamDisconnect(AcpConnection.Failure f) {
+        if (f.rpcCode != null && f.rpcCode == -32800) {
+            return false;
+        }
+        if (f.kind != null && Set.of("auth", "protocol", "idle", "stall").contains(f.kind)) {
+            return false;
+        }
+        return QuotaErrors.messageIsTransientUpstreamDisconnect(f.getMessage()) || QuotaErrors.isTransientProviderFetchFailure(f.kind, f.rpcCode, f.rpcMessage, f.getMessage());
+    }
+
+    /**
+     * {@code enroll_suspend_interrupted_turn}: the partial turn is persisted
+     * tagged {@code system_suspend} (an empty one still records a row), an
+     * {@code interrupted_agent} row records the running status, the terminal
+     * event is the interrupted {@code agent:stream:end} (not {@code
+     * agent:failed}), deferred attention is surfaced, the child is stopped (the
+     * resume starts a fresh one), and a debounced self-heal resumes it even if
+     * no wake broadcast follows.
+     */
+    private void enrollSuspendInterrupted(Session s, Live l, Transcript t,
+            String turnId) {
+        String ended = Ids.now();
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put("turnStartedAt", t.startedAt);
+        meta.put("turnEndedAt", ended);
+        meta.put("interrupted", true);
+        meta.put("stopReason", "interrupted");
+        meta.put("status", "interrupted");
+        meta.put("interruptReason", "system_suspend");
+        var blocks = new ArrayList<>(t.blocks);
+        String messageId = null;
+        try {
+            var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
+            publishMessageEvents(s.workspaceId, s.id, message, turnId);
+            messageId = t.messageId;
+        } catch (RuntimeException e) {
+            LOG.warning("suspend enrollment: the partial turn was not stored: " + s.id + ": " + e.getMessage());
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT status FROM agent_session WHERE id = ?", s.id));
+        String prev = rows.isEmpty() || rows.getFirst().get("status") == null
+                ? "active"
+                : String.valueOf(rows.getFirst().get("status"));
+        try {
+            store.tx(db -> store.exec(db, "INSERT INTO interrupted_agent (agent_id, workspace_id, prev_status, interrupted_at, reason) VALUES (?, ?, ?, ?, 'system_suspend') " + "ON CONFLICT(agent_id) DO UPDATE SET prev_status = excluded.prev_status, interrupted_at = excluded.interrupted_at, reason = excluded.reason, resolution = 'pending', resolved_at = NULL",
+                    s.id, s.workspaceId, prev, ended));
+            Thread.ofVirtual()
+                    .name("suspend-self-heal-" + s.id)
+                    .start(() -> {
+                        try {
+                            Thread.sleep(envMs("INTENTD_WAKE_RESUME_SELF_HEAL_MS", 2000));
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        var svc = service;
+                        if (svc != null && !shuttingDown) {
+                            svc.resumeSuspendInterrupted();
+                        }
+                    });
+        } catch (RuntimeException e) {
+            LOG.warning("failed to enroll suspend-interrupted agent row: " + s.id + ": " + e.getMessage());
+        }
+        var end = new LinkedHashMap<String, Object>();
+        end.put("agentId", s.id);
+        end.put("stopReason", "interrupted");
+        end.put("interruptReason", "system_suspend");
+        if (messageId != null) {
+            end.put("messageId", messageId);
+        }
+        if (turnId != null) {
+            end.put("turnId", turnId);
+        }
+        AgentPreview.stamp(end, AgentPreview.lastResponseAndDigest(AgentPreview.textBlocks(blocks)));
+        events.publishAgent("agent:stream:end", s.workspaceId, s.id, end);
+        if (service != null) {
+            service.flushDeferredAttention(s.id);
+        }
+        // kill_child_only: the resume opens a fresh process.
+        if (live.remove(s.id, l)) {
+            McpService.reapProcess(l.process);
+            l.cleanup.run();
+        }
+        setStatus(s, "idle", false, false);
+        busy.remove(s.id);
+        queue.persist(s.id);
+        drain(s);
+    }
+
     /** Agents whose current turn already used its one silent redrive. */
     private final Set<String> silentRedrives = ConcurrentHashMap.newKeySet();
 
@@ -3882,6 +3977,7 @@ final class AgentRuntime {
         // A failover redrive sends the same message with the same attachments and hints.
         var hintsBefore = pendingTurnOptions.get(s.id);
         Instant attemptStarted = Instant.now();
+        long turnStartNanos = System.nanoTime();
         var attachedBefore = pendingAttachments.get(s.id);
         Live l = null;
         for (int attempt = 1; l == null; attempt++) {
@@ -4058,6 +4154,15 @@ final class AgentRuntime {
                 if (shuttingDown) {
                     // Cut by a graceful shutdown: left in flight for the next start's heal.
                     return "aborted";
+                }
+                // A sleep-induced failure (Task C): a transient upstream disconnect or provider-fetch
+                // failure whose window overlapped a host suspend is enrolled for wake-resume instead of
+                // failing. It takes precedence over the silent redrive: a resume keeps the partial turn.
+                var tracker = suspend;
+                if (tracker != null && transientUpstreamDisconnect(f) && tracker.didSuspendOverlap(turnStartNanos, System.nanoTime()) >= 0) {
+                    t.flushText();
+                    enrollSuspendInterrupted(s, l, t, turnId);
+                    return "interrupted";
                 }
                 // Silent redrive (monorepo#764): the transport closed before the turn streamed
                 // anything, so the prompt provably produced nothing; it is redriven once on a fresh
