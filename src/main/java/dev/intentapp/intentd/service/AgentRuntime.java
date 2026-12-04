@@ -3780,7 +3780,8 @@ final class AgentRuntime {
      */
     private boolean failover(Session s, String error) {
         List<String> tried = failoverChains.get(s.id);
-        if (tried == null || !QuotaErrors.messageIsQuotaExceeded(error)) {
+        // A remote failover that could not move the agent is never failed over again.
+        if (tried == null || !QuotaErrors.messageIsQuotaExceeded(error) || failoverRefusals.containsKey(s.id)) {
             return false;
         }
         try {

@@ -5,7 +5,8 @@ profile's environment carries its own mock behavior (Main answers with a 429 quo
 fails over to the backup marked for remote machines: B relaunches the agent on A with the backup's overlay, the backup
 answers the same message, and one provider_failover row names both. A backup not marked for remote machines is passed
 over: a quota failure then fails the agent with remote-failover-unavailable, naming the machine, the backup and why it
-cannot run there. A's "claude-code" adapter is a test stand-in (a scratch node wrapper and npx that run the mock ACP
+cannot run there. A backup the machine cannot start (its session/new fails) is undone: no provider_failover row, the
+agent back on Main (agent:updated), and it fails saying the backup couldn't start there and what to do. A's "claude-code" adapter is a test stand-in (a scratch node wrapper and npx that run the mock ACP
 agent, and a claude script that only prints a version); every key is fake. Args: binary, scratch dir."""
 import json
 import os
@@ -111,6 +112,13 @@ def main():
         second = ids["AGENT2"] = b("agent.create", workspaceId=ws, provider="claude-code@" + main_id, name="Stuck",
                                    placement={"target": "remote"})["agent"]["id"]
         out["refused"] = summary(second, turn(second, "try again remotely"))
+        # A backup the machine cannot start (its session/new fails there): the switch is undone (no
+        # provider_failover row, the agent back on Main) and the agent fails saying what to do.
+        ids["BROKENP"] = b("providers.profiles.create", baseProviderId="claude-code", name="Backup Broken", remoteCompatible=True, backup=True,
+                           env=env({"response": "x", "sessionNewRpcError": {"code": -32603, "message": "Not logged in"}}))["profile"]["id"]
+        third = ids["AGENT3"] = b("agent.create", workspaceId=ws, provider="claude-code@" + main_id, name="Unlucky",
+                                  placement={"target": "remote"})["agent"]["id"]
+        out["undone"] = summary(third, turn(third, "one more remote try"))
     finally:
         stop(binary, da, pa)
         stop(binary, db, pb)

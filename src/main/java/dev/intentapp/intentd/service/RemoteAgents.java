@@ -3578,6 +3578,8 @@ public final class RemoteAgents implements RemoteHost {
                 if (proxy != null) {
                     proxy.started.complete(null);
                 }
+                // A pending quota failover onto this run is announced now.
+                agents.remoteStartOutcome(agentId, null);
             }
             case "notification" -> {
                 if (proxy != null && body.get("notification") != null) {
@@ -3617,6 +3619,10 @@ public final class RemoteAgents implements RemoteHost {
                     }
                 }
                 if (proxy != null) {
+                    if (!proxy.started.isDone()) {
+                        // The run never started: a pending quota failover onto it is undone.
+                        agents.remoteStartOutcome(agentId, error != null ? error : "the agent has exited");
+                    }
                     proxy.started.complete(error != null ? error : "remote-launch-failed: the agent exited before it started");
                     proxy.exited(error);
                 }

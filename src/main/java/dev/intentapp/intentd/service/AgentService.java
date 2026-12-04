@@ -2182,6 +2182,10 @@ public final class AgentService {
         String from = current.provider;
         String now = Ids.now();
         String manualGuard = yieldToManualChoice ? " AND (metadata IS NULL OR NOT json_valid(metadata) OR json_extract(metadata, '$.manualChoice') IS NULL)" : "";
+        // The return state this switch replaces, kept to undo a remote switch whose backup does not start.
+        String previousReturn = current.metadata instanceof Map<?, ?> md && md.get(ProviderReturn.METADATA_KEY) != null
+                ? Json.write(md.get(ProviderReturn.METADATA_KEY))
+                : null;
         int landed = store.tx(db -> store.exec(db, "UPDATE agent_session SET provider = ?, metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)), updated_at = ? WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ?" + manualGuard,
                 target, Json.write(next.toJson()), now, current.id, current.workspaceId, from, current.model));
         if (landed == 0) {
@@ -2200,6 +2204,127 @@ public final class AgentService {
         updated.put("modelId", model);
         updated.put("providerId", target);
         events.publishSession("agent:updated", current.workspaceId, current.id, updated);
+        if (runtime.remoteHost != null && runtime.remoteHost.placed(current.id)) {
+            // A remote switch is announced once the machine runs the backup, and undone if it cannot start
+            // it (intent-hq/intent#8317).
+            pendingRemoteFailovers.put(current.id, new PendingRemoteFailover(current.workspaceId, from, target, current.model, previousReturn));
+            return true;
+        }
+        announceFailover(current.workspaceId, current.id, from, target, model);
+        return true;
+    }
+
+    /**
+     * {@code PendingRemoteFailover}: a persisted, unconfirmed remote switch (in
+     * memory).
+     */
+    record PendingRemoteFailover(String workspaceId, String from, String to,
+            String model, String previousReturn) {}
+
+    final Map<String, PendingRemoteFailover> pendingRemoteFailovers = new ConcurrentHashMap<>();
+
+    /**
+     * The machine started the agent's run ({@code error} null) or could not
+     * ({@code error} its reason): a pending remote switch is announced, or
+     * undone (provider and return state restored, {@code agent:updated}) and the
+     * turn fails with what went wrong and what to do.
+     */
+    void remoteStartOutcome(String agentId, String error) {
+        var p = pendingRemoteFailovers.remove(agentId);
+        if (p == null) {
+            return;
+        }
+        String model = p.model() == null || p.model().isEmpty()
+                ? null
+                : p.model();
+        if (error == null) {
+            announceFailover(p.workspaceId(), agentId, p.from(),
+                    p.to(), model);
+            return;
+        }
+        String restore = p.previousReturn() == null ? "json_remove(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "')" : "json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?))";
+        int restored = store.tx(db -> p.previousReturn() == null ? store.exec(
+                db,
+                "UPDATE agent_session SET provider = ?, metadata = " + restore + ", updated_at = ? WHERE id = ? AND provider = ? AND model IS ?",
+                p.from(),
+                Ids.now(),
+                agentId,
+                p.to(),
+                p.model())
+                : store.exec(
+                db,
+                "UPDATE agent_session SET provider = ?, metadata = " + restore + ", updated_at = ? WHERE id = ? AND provider = ? AND model IS ?",
+                p.from(),
+                p.previousReturn(),
+                Ids.now(),
+                agentId,
+                p.to(),
+                p.model()));
+        if (restored > 0) {
+            var updated = new LinkedHashMap<String, Object>();
+            updated.put("agentId", agentId);
+            updated.put("modelId", model);
+            updated.put("providerId", p.from());
+            events.publishSession("agent:updated", p.workspaceId(), agentId, updated);
+        }
+        String machine = runtime.remoteHost == null ? "its machine" : runtime.remoteHost.machineName(agentId);
+        runtime.failoverRefusals.put(
+                agentId,
+                remoteBackupFailedText(providers.readableSelection(p.from()), providers.readableSelection(p.to()), machine, error));
+    }
+
+    /** {@code remote_backup_failed_text}. */
+    static String remoteBackupFailedText(String from, String backup, String machine,
+            String reason) {
+        String r = reason.strip();
+        while (r.endsWith(".")) {
+            r = r.substring(0, r.length() - 1);
+        }
+        String cause = null;
+        if (r.contains("node-checkout-failed") || r.contains("node-git-")) {
+            cause = machine + " couldn't fetch the agent's code from this backend";
+        } else if (r.contains("node-capacity")) {
+            cause = machine + " has no room for another agent";
+        } else if (r.contains("node-shutting-down")) {
+            cause = machine + " is shutting down";
+        } else if (r.contains("node-link-")) {
+            cause = "the connection to " + machine + " was lost";
+        }
+        String advice;
+        if (cause != null) {
+            advice = cause + ", which is not a sign-in problem. Retry the message, or create a new agent.";
+        } else if (r.contains("profile-not-remote-compatible")) {
+            advice = backup + " can't run on other machines: it isn't marked for remote machines, or it uses an account folder on this backend. Turn on Use on remote machines for it in Settings → Providers, or create a new agent with a configuration that is marked.";
+        } else if (r.contains("request `initialize` timed out")) {
+            advice = "the backup " + backup + " started on " + machine + ", but its provider did not respond in time, which is not a sign-in problem. Retry the message, or create a new agent.";
+        } else if (r.contains("exited with status")) {
+            advice = "the provider stopped on "
+                     + machine
+                     + " before it was ready. Retry the message; if it stops again, check that "
+                     + backup
+                     + " is signed in on "
+                     + machine
+                     + ", or create a new agent.";
+        } else {
+            advice = "Sign in to " + backup + " on " + machine + ", or create a new agent with another account.";
+        }
+        return REMOTE_FAILOVER_UNAVAILABLE
+                + " "
+                + from
+                + " ran out of quota on "
+                + machine
+                + ", and the backup "
+                + backup
+                + " couldn't start there: "
+                + r
+                + ". "
+                + advice;
+    }
+
+    /** One {@code provider_failover} row naming both configurations. */
+    private void announceFailover(String workspaceId, String agentId, String from,
+            String target, String model) {
+        var pr = providers;
         var block = new LinkedHashMap<String, Object>();
         block.put("type", "text");
         block.put("text", pr.readableSelection(from) + " ran out of quota. Switched to the backup " + pr.readableSelection(target) + ".");
@@ -2212,13 +2337,12 @@ public final class AgentService {
         meta.put("model", model);
         meta.put("reason", QuotaErrors.QUOTA_EXCEEDED_ERROR_CODE);
         try {
-            var message = runtime.appendMessage(current.id, "msg-" + UUID.randomUUID(), "system", blocks, meta,
+            var message = runtime.appendMessage(agentId, "msg-" + UUID.randomUUID(), "system", blocks, meta,
                     Ids.now());
-            runtime.publishMessageEvents(current.workspaceId, current.id, message, null);
+            runtime.publishMessageEvents(workspaceId, agentId, message, null);
         } catch (RuntimeException e) {
             Logger.getLogger(AgentService.class.getName()).warning("failed to persist provider failover notice: " + e.getMessage());
         }
-        return true;
     }
 
     /**
