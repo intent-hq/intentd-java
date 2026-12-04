@@ -897,6 +897,7 @@ public final class Sharing {
         store.exec(db, "UPDATE host_membership_state SET authorization_generation = authorization_generation + 1 WHERE id = 1");
         store.exec(db, "INSERT INTO principal_revocation (principal_id, generation) " + "SELECT ?, authorization_generation FROM host_membership_state WHERE id = 1 " + "ON CONFLICT(principal_id) DO UPDATE SET generation = excluded.generation",
                 principal);
+        PushRelay.principalRevoked(principal);
     }
 
     // ---- workspace.members.* -------------------------------------------------------------

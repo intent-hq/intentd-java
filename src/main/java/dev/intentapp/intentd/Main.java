@@ -46,6 +46,7 @@ import dev.intentapp.intentd.service.Presence;
 import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.PrincipalService;
 import dev.intentapp.intentd.service.ProviderService;
+import dev.intentapp.intentd.service.PushRelay;
 import dev.intentapp.intentd.service.RepoConfigService;
 import dev.intentapp.intentd.service.RulesService;
 import dev.intentapp.intentd.service.ScriptMonitors;
@@ -300,6 +301,7 @@ public final class Main {
             agents.useUsageStats(router);
             agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
+            new PushRelay(store, secrets, settings, workspaces, agents).register(router, events);
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
             agents.useApps(dataDir, providers, attachments, router);
             transfer.useAgents(agents, workspaces, setup, router);
