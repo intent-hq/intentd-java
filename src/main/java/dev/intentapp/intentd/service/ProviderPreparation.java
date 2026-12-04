@@ -47,7 +47,7 @@ final class ProviderPreparation {
                             && ids.size() <= 32
                             && ids.stream().allMatch(id -> id instanceof String s && !s.isEmpty() && s.getBytes(StandardCharsets.UTF_8).length <= 64);
                     if (!valid) {
-                        throw new RpcException(-32602, "Expected only providerIds: at most 32 non-empty strings of at most 64 bytes", null);
+                        throw new RpcException(-32602, "Expected only providerIds: at most 32 non-empty strings of at most 64 bytes", Map.of("code", "invalid-params"));
                     }
                     for (Object id : (List<?>) params.get("providerIds")) {
                         enqueue((String) id);

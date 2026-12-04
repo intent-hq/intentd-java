@@ -107,15 +107,23 @@ public final class Clients {
      * {@code ReverseTarget}: {@code Default}, {@code Client(id)} or {@code
      * Pinned(id)}.
      */
-    record Target(String kind, String clientId) {
-        static final Target DEFAULT = new Target("Default", null);
+    record Target(String kind, String clientId, List<String> preferred) {
+        static final Target DEFAULT = new Target("Default", null, null);
 
         static Target client(String id) {
-            return new Target("Client", id);
+            return new Target("Client", id, null);
         }
 
         static Target pinned(String id) {
-            return new Target("Pinned", id);
+            return new Target("Pinned", id, null);
+        }
+
+        /**
+         * REV-2 rule 5: the clients that most recently focused the workspace,
+         * best first.
+         */
+        static Target preferred(List<String> clients) {
+            return new Target("Preferred", null, List.copyOf(clients));
         }
     }
 
@@ -658,6 +666,15 @@ public final class Clients {
 
     private Entry resolveEntry(Target target, Predicate<Entry> allowed) {
         switch (target.kind()) {
+            case "Preferred" -> {
+                for (String client : target.preferred()) {
+                    Entry hit = newest(client, allowed, null);
+                    if (hit != null) {
+                        return hit;
+                    }
+                }
+                return resolveEntry(Target.DEFAULT, allowed);
+            }
             case "Default" -> {
                 Entry first = null;
                 for (Entry e : entries) {
@@ -702,6 +719,15 @@ public final class Clients {
 
     /** {@code resolve_navigation_entry} without desktop and focus preferences. */
     private Entry resolveNavigation(Target target) {
+        if (target.kind().equals("Preferred")) {
+            for (String client : target.preferred()) {
+                Entry hit = newest(client, Entry::navigationEligible, null);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+            return resolveNavigation(Target.DEFAULT);
+        }
         if (target.kind().equals("Default")) {
             try {
                 return resolveEntry(target, Entry::eligible);

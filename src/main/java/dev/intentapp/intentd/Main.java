@@ -40,6 +40,7 @@ import dev.intentapp.intentd.service.McpService;
 import dev.intentapp.intentd.service.ModelCatalog;
 import dev.intentapp.intentd.service.NoteService;
 import dev.intentapp.intentd.service.PluginService;
+import dev.intentapp.intentd.service.Presence;
 import dev.intentapp.intentd.service.PrimitiveService;
 import dev.intentapp.intentd.service.PrincipalService;
 import dev.intentapp.intentd.service.ProviderService;
@@ -211,6 +212,10 @@ public final class Main {
             var browserTabs = new BrowserTabs(store, events, clients);
             browserTabs.register(router);
             system.useClients(clients, browserTabs);
+            var presence = new Presence(store, events);
+            presence.register(router);
+            browserTabs.usePresence(presence);
+            system.usePresence(presence);
             var desktop = new DesktopControl(store, events, clients);
             desktop.useBrowserTabs(browserTabs);
             desktop.register(router);

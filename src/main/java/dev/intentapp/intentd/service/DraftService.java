@@ -57,7 +57,7 @@ public final class DraftService {
                 (p, c) -> {
                     var key = key(p.raw());
                     if (!(p.raw().get("text") instanceof String text)) {
-                        throw new RpcException(RpcException.INVALID_PARAMS, "Missing required parameter: text", null);
+                        throw new RpcException(RpcException.INVALID_PARAMS, "Missing required parameter: text", Map.of("code", "invalid-params"));
                     }
                     Object attachments = validateAttachments(p.raw().get("attachments"));
                     String client = clientFor(c);
@@ -98,7 +98,8 @@ public final class DraftService {
                 && !agent.isEmpty()) {
             return new String[] {ws, agent};
         }
-        throw new RpcException(RpcException.INVALID_PARAMS, "Missing required parameter: workspaceId/agentId", null);
+        throw new RpcException(RpcException.INVALID_PARAMS, "Missing required parameter: workspaceId/agentId",
+                Map.of("code", "invalid-params"));
     }
 
     /**
@@ -125,13 +126,15 @@ public final class DraftService {
             return null;
         }
         if (!(value instanceof List<?> items)) {
-            throw new RpcException(RpcException.INVALID_PARAMS, "Invalid parameter: attachments must be an array", null);
+            throw new RpcException(RpcException.INVALID_PARAMS, "Invalid parameter: attachments must be an array",
+                    Map.of("code", "invalid-params"));
         }
         if (items.isEmpty()) {
             return null;
         }
         if (Json.write(value).getBytes(StandardCharsets.UTF_8).length > MAX_ATTACHMENTS_BYTES) {
-            throw new RpcException(RpcException.INVALID_PARAMS, "Invalid parameter: attachments exceeds " + MAX_ATTACHMENTS_BYTES + " bytes", null);
+            throw new RpcException(RpcException.INVALID_PARAMS, "Invalid parameter: attachments exceeds " + MAX_ATTACHMENTS_BYTES + " bytes",
+                    Map.of("code", "invalid-params"));
         }
         return value;
     }

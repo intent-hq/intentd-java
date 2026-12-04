@@ -84,6 +84,11 @@ public final class SystemService {
 
     private volatile Clients clients;
     private volatile BrowserTabs browserTabs;
+    private volatile Presence presence;
+
+    public void usePresence(Presence presence) {
+        this.presence = presence;
+    }
 
     /**
      * The reverse registry a hello binds into, and the tab registry its
@@ -105,7 +110,7 @@ public final class SystemService {
         Map<String, Object> raw = p.raw();
         Object presented = raw.get("clientId");
         if (presented != null && !(presented instanceof String)) {
-            throw new RpcException(RpcException.INVALID_PARAMS, "clientId must be a string", null);
+            throw new RpcException(RpcException.INVALID_PARAMS, "clientId must be a string", Map.of("code", "invalid-params"));
         }
         String clientId = presented instanceof String s ? s : UUID.randomUUID().toString();
         String name = raw.get("name") instanceof String s ? s : null;
@@ -144,8 +149,13 @@ public final class SystemService {
                     hostname,
                     prettyHostname,
                     deviceKind);
-            // As intentd: the roster binds (and its client:* events go out) after the reply.
-            Router.afterReply(() -> registry.bind(connection, identity));
+            // As intentd's connection task: the identity binds (and the connection is online)
+            // before the reply, so the next request on this connection sees it.
+            registry.bind(connection, identity);
+            Presence pr = presence;
+            if (pr != null) {
+                pr.connect(connection, identity.clientId(), store.primaryPrincipalId());
+            }
         }
 
         var result = new LinkedHashMap<String, Object>();

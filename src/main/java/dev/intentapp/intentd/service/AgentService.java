@@ -1684,11 +1684,11 @@ public final class AgentService {
         router.register("host.providerTestPrompt",
                 (p, c) -> {
                     if (!(p.raw().get("providerId") instanceof String id) || id.isEmpty()) {
-                        throw new RpcException(-32602, "Missing required parameter: providerId", null);
+                        throw new RpcException(-32602, "Missing required parameter: providerId", Map.of("code", "invalid-params"));
                     }
                     Object m = p.raw().get("model");
                     if (m != null && !(m instanceof String ms && !ms.isEmpty())) {
-                        throw new RpcException(-32602, "Invalid parameter: model must be a non-empty string", null);
+                        throw new RpcException(-32602, "Invalid parameter: model must be a non-empty string", Map.of("code", "invalid-params"));
                     }
                     return completeOnce.testPrompt(id, (String) m);
                 });

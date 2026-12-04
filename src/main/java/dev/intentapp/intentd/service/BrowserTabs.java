@@ -76,12 +76,12 @@ public final class BrowserTabs {
     // ---- errors ----
 
     private static RpcException invalid(String message) {
-        return new RpcException(INVALID_PARAMS, message, null);
+        return new RpcException(INVALID_PARAMS, message, Map.of("code", "invalid-params"));
     }
 
     /** {@code domain_err} for {@code Error::InvalidParams}. */
     private static RpcException domainInvalid(String detail) {
-        return new RpcException(INVALID_PARAMS, "invalid params: " + detail, null);
+        return new RpcException(INVALID_PARAMS, "invalid params: " + detail, Map.of("code", "invalid-params"));
     }
 
     /** {@code domain_err} for {@code Error::Internal}. */
@@ -945,6 +945,27 @@ public final class BrowserTabs {
         return route(workspaceId);
     }
 
+    private volatile Presence presence;
+
+    public void usePresence(Presence presence) {
+        this.presence = presence;
+    }
+
+    /**
+     * {@code browser_client_route}: the driving client, except that an
+     * unassigned non-Chief workspace first prefers the clients that most
+     * recently focused it (REV-2 rule 5).
+     */
+    Object[] browserRoute(String workspaceId) {
+        Object[] route = route(workspaceId);
+        Presence p = presence;
+        if (WorkspaceService.CHIEF_ID.equals(workspaceId) || !((Target) route[0]).kind().equals("Default") || p == null) {
+            return route;
+        }
+        var recent = p.recentFocusClients(workspaceId);
+        return recent.isEmpty() ? route : new Object[] {Target.preferred(recent), "focus"};
+    }
+
     Object[] route(String workspaceId) {
         if (WorkspaceService.CHIEF_ID.equals(workspaceId)) {
             return new Object[] {Target.DEFAULT, "default"};
@@ -1105,14 +1126,17 @@ public final class BrowserTabs {
                 throw RpcException.notFound("Workspace not found");
             }
         }
-        Object[] route = route(workspaceId);
+        Object[] route = browserRoute(workspaceId);
         Target target = (Target) route[0];
-        Object resolved;
+        Map<String, Object> resolved;
         try {
             resolved = clients.resolve(target);
         } catch (DispatchError e) {
             resolved = null;
         }
+        String focused = target.kind().equals("Preferred") && resolved != null && target.preferred().contains(resolved.get("clientId"))
+                ? (String) resolved.get("clientId")
+                : null;
         var out = new LinkedHashMap<String, Object>();
         if (target.kind().equals("Pinned")) {
             out.put("clientId", target.clientId());
@@ -1121,9 +1145,10 @@ public final class BrowserTabs {
             out.put("source", "default");
         }
         out.put("resolved", resolved);
-        if (target.kind().equals("Client")) {
+        String routed = target.kind().equals("Client") ? target.clientId() : focused;
+        if (routed != null) {
             var t = new LinkedHashMap<String, Object>();
-            t.put("clientId", target.clientId());
+            t.put("clientId", routed);
             t.put("via", route[1]);
             out.put("target", t);
         }
@@ -1456,7 +1481,7 @@ public final class BrowserTabs {
             }
             target = Target.client(host);
         } else {
-            target = (Target) route(workspaceId)[0];
+            target = (Target) browserRoute(workspaceId)[0];
             boolean newTabs = registry.isEmpty() && actions.stream().allMatch(a -> a instanceof Map<?, ?> m && "openTab".equals(m.get("action")));
             if (newTabs && !target.kind().equals("Pinned") && !clients.navigationReachable(target)) {
                 target = Target.DEFAULT;
@@ -1590,7 +1615,7 @@ public final class BrowserTabs {
                 }
                 Target target = pinned != null
                         ? Target.pinned(pinned)
-                        : (Target) route(current.workspaceId)[0];
+                        : (Target) browserRoute(current.workspaceId)[0];
                 String resolved;
                 try {
                     resolved = (String) clients.resolve(target).get("clientId");
@@ -1673,7 +1698,7 @@ public final class BrowserTabs {
 
     /** {@code browser_clients_state}: {@code ws.browser.clients()}. */
     Map<String, Object> clientsState(String workspaceId) {
-        Object[] route = route(workspaceId);
+        Object[] route = browserRoute(workspaceId);
         Target target = (Target) route[0];
         var snap = clients.snapshot(List.of(Target.DEFAULT, target));
         @SuppressWarnings("unchecked")
@@ -1690,7 +1715,10 @@ public final class BrowserTabs {
             shaped.add(r);
         }
         var workspace = shaped.get(1);
-        workspace.put("source", route[1]);
+        workspace.put("source",
+                target.kind().equals("Preferred") && !target.preferred().contains(workspace.get("clientId"))
+                        ? "default"
+                        : route[1]);
         var out = new LinkedHashMap<String, Object>();
         out.put("clients", snap.get("clients"));
         out.put("unpinned", shaped.get(0));

@@ -272,8 +272,13 @@ final class HostEditors {
         return out;
     }
 
+    /**
+     * {@code events::error_frame}: a fast-path {@code -32602} carries {@code
+     * data.code: "invalid-params"}.
+     */
     static RpcException error(int code, String message) {
-        return new RpcException(code, message, null);
+        return new RpcException(code, message,
+                code == -32602 ? Map.of("code", "invalid-params") : null);
     }
 
     /** {@code open_in_editor}. */

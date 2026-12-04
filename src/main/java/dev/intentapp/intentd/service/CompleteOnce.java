@@ -245,7 +245,7 @@ final class CompleteOnce {
     Map<String, Object> testPrompt(String providerId, String model) {
         Map<String, Object> provider = ProviderService.provider(providerId);
         if (provider == null) {
-            throw new RpcException(-32602, "Unknown providerId: " + providerId, null);
+            throw new RpcException(-32602, "Unknown providerId: " + providerId, Map.of("code", "invalid-params"));
         }
         if (!Boolean.TRUE.equals(provider.get("supportsTestPrompt"))) {
             return testFailure("unsupported", "provider \"" + providerId + "\" does not support the live test prompt");

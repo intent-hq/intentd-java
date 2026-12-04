@@ -189,7 +189,8 @@ public final class EventBus {
                 entry.getValue().offer(event);
             }
         }
-        for (var listener : listeners) {
+        boolean agentVisible = !CHANNEL_ONLY.contains(type) && !type.equals("presence:changed") && !type.startsWith("desktop:");
+        for (var listener : agentVisible ? listeners : List.<Consumer<Map<String, Object>>>of()) {
             try {
                 listener.accept(event);
             } catch (RuntimeException e) {
@@ -201,6 +202,9 @@ public final class EventBus {
     private final List<Consumer<Map<String, Object>>> listeners = new CopyOnWriteArrayList<>();
 
     private volatile BiPredicate<Connection, Map<String, Object>> visibility;
+
+    /** Event types delivered only to §6.9 channel subscriptions. */
+    static final Set<Object> CHANNEL_ONLY = Set.of("note:presence", "presence:focus-invalidated");
 
     /**
      * intentd's {@code desktop::event_visible}: a {@code desktop:*} event goes
@@ -438,6 +442,11 @@ public final class EventBus {
 
         boolean matches(Map<String, Object> event) {
             if (workspaceId != null && !workspaceId.equals(event.get("workspaceId"))) {
+                return false;
+            }
+            // Channel-only types (note:presence, the person-focus invalidation) never reach a
+            // firehose subscription.
+            if (frameFor == null && CHANNEL_ONLY.contains(event.get("type"))) {
                 return false;
             }
             // intentd quirk kept for parity: when no requested type is a string, the type filter is

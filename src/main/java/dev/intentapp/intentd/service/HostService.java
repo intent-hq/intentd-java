@@ -804,15 +804,15 @@ public final class HostService {
         if (pid instanceof String s && !s.isEmpty()) {
             providerId = s;
         } else if (pid != null) {
-            throw new RpcException(-32602, "Invalid parameter: providerId must be a non-empty string", null);
+            throw new RpcException(-32602, "Invalid parameter: providerId must be a non-empty string", Map.of("code", "invalid-params"));
         }
         Object f = p.get("force");
         if (f != null && !(f instanceof Boolean)) {
-            throw new RpcException(-32602, "Invalid parameter: force must be a boolean", null);
+            throw new RpcException(-32602, "Invalid parameter: force must be a boolean", Map.of("code", "invalid-params"));
         }
         Object inc = p.get("includeProfiles");
         if (inc != null && !(inc instanceof Boolean)) {
-            throw new RpcException(-32602, "Invalid parameter: includeProfiles must be a boolean", null);
+            throw new RpcException(-32602, "Invalid parameter: includeProfiles must be a boolean", Map.of("code", "invalid-params"));
         }
         if (providerId != null && providerId.contains("@")) {
             var row = new LinkedHashMap<String, Object>();
@@ -823,7 +823,7 @@ public final class HostService {
         try {
             return ProviderAuth.status(providerId, Boolean.TRUE.equals(f), ProviderAuth.paths(settings));
         } catch (IllegalArgumentException e) {
-            throw new RpcException(-32602, e.getMessage(), null);
+            throw new RpcException(-32602, e.getMessage(), Map.of("code", "invalid-params"));
         }
     }
 }
