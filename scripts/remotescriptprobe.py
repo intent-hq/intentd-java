@@ -104,10 +104,22 @@ def main():
             result = {"missing": conv[-600:]}
         out["machine"] = {k: v for k, v in result.items() if k != "ids"}
         sids = result.get("ids", [])
+        for n, sid in enumerate(sids):
+            ids["SCRIPT%d" % (n + 1)] = sid
         rows = {r["id"]: r for r in b("script.list", workspaceId=ws)["scripts"]}
         out["rows"] = [[[m["remoteAgentId"] == agent, m["nodeId"] == ids["MACHINE"], m["runtime"]["status"], m.get("lastRun", {}).get("outcome")]
                         for m in rows[sid].get("machineRuns", [])] + [rows[sid]["runtime"]["status"]] for sid in sids if sid in rows]
         out["homeOutput"] = [b("script.output", workspaceId=ws, scriptId=sid) for sid in sids[:1]]
+        # The app addresses an existing machine run by remoteAgentId; it cannot start one.
+        app = []
+        for sid in sids[:1]:
+            st = b("script.status", workspaceId=ws, scriptId=sid, remoteAgentId=agent)
+            app.append(st.get("status") if isinstance(st, dict) else st)
+            out_text = b("script.output", workspaceId=ws, scriptId=sid, remoteAgentId=agent)
+            app.append("var=set" in out_text if isinstance(out_text, str) else out_text)
+            app.append(b("script.start", workspaceId=ws, scriptId=sid, remoteAgentId=agent))
+            app.append(b("script.status", workspaceId=ws, scriptId=sid, remoteAgentId="agent-unknown"))
+        out["app"] = app
         b("script.remove", workspaceId=ws, scriptId=sids[0]) if sids else None
         out["afterRemove"] = sorted(r["id"] == (sids[1] if len(sids) > 1 else "") for r in b("script.list", workspaceId=ws)["scripts"])
     finally:

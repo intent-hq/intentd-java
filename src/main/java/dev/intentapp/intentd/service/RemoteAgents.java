@@ -86,6 +86,11 @@ public final class RemoteAgents implements RemoteHost {
             }
 
             @Override
+            public List<String> stopAgents(String machineId) {
+                return stopMachineAgents(machineId);
+            }
+
+            @Override
             public int liveAgents(String machineId) {
                 var c = connectors.get(machineId);
                 int n = 0;
@@ -98,6 +103,8 @@ public final class RemoteAgents implements RemoteHost {
             }
         };
         agents.runtime.remoteHost = this;
+        workspaces.onRetire(ws -> finalStopWorkspace(ws, "workspace-retired"));
+        workspaces.onDelete(ws -> finalStopWorkspace(ws, "workspace-deleted"));
         agents.remoteAgents = this;
     }
 
@@ -133,7 +140,14 @@ public final class RemoteAgents implements RemoteHost {
             return;
         }
         var r = rows.getFirst();
-        Path repo = workspaces.repositoryPath((String) r.get("workspace_id"));
+        // The workspace row may already be gone (a workspace delete); the placement recorded the repository.
+        Path worktree = r.get("repo_path") instanceof String recorded ? Path.of(recorded) : workspaces.repositoryPath((String) r.get("workspace_id"));
+        // The push targets the repository's common git dir: the agent refs live there, and a retired or
+        // deleted workspace's worktree may be gone by the time the machine pushes.
+        String common = worktree == null ? null : git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        Path repo = common != null && !common.isBlank()
+                ? Path.of(common.strip())
+                : worktree;
         store.tx(
                 db -> store.exec(
                         db,
@@ -150,6 +164,40 @@ public final class RemoteAgents implements RemoteHost {
         Thread.ofVirtual()
                 .name("final-stop-" + agentId)
                 .start(() -> sendFinal(row));
+    }
+
+    /** A retired or deleted workspace ends every remote agent in it for good. */
+    void finalStopWorkspace(String ws, String reason) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ?", ws))) {
+            finalStop((String) r.get("agent_id"), reason);
+        }
+    }
+
+    /**
+     * {@code remoteMachines.remove} with {@code stopAgents}: final stops for
+     * every agent there, at most 90 s.
+     */
+    List<String> stopMachineAgents(String machineId) {
+        var ids = new ArrayList<String>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+            String id = (String) r.get("agent_id");
+            ids.add(id);
+            finalStop(id, "machine-removed");
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+        var pending = new ArrayList<String>(ids);
+        while (!pending.isEmpty() && System.nanoTime() < deadline) {
+            pending.removeIf(id -> !finalPending(id));
+            if (!pending.isEmpty()) {
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        return pending;
     }
 
     boolean finalPending(String agentId) {
@@ -467,6 +515,10 @@ public final class RemoteAgents implements RemoteHost {
         if (git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/base", base) == null) {
             throw RpcException.internal("remote-launch-failed: could not write the agent's base ref");
         }
+        String common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        String repoPath = common != null && !common.isBlank()
+                ? common.strip()
+                : repo.toString();
         var resolved = new LinkedHashMap<String, Object>();
         resolved.put("target", "remote");
         resolved.put("checkout", "isolated");
@@ -474,14 +526,15 @@ public final class RemoteAgents implements RemoteHost {
         store.tx(
                 db -> store.exec(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
                         machine.get("id"),
                         machine.get("lease_id"),
                         base,
                         Json.write(resolved),
-                        Ids.now()));
+                        Ids.now(),
+                        repoPath));
         return fields(agentId);
     }
 

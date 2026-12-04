@@ -1125,6 +1125,10 @@ final class AgentBindings implements Bindings {
         var params = new LinkedHashMap<String, Object>();
         params.put("workspaceId", session.workspaceId);
         params.put("scriptId", reqStr(a, "scriptId", "scriptId is required"));
+        // A remote agent's machine run (remoteScripts: 1).
+        if (a.get("remoteAgentId") != null) {
+            params.put("remoteAgentId", a.get("remoteAgentId"));
+        }
         return params;
     }
 
@@ -1284,9 +1288,6 @@ final class AgentBindings implements Bindings {
             }
             case "output" -> {
                 var params = scriptParams(a);
-                if (a.get("remoteAgentId") != null) {
-                    throw new HostError("unsupported: scripts on remote agents' machines are not available in this daemon");
-                }
                 if (a.get("maxLines") instanceof Long n) {
                     params.put("maxLines", n);
                 }
@@ -1294,9 +1295,6 @@ final class AgentBindings implements Bindings {
             }
             case "status" -> {
                 var params = scriptParams(a);
-                if (a.get("remoteAgentId") != null) {
-                    throw new HostError("unsupported: scripts on remote agents' machines are not available in this daemon");
-                }
                 return rpc("script.status", params);
             }
             case "run" -> {

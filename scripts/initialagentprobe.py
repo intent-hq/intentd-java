@@ -36,6 +36,8 @@ def main():
                          call("workspace.create", title="Bad", initialAgent={"prompt": "x", "provider": "nope"}),
                          call("workspace.create", title="Bad", initialAgent={"prompt": "x", "provider": "mock", "model": "a:b"}),
                          call("workspace.create", title="Bad", initialAgent={"prompt": "x", "specialist": "no-such-specialist"})]
+        # The known-provider and known-specialist lists depend on the host; keep the refusal itself.
+        out["errors"] = [[e[0], e[1].split(" (known")[0]] + e[2:] if isinstance(e, list) else e for e in out["errors"]]
         out["noWorkspaceAfterErrors"] = len(call("workspace.list")["workspaces"]) == before
         created = call("workspace.create", title="Led", initialAgent={"prompt": "  hello there  ", "provider": "mock", "name": "Lead"},
                        idempotencyKey="initial-agent-probe-1")

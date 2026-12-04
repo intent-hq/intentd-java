@@ -10,6 +10,8 @@ import java.util.concurrent.TimeUnit;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.js.JsEngine.HostError;
+import dev.intentapp.intentd.rpc.Params;
+import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ScriptService.RuntimeState;
 import dev.intentapp.intentd.store.Store.ScriptDef;
 
@@ -90,6 +92,7 @@ final class MachineScripts {
         this.events = events;
         this.link = link;
         ScriptService.definitionGone = this::definitionGone;
+        ScriptService.machineRunCall = this::appCall;
         ScriptService.machineRuns = (ws, id) -> {
             var out = new ArrayList<Object>();
             for (var r : runs.values()) {
@@ -127,6 +130,28 @@ final class MachineScripts {
                     throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": script monitors on machine runs are not available in this backend yet; poll ws.script.status instead");
             default -> null;
         };
+    }
+
+    /** The app or a local agent addressing a remote agent's existing machine run. */
+    private Object appCall(String method, Params p) {
+        String ws = GitService.requireWorkspace(p);
+        String id = GitService.requireStr(p, "scriptId");
+        String agentId = (String) p.raw().get("remoteAgentId");
+        var r = runs.get(key(ws, id, agentId));
+        if (r == null) {
+            throw RpcException.invalidParams("not found: no machine run of script " + id + " for agent " + agentId);
+        }
+        try {
+            return switch (method) {
+                case "stop" -> stop(ws, agentId, id);
+                case "restart" -> start(ws, agentId, r.nodeId, id, true);
+                case "status" -> status(ws, agentId, id);
+                default -> output(ws, agentId, id,
+                        p.raw().get("maxLines") instanceof Long n ? n : null);
+            };
+        } catch (HostError e) {
+            throw RpcException.invalidParams(e.getMessage());
+        }
     }
 
     private static String scriptId(Map<?, ?> a) {

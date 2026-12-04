@@ -1552,6 +1552,7 @@ public final class Store implements AutoCloseable {
           repo_path TEXT NOT NULL,
           requested_at TEXT NOT NULL
         );
+        ALTER TABLE remote_agent ADD COLUMN repo_path TEXT;
 """,
     };
 

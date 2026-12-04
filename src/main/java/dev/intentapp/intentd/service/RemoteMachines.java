@@ -415,6 +415,14 @@ public final class RemoteMachines {
 
         /** This backend's live agents on the machine. */
         int liveAgents(String machineId);
+
+        /**
+         * Final-stops every agent on the machine and waits for the acks; the
+         * agents not confirmed.
+         */
+        default List<String> stopAgents(String machineId) {
+            return List.of();
+        }
     }
 
     /**
@@ -1100,6 +1108,19 @@ public final class RemoteMachines {
             out.put("ok", true);
             if (rows.isEmpty()) {
                 return out;
+            }
+            var l = live;
+            int running = l == null ? 0 : l.liveAgents(machineId);
+            if (!Boolean.TRUE.equals(stop) && running > 0) {
+                throw coded(false, "machine-in-use", "Agents are running on this machine; stop them or pass stopAgents: true.",
+                        Map.of("runningAgents", (long) running));
+            }
+            if (Boolean.TRUE.equals(stop) && l != null) {
+                var unconfirmed = l.stopAgents(machineId);
+                if (!unconfirmed.isEmpty()) {
+                    throw coded(true, "machine-unreachable", "The machine did not confirm that its agents stopped; nothing was removed.",
+                            Map.of("unconfirmedStops", unconfirmed));
+                }
             }
             try {
                 secrets.delete(account(machineId));

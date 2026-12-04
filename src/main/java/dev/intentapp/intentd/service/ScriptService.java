@@ -201,12 +201,18 @@ public final class ScriptService {
         router.register("script.archive", (p, c) -> archive(p, true));
         router.register("script.restore", (p, c) -> archive(p, false));
         router.register("script.remove", (p, c) -> remove(p));
-        router.register("script.start", (p, c) -> start(p));
-        router.register("script.stop", (p, c) -> stop(p));
-        router.register("script.restart", (p, c) -> restart(p));
-        router.register("script.status", (p, c) -> status(p));
-        router.register("script.output", (p, c) -> outputMethod(p));
-        router.register("script.run", (p, c) -> run(p));
+        router.register("script.start",
+                (p, c) -> machineRun("start", p) instanceof Object o ? o : start(p));
+        router.register("script.stop",
+                (p, c) -> machineRun("stop", p) instanceof Object o ? o : stop(p));
+        router.register("script.restart",
+                (p, c) -> machineRun("restart", p) instanceof Object o ? o : restart(p));
+        router.register("script.status",
+                (p, c) -> machineRun("status", p) instanceof Object o ? o : status(p));
+        router.register("script.output",
+                (p, c) -> machineRun("output", p) instanceof Object o ? o : outputMethod(p));
+        router.register("script.run",
+                (p, c) -> machineRun("run", p) instanceof Object o ? o : run(p));
     }
 
     private final List<List<String>> bootRestore = new ArrayList<>();
@@ -459,6 +465,31 @@ public final class ScriptService {
      * set by {@link MachineScripts}.
      */
     static volatile BiFunction<String, String, List<Object>> machineRuns;
+
+    /**
+     * The app's and local agents' calls on a remote agent's machine run ({@code
+     * remoteAgentId}); set by {@link MachineScripts}.
+     */
+    static volatile BiFunction<String, Params, Object> machineRunCall;
+
+    /** Null when the call names no {@code remoteAgentId} (the home run). */
+    private Object machineRun(String method, Params p) {
+        if (p.raw().get("remoteAgentId") == null) {
+            return null;
+        }
+        if (!(p.raw().get("remoteAgentId") instanceof String)) {
+            throw invalid("remoteAgentId must be a string");
+        }
+        if (method.equals("start") || method.equals("run")) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "remote-script-start-remote-only: only the remote agent starts its machine run",
+                    Map.of("code", "remote-script-start-remote-only"));
+        }
+        var call = machineRunCall;
+        if (call == null) {
+            throw notFound(String.valueOf(p.raw().get("scriptId")));
+        }
+        return call.apply(method, p);
+    }
 
     /**
      * Stops and drops a script's machine runs when its definition is replaced
