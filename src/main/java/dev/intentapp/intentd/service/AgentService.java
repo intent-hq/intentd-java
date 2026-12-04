@@ -1586,6 +1586,9 @@ public final class AgentService {
 
     public void useSettings(SettingsService settings) {
         this.settings = settings;
+        runtime.replayToolChars = () -> settings.effective("agents.historyReplayToolContentChars") instanceof Number n && n.intValue() > 0
+                ? n.intValue()
+                : HistoryXml.DEFAULT_TOOL_CONTENT_CHARS;
     }
 
     private SpecialistService specialists;

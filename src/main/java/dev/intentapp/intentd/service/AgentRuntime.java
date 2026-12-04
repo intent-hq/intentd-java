@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
@@ -144,6 +145,9 @@ final class AgentRuntime {
         Session cur = fresh != null ? fresh : s;
         var h = Harness.latest();
         String prepend = null;
+        if (recreated.remove(s.id)) {
+            body = HistoryXml.replayPrompt(store, s.id, body, replayToolChars.getAsInt());
+        }
         boolean armed = prependPending.remove(s.id);
         if (armed) {
             var stored = store.tx(db -> store.rows(db, "SELECT system_prompt FROM agent_session_prompt WHERE agent_id = ?", s.id));
@@ -428,6 +432,19 @@ final class AgentRuntime {
     final Set<String> prependPending = ConcurrentHashMap.newKeySet();
 
     /**
+     * {@code recreated}: agents whose stored ACP session could not be reopened
+     * and got a new one; their next prompt carries the prior conversation as
+     * {@code <supervisor>} XML ({@link HistoryXml}).
+     */
+    final Set<String> recreated = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code agents.historyReplayToolContentChars}, read live; the default
+     * without settings.
+     */
+    volatile IntSupplier replayToolChars = () -> HistoryXml.DEFAULT_TOOL_CONTENT_CHARS;
+
+    /**
      * The last turn's stop reason and failure text (discussion activity settles
      * from them).
      */
@@ -654,7 +671,11 @@ final class AgentRuntime {
             var auth = new LinkedHashMap<String, Object>();
             auth.put("methodId", "none");
             l.conn.request("authenticate", auth);
+            String storedSession = storedAcpSession(s.id);
             if (reopenStored(l, s, init, cwd, mcp.sessionServers()) == null) {
+                if (storedSession != null) {
+                    recreated.add(s.id);
+                }
                 var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), null);
                 l.acpSessionId = (String) created.get("sessionId");
                 contextUsages.remove(s.id);
@@ -851,11 +872,16 @@ final class AgentRuntime {
                 l.conn.request("authenticate", auth);
             }
             // resume_acp_session: an existing provider session is reopened; else session/new.
+            String storedSession = storedAcpSession(s.id);
             var reopened = reopenStored(l, s, init, cwd, mcp.sessionServers());
             Map<String, Object> created;
             if (reopened != null) {
                 created = reopened;
             } else {
+                if (storedSession != null) {
+                    // The resume-impossible fallback: the next prompt replays the conversation.
+                    recreated.add(s.id);
+                }
                 boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
                 var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
                 created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), meta);
@@ -1109,6 +1135,14 @@ final class AgentRuntime {
      * failed ("session reopen failed; recreating").
      */
     @SuppressWarnings("unchecked")
+    /** The agent's stored ACP session id, or null. */
+    private String storedAcpSession(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT acp_session_id FROM agent_session WHERE id = ?", agentId));
+        return rows.isEmpty() || !(rows.getFirst().get("acp_session_id") instanceof String id) || id.isEmpty()
+                ? null
+                : id;
+    }
+
     private Map<String, Object> reopenStored(Live l, Session s, Map<String, Object> init,
             Path cwd, List<Object> servers) {
         if (forceRecreate.remove(s.id)) {
