@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Params;
@@ -118,8 +119,39 @@ public final class SkillService {
                 throw RpcException.invalidParams("Missing required parameter: agentId");
             }
             workspacePath(wsId);
-            // No agent sessions exist yet (Phase 5b): every agent id is foreign.
-            throw RpcException.invalidParams("agent " + agentId + " is not in this workspace");
+            var owner = store.tx(db -> store.rows(db, "SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?", agentId, wsId));
+            if (owner.isEmpty()) {
+                throw RpcException.invalidParams("agent " + agentId + " is not in this workspace");
+            }
+            var copy = new LinkedHashMap<String, Object>(raw);
+            copy.remove("agentId");
+            @SuppressWarnings("unchecked")
+            var local = (List<Object>) listRows(wsId);
+            var remote = remoteSkills;
+            if (remote != null) {
+                var project = new ArrayList<Object>();
+                for (Object o : local) {
+                    if (o instanceof Map<?, ?> m && "project".equals(m.get("scope"))) {
+                        project.add(o);
+                    }
+                }
+                var result = remote.apply(agentId, project);
+                if (result != null) {
+                    @SuppressWarnings("unchecked")
+                    var rows = (List<Object>) result.get("skills");
+                    @SuppressWarnings("unchecked")
+                    var env = (Map<String, Object>) envelope(rows, copy, wsId);
+                    var out = new LinkedHashMap<String, Object>(env);
+                    for (String k : List.of("stale", "unavailable")) {
+                        if (result.get(k) != null) {
+                            out.put(k, result.get(k));
+                        }
+                    }
+                    return out;
+                }
+            }
+            // An agent on the backend: the workspace list, always in the envelope.
+            return envelope(local, copy, wsId);
         }
         if (wsId == null) {
             throw RpcException.invalidParams("Missing required parameter: workspaceId");
@@ -145,6 +177,31 @@ public final class SkillService {
             rows.add(m.toWire());
         }
         return page(rows, raw, wsId);
+    }
+
+    /** A remote agent's skills, set by the remote agents (null: not on a machine). */
+    static volatile BiFunction<String, List<Object>, Map<String, Object>> remoteSkills;
+
+    /**
+     * The workspace's skill rows, name-sorted (the list without agentId,
+     * unpaged).
+     */
+    private List<Object> listRows(String wsId) {
+        String normalized = normalize(workspacePath(wsId));
+        var rows = new ArrayList<Object>();
+        for (Meta m : scan(normalized, null)) {
+            rows.add(m.toWire());
+        }
+        return rows;
+    }
+
+    /** {@link #page} in its envelope form, whatever the params ask. */
+    private static Object envelope(List<Object> rows, Map<String, Object> params, String wsId) {
+        var p = new LinkedHashMap<String, Object>(params);
+        if (!p.containsKey("limit") && !p.containsKey("nextToken")) {
+            p.put("limit", 500L);
+        }
+        return page(rows, p, wsId);
     }
 
     /**

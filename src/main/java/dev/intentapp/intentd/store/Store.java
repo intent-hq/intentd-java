@@ -1562,6 +1562,10 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE remote_agent ADD COLUMN setup_json TEXT;
 """,
+        // Skills on the machine (nodeProtocol 12): the catalog the machine last reported for the agent.
+        """
+        ALTER TABLE remote_agent ADD COLUMN skills_json TEXT;
+""",
     };
 
     /**

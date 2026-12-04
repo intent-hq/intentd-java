@@ -292,6 +292,7 @@ public final class SystemService {
         capabilities.put("remoteMachineModels", 1L);
         capabilities.put("remoteLinkTraffic", 1L);
         capabilities.put("remoteScripts", 1L);
+        capabilities.put("remoteAgentSkills", 1L);
         server.put("capabilities", capabilities);
         return server;
     }

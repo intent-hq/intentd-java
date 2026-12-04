@@ -17,6 +17,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -105,6 +106,7 @@ public final class RemoteAgents implements RemoteHost {
         };
         agents.runtime.remoteHost = this;
         workspaces.onRetire(ws -> finalStopWorkspace(ws, "workspace-retired"));
+        SkillService.remoteSkills = this::skillsFor;
         workspaces.onDelete(ws -> finalStopWorkspace(ws, "workspace-deleted"));
         agents.remoteAgents = this;
     }
@@ -123,6 +125,84 @@ public final class RemoteAgents implements RemoteHost {
 
     RemoteMachines machines() {
         return machines;
+    }
+
+    /**
+     * {@code skill.list} with a remote agent's {@code agentId} (agent-aux.md
+     * "Skills of a remote agent"): the catalog the machine last reported once
+     * its provider started; before that, the machine's user skills asked over
+     * the link merged under the backend checkout's project skills; offline, the
+     * last report marked stale (or the project skills, machine-offline); a
+     * machine below protocol 12 offers none. Null for an agent not on a machine.
+     */
+    Map<String, Object> skillsFor(String agentId, List<Object> projectSkills) {
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id, skills_json, effective_isolation FROM remote_agent WHERE agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var r = rows.getFirst();
+        var out = new LinkedHashMap<String, Object>();
+        Object reported = r.get("skills_json") instanceof String sj ? Json.parse(sj) : null;
+        var c = connectors.computeIfAbsent((String) r.get("node_id"), Connector::new);
+        NodeLink l = null;
+        try {
+            var connected = CompletableFuture.runAsync(c::ensure,
+                    task -> Thread.ofVirtual().start(task));
+            connected.get(10, TimeUnit.SECONDS);
+            l = c.link;
+        } catch (Exception e) {
+            l = null;
+        }
+        if (l == null) {
+            if (reported != null) {
+                out.put("skills", reported);
+                out.put("stale", true);
+            } else {
+                out.put("skills", projectSkills);
+                out.put("unavailable", "machine-offline");
+            }
+            return out;
+        }
+        if (l.protocol < MachineRunner.SKILLS_PROTOCOL) {
+            out.put("skills", new ArrayList<>());
+            out.put("unavailable", "machine-update-required");
+            return out;
+        }
+        if (reported != null) {
+            out.put("skills", reported);
+            return out;
+        }
+        String queryId = UUID.randomUUID().toString();
+        var answer = new CompletableFuture<List<?>>();
+        c.skillQueries.put(queryId, answer);
+        var query = new LinkedHashMap<String, Object>();
+        query.put("type", "skills");
+        query.put("queryId", queryId);
+        List<?> user;
+        try {
+            if (!l.send(query)) {
+                throw new IllegalStateException("link closed");
+            }
+            user = answer.get(10, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            c.skillQueries.remove(queryId);
+            out.put("skills", projectSkills);
+            out.put("unavailable", "machine-offline");
+            return out;
+        }
+        var merged = new TreeMap<String, Object>();
+        for (Object o : user) {
+            if (o instanceof Map<?, ?> m && m.get("name") instanceof String n) {
+                merged.put(n, o);
+            }
+        }
+        for (Object o : projectSkills) {
+            if (o instanceof Map<?, ?> m && m.get("name") instanceof String n) {
+                merged.put(n, o);
+            }
+        }
+        out.put("skills", new ArrayList<>(merged.values()));
+        return out;
     }
 
     /**
@@ -826,6 +906,7 @@ public final class RemoteAgents implements RemoteHost {
         /** The lease of the current link's binding. */
         private volatile String lease;
 
+        private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
 
         Connector(String machineId) {
@@ -1038,6 +1119,16 @@ public final class RemoteAgents implements RemoteHost {
                     }
                     finalAcked(String.valueOf(frame.get("agentId")), String.valueOf(frame.get("stopId")));
                 }
+                case "skillsReply" -> {
+                    if (l.protocol < MachineRunner.SKILLS_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var q = skillQueries.remove(String.valueOf(frame.get("queryId")));
+                    if (q != null) {
+                        q.complete(frame.get("skills") instanceof List<?> rows ? rows : List.of());
+                    }
+                }
                 case "setupOutput" -> {
                     if (l.protocol < PREPARED_CHECKOUT_PROTOCOL) {
                         l.close(1008, "node-link-protocol");
@@ -1248,6 +1339,19 @@ public final class RemoteAgents implements RemoteHost {
         var body = (Map<String, Object>) b;
         var proxy = proxies.get(agentId);
         switch (String.valueOf(body.get("kind"))) {
+            case "skills" -> {
+                Object skills = body.get("skills") instanceof List<?> l ? l : List.of();
+                String json = Json.write(skills);
+                var rows = store.tx(db -> store.rows(db, "SELECT skills_json FROM remote_agent WHERE agent_id = ?", agentId));
+                boolean changed = rows.isEmpty() || !json.equals(rows.getFirst().get("skills_json"));
+                store.tx(db -> store.exec(db, "UPDATE remote_agent SET skills_json = ? WHERE agent_id = ?", json, agentId));
+                if (changed) {
+                    var data = new LinkedHashMap<String, Object>();
+                    data.put("workspaceId", ws);
+                    data.put("agentId", agentId);
+                    events.publish("skills:changed", ws, data);
+                }
+            }
             case "setupStarted" -> {
                 var setup = new LinkedHashMap<String, Object>();
                 setup.put("state", "running");

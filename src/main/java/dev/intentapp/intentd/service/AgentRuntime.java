@@ -460,7 +460,11 @@ final class AgentRuntime {
             servers = SkillCatalog.intentMcpServers(m.enableUserServers(), disabled, m.readAllConfigs(disabled));
         }
         // Bug #37 fix: the skills environment names the provider, not the agent type.
-        var skills = Environment.of(s.provider == null ? "" : s.provider, servers);
+        // A remote agent's skills are its machine's: the backend's instructions carry no catalog for it.
+        var host = remoteHost;
+        var skills = host != null && host.placed(s.id)
+                ? null
+                : Environment.of(s.provider == null ? "" : s.provider, servers);
         var in = new Inputs(
                 cwd,
                 "interactive",

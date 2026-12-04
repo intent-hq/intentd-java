@@ -48,6 +48,8 @@ import dev.intentapp.intentd.service.NodeGit.Remote;
 import dev.intentapp.intentd.service.NodeGit.Sessions;
 import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
+import dev.intentapp.intentd.service.SkillCatalog.Environment;
+import dev.intentapp.intentd.service.SkillService.Meta;
 
 /**
  * The agents one backend (one executor credential) runs on this machine
@@ -120,6 +122,12 @@ final class MachineRunner {
 
         /** The launch's {@code mcpProxies} (nodeProtocol 11) and their listeners. */
         volatile List<Object> mcpProxies = List.of();
+
+        /**
+         * The skills catalog for the first prompt of the current provider
+         * session, or null.
+         */
+        volatile String skillCatalog;
 
         final List<McpBridge> proxyBridges = new CopyOnWriteArrayList<>();
 
@@ -408,6 +416,17 @@ final class MachineRunner {
         switch ((String) frame.get("type")) {
             case "launch" -> launch(frame);
             case "prompt" -> prompt(frame);
+            case "skills" -> {
+                if (l.protocol < SKILLS_PROTOCOL || !(frame.get("queryId") instanceof String queryId) || frame.size() != 2) {
+                    return false;
+                }
+                // Before an agent's first start only user skills exist (no checkout yet).
+                var reply = new LinkedHashMap<String, Object>();
+                reply.put("type", "skillsReply");
+                reply.put("queryId", queryId);
+                reply.put("skills", skillRows(SkillService.discoverSync(null, null)));
+                l.send(reply);
+            }
             case "cancel" -> {
                 var a = agents.get(String.valueOf(frame.get("agentId")));
                 if (a != null && a.conn != null && a.sessionId != null) {
@@ -572,10 +591,33 @@ final class MachineRunner {
                                 exited(a, null, START + ": " + e.getMessage());
                                 return;
                             }
+                            // Skills on the machine (nodeProtocol 12): the user roots here and the project roots in the
+                            // checkout; the catalog joins the first prompt, and a 12+ link journals the rows first.
+                            var skills = SkillService.discoverForPrompt(a.checkout);
+                            String catalog = SkillCatalog.build(skills, Environment.of(provider, null)).text();
+                            a.skillCatalog = SkillService.rustTrim(catalog).isEmpty() ? null : catalog;
+                            if (protocol() >= SKILLS_PROTOCOL) {
+                                var report = body("skills");
+                                report.put("skills", skillRows(skills));
+                                journal(a, null, report);
+                            }
                             var started = body("started");
                             started.put("baseCommit", base);
                             journal(a, null, started);
                         });
+    }
+
+    // ---- skills on the machine (node-link.md "Skills on the machine (nodeProtocol 12)") ------------
+
+    static final int SKILLS_PROTOCOL = 12;
+
+    /** {@code MachineSkill} rows: the skill.list rows, paths on this machine. */
+    static List<Object> skillRows(List<Meta> skills) {
+        var rows = new ArrayList<Object>();
+        for (var m : skills) {
+            rows.add(m.toWire());
+        }
+        return rows;
     }
 
     // ---- user MCP servers (node-link.md "User MCP servers (nodeProtocol 11)") ---------------------
@@ -1297,7 +1339,16 @@ final class MachineRunner {
                 .start(() -> {
                     var b = body("turnEnded");
                     try {
-                        var outcome = AcpSession.prompt(a.conn, a.sessionId, prompt, new Activity());
+                        List<Object> turnBlocks = prompt;
+                        String catalog = a.skillCatalog;
+                        if (catalog != null) {
+                            // The machine's skills catalog rides the first prompt of each provider session.
+                            a.skillCatalog = null;
+                            turnBlocks = new ArrayList<Object>();
+                            turnBlocks.add(Map.of("type", "text", "text", catalog));
+                            turnBlocks.addAll(prompt);
+                        }
+                        var outcome = AcpSession.prompt(a.conn, a.sessionId, turnBlocks, new Activity());
                         b.put("stopReason", outcome.stopReason());
                     } catch (AcpConnection.Failure e) {
                         b.put("stopReason", "error");
