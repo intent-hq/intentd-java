@@ -48,6 +48,8 @@ import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
+import dev.intentapp.intentd.service.AgentWorkers.Frame;
+import dev.intentapp.intentd.service.AgentWorkers.Scope;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.MessagePayloads.Row;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
@@ -541,6 +543,9 @@ final class AgentRuntime {
 
         /** A session reopen is replaying history: its updates are dropped. */
         volatile boolean replaying;
+
+        /** The §5.5b worker generation of this outer connection. */
+        String workerGeneration;
     }
 
     static final class Failure extends RuntimeException {
@@ -609,8 +614,10 @@ final class AgentRuntime {
         l.conn.onRequest(r -> onRequest(l, r));
         l.bridge = mcp.bridge();
         l.cleanup = mcp::close;
+        beginWorkers(s, l);
         try {
             var init = initialize(l.conn);
+            negotiateWorkers(s, l, init, false);
             var auth = new LinkedHashMap<String, Object>();
             auth.put("methodId", "none");
             l.conn.request("authenticate", auth);
@@ -624,10 +631,12 @@ final class AgentRuntime {
         } catch (AcpConnection.Failure f) {
             McpService.reapProcess(p);
             l.cleanup.run();
+            publishWorkers(workers.release(s.id));
             throw new Failure(f.getMessage());
         }
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);
+        bindWorkers(s, l);
         return l;
     }
 
@@ -714,8 +723,11 @@ final class AgentRuntime {
             mcp.close();
         };
         l.conn.onRequest(r -> onRequest(l, r));
+        beginWorkers(s, l);
         try {
-            var init = initialize(l.conn);
+            boolean requestsWorkers = Boolean.TRUE.equals(cfg.get("requestsAgentWorkers"));
+            var init = initialize(l.conn, requestsWorkers);
+            negotiateWorkers(s, l, init, requestsWorkers);
             if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
                 var auth = new LinkedHashMap<String, Object>();
                 auth.put("methodId", "none");
@@ -753,10 +765,12 @@ final class AgentRuntime {
         } catch (AcpConnection.Failure f) {
             McpService.reapProcess(p);
             l.cleanup.run();
+            publishWorkers(workers.release(s.id));
             throw new Failure(f.getMessage());
         }
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);
+        bindWorkers(s, l);
         return l;
     }
 
@@ -901,8 +915,16 @@ final class AgentRuntime {
         }
     }
 
-    @SuppressWarnings("unchecked")
     static Map<String, Object> initialize(AcpConnection conn) throws AcpConnection.Failure {
+        return initialize(conn, false);
+    }
+
+    /**
+     * {@code initialize_with_offers}: with {@code agentWorkers}, the AIR
+     * async-tasks extension is requested in {@code clientCapabilities._meta}.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> initialize(AcpConnection conn, boolean agentWorkers) throws AcpConnection.Failure {
         var fs = new LinkedHashMap<String, Object>();
         fs.put("readTextFile", true);
         fs.put("writeTextFile", true);
@@ -912,6 +934,11 @@ final class AgentRuntime {
         caps.put("fs", fs);
         caps.put("terminal", true);
         caps.put("session", session);
+        if (agentWorkers) {
+            var meta = new LinkedHashMap<String, Object>();
+            AgentWorkers.requestAsyncTasks(meta);
+            caps.put("_meta", meta);
+        }
         var info = new LinkedHashMap<String, Object>();
         info.put("name", "Intent");
         info.put("version", Version.DAEMON);
@@ -1726,6 +1753,22 @@ final class AgentRuntime {
     static final Duration ACTIVITY_THROTTLE = Duration.ofSeconds(1);
 
     private void onNotification(Session s, Live l, Map<String, Object> note) {
+        if ("session/update".equals(note.get("method")) && note.get("params") instanceof Map<?, ?> params) {
+            switch (AgentWorkers.route(params)) {
+                case WORKER -> {
+                    var frame = new Frame(
+                            params.get("sessionId") instanceof String sid ? sid : null,
+                            params.get("update") instanceof Map<?, ?> u ? u : Map.of(),
+                            AgentWorkers.nowMs());
+                    publishWorkers(workers.ingest(s.id, l.workerGeneration, frame));
+                    return;
+                }
+                case MARKER -> {
+                    return;
+                }
+                case FORWARD -> {}
+            }
+        }
         if (l.replaying) {
             // drain_replay_notifications: a reopen's history replay is not a live turn.
             return;
@@ -2651,6 +2694,85 @@ final class AgentRuntime {
         live.clear();
     }
 
+    /** The §5.5b worker projections of this daemon's live generations. */
+    final AgentWorkers workers = new AgentWorkers();
+
+    /**
+     * {@code publish_workers_snapshot}: the transient {@code
+     * agent:workers-changed} event and the {@code backgroundTasksRunning}
+     * roll-up.
+     */
+    void publishWorkers(Map<String, Object> snapshot) {
+        if (snapshot == null || !(snapshot.get("workspaceId") instanceof String ws)) {
+            return;
+        }
+        if (events != null) {
+            events.publishTransient("agent:workers-changed", ws, snapshot);
+        }
+        refreshBackgroundTasks(ws);
+    }
+
+    private final Map<String, Boolean> backgroundBaseline = new ConcurrentHashMap<>();
+
+    /** The served {@code Workspace.backgroundTasksRunning}; seeds the baseline. */
+    boolean seedBackgroundTasks(String ws) {
+        boolean running = workers.workspaceHasRunningWorkers(ws);
+        backgroundBaseline.put(ws, running);
+        return running;
+    }
+
+    /** {@code maybe_emit_background_tasks_running_changed}. */
+    private void refreshBackgroundTasks(String ws) {
+        if (ws.equals(WorkspaceService.CHIEF_ID)) {
+            return;
+        }
+        synchronized (backgroundBaseline) {
+            boolean running = workers.workspaceHasRunningWorkers(ws);
+            if (backgroundBaseline.getOrDefault(ws, false) == running) {
+                return;
+            }
+            if (store.tx(db -> store.findWorkspace(db, ws)).isEmpty()) {
+                return;
+            }
+            backgroundBaseline.put(ws, running);
+            if (events != null) {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("workspaceId", ws);
+                data.put("backgroundTasksRunning", running);
+                events.publish("workspace:backgroundTasksRunning-changed", ws, data);
+            }
+        }
+    }
+
+    /**
+     * {@code begin_worker_generation}: a new generation for a freshly spawned
+     * outer connection; its close marks the generation disconnected.
+     */
+    private void beginWorkers(Session s, Live l) {
+        String generation = UUID.randomUUID().toString();
+        l.workerGeneration = generation;
+        publishWorkers(workers.begin(new Scope(s.workspaceId, s.id, s.provider, null, generation), l.conn));
+        l.conn.closedFuture().thenRun(() -> publishWorkers(workers.disconnect(s.id, generation)));
+    }
+
+    /** {@code negotiate}: the adapter identity from {@code initialize}. */
+    private void negotiateWorkers(Session s, Live l, Map<String, Object> init,
+            boolean requested) {
+        String name = null;
+        String version = null;
+        if (init.get("agentInfo") instanceof Map<?, ?> info) {
+            name = info.get("name") instanceof String n ? n : null;
+            version = info.get("version") instanceof String v ? v : null;
+        }
+        publishWorkers(workers.negotiate(s.id, l.workerGeneration, name, version, requested));
+    }
+
+    private void bindWorkers(Session s, Live l) {
+        if (l.acpSessionId != null) {
+            publishWorkers(workers.bindSession(s.id, l.workerGeneration, l.acpSessionId));
+        }
+    }
+
     /**
      * {@code context_usages}: the latest ACP {@code usage_update} {@code
      * used} / {@code size} per agent, never persisted.
@@ -2673,6 +2795,7 @@ final class AgentRuntime {
     void stop(String agentId) {
         contextUsages.remove(agentId);
         Live l = live.remove(agentId);
+        publishWorkers(workers.release(agentId));
         if (l != null) {
             l.conn.close();
             McpService.reapProcess(l.process);

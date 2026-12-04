@@ -190,6 +190,9 @@ public final class WorkspaceService {
      */
     static volatile Predicate<String> scriptsRunning;
 
+    /** Late wiring: {@code Workspace.backgroundTasksRunning} (§5.5b roll-up). */
+    static volatile Predicate<String> backgroundTasksRunning;
+
     /** intentd's {@code Workspace} in serde's field order. */
     static Map<String, Object> toWire(WorkspaceRow w, Derived d, boolean slim) {
         var m = new LinkedHashMap<String, Object>();
@@ -260,6 +263,8 @@ public final class WorkspaceService {
             putIf(m, "displayStatus", d.displayStatus());
             var running = scriptsRunning;
             putTrue(m, "scriptsRunning", running != null && running.test(w.id()));
+            var background = backgroundTasksRunning;
+            putTrue(m, "backgroundTasksRunning", background != null && background.test(w.id()));
         }
         if (!slim) {
             putIf(m, "tokenUsage", json(w, "token_usage"));

@@ -40,9 +40,11 @@ import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AcpConnection.Failure;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
+import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
@@ -101,6 +103,7 @@ public final class AgentService {
      * rehydrates it.
      */
     public void startWatches() {
+        WorkspaceService.backgroundTasksRunning = runtime::seedBackgroundTasks;
         runtime.watches = new CompletionWatches(store, events, this, runtime);
         runtime.watches.healOnStartup();
     }
@@ -1887,11 +1890,81 @@ public final class AgentService {
                 });
         router.register("agent.editQueuedMessage", (p, c) -> editQueuedMessage(p.raw()));
         router.register("agent.sendQueuedMessageNow", (p, c) -> sendQueuedMessageNow(p.raw()));
+        router.register("agent.workers.list", (p, c) -> workersList(p.raw()));
+        router.register("agent.workers.stop", (p, c) -> workersStop(p.raw()));
         router.register("agent.stop",
                 (p, c) -> {
                     runtime.interrupt(requireAgentId(p.raw()));
                     return Map.of("success", true);
                 });
+    }
+
+    // ---- agent.workers.* (§5.5b) -----------------------------------------------------------------
+
+    private static String requireWireId(Map<String, Object> p, String name) {
+        if (p.get(name) instanceof String s && AgentWorkers.wireId(s)) {
+            return s;
+        }
+        throw RpcException.invalidParams(name + " must be a nonempty string of at most 256 bytes without control characters");
+    }
+
+    /** {@code authorize_agent_workers}: the agent's provider, else not-found. */
+    private String authorizeWorkers(String workspaceId, String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id, provider FROM agent_session WHERE id = ?", agentId));
+        if (rows.isEmpty() || !workspaceId.equals(rows.getFirst().get("workspace_id"))) {
+            throw RpcException.notFound("not found: agent " + agentId);
+        }
+        return rows.getFirst().get("provider") instanceof String s ? s : "";
+    }
+
+    private Map<String, Object> workersList(Map<String, Object> p) {
+        String ws = requireWireId(p, "workspaceId");
+        String agent = requireWireId(p, "agentId");
+        String provider = authorizeWorkers(ws, agent);
+        Map<String, Object> snapshot = runtime.workers.snapshot(agent);
+        return snapshot != null ? snapshot : Projection.noSession(ws, agent, provider).snapshot(AgentWorkers.nowMs());
+    }
+
+    private static RpcException providerError(String detail) {
+        return new RpcException(RpcException.INTERNAL, "provider request failed: " + detail, Map.of("code", "provider-error"));
+    }
+
+    private Map<String, Object> workersStop(Map<String, Object> p) {
+        String ws = requireWireId(p, "workspaceId");
+        String agent = requireWireId(p, "agentId");
+        String generation = requireWireId(p, "connectionGeneration");
+        String task = requireWireId(p, "asyncTaskId");
+        authorizeWorkers(ws, agent);
+        var target = runtime.workers.stopTarget(agent, generation, task);
+        if (target == null) {
+            throw RpcException.notFound("not found: worker " + task);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("asyncTaskId", task);
+        if (target.decline()) {
+            out.put("stopped", false);
+            return out;
+        }
+        if (target.connection() == null) {
+            throw providerError("the provider connection ended before the stop was sent");
+        }
+        if (!generation.equals(runtime.workers.generationFor(agent, target.connection()))) {
+            throw providerError("the worker's provider connection was replaced before the stop was sent");
+        }
+        if (target.fence().get()) {
+            throw providerError("the provider connection ended before the stop was sent");
+        }
+        var req = new LinkedHashMap<String, Object>();
+        req.put("sessionId", target.sessionId());
+        req.put("asyncTaskId", task);
+        Object answer;
+        try {
+            answer = target.connection().request(AgentWorkers.STOP_METHOD, req, Duration.ofSeconds(15));
+        } catch (Failure f) {
+            throw providerError(f.getMessage());
+        }
+        out.put("stopped", answer instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("stopped")));
+        return out;
     }
 
     // ---- params ---------------------------------------------------------------------------------
