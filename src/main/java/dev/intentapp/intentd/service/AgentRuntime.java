@@ -128,13 +128,18 @@ final class AgentRuntime {
         Session cur = fresh != null ? fresh : s;
         var h = Harness.latest();
         String prepend = null;
-        if (prependPending.remove(s.id)) {
+        boolean armed = prependPending.remove(s.id);
+        if (armed) {
             var stored = store.tx(db -> store.rows(db, "SELECT system_prompt FROM agent_session_prompt WHERE agent_id = ?", s.id));
             String raw = stored.isEmpty() ? null : (String) stored.getFirst().get("system_prompt");
             String prompt = raw == null ? null : SkillService.rustTrim(raw);
             if (prompt != null && !prompt.isEmpty()) {
                 prepend = h.firstTurnPrependBlock(prompt);
             }
+        }
+        String handoff = importHandoff(cur, armed);
+        if (handoff != null) {
+            prepend = handoff;
         }
         String snapshot = snapshotLine(cur);
         String guidance = blockerGuidance(cur);
@@ -147,6 +152,55 @@ final class AgentRuntime {
         String goal = cur.goal == null ? null : h.conversationGoalBlock(cur.goal);
         return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, null, naming, lineage,
                 null, goal, body));
+    }
+
+    /**
+     * {@code apply_import_handoff}: an imported session's first Intent turn
+     * carries a note about the move (and the system prompt where the provider
+     * takes it on the first turn).
+     */
+    @SuppressWarnings("unchecked")
+    String importHandoff(Session s, boolean prependArmed) {
+        if (!(s.metadata instanceof Map<?, ?> md) || !(md.get("importedSession") instanceof Map<?, ?> imported) || !Boolean.TRUE.equals(imported.get("handoffPending"))) {
+            return null;
+        }
+        var w = store.tx(db -> store.findWorkspace(db, s.workspaceId)).orElse(null);
+        Path checkoutPath = w == null ? null : GitService.worktreePath(w);
+        String providerId = imported.get("provider") instanceof String pr
+                ? pr
+                : s.provider == null ? "" : s.provider;
+        String base = providerId.contains("@") ? providerId.substring(0, providerId.indexOf('@')) : providerId;
+        var cfg = ProviderService.provider(base);
+        String display = cfg == null ? base : (String) cfg.get("displayName");
+        String note = SessionImport.handoffNote(
+                display,
+                imported.get("sourceCwd") instanceof String c ? c : null,
+                checkoutPath == null ? null : checkoutPath.toString(),
+                w == null ? null : w.title());
+        String systemPrompt = null;
+        if (prependArmed
+                || (cfg != null && "FirstTurnPrepend".equals(cfg.get("injectionMechanism")))
+                || "antigravity".equals(base)) {
+            var stored = store.tx(db -> store.rows(db, "SELECT system_prompt FROM agent_session_prompt WHERE agent_id = ?", s.id));
+            String raw = stored.isEmpty() ? null : (String) stored.getFirst().get("system_prompt");
+            systemPrompt = raw == null || SkillService.rustTrim(raw).isEmpty()
+                    ? null
+                    : SkillService.rustTrim(raw);
+        }
+        return Harness.latest().firstTurnPrependBlock(systemPrompt == null ? note : systemPrompt + "\n\n" + note);
+    }
+
+    /** {@code clear_import_handoff}: the provider accepted the handoff turn. */
+    @SuppressWarnings("unchecked")
+    void clearImportHandoff(String agentId) {
+        Session cur = loadSession.apply(agentId);
+        if (cur == null
+                || !(cur.metadata instanceof Map<?, ?> md)
+                || !(md.get("importedSession") instanceof Map<?, ?> imported)
+                || !Boolean.TRUE.equals(imported.get("handoffPending"))) {
+            return;
+        }
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(metadata, '$.importedSession.handoffPending', json('false')) WHERE id = ?", agentId));
     }
 
     @SuppressWarnings("unchecked")
@@ -356,6 +410,12 @@ final class AgentRuntime {
     final Set<String> prependPending = ConcurrentHashMap.newKeySet();
 
     /**
+     * {@code force_recreate}: agents whose next start must open a fresh
+     * session instead of reopening the stored one (editAndRegenerate).
+     */
+    final Set<String> forceRecreate = ConcurrentHashMap.newKeySet();
+
+    /**
      * {@code assemble_system_prompt_sections} at spawn: the session's system
      * prompt from its harness version, agent features and workspace; stored
      * on the session ({@code set_agent_session_system_prompt}).
@@ -459,6 +519,9 @@ final class AgentRuntime {
 
         /** PTYs this agent created with {@code terminal/create}. */
         final Set<Long> terminals = ConcurrentHashMap.newKeySet();
+
+        /** A session reopen is replaying history: its updates are dropped. */
+        volatile boolean replaying;
     }
 
     static final class Failure extends RuntimeException {
@@ -528,15 +591,17 @@ final class AgentRuntime {
         l.bridge = mcp.bridge();
         l.cleanup = mcp::close;
         try {
-            initialize(l.conn);
+            var init = initialize(l.conn);
             var auth = new LinkedHashMap<String, Object>();
             auth.put("methodId", "none");
             l.conn.request("authenticate", auth);
-            var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), null);
-            l.acpSessionId = (String) created.get("sessionId");
-            contextUsages.remove(s.id);
-            // arm_first_turn_prepend: the mock provider takes the system prompt on its first turn.
-            prependPending.add(s.id);
+            if (reopenStored(l, s, init, cwd, mcp.sessionServers()) == null) {
+                var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), null);
+                l.acpSessionId = (String) created.get("sessionId");
+                contextUsages.remove(s.id);
+                // arm_first_turn_prepend: the mock provider takes the system prompt on its first turn.
+                prependPending.add(s.id);
+            }
         } catch (AcpConnection.Failure f) {
             McpService.reapProcess(p);
             l.cleanup.run();
@@ -631,17 +696,24 @@ final class AgentRuntime {
         };
         l.conn.onRequest(r -> onRequest(l, r));
         try {
-            initialize(l.conn);
+            var init = initialize(l.conn);
             if (Boolean.TRUE.equals(cfg.get("supportsAuthenticate"))) {
                 var auth = new LinkedHashMap<String, Object>();
                 auth.put("methodId", "none");
                 l.conn.request("authenticate", auth);
             }
-            boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
-            var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
-            var created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), meta);
-            l.acpSessionId = (String) created.get("sessionId");
-            contextUsages.remove(s.id);
+            // resume_acp_session: an existing provider session is reopened; else session/new.
+            var reopened = reopenStored(l, s, init, cwd, mcp.sessionServers());
+            Map<String, Object> created;
+            if (reopened != null) {
+                created = reopened;
+            } else {
+                boolean orchestrator = s.metadata instanceof Map<?, ?> md && Boolean.TRUE.equals(md.get("specialistIsOrchestrator"));
+                var meta = ProviderLaunch.sessionMeta(launch.providerId, prompt, s.name, orchestrator);
+                created = AcpSession.newSession(l.conn, cwd.toString(), mcp.sessionServers(), meta);
+                l.acpSessionId = (String) created.get("sessionId");
+                contextUsages.remove(s.id);
+            }
             if ("allow".equals(policy) && !"codex".equals(launch.providerId)) {
                 String mode = ProviderLaunch.preferredBypassMode(cfg, created.get("modes"));
                 if (mode != null) {
@@ -656,7 +728,7 @@ final class AgentRuntime {
                 }
             }
             applySessionModel(l, cfg, launch.providerId, s.model);
-            if ("FirstTurnPrepend".equals(injection)) {
+            if (reopened == null && "FirstTurnPrepend".equals(injection)) {
                 prependPending.add(s.id);
             }
         } catch (AcpConnection.Failure f) {
@@ -810,7 +882,8 @@ final class AgentRuntime {
         }
     }
 
-    static void initialize(AcpConnection conn) throws AcpConnection.Failure {
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> initialize(AcpConnection conn) throws AcpConnection.Failure {
         var fs = new LinkedHashMap<String, Object>();
         fs.put("readTextFile", true);
         fs.put("writeTextFile", true);
@@ -827,7 +900,60 @@ final class AgentRuntime {
         params.put("protocolVersion", 1L);
         params.put("clientCapabilities", caps);
         params.put("clientInfo", info);
-        conn.request("initialize", params, INITIALIZE_TIMEOUT);
+        Object res = conn.request("initialize", params, INITIALIZE_TIMEOUT);
+        return res instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+    }
+
+    /**
+     * {@code session_reopen}: {@code session/load} when the agent advertises
+     * {@code loadSession}, else {@code session/resume} when it advertises
+     * {@code sessionCapabilities.resume}, else none.
+     */
+    static String reopenMethod(Map<String, Object> init) {
+        if (!(init.get("agentCapabilities") instanceof Map<?, ?> caps)) {
+            return null;
+        }
+        if (Boolean.TRUE.equals(caps.get("loadSession"))) {
+            return "session/load";
+        }
+        if (caps.get("sessionCapabilities") instanceof Map<?, ?> sc && sc.get("resume") != null) {
+            return "session/resume";
+        }
+        return null;
+    }
+
+    /**
+     * {@code resume_acp_session}: reopen the agent's stored ACP session when
+     * the adapter can; its replayed history is not published (the transcript
+     * already has it). Null when there is nothing to reopen or the reopen
+     * failed ("session reopen failed; recreating").
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> reopenStored(Live l, Session s, Map<String, Object> init,
+            Path cwd, List<Object> servers) {
+        if (forceRecreate.remove(s.id)) {
+            return null;
+        }
+        String method = reopenMethod(init);
+        if (method == null) {
+            return null;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT acp_session_id FROM agent_session WHERE id = ?", s.id));
+        String stored = rows.isEmpty() ? null : (String) rows.getFirst().get("acp_session_id");
+        if (stored == null || stored.isEmpty()) {
+            return null;
+        }
+        l.replaying = true;
+        try {
+            var res = method.equals("session/load") ? AcpSession.loadSession(l.conn, stored, cwd.toString(), servers, null) : AcpSession.resumeSession(l.conn, stored, cwd.toString(), servers, null);
+            l.acpSessionId = stored;
+            return res;
+        } catch (AcpConnection.Failure f) {
+            LOG.warning("session reopen failed; recreating: " + f.getMessage());
+            return null;
+        } finally {
+            l.replaying = false;
+        }
     }
 
     /**
@@ -1581,6 +1707,10 @@ final class AgentRuntime {
     static final Duration ACTIVITY_THROTTLE = Duration.ofSeconds(1);
 
     private void onNotification(Session s, Live l, Map<String, Object> note) {
+        if (l.replaying) {
+            // drain_replay_notifications: a reopen's history replay is not a live turn.
+            return;
+        }
         l.activity.touch();
         Transcript t = l.transcript;
         if (t == null) {
@@ -1956,6 +2086,7 @@ final class AgentRuntime {
             if (!release(l, t)) {
                 return "aborted";
             }
+            clearImportHandoff(s.id);
             t.flushText();
             // Turn-end attachment drain (§7.1): registered question cards become trailing blocks.
             var trailing = new ArrayList<Map<String, Object>>();

@@ -1566,6 +1566,11 @@ public final class AgentService {
         stats.startReaper();
     }
 
+    /** agent.importableSessions.list / agent.importSession (§5.5). */
+    public void useSessionImport(Router router) {
+        new SessionImport(store, events, this).register(router);
+    }
+
     /** agent.completeOnce (§5.32). */
     public void useCompleteOnce(Router router) {
         completeOnce = new CompleteOnce(store, this);
@@ -1926,6 +1931,8 @@ public final class AgentService {
         if (!"user".equals(target.get("role"))) {
             throw RpcException.invalidParams("invalid params: agent.editAndRegenerate: messageId " + messageId + " is not a user message (role: " + target.get("role") + ")");
         }
+        // Arm force_recreate before stop: the regenerated turn opens a fresh session.
+        runtime.forceRecreate.add(id);
         if (runtime.isBusy(id)) {
             runtime.interrupt(id);
         }
