@@ -8,6 +8,7 @@ import java.util.Map;
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitHub.Kind;
@@ -38,6 +39,7 @@ final class PrRefresh {
     }
 
     void register(Router router) {
+        router.register("workspace.findByPullRequest", (p, c) -> findByPullRequest(p));
         router.register("pr.refresh",
                 (p, c) -> {
                     if (!(p.raw().get("workspaceId") instanceof String ws) || ws.isEmpty()) {
@@ -49,6 +51,86 @@ final class PrRefresh {
                     }
                     return refresh(ws);
                 });
+    }
+
+    /**
+     * {@code pull_request_key}: {@code host/owner/repo/pull/n} of a PR URL,
+     * lowercased without scheme, query, fragment or {@code www.}; else null.
+     */
+    static String pullRequestKey(String url) {
+        String lower = ModelNames.asciiLower(SkillService.rustTrim(url));
+        String rest;
+        if (lower.startsWith("https://")) {
+            rest = lower.substring(8);
+        } else if (lower.startsWith("http://")) {
+            rest = lower.substring(7);
+        } else {
+            return null;
+        }
+        int cut = rest.length();
+        for (char c : new char[] {'?', '#'}) {
+            int i = rest.indexOf(c);
+            if (i >= 0 && i < cut) {
+                cut = i;
+            }
+        }
+        String[] seg = rest.substring(0, cut).split("/", -1);
+        if (seg.length < 5) {
+            return null;
+        }
+        String host = seg[0].startsWith("www.") ? seg[0].substring(4) : seg[0];
+        String owner = seg[1];
+        String repo = seg[2];
+        for (String x : new String[] {host, owner, repo}) {
+            if (x.isEmpty() || x.contains("@")) {
+                return null;
+            }
+        }
+        if (!seg[3].equals("pull")) {
+            return null;
+        }
+        String number = seg[4];
+        if (number.isEmpty() || number.startsWith("0") || !number.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            return null;
+        }
+        return host
+                + "/"
+                + owner
+                + "/"
+                + repo
+                + "/pull/"
+                + number;
+    }
+
+    /**
+     * {@code workspace.findByPullRequest}: the local workspaces linked to a PR,
+     * newest link first.
+     */
+    Map<String, Object> findByPullRequest(Params p) {
+        if (!(p.raw().get("url") instanceof String url)) {
+            throw RpcException.invalidParams("Missing required parameter: url");
+        }
+        Object inc = p.raw().get("includeRetired");
+        if (p.raw().containsKey("includeRetired") && !(inc instanceof Boolean)) {
+            throw RpcException.invalidParams("includeRetired must be a boolean");
+        }
+        boolean includeRetired = Boolean.TRUE.equals(inc);
+        String key = pullRequestKey(url);
+        if (key == null) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "invalid params: url is not a pull-request URL", null);
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT w.id, w.title, w.archived, p.linked_at FROM pull_request_workspace AS p " + "JOIN workspace AS w ON w.id = p.workspace_id WHERE p.pr_key = ? AND w.id <> '__chief__' " + "AND substr(w.id, 1, 9) <> '__home__:' AND w.is_remote = 0 AND (? OR w.status <> 'Retired') " + "ORDER BY p.linked_at DESC, w.id ASC",
+                key, includeRetired ? 1 : 0));
+        var out = new ArrayList<Object>();
+        for (var r : rows) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("id", r.get("id"));
+            m.put("title", r.get("title"));
+            m.put("archived", ((Number) r.get("archived")).longValue() != 0);
+            m.put("linkedAt", r.get("linked_at"));
+            out.add(m);
+        }
+        return Map.of("workspaces", out);
     }
 
     private WorkspaceRow workspace(String id) {

@@ -36,6 +36,25 @@ final class HostMethods {
 
     void register(Router router) {
         router.register("host.executionContext", (p, c) -> executionContext());
+        // agent.retrySetup: only a remote agent's checkout has a setup to retry, and
+        // this port places no agent remotely, so every valid request is refused.
+        router.register(
+                "agent.retrySetup",
+                (p, c) -> {
+                    String agentId = GitService.requireStr(p, "agentId");
+                    if (!(p.raw().get("workspaceId") instanceof String ws) || ws.isEmpty()) {
+                        throw RpcException.invalidParams("workspaceId is required");
+                    }
+                    String caller = CallerAgent.id();
+                    if (caller != null && !caller.equals(agentId)) {
+                        throw RpcException.forbidden("an agent can retry only its own setup");
+                    }
+                    var rows = agents.store().tx(db -> agents.store().rows(db, "SELECT workspace_id FROM agent_session WHERE id = ? AND status <> 'deleted'", agentId));
+                    if (rows.isEmpty() || !ws.equals(rows.getFirst().get("workspace_id"))) {
+                        throw RpcException.notFound("not found: agent " + agentId + " not found");
+                    }
+                    throw new RpcException(RpcException.INVALID_PARAMS, "Retry setup is for a remote agent's checkout on its machine; this agent has no setup there.", Map.of("code", "setup-retry-not-remote"));
+                });
         // workspace.setHome: homes exist only on an orchestrator, which this port never is.
         router.register("workspace.setHome",
                 (p, c) -> {

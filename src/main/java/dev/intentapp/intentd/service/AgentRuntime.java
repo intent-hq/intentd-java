@@ -508,6 +508,17 @@ final class AgentRuntime {
         this.events = events;
     }
 
+    /** The pid of each live agent's provider process. */
+    Map<String, Long> livePids() {
+        var out = new LinkedHashMap<String, Long>();
+        live.forEach((id, l) -> {
+            if (l.process != null && l.process.isAlive()) {
+                out.put(id, l.process.pid());
+            }
+        });
+        return out;
+    }
+
     /** One running provider process. */
     static final class Live {
         Process process;

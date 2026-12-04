@@ -1644,6 +1644,9 @@ public final class AgentService {
     /** host.executionContext, workspace.findRepositories. */
     public void useHostMethods(SettingsService settings, SecretStore secrets, Router router) {
         new HostMethods(settings, this, secrets).register(router);
+        new AgentMemory(store, runtime).register(router);
+        new DebugStacks().register(router);
+        new Linear(secrets).register(router);
     }
 
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */
