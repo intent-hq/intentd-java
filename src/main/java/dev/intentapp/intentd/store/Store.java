@@ -2668,7 +2668,16 @@ public final class Store implements AutoCloseable {
         }
     }
 
+    /**
+     * A home call on a machine (nodeProtocol 19): the workspace this daemon does
+     * not have, as a row whose checkout is the home checkout.
+     */
+    public static final ScopedValue<WorkspaceRow> HOME_ROW = ScopedValue.newInstance();
+
     public Optional<WorkspaceRow> findWorkspace(Connection c, String id) throws SQLException {
+        if (HOME_ROW.isBound() && id != null && id.equals(HOME_ROW.get().str("id"))) {
+            return Optional.of(HOME_ROW.get());
+        }
         try (PreparedStatement ps = c.prepareStatement("SELECT " + String.join(",", WORKSPACE_COLUMNS) + " FROM workspace WHERE id = ?")) {
             ps.setString(1, id);
             try (ResultSet rs = ps.executeQuery()) {

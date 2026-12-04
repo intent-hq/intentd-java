@@ -643,11 +643,6 @@ public final class Executor implements NodeEndpoints {
 
     @Override
     public void serveLink(String credentialId, NodeSocket socket) {
-        if (DaemonMode.orchestrator()) {
-            // An orchestrator never runs agents for another backend: every bind is refused after the token.
-            socket.close(1008, "node-link-orchestrator-mode");
-            return;
-        }
         Map<String, Object> hello;
         var t = traffic;
         Peer tp = t == null ? null : trafficPeer(credentialId);
@@ -670,6 +665,12 @@ public final class Executor implements NodeEndpoints {
             return;
         } catch (IOException e) {
             socket.close(1001, "");
+            return;
+        }
+        if (DaemonMode.orchestrator()) {
+            // An orchestrator never runs agents for another backend: every bind is refused after the token
+            // (the hello is read first, so the backend gets the close reason, not a broken pipe).
+            socket.close(1008, "node-link-orchestrator-mode");
             return;
         }
         int[] peer = range(hello.get("protocol"));

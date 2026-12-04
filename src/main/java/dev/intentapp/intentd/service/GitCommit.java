@@ -99,7 +99,17 @@ final class GitCommit {
      * libgit2's {@code repo.signature()}: the configured identity, else its
      * "not found" error.
      */
+    /**
+     * The commit identity of a remote agent or a home call (node-link.md
+     * "Commit identity"): the backend's, used in memory and never written to
+     * git config.
+     */
+    static final ScopedValue<String[]> IDENTITY = ScopedValue.newInstance();
+
     static String[] signature(Path repo) {
+        if (IDENTITY.isBound() && IDENTITY.get() != null) {
+            return IDENTITY.get();
+        }
         Result name = GitCli.run(repo, "config", "--get", "user.name");
         Result email = GitCli.run(repo, "config", "--get", "user.email");
         if (!name.ok()) {

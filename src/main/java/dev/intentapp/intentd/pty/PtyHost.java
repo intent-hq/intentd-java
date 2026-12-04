@@ -88,7 +88,23 @@ public final class PtyHost {
         }
     }
 
+    /**
+     * The far side of a terminal that runs on another machine (a workspace
+     * home, nodeProtocol 19): input, resize and kill go over the link; output
+     * and the exit arrive through {@link #remoteOutput} and {@link #remoteExit}.
+     */
+    public interface RemoteIo {
+        void input(byte[] data);
+
+        void resize(int rows, int cols);
+
+        void kill();
+    }
+
     final class Session {
+        /** Non-null for a terminal on another machine (no pid, no master). */
+        RemoteIo remote;
+
         final String scope;
         final String name;
         final boolean listed;
@@ -120,7 +136,7 @@ public final class PtyHost {
 
         /** {@code observe_exit}: latch the exit once {@code waitpid} reports it. */
         synchronized Exit observeExit() {
-            if (exit != null) {
+            if (exit != null || remote != null) {
                 return exit;
             }
             Integer status = Native.tryWait(pid);
@@ -444,7 +460,7 @@ public final class PtyHost {
         while ((exit = s.observeExit()) == null) {
             sleep(REAP_POLL_MS);
         }
-        if (reapGroup) {
+        if (reapGroup && s.remote == null) {
             escalateGroupKill(s);
         }
         if (outputEof != null) {
@@ -467,8 +483,58 @@ public final class PtyHost {
         return exit;
     }
 
+    /**
+     * A terminal that runs on another machine: no local process, output fed
+     * from the link.
+     */
+    /**
+     * The daemon's PTY host: one per process, so exit statuses are observed by
+     * the instance that spawned.
+     */
+    public static volatile PtyHost shared;
+
+    public long spawnRemote(Spec spec, String cwd, RemoteIo io) {
+        var s = new Session(spec, cwd, -1, -1);
+        s.remote = io;
+        long id = nextId.getAndIncrement();
+        sessions.put(id, s);
+        return id;
+    }
+
+    /** Output of a remote terminal, in order. */
+    public void remoteOutput(long id, byte[] data) {
+        Session s = sessions.get(id);
+        if (s != null && s.remote != null && data.length > 0) {
+            s.publish(data, data.length);
+        }
+    }
+
+    /**
+     * A remote terminal ended: its exit (null code: never started or lost) and
+     * the end of its output.
+     */
+    public void remoteExit(long id, Integer code) {
+        Session s = sessions.get(id);
+        if (s == null || s.remote == null) {
+            return;
+        }
+        synchronized (s) {
+            if (s.exit == null) {
+                s.exit = code == null ? Exit.UNOBSERVABLE : new Exit(code, code == 0, true);
+            }
+        }
+        synchronized (s.fanout) {
+            s.eof = true;
+            s.fanout.notifyAll();
+        }
+    }
+
     public void write(long id, byte[] data) {
         Session s = get(id);
+        if (s.remote != null) {
+            s.remote.input(data);
+            return;
+        }
         synchronized (s.writeLock) {
             try {
                 Native.writeAll(s.master, data);
@@ -480,6 +546,10 @@ public final class PtyHost {
 
     public void resize(long id, int rows, int cols) {
         Session s = get(id);
+        if (s.remote != null) {
+            s.remote.resize(rows, cols);
+            return;
+        }
         try {
             Native.resize(s.master, rows, cols);
         } catch (NativeException e) {
@@ -490,6 +560,14 @@ public final class PtyHost {
     /** Signal the process group: "interrupt", "terminate" or "kill". */
     public void signal(long id, String sig) {
         Session s = get(id);
+        if (s.remote != null) {
+            if (sig.equals("interrupt")) {
+                s.remote.input(new byte[] {3});
+            } else {
+                s.remote.kill();
+            }
+            return;
+        }
         int signal = switch (sig) {
             case "interrupt" -> Native.SIGINT;
             case "terminate" -> Native.SIGTERM;
@@ -535,6 +613,10 @@ public final class PtyHost {
      */
     public Process refreshProcess(long id) {
         Session s = get(id);
+        if (s.remote != null) {
+            // A home terminal's process is not reported (node-link.md "Terminals on the home" 6).
+            return null;
+        }
         String foreground = foregroundProgram(s);
         synchronized (s) {
             if (Objects.equals(s.process.foreground(), foreground)) {
@@ -605,6 +687,10 @@ public final class PtyHost {
     }
 
     private void teardown(Session s) {
+        if (s.remote != null) {
+            s.remote.kill();
+            return;
+        }
         escalateGroupKill(s);
         s.closed.set(true);
         try {

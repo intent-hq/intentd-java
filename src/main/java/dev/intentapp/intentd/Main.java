@@ -204,6 +204,7 @@ public final class Main {
             var transfer = new WorkspaceTransfer(store, events, files, dataDir.resolve("assets"));
             transfer.register(router);
             var pty = new PtyHost();
+            PtyHost.shared = pty;
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
             workspaces.onRetire(terminals::killWorkspace);
@@ -364,6 +365,8 @@ public final class Main {
             scripts.restoreAtBoot();
             scripts.startOutputSweep();
             workspaces.startRepoCacheUpkeep();
+            // An orchestrator runs the workspace's file, git and search calls on its home (nodeProtocol 19).
+            remoteAgents.routeHomes(router);
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");

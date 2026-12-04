@@ -18,6 +18,7 @@ import dev.intentapp.intentd.pty.PtyHost.Exit;
 import dev.intentapp.intentd.pty.PtyHost.Info;
 import dev.intentapp.intentd.pty.PtyHost.Process;
 import dev.intentapp.intentd.pty.PtyHost.PtyException;
+import dev.intentapp.intentd.pty.PtyHost.RemoteIo;
 import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.pty.Scrollback.LineSnapshot;
@@ -56,6 +57,41 @@ public final class TerminalService {
         this.pty = pty;
         this.files = files;
     }
+
+    /**
+     * Terminals of an orchestrator's homed workspaces run on the home
+     * (nodeProtocol 19).
+     */
+    interface HomeTerminals {
+        /**
+         * Whether the workspace's terminals run on its home; throws
+         * home-unavailable when it cannot be reached.
+         */
+        boolean homed(String ws);
+
+        /**
+         * Sends {@code ptyOpen}; the session's output and exit come back
+         * through the PTY host.
+         */
+        void open(
+                String ws,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env,
+                int cols,
+                int rows);
+
+        void input(String terminalId, byte[] data);
+
+        void resize(String terminalId, int rows, int cols);
+
+        void kill(String terminalId);
+    }
+
+    static volatile HomeTerminals homeTerminals;
 
     public void register(Router router) {
         router.register("terminal.create", (p, c) -> create(p));
@@ -172,6 +208,11 @@ public final class TerminalService {
         String command = optStr(p, "command");
         Map<String, String> env = optStringMap(p, "env");
         files.refuseIfRetired(ws);
+        var homed = homeTerminals;
+        if (DaemonMode.orchestrator() && homed != null && homed.homed(ws)) {
+            return createOnHome(homed, ws, cwd, command, env, cols,
+                    rows);
+        }
         boolean defaultShell = command == null;
         if (defaultShell) {
             command = defaultShell();
@@ -220,6 +261,65 @@ public final class TerminalService {
         }
         String terminalId = PtyHost.idString(id);
         streamOutput(ws, id, terminalId);
+        return Map.of("terminalId", terminalId);
+    }
+
+    /**
+     * A terminal on the workspace's home: the buffer, offsets and events stay
+     * here; the process runs in the home checkout. An absolute {@code cwd}
+     * under the worktree maps to the same relative path; any other absolute
+     * path is refused.
+     */
+    private Map<String, Object> createOnHome(
+            HomeTerminals homed,
+            String ws,
+            String cwd,
+            String command,
+            Map<String, String> env,
+            int cols,
+            int rows) {
+        String rel = null;
+        if (cwd != null && !cwd.isEmpty()) {
+            Path given = Path.of(cwd);
+            if (given.isAbsolute()) {
+                Path root = store.tx(db -> store.findWorkspace(db, ws))
+                                 .map(GitService::worktreePath)
+                                 .orElse(null);
+                if (root == null || !given.normalize().startsWith(root.normalize())) {
+                    throw RpcException.invalidParams("invalid params: cwd must be inside the workspace checkout");
+                }
+                rel = root.normalize()
+                          .relativize(given.normalize())
+                          .toString();
+            } else {
+                rel = cwd;
+            }
+        }
+        var spec = new Spec(ws, command == null ? "home-shell" : command);
+        spec.rows = rows;
+        spec.cols = cols;
+        String terminalIdHolder[] = new String[1];
+        long id = pty.spawnRemote(spec, rel, new RemoteIo() {
+            @Override
+            public void input(byte[] data) {
+                homed.input(terminalIdHolder[0], data);
+            }
+
+            @Override
+            public void resize(int r, int c) {
+                homed.resize(terminalIdHolder[0], r, c);
+            }
+
+            @Override
+            public void kill() {
+                homed.kill(terminalIdHolder[0]);
+            }
+        });
+        String terminalId = PtyHost.idString(id);
+        terminalIdHolder[0] = terminalId;
+        streamOutput(ws, id, terminalId);
+        homed.open(ws, terminalId, id, pty, rel, command,
+                env, cols, rows);
         return Map.of("terminalId", terminalId);
     }
 

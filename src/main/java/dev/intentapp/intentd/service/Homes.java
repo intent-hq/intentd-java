@@ -1,8 +1,10 @@
 package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger.Level;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -11,7 +13,10 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -340,6 +345,234 @@ final class Homes {
             default -> {
                 // Other home records are not ported yet.
             }
+        }
+    }
+
+    /**
+     * The wire methods an orchestrator routes to the workspace's home ({@code
+     * HomeMethod}).
+     */
+    static final List<String> ROUTED = List.copyOf(MachineRunner.HOME_METHODS);
+
+    static RpcException homeUnavailable(String message) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "home-unavailable");
+        return new RpcException(RpcException.INTERNAL, "home-unavailable: " + message, data);
+    }
+
+    /**
+     * On an orchestrator, every {@code HomeMethod} with a workspace whose home
+     * is recorded runs on the home as one {@code homeCall}; other calls keep
+     * their handler.
+     */
+    void route(Router router) {
+        for (String method : ROUTED) {
+            var original = router.handler(method);
+            if (original == null) {
+                continue;
+            }
+            router.register(method,
+                    (p, c) -> {
+                        Object ws = p.raw().get("workspaceId");
+                        if (!DaemonMode.orchestrator() || !(ws instanceof String id) || get(id) == null) {
+                            return original.handle(p, c);
+                        }
+                        return call(id, method, p.raw());
+                    });
+        }
+    }
+
+    /** One home call: the method's own result, or its error unchanged. */
+    @SuppressWarnings("unchecked")
+    Object call(String ws, String method, Map<String, Object> params) {
+        var h = get(ws);
+        if (h == null || h.nodeId() == null || !"attached".equals(h.state())) {
+            throw homeUnavailable("the workspace's home is " + (h == null ? "missing" : h.state()));
+        }
+        long timeout = 60_000;
+        if (method.equals("host.exec") && params.get("timeoutMs") instanceof Long t && t > 0) {
+            timeout = t + 5_000;
+        }
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "homeCall");
+        frame.put("requestId", UUID.randomUUID().toString());
+        frame.put("workspaceId", ws);
+        frame.put("homeId", h.homeId());
+        frame.put("method", method);
+        var sent = new LinkedHashMap<String, Object>(params);
+        sent.remove("gitIdentity");
+        if (method.equals("git.agentCommit")) {
+            // The workspace checkout's identity; the machine commits with it in memory.
+            var identity = RemoteAgents.gitIdentity(workspaces.repositoryPath(ws));
+            if (identity != null) {
+                sent.put("gitIdentity", identity);
+            }
+        }
+        frame.put("params", sent);
+        frame.put("timeoutMs", timeout);
+        var reply = remote.homeRequest(h.nodeId(), frame, timeout + 5_000);
+        if (reply == null) {
+            var e = homeUnavailable(h.name() + " did not answer; check that it is online");
+            if (method.equals("git.agentCommit") && e.data() instanceof Map<?, ?> d) {
+                ((Map<String, Object>) d).put("retryable", false);
+            }
+            throw e;
+        }
+        if ("ok".equals(reply.get("outcome"))) {
+            return reply.get("result");
+        }
+        var err = reply.get("error") instanceof Map<?, ?> m ? m : Map.of();
+        long code = err.get("code") instanceof Long c ? c : RpcException.INTERNAL;
+        String message = err.get("message") instanceof String s ? s : "home call failed";
+        @SuppressWarnings("unchecked")
+        var data = err.get("data") instanceof Map<?, ?> dm ? (Map<String, Object>) dm : null;
+        throw new RpcException((int) code, message, data);
+    }
+
+    // ---- terminals on the home ------------------------------------------------------------------------
+
+    /** One home terminal: where it runs and the next output seq expected. */
+    private static final class Terminal {
+        final String ws;
+        final String homeId;
+        final String nodeId;
+        final long ptyId;
+        final PtyHost pty;
+        long next;
+
+        Terminal(String ws, String homeId, String nodeId,
+                 long ptyId, PtyHost pty) {
+            this.ws = ws;
+            this.homeId = homeId;
+            this.nodeId = nodeId;
+            this.ptyId = ptyId;
+            this.pty = pty;
+        }
+    }
+
+    private final Map<String, Terminal> terminals = new ConcurrentHashMap<>();
+
+    final HomeTerminals homeTerminals = new HomeTerminals() {
+        @Override
+        public boolean homed(String ws) {
+            var h = get(ws);
+            if (h == null) {
+                return false;
+            }
+            if (h.nodeId() == null || !"attached".equals(h.state()) || remote.connectedProtocol(h.nodeId()) < HOMES_PROTOCOL) {
+                throw homeUnavailable("the workspace's home on " + h.name() + " cannot be reached");
+            }
+            return true;
+        }
+
+        @Override
+        public void open(
+                String ws,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env,
+                int cols,
+                int rows) {
+            var h = get(ws);
+            terminals.put(
+                    terminalId,
+                    new Terminal(ws, h.homeId(), h.nodeId(), ptyId,
+                            pty));
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "ptyOpen");
+            frame.put("terminalId", terminalId);
+            frame.put("workspaceId", ws);
+            frame.put("homeId", h.homeId());
+            frame.put("mode", "terminal");
+            if (cwd != null) {
+                frame.put("cwd", cwd);
+            }
+            if (command != null) {
+                frame.put("command", command);
+            }
+            if (env != null && !env.isEmpty()) {
+                var list = new ArrayList<Object>();
+                env.forEach((k, v) -> list.add(Map.of("key", k, "value", v)));
+                frame.put("env", list);
+            }
+            frame.put("cols", (long) cols);
+            frame.put("rows", (long) rows);
+            if (!remote.homeSend(h.nodeId(), frame)) {
+                terminals.remove(terminalId);
+                pty.remoteExit(ptyId, null);
+            }
+        }
+
+        @Override
+        public void input(String terminalId, byte[] data) {
+            send(
+                    terminalId,
+                    Map.of("type", "ptyInput", "terminalId", terminalId, "data",
+                            Base64.getEncoder().encodeToString(data)));
+        }
+
+        @Override
+        public void resize(String terminalId, int rows, int cols) {
+            quiet(
+                    terminalId,
+                    Map.of("type", "ptyResize", "terminalId", terminalId, "cols",
+                            (long) cols, "rows", (long) rows));
+        }
+
+        @Override
+        public void kill(String terminalId) {
+            quiet(terminalId, Map.of("type", "ptyKill", "terminalId", terminalId));
+        }
+
+        /** Resize and kill of a terminal that already ended are no-ops. */
+        private void quiet(String terminalId, Map<String, Object> frame) {
+            var t = terminalId == null ? null : terminals.get(terminalId);
+            if (t != null) {
+                remote.homeSend(t.nodeId, new LinkedHashMap<>(frame));
+            }
+        }
+
+        private void send(String terminalId, Map<String, Object> frame) {
+            var t = terminalId == null ? null : terminals.get(terminalId);
+            if (t == null || !remote.homeSend(t.nodeId, new LinkedHashMap<>(frame))) {
+                throw homeUnavailable("the terminal's home cannot be reached");
+            }
+        }
+    };
+
+    /** {@code ptyOutput} / {@code ptyExited} from a home machine. */
+    void onPty(String nodeId, Map<String, Object> frame) {
+        var t = terminals.get(String.valueOf(frame.get("terminalId")));
+        if (t == null || !t.nodeId.equals(nodeId)) {
+            return;
+        }
+        if ("ptyOutput".equals(frame.get("type"))) {
+            long seq = frame.get("seq") instanceof Long s ? s : -1;
+            synchronized (t) {
+                if (seq != t.next) {
+                    // A seq it already has is dropped; a gap waits for the machine's resend.
+                    return;
+                }
+                t.next++;
+                byte[] data;
+                try {
+                    data = Base64.getDecoder().decode(String.valueOf(frame.get("data")));
+                } catch (IllegalArgumentException e) {
+                    data = new byte[0];
+                }
+                t.pty.remoteOutput(t.ptyId, data);
+            }
+            remote.homeSend(nodeId, new LinkedHashMap<>(Map.of("type", "ptyAck", "terminalId", frame.get("terminalId"), "seq",
+                    seq)));
+        } else {
+            terminals.remove(String.valueOf(frame.get("terminalId")));
+            if (frame.get("error") instanceof String error && !(frame.get("exitCode") instanceof Long)) {
+                t.pty.remoteOutput(t.ptyId, ("\r\n" + error + "\r\n").getBytes(StandardCharsets.UTF_8));
+            }
+            t.pty.remoteExit(t.ptyId, frame.get("exitCode") instanceof Long c ? (int) (long) c : null);
         }
     }
 

@@ -19,6 +19,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -28,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -37,6 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -48,6 +51,9 @@ import dev.intentapp.intentd.mcp.McpBridge;
 import dev.intentapp.intentd.mcp.McpConfig;
 import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
+import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.pty.PtyHost.Spec;
+import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpSession.Activity;
@@ -61,6 +67,8 @@ import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillService.Meta;
+import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
  * The agents one backend (one executor credential) runs on this machine
@@ -296,6 +304,345 @@ final class MachineRunner {
         String head = run(checkout, gitEnv(), "git", "rev-parse", "--verify",
                 "-q", "HEAD");
         return head == null ? null : head.strip();
+    }
+
+    /** The wire methods a home answers for the orchestrator ({@code HomeMethod}). */
+    static final Set<String> HOME_METHODS = Set.of(
+            "file.list",
+            "file.tree",
+            "file.read",
+            "file.readChunk",
+            "file.stat",
+            "file.exists",
+            "file.write",
+            "file.mkdir",
+            "file.rename",
+            "file.delete",
+            "file.getAttachmentInfo",
+            "file.placeAttachment",
+            "file.attachmentUpload.begin",
+            "file.attachmentUpload.chunk",
+            "file.attachmentUpload.commit",
+            "file.attachmentUpload.abort",
+            "git.status",
+            "git.changes",
+            "git.diffs",
+            "git.numstat",
+            "git.commits",
+            "git.commitDetails",
+            "git.showFile",
+            "git.showFileChunk",
+            "git.branchDiff",
+            "git.branchStatus",
+            "git.checkMergeConflicts",
+            "git.getBranches",
+            "git.stage",
+            "git.unstage",
+            "git.stageHunk",
+            "git.unstageHunk",
+            "git.discard",
+            "git.agentCommit",
+            "git.createBranch",
+            "git.checkoutBranch",
+            "git.renameBranch",
+            "git.pull",
+            "git.fetch",
+            "file-tracking.getChanges",
+            "file-tracking.getAgentLocks",
+            "file-tracking.loadCommits",
+            "file-tracking.stage",
+            "file-tracking.unstage",
+            "search.inFiles",
+            "search.fileNames",
+            "search.codebase",
+            "host.exec");
+
+    /** Home calls that change the checkout: a debounced home/wip push follows. */
+    static final Set<String> HOME_WRITES = Set.of(
+            "file.write",
+            "file.mkdir",
+            "file.rename",
+            "file.delete",
+            "git.stage",
+            "git.unstage",
+            "git.stageHunk",
+            "git.unstageHunk",
+            "git.discard",
+            "git.checkoutBranch",
+            "git.pull",
+            "file.placeAttachment");
+
+    /**
+     * {@code homeCall}: the wire method of that name, answered against the
+     * home checkout (the workspace row is the home's, the file root is its
+     * checkout); one {@code homeCallReply}.
+     */
+    @SuppressWarnings("unchecked")
+    private void homeCall(NodeLink l, Map<String, Object> f) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "homeCallReply");
+        reply.put("requestId", f.get("requestId"));
+        String method = (String) f.get("method");
+        var h = homes.get(String.valueOf(f.get("homeId")));
+        if (h == null
+                || !h.workspaceId.equals(f.get("workspaceId"))
+                || h.checkout == null
+                || !leaseHomes.contains(h.agentId)) {
+            reply.put("outcome", "err");
+            reply.put("error", Map.of("code", (long) RpcException.INVALID_PARAMS, "message", "node-home-unknown: this machine does not hold the home"));
+            l.send(reply);
+            return;
+        }
+        if (!HOME_METHODS.contains(method)) {
+            reply.put("outcome", "err");
+            reply.put(
+                    "error",
+                    Map.of("code", (long) RpcException.METHOD_NOT_FOUND, "message",
+                            "Method not found: " + method));
+            l.send(reply);
+            return;
+        }
+        var params = new LinkedHashMap<String, Object>((Map<String, Object>) f.get("params"));
+        params.put("workspaceId", h.workspaceId);
+        String[] identity = identityOf(params.remove("gitIdentity"));
+        var cols = new LinkedHashMap<String, Object>();
+        cols.put("id", h.workspaceId);
+        cols.put("title", "home");
+        cols.put("status", "active");
+        cols.put("worktree_path", h.checkout.toString());
+        cols.put("repository_path", h.checkout.toString());
+        cols.put("plain_folder", 0L);
+        var row = new WorkspaceRow(cols);
+        try {
+            Object result = ScopedValue.where(Store.HOME_ROW, row)
+                    .where(FileService.CHECKOUT_ROOT, h.checkout.toString())
+                    .where(GitCommit.IDENTITY, identity)
+                    .call(() -> runtime.router.call(method, params, null));
+            if (method.equals("git.agentCommit")) {
+                // The commit is pushed before the reply; a failed push still answers, with backupPending.
+                boolean pushed = push(h);
+                if (!pushed && result instanceof Map<?, ?> m) {
+                    var copy = new LinkedHashMap<String, Object>((Map<String, Object>) m);
+                    copy.put("backupPending", true);
+                    result = copy;
+                }
+            } else if (HOME_WRITES.contains(method)) {
+                scheduleHomePush(h);
+            }
+            reply.put("outcome", "ok");
+            reply.put("result", result);
+        } catch (RpcException e) {
+            System.getLogger("intentd.homes").log(Level.DEBUG, "home call " + method + " failed", e);
+            reply.put("outcome", "err");
+            var err = new LinkedHashMap<String, Object>();
+            err.put("code", (long) e.code());
+            err.put("message", e.getMessage());
+            if (e.data() != null) {
+                err.put("data", e.data());
+            }
+            reply.put("error", err);
+        } catch (Exception e) {
+            reply.put("outcome", "err");
+            reply.put(
+                    "error",
+                    Map.of("code", (long) RpcException.INTERNAL, "message",
+                            "internal error: " + e.getMessage()));
+        }
+        if (NodeLink.encode(reply).length > NodeLink.MAX_FRAME_BYTES) {
+            reply.remove("result");
+            reply.put("outcome", "err");
+            reply.put(
+                    "error",
+                    Map.of("code", (long) RpcException.INTERNAL, "message", "home-reply-too-large: the result does not fit one link frame",
+                            "data", Map.of("code", "home-reply-too-large")));
+        }
+        l.send(reply);
+    }
+
+    /** A {@code GitIdentity} with both members non-empty, or null. */
+    static String[] identityOf(Object raw) {
+        if (raw instanceof Map<?, ?> m
+                && m.get("name") instanceof String n
+                && m.get("email") instanceof String e
+                && !n.isEmpty()
+                && !e.isEmpty()) {
+            return new String[] {n, e};
+        }
+        return null;
+    }
+
+    // ---- terminals on the home ----
+
+    /** The machine's PTYs for home terminals. */
+    private volatile PtyHost ptys;
+
+    /**
+     * Home terminals by the orchestrator's terminalId: the local PTY id and the
+     * next output seq.
+     */
+    private final Map<String, long[]> homePtys = new ConcurrentHashMap<>();
+
+    private PtyHost ptys() {
+        var p = ptys;
+        if (p == null) {
+            synchronized (this) {
+                if (ptys == null) {
+                    var shared = PtyHost.shared;
+                    ptys = shared != null ? shared : new PtyHost();
+                }
+                p = ptys;
+            }
+        }
+        return p;
+    }
+
+    private static Map<String, Object> ptyExited(String terminalId, Long code, String error) {
+        var f = new LinkedHashMap<String, Object>();
+        f.put("type", "ptyExited");
+        f.put("terminalId", terminalId);
+        if (code != null) {
+            f.put("exitCode", code);
+        }
+        if (error != null) {
+            f.put("error", error);
+        }
+        return f;
+    }
+
+    /**
+     * {@code ptyOpen}: the user's shell (or {@code command}) in the home
+     * checkout under this machine's user; each output chunk as a numbered
+     * {@code ptyOutput}, the end as {@code ptyExited}. Port differences: no
+     * resend of unacknowledged output after a bind, no 4 MiB flow control.
+     */
+    @SuppressWarnings("unchecked")
+    private void ptyOpen(NodeLink l, Map<String, Object> f) {
+        String terminalId = String.valueOf(f.get("terminalId"));
+        var h = homes.get(String.valueOf(f.get("homeId")));
+        if (h == null || !h.workspaceId.equals(f.get("workspaceId")) || h.checkout == null) {
+            l.send(ptyExited(terminalId, null, "node-home-unknown"));
+            return;
+        }
+        Path cwd = h.checkout;
+        if (f.get("cwd") instanceof String rel && !rel.isEmpty()) {
+            Path at = h.checkout.resolve(rel).normalize();
+            if (Path.of(rel).isAbsolute() || !at.startsWith(h.checkout) || !Files.isDirectory(at)) {
+                l.send(ptyExited(terminalId, null, "node-pty-invalid-cwd"));
+                return;
+            }
+            cwd = at;
+        }
+        boolean exec = "exec".equals(f.get("mode"));
+        String command = f.get("command") instanceof String c ? c : null;
+        String shell = System.getenv().getOrDefault("SHELL", "/bin/sh");
+        var spec = exec || command != null
+                ? new Spec(h.workspaceId, "/bin/sh")
+                : new Spec(h.workspaceId, shell);
+        if (exec || command != null) {
+            spec.args = List.of("-c", exec ? "exec " + command : command);
+        } else {
+            spec.args = TerminalService.loginArgs(shell);
+        }
+        spec.cwd = cwd.toString();
+        var env = new ArrayList<Entry<String, String>>();
+        env.add(Map.entry("TERM", "xterm-256color"));
+        if (f.get("env") instanceof List<?> rows) {
+            for (Object o : rows) {
+                if (o instanceof Map<?, ?> m && m.get("key") instanceof String k && m.get("value") instanceof String v) {
+                    env.add(Map.entry(k, v));
+                }
+            }
+        }
+        spec.env = env;
+        spec.rows = f.get("rows") instanceof Long r ? (int) (long) r : 24;
+        spec.cols = f.get("cols") instanceof Long c ? (int) (long) c : 80;
+        var pty = ptys();
+        long id;
+        try {
+            id = pty.spawn(spec);
+        } catch (RuntimeException e) {
+            l.send(ptyExited(terminalId, null, "node-pty-start-failed: " + e.getMessage()));
+            return;
+        }
+        long[] state = {id, 0};
+        homePtys.put(terminalId, state);
+        Consumer<Chunk> listener = chunk -> {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("type", "ptyOutput");
+            out.put("terminalId", terminalId);
+            synchronized (state) {
+                out.put("seq", state[1]++);
+            }
+            out.put("data", Base64.getEncoder().encodeToString(chunk.bytes()));
+            var now = link;
+            if (now != null) {
+                now.send(out);
+            }
+        };
+        var backlog = pty.attach(id, listener);
+        if (backlog.bytes().length > 0) {
+            listener.accept(backlog);
+        }
+        Thread.ofVirtual()
+                .name("home-pty-" + terminalId)
+                .start(() -> {
+                    var exit = pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
+                    homePtys.remove(terminalId);
+                    pty.kill(id);
+                    var now = link;
+                    if (now != null) {
+                        now.send(
+                                ptyExited(
+                                        terminalId,
+                                        exit != null && exit.observed()
+                                                ? (long) exit.code()
+                                                : null,
+                                        null));
+                    }
+                });
+    }
+
+    /**
+     * {@code ptyInput} / {@code ptyResize} / {@code ptyKill} / {@code ptyAck};
+     * an unknown terminal answers node-pty-unknown.
+     */
+    private void ptyControl(NodeLink l, Map<String, Object> f) {
+        String terminalId = String.valueOf(f.get("terminalId"));
+        var state = homePtys.get(terminalId);
+        if (state == null) {
+            l.send(ptyExited(terminalId, null, "node-pty-unknown"));
+            return;
+        }
+        var pty = ptys();
+        try {
+            switch ((String) f.get("type")) {
+                case "ptyInput" -> pty.write(state[0], Base64.getDecoder().decode(String.valueOf(f.get("data"))));
+                case "ptyResize" -> pty.resize(state[0], (int) (long) (Long) f.get("rows"),
+                        (int) (long) (Long) f.get("cols"));
+                case "ptyKill" -> pty.signal(state[0], "kill");
+                default -> {
+                    // ptyAck: output is not kept for a resend in this port.
+                }
+            }
+        } catch (RuntimeException e) {
+            // The terminal is ending; its ptyExited follows.
+        }
+    }
+
+    /** A debounced home/wip push after a home call that writes. */
+    private void scheduleHomePush(Hosted h) {
+        long at = System.nanoTime();
+        h.writeAt = at;
+        Thread.ofVirtual().start(() -> {
+            try {
+                Thread.sleep(2_000);
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (h.writeAt == at) {
+                push(h);
+            }
+        });
     }
 
     /** {@code homePush}: both home refs now, one answer within 60 s. */
@@ -661,8 +1008,14 @@ final class MachineRunner {
         /** A sharing agent's owner is a home ({@code owner} holds the homeId). */
         volatile boolean ownerIsHome;
 
+        /** {@code launch.gitIdentity}: name and email, or null. */
+        volatile String[] gitIdentity;
+
         /** A home's last pushed wip commit. */
         volatile String lastWip;
+
+        /** When a home call last wrote (the debounce of its wip push). */
+        volatile long writeAt;
 
         /** {@code launch.forgeFetch.remoteUrl} (nodeProtocol 17), or null. */
         volatile String forgeFetch;
@@ -1164,6 +1517,39 @@ final class MachineRunner {
                         .name("home-open")
                         .start(() -> homeOpen(l, frame));
             }
+            case "ptyOpen" -> {
+                if (l.protocol < HOMES_PROTOCOL || !(frame.get("terminalId") instanceof String) || !(frame.get("homeId") instanceof String)) {
+                    return false;
+                }
+                // Synchronous: input that follows on the control lane finds the terminal.
+                ptyOpen(l, frame);
+            }
+            case "ptyInput", "ptyResize", "ptyKill", "ptyAck" -> {
+                if (l.protocol < HOMES_PROTOCOL || !(frame.get("terminalId") instanceof String)) {
+                    return false;
+                }
+                ptyControl(l, frame);
+            }
+            case "homeCall" -> {
+                if (l.protocol < HOMES_PROTOCOL
+                        || !Set.of("type", "requestId", "workspaceId", "homeId", "method", "params",
+                                "timeoutMs")
+                                .containsAll(frame.keySet())
+                        || !(frame.get("requestId") instanceof String)
+                        || !(frame.get("method") instanceof String)
+                        || !(frame.get("params") instanceof Map<?, ?>)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("home-call")
+                        .start(() -> homeCall(l, frame));
+            }
+            case "homeCallCancel" -> {
+                if (l.protocol < HOMES_PROTOCOL) {
+                    return false;
+                }
+                // A home call runs to its end; its late answer is dropped by the backend.
+            }
             case "homePush" -> {
                 if (l.protocol < HOMES_PROTOCOL || !Set.of("type", "requestId", "workspaceId", "homeId").equals(frame.keySet())) {
                     return false;
@@ -1352,6 +1738,7 @@ final class MachineRunner {
         a.isSubAgent = Boolean.TRUE.equals(f.get("isSubAgent"));
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
         a.harnessVersion = f.get("harnessVersion") instanceof String hv ? hv : null;
+        a.gitIdentity = identityOf(f.get("gitIdentity"));
         agents.put(agentId, a);
         if (forge != null) {
             if (a.isSubAgent
@@ -2243,6 +2630,14 @@ final class MachineRunner {
         env.put("TMP", tmp.toString());
         env.put("TEMP", tmp.toString());
         forgeEnv(a, env);
+        var identity = a.gitIdentity;
+        if (identity != null) {
+            // Intent's launch wiring: over inherited values, never written to git config.
+            env.put("GIT_AUTHOR_NAME", identity[0]);
+            env.put("GIT_COMMITTER_NAME", identity[0]);
+            env.put("GIT_AUTHOR_EMAIL", identity[1]);
+            env.put("GIT_COMMITTER_EMAIL", identity[1]);
+        }
         var pb = new ProcessBuilder(argv).directory(a.checkout.toFile());
         pb.environment().clear();
         pb.environment().putAll(env);
@@ -2315,7 +2710,8 @@ final class MachineRunner {
                 runtime,
                 () -> push(a),
                 a.agentId,
-                secretEnv ? name -> heldSecret(a.agentId, name) : null);
+                secretEnv ? name -> heldSecret(a.agentId, name) : null,
+                a.gitIdentity);
         var server = new WorkspaceMcpServer(
                 Version.DAEMON,
                 false,

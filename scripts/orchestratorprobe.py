@@ -8,8 +8,10 @@ passes (its home is A) and an agent create walks to A. Machine C, saved before i
 (machine-orchestrator). Args: binary, scratch dir."""
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eventprobe import Conn  # noqa: E402
@@ -85,7 +87,15 @@ def main():
         stop(binary, dc, pc)
         c_env = dict(ec)
         pc, sc = start(binary, dc, c_env, log)
-        # Add with the pre-switch credential: the bind is refused.
+        # Add with the pre-switch credential: the bind is refused. C's TCP listener may start after its socket.
+        port_c = res(Conn(sc).call("system.status", {}))["port"]
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port_c), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.2)
         out["addOrchestrator"] = b("remoteMachines.add", machineId=ids["C"], name="Machine C", hosts=["127.0.0.1"],
                                    port=res(Conn(sc).call("system.status", {}))["port"],
                                    fingerprint=res(Conn(sc).call("server.pairingInfo", {}))["certFingerprint"],

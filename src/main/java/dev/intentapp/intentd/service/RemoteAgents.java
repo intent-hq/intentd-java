@@ -34,6 +34,7 @@ import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
@@ -91,6 +92,7 @@ public final class RemoteAgents implements RemoteHost {
         CompleteOnce.machines = this::quickComplete;
         this.homes = new Homes(store, events, this, workspaces);
         WorkspaceService.homes = homes;
+        TerminalService.homeTerminals = homes.homeTerminals;
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
@@ -986,6 +988,11 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("harnessVersion", s.harnessVersion);
         }
         launch.put("isSubAgent", s.parentAgentId != null || s.isBackground);
+        var identity = gitIdentity(workspaces.repositoryPath(s.workspaceId));
+        if (identity != null) {
+            // node-link.md "Commit identity": every launch, resolved again each time.
+            launch.put("gitIdentity", identity);
+        }
         launch.put("agentName", label(s.name));
         if (r.get("ws_title") instanceof String t && label(t) != null) {
             launch.put("workspaceTitle", label(t));
@@ -1237,6 +1244,52 @@ public final class RemoteAgents implements RemoteHost {
 
     /** The orchestrator's workspace homes. */
     final Homes homes;
+
+    /**
+     * {@code GitIdentity}: the workspace checkout's {@code user.name} and
+     * {@code user.email} by git's config chain; null when either does not
+     * resolve.
+     */
+    static Map<String, Object> gitIdentity(Path repo) {
+        if (repo == null) {
+            return null;
+        }
+        String name = git(repo, "config", "--get", "user.name");
+        String email = git(repo, "config", "--get", "user.email");
+        if (name == null
+                || email == null
+                || name.isBlank()
+                || email.isBlank()) {
+            return null;
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("name", name.strip());
+        m.put("email", email.strip());
+        return m;
+    }
+
+    /**
+     * Sends one home frame without a reply (pty frames); false without a 19+
+     * link.
+     */
+    boolean homeSend(String nodeId, Map<String, Object> frame) {
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        try {
+            c.ensure();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        var l = c.link;
+        return l != null && l.protocol >= Homes.HOMES_PROTOCOL && l.send(frame);
+    }
+
+    /**
+     * Startup wiring: route the HomeMethod calls of homed workspaces to their
+     * homes.
+     */
+    public void routeHomes(Router router) {
+        homes.route(router);
+    }
 
     /**
      * The machine's negotiated protocol after connecting (on demand), or -1
@@ -2257,7 +2310,14 @@ public final class RemoteAgents implements RemoteHost {
                         f.complete(String.valueOf(frame.get("outcome")));
                     }
                 }
-                case "homeOpenReply", "homePushReply" -> {
+                case "ptyOutput", "ptyExited" -> {
+                    if (l.protocol < Homes.HOMES_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    homes.onPty(machineId, frame);
+                }
+                case "homeOpenReply", "homePushReply", "homeCallReply" -> {
                     if (l.protocol < Homes.HOMES_PROTOCOL) {
                         l.close(1008, "node-link-protocol");
                         return;

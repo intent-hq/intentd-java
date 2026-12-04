@@ -59,7 +59,8 @@ final class NodeWorkspaceApi implements Bindings {
             AgentRuntime runtime,
             BooleanSupplier push,
             String agentId,
-            Function<String, String> secrets) {
+            Function<String, String> secrets,
+            String[] gitIdentity) {
         this.workspaceId = workspaceId;
         this.checkout = checkout;
         this.head = head;
@@ -67,7 +68,11 @@ final class NodeWorkspaceApi implements Bindings {
         this.push = push;
         this.secrets = secrets;
         this.agentId = agentId;
+        this.gitIdentity = gitIdentity;
     }
+
+    /** The launch's commit identity, or null. */
+    private final String[] gitIdentity;
 
     @Override
     public String workspacePath() {
@@ -134,19 +139,21 @@ final class NodeWorkspaceApi implements Bindings {
 
     private Object local(String method, Map<?, ?> a) {
         try {
-            return ScopedValue.where(FileService.CHECKOUT_ROOT, checkout.toString()).call(() -> switch (method) {
-                case "workspace.info" -> {
-                    var out = new LinkedHashMap<String, Object>();
-                    out.put("id", workspaceId);
-                    out.put("path", checkout.toString());
-                    yield out;
-                }
-                case "host.exec" -> hostExec(a);
-                case "git.commit" -> commit(a);
-                case "file.getAttachment" -> throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": `" + method + "` is not supported on remote agents yet (the attachment frames are not ported)");
-                case "file.pull" -> pull(a);
-                default -> file(method.substring("file.".length()), a);
-            });
+            return ScopedValue.where(FileService.CHECKOUT_ROOT, checkout.toString())
+                    .where(GitCommit.IDENTITY, gitIdentity)
+                    .call(() -> switch (method) {
+                                case "workspace.info" -> {
+                                    var out = new LinkedHashMap<String, Object>();
+                                    out.put("id", workspaceId);
+                                    out.put("path", checkout.toString());
+                                    yield out;
+                                }
+                                case "host.exec" -> hostExec(a);
+                                case "git.commit" -> commit(a);
+                                case "file.getAttachment" -> throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": `" + method + "` is not supported on remote agents yet (the attachment frames are not ported)");
+                                case "file.pull" -> pull(a);
+                                default -> file(method.substring("file.".length()), a);
+                            });
         } catch (RpcException e) {
             throw new HostError(AgentBindings.errorText(e));
         }
