@@ -4949,6 +4949,9 @@ public final class AgentService {
 
     // ---- sendMessage ----------------------------------------------------------------------------
 
+    /** The newest interrupt messageId per agent (interrupt_ids). */
+    private final Map<String, String> interruptIds = new ConcurrentHashMap<>();
+
     Map<String, Object> sendMessage(Map<String, Object> p) {
         String id = requireAgentId(p);
         if (!(p.get("content") instanceof String content)) {
@@ -4979,12 +4982,40 @@ public final class AgentService {
         Object fileBlocks = p.get("fileBlocks");
         Attachments.validate("agent.sendMessage", imageBlocks, fileBlocks);
         var blocks = Attachments.userBlocks(content, imageBlocks, fileBlocks);
+        // priority (PROTOCOL §5.5): "interrupt" preempts a running turn and streams at once (queued
+        // at the front when the slot is lost); "steer" on a busy agent is refused because steering
+        // is not ported; anything else is a normal send.
+        Object priority = p.get("priority");
+        boolean interrupt = "interrupt".equals(priority);
+        if ("steer".equals(priority) && runtime.isBusy(id)) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "steer-unsupported");
+            data.put("agentId", id);
+            throw new RpcException(-32602, "agent " + id + " cannot be steered: its provider does not support steering a running turn", data);
+        }
+        if (interrupt) {
+            // The duplicate-delivery guard: the same interrupt messageId preempts once.
+            if (p.get("messageId") instanceof String mid && mid.equals(interruptIds.put(id, mid))) {
+                var dup = new LinkedHashMap<String, Object>();
+                dup.put("success", true);
+                dup.put("queued", false);
+                dup.put("messageId", mid);
+                dup.put("submissionIds", new ArrayList<Object>(List.of(mid)));
+                dup.put("deduplicated", true);
+                return dup;
+            }
+            if (runtime.isBusy(id)) {
+                var by = new LinkedHashMap<String, Object>();
+                by.put("kind", "user");
+                runtime.interrupt(id, "preempted_by_message", by);
+            }
+        }
         String now = Ids.now();
         queue.nextSubmissionOrder();
         if (!runtime.tryBegin(id)) {
             // send_message_claimed: the slot is taken, so the send queues.
             var queued = queue.enqueue(id, messageId, content, imageBlocks, fileBlocks, metadata,
-                    false, true);
+                    interrupt, true);
             var out = new LinkedHashMap<String, Object>();
             out.put("success", true);
             out.put("queued", true);
