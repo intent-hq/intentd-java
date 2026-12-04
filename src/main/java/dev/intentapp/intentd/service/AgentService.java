@@ -2879,7 +2879,12 @@ public final class AgentService {
             }
         }
         var remote = remoteAgents;
-        Map<String, Object> machine = remote == null ? null : remote.admit(ws, p.get("placement"));
+        // A remote agent's sub-agent with an open placement goes to its parent's machine first.
+        Map<String, Object> machine = remote == null
+                ? null
+                : parentAgentId != null && remote.placed(parentAgentId)
+                        ? remote.admitChild(ws, p.get("placement"), parentAgentId)
+                        : remote.admit(ws, p.get("placement"));
         var s = new Session();
         s.id = "agent-" + UUID.randomUUID();
         s.workspaceId = ws;
@@ -2942,7 +2947,7 @@ public final class AgentService {
             stats.recordSessionStarted(s.model, s.provider, derivedDefaultProvider(), s.parentAgentId != null);
         }
         if (machine != null) {
-            remote.place(ws, s.id, machine, p.get("placement"));
+            remote.place(ws, s.id, machine, p.get("placement"), parentAgentId);
         }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);

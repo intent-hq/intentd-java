@@ -124,6 +124,18 @@ final class MachineRunner {
         volatile List<Object> mcpProxies = List.of();
 
         /**
+         * nodeProtocol 13: the agent whose checkout this agent works in, or
+         * null for its own.
+         */
+        volatile String owner;
+
+        /**
+         * One push of a checkout at a time, whichever agent's turn or stop
+         * started it.
+         */
+        final Object pushLock = new Object();
+
+        /**
          * The skills catalog for the first prompt of the current provider
          * session, or null.
          */
@@ -436,6 +448,36 @@ final class MachineRunner {
             case "stop" -> stop(l, frame);
             case "ack" -> ack(Executor.counter(frame.get("seq")));
             case "response" -> response(frame);
+            case "pushWip" -> {
+                if (l.protocol < SUB_AGENT_CHECKOUT_PROTOCOL || !(frame.get("requestId") instanceof String requestId) || !(frame.get("agentId") instanceof String target)) {
+                    return false;
+                }
+                Thread.ofVirtual().start(
+                        () -> {
+                            var reply = new LinkedHashMap<String, Object>();
+                            reply.put("type", "pushWipReply");
+                            reply.put("requestId", requestId);
+                            reply.put("agentId", target);
+                            var hosted = agents.get(target);
+                            if (hosted == null || hosted.checkout == null) {
+                                reply.put("outcome", "skipped");
+                            } else {
+                                var pushed = CompletableFuture.supplyAsync(() -> push(hosted),
+                                        r -> Thread.ofVirtual().start(r));
+                                boolean ok;
+                                try {
+                                    ok = pushed.get(FINAL_PUSH_MS, TimeUnit.MILLISECONDS);
+                                } catch (Exception e) {
+                                    ok = false;
+                                }
+                                reply.put("outcome", ok ? "pushed" : "failed");
+                                if (!ok) {
+                                    reply.put("error", "node-push-failed: the checkout could not be pushed in time");
+                                }
+                            }
+                            l.send(reply);
+                        });
+            }
             case "scriptStart" -> {
                 if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL) {
                     return false;
@@ -528,6 +570,41 @@ final class MachineRunner {
             exited(a, null, PROVIDER + ": provider \"" + provider + "\" is not available on this machine (unknown or disabled)");
             return;
         }
+        if (f.containsKey("checkoutOf")) {
+            if (protocol() < SUB_AGENT_CHECKOUT_PROTOCOL || !(f.get("checkoutOf") instanceof String ownerId) || !Remote.valid(ownerId)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            var owner = agents.get(ownerId);
+            if (prepared != null) {
+                exited(a, null, CHECKOUT + ": a launch cannot carry both checkout and checkoutOf");
+                return;
+            }
+            if (owner == null || owner.checkout == null || !Files.isDirectory(owner.checkout)) {
+                exited(a, null, CHECKOUT + ": the checkout of agent " + ownerId + " is not on this machine");
+                return;
+            }
+            // A shared checkout: no fetch, no worktree, no setup; the owner's pins come along.
+            a.owner = ownerId;
+            a.checkout = owner.checkout;
+            a.pins = owner.pins;
+            Thread.ofVirtual()
+                    .name("machine-launch-" + agentId)
+                    .start(() -> {
+                        try {
+                            spawn(a, provider, model, effort);
+                        } catch (RuntimeException | AcpConnection.Failure e) {
+                            if (a.process != null) {
+                                a.process.destroyForcibly();
+                            }
+                            exited(a, null, START + ": " + e.getMessage());
+                            return;
+                        }
+                        var started = body("started");
+                        started.put("baseCommit", base);
+                        journal(a, null, started);
+                    });
+            return;
+        }
         final Map<String, Object> spec = prepared;
         final String specError = preparedError;
         Thread.ofVirtual()
@@ -610,6 +687,7 @@ final class MachineRunner {
     // ---- skills on the machine (node-link.md "Skills on the machine (nodeProtocol 12)") ------------
 
     static final int SKILLS_PROTOCOL = 12;
+    static final int SUB_AGENT_CHECKOUT_PROTOCOL = 13;
 
     /** {@code MachineSkill} rows: the skill.list rows, paths on this machine. */
     static List<Object> skillRows(List<Meta> skills) {
@@ -1131,7 +1209,15 @@ final class MachineRunner {
             argv = launch.argv;
             env = new LinkedHashMap<>(launch.env);
         }
-        Path tmp = a.checkout.getParent().resolve("tmp");
+        // The agent's own temp folder, in its own agent directory (a sharing agent's too).
+        Path tmp = dir.resolve("agents")
+                      .resolve(a.agentId)
+                      .resolve("tmp");
+        try {
+            Files.createDirectories(tmp);
+        } catch (IOException ignored) {
+            // The provider starts without it.
+        }
         env.put("TMPDIR", tmp.toString());
         env.put("TMP", tmp.toString());
         env.put("TEMP", tmp.toString());
@@ -1370,10 +1456,20 @@ final class MachineRunner {
      * After a turn: push {@code head} (the checkout's HEAD) and a {@code wip}
      * commit of its tree.
      */
-    boolean push(Hosted a) {
+    boolean push(Hosted agent) {
+        // A sharing agent has no refs of its own: its checkout is pushed to the owner's.
+        Hosted a = agent.owner != null && agents.get(agent.owner) instanceof Hosted owner
+                ? owner
+                : agent;
         if (a.checkout == null) {
             return false;
         }
+        synchronized (a.pushLock) {
+            return pushChecked(a);
+        }
+    }
+
+    private boolean pushChecked(Hosted a) {
         try {
             // Leaves first (nodeProtocol 10): each pinned submodule, deepest first, then the superproject,
             // whose wip tree names each submodule's wip commit.
@@ -1479,6 +1575,19 @@ final class MachineRunner {
         }
         if (fin) {
             stopScriptsOf(agentId, l);
+            // An owner's final stop first stops every agent that shares its checkout, as a plain stop does.
+            for (var sharer : List.copyOf(agents.values())) {
+                if (agentId.equals(sharer.owner)) {
+                    stopScriptsOf(sharer.agentId, l);
+                    if (sharer.process != null && sharer.process.isAlive()) {
+                        sharer.stopping = true;
+                        killScript(sharer.process);
+                        exited(sharer, sharer.process.isAlive() ? null : sharer.process.exitValue(),
+                                null);
+                    }
+                    sharer.checkout = null;
+                }
+            }
         }
         var a = agents.get(agentId);
         boolean running = a != null && a.process != null && a.process.isAlive();
@@ -1513,7 +1622,10 @@ final class MachineRunner {
                 } catch (Exception e) {
                     finalPush = "failed";
                 }
-                if (!removeCheckout(a)) {
+                if (a.owner != null) {
+                    // A sharing agent's final stop removes only its own directory, never the shared checkout.
+                    deleteTree(dir.resolve("agents").resolve(agentId));
+                } else if (!removeCheckout(a)) {
                     // No ack: the backend's resend retries the whole final stop.
                     return;
                 }

@@ -465,6 +465,9 @@ final class AgentBindings implements Bindings {
         }
         p.put("isBackground", background);
         p.put("metadata", metadata);
+        if (a.get("placement") != null) {
+            p.put("placement", a.get("placement"));
+        }
         return p;
     }
 
@@ -486,7 +489,9 @@ final class AgentBindings implements Bindings {
             if (a.get("placement") == null) {
                 throw new HostError("placement must be an object such as { target: \"remote\", os: \"macos\" }; omit it for a local agent");
             }
-            throw new HostError("unsupported: remote placement is not available in this daemon");
+            if (!(a.get("placement") instanceof Map<?, ?>)) {
+                throw new HostError("placement must be an object such as { target: \"remote\", os: \"macos\" }; omit it for a local agent");
+            }
         }
     }
 

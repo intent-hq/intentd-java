@@ -485,6 +485,53 @@ public final class RemoteAgents implements RemoteHost {
      * computer", else the machine row. When no row passes, the first refusal
      * met is the error (nodes.md "Placement walks the list").
      */
+    /**
+     * nodes.md "Sub-agents of remote agents": a child created by a remote agent
+     * with an open placement (none, or only os / arch / target remote) is
+     * admitted on its parent's machine first, as {@code { target: remote,
+     * nodeId: <parent's>, os?, arch? }}; a refusal there walks the ordered list
+     * with the same constraints. When nothing passes, the parent's machine's
+     * error names the default and how to run the child on the backend.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> admitChild(String ws, Object raw, String parentId) {
+        Map<?, ?> m = raw instanceof Map<?, ?> rm ? rm : Map.of();
+        boolean open = raw == null
+                || (m.get("nodeId") == null
+                        && (m.get("target") == null || "remote".equals(m.get("target")))
+                        && m.keySet()
+                            .stream()
+                            .allMatch(k -> List.of("target", "os", "arch").contains(k)));
+        if (!open) {
+            return admit(ws, raw);
+        }
+        var parent = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
+        String os = m.get("os") instanceof String o ? o : null;
+        String arch = m.get("arch") instanceof String a ? a : null;
+        RpcException first;
+        try {
+            var onParent = new LinkedHashMap<String, Object>();
+            onParent.put("target", "remote");
+            onParent.put("nodeId", parent.getFirst().get("node_id"));
+            if (os != null) {
+                onParent.put("os", os);
+            }
+            if (arch != null) {
+                onParent.put("arch", arch);
+            }
+            return admit(ws, onParent);
+        } catch (RpcException e) {
+            first = e;
+        }
+        try {
+            return walk(ws, os, arch, "remote".equals(m.get("target")));
+        } catch (RpcException e) {
+            String name = parent.getFirst().get("name") instanceof String n ? n : String.valueOf(parent.getFirst().get("node_id"));
+            throw new RpcException(first.code(), first.getMessage() + " The sub-agent defaults to its parent's machine (" + name + "); placement: { target: \"local\" } runs it on the backend instead.",
+                    first.data() instanceof Map<?, ?> d ? (Map<String, Object>) d : null);
+        }
+    }
+
     private Map<String, Object> walk(String ws, String os, String arch,
             boolean remoteOnly) {
         RpcException first = null;
@@ -622,11 +669,126 @@ public final class RemoteAgents implements RemoteHost {
      */
     Map<String, Object> place(String ws, String agentId, Map<String, Object> machine,
             Object placement) {
+        return place(ws, agentId, machine, placement, null);
+    }
+
+    /**
+     * nodeProtocol 13: sub-agents of remote agents share or copy their parent's
+     * (owner's) checkout.
+     */
+    static final int SUB_AGENT_CHECKOUT_PROTOCOL = 13;
+
+    /**
+     * Places the agent; for a remote parent's child (node-link.md "Sub-agent
+     * checkouts (nodeProtocol 13)"): on the owner's machine over a 13+ link it
+     * works in the owner's checkout; elsewhere it starts from the owner's work,
+     * pushed first on a 13+ link, else from the owner's last pushed head.
+     */
+    Map<String, Object> place(String ws, String agentId, Map<String, Object> machine,
+            Object placement, String parentId) {
+        String owner = null;
+        String ownerNode = null;
+        int ownerProtocol = 0;
+        if (parentId != null) {
+            var pr = store.tx(db -> store.rows(db, "SELECT agent_id, node_id, checkout_of FROM remote_agent WHERE agent_id = ?", parentId));
+            if (!pr.isEmpty()) {
+                owner = pr.getFirst().get("checkout_of") instanceof String co ? co : parentId;
+                String o = owner;
+                var or = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", o));
+                ownerNode = or.isEmpty() ? null : (String) or.getFirst().get("node_id");
+                var c = ownerNode == null ? null : connectors.get(ownerNode);
+                if (c != null) {
+                    try {
+                        c.ensure();
+                    } catch (RuntimeException e) {
+                        // Below: the owner's last pushed work.
+                    }
+                    var l = c.link;
+                    ownerProtocol = l == null ? 0 : l.protocol;
+                }
+            }
+        }
+        if (owner != null && machine.get("id").equals(ownerNode) && ownerProtocol >= SUB_AGENT_CHECKOUT_PROTOCOL) {
+            return placeSharing(ws, agentId, machine, owner);
+        }
+        String startFrom = null;
+        if (owner != null) {
+            if (ownerProtocol >= SUB_AGENT_CHECKOUT_PROTOCOL) {
+                pushWip(ownerNode, owner);
+            }
+            Path repo = workspaces.repositoryPath(ws);
+            String ownerHead = repo == null ? null : git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/agents/" + owner + "/head");
+            if (ownerHead != null && !ownerHead.isBlank()) {
+                startFrom = ownerHead.strip();
+                String ownerWip = git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/agents/" + owner + "/wip");
+                if (ownerWip != null && !ownerWip.isBlank()) {
+                    git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/wip",
+                            ownerWip.strip());
+                }
+            }
+        }
+        return placeFrom(ws, agentId, machine, startFrom);
+    }
+
+    /**
+     * A child that works in its owner's checkout on the same machine: the
+     * owner's base, pins and repository.
+     */
+    private Map<String, Object> placeSharing(String ws, String agentId, Map<String, Object> machine,
+            String owner) {
+        var or = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", owner)).getFirst();
+        var resolved = new LinkedHashMap<String, Object>();
+        resolved.put("target", "remote");
+        resolved.put("checkout", "isolated");
+        resolved.put("nodeId", machine.get("id"));
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json, checkout_of) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        agentId,
+                        ws,
+                        machine.get("id"),
+                        machine.get("lease_id"),
+                        or.get("base_commit"),
+                        Json.write(resolved),
+                        Ids.now(),
+                        or.get("repo_path"),
+                        or.get("pins_json"),
+                        owner));
+        return fields(agentId);
+    }
+
+    /** {@code pushWip}: the owner's machine pushes its checkout now; at most 75 s. */
+    private void pushWip(String nodeId, String owner) {
+        var c = connectors.get(nodeId);
+        if (c == null) {
+            return;
+        }
+        String requestId = UUID.randomUUID().toString();
+        var answer = new CompletableFuture<String>();
+        c.pushWipReplies.put(requestId, answer);
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "pushWip");
+        frame.put("requestId", requestId);
+        frame.put("agentId", owner);
+        try {
+            if (c.send(frame)) {
+                answer.get(75, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            // The owner's last pushed work is used.
+        } finally {
+            c.pushWipReplies.remove(requestId);
+        }
+    }
+
+    private Map<String, Object> placeFrom(String ws, String agentId, Map<String, Object> machine,
+            String startFrom) {
         Path repo = workspaces.repositoryPath(ws);
         if (repo == null) {
             throw RpcException.invalidParams("invalid params: placement: the workspace has no git repository to start a remote agent from");
         }
-        String head = git(repo, "rev-parse", "HEAD");
+        String head = startFrom != null ? startFrom : git(repo, "rev-parse", "HEAD");
         if (head == null) {
             throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
         }
@@ -762,7 +924,10 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("workspaceTitle", label(t));
         }
         var l = connector.link;
-        if (l != null && l.protocol >= PREPARED_CHECKOUT_PROTOCOL && r.get("pins_json") instanceof String pj) {
+        if (r.get("checkout_of") instanceof String sharedOwner && l != null && l.protocol >= SUB_AGENT_CHECKOUT_PROTOCOL) {
+            // A sharing agent works in its owner's checkout: no checkout of its own.
+            launch.put("checkoutOf", sharedOwner);
+        } else if (l != null && l.protocol >= PREPARED_CHECKOUT_PROTOCOL && r.get("pins_json") instanceof String pj) {
             // A prepared agent (pins captured at creation) gets its checkout on every protocol 10 launch.
             var checkout = new LinkedHashMap<String, Object>();
             checkout.put("submodules", Json.parse(pj));
@@ -906,6 +1071,7 @@ public final class RemoteAgents implements RemoteHost {
         /** The lease of the current link's binding. */
         private volatile String lease;
 
+        private final Map<String, CompletableFuture<String>> pushWipReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
 
@@ -1118,6 +1284,16 @@ public final class RemoteAgents implements RemoteHost {
                         f.complete(String.valueOf(frame.get("outcome")));
                     }
                     finalAcked(String.valueOf(frame.get("agentId")), String.valueOf(frame.get("stopId")));
+                }
+                case "pushWipReply" -> {
+                    if (l.protocol < SUB_AGENT_CHECKOUT_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(String.valueOf(frame.get("outcome")));
+                    }
                 }
                 case "skillsReply" -> {
                     if (l.protocol < MachineRunner.SKILLS_PROTOCOL) {

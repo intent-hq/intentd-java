@@ -1566,6 +1566,10 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE remote_agent ADD COLUMN skills_json TEXT;
 """,
+        // Sub-agent checkouts (nodeProtocol 13): the agent whose checkout this agent works in.
+        """
+        ALTER TABLE remote_agent ADD COLUMN checkout_of TEXT;
+""",
     };
 
     /**
