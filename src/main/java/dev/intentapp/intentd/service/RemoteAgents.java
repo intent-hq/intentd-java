@@ -507,11 +507,42 @@ public final class RemoteAgents implements RemoteHost {
             return walk(ws, os, arch, "remote".equals(target));
         }
         requireRepository(ws);
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')", nodeId));
+        // A cloud machine is its agents' own: not placeable by its id (machine-unknown).
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND cloud_json IS NULL AND state NOT IN ('revoked', 'update-required')", nodeId));
         if (!rows.isEmpty() && platformMatches(rows.getFirst(), os, arch)) {
             return rows.getFirst();
         }
+        boolean known = !store.tx(db -> store.rows(db, "SELECT 1 FROM exposed_machine WHERE id = ? AND cloud_json IS NULL", nodeId)).isEmpty();
+        if (!known) {
+            throw machineUnknown(m, nodeId);
+        }
         throw unavailable(true);
+    }
+
+    /**
+     * {@code machine_error} with {@code MachineUnknown} (machine_selection.rs):
+     * {@code placement.nodeId} names no machine exposed to this backend (a
+     * cloud machine counts as none).
+     */
+    static RpcException machineUnknown(Map<?, ?> placement, String nodeId) {
+        var requested = new LinkedHashMap<String, Object>();
+        for (String k : List.of("target", "checkout", "os", "arch", "nodeId", "exclusive",
+                "cloudMachineId")) {
+            if (placement.get(k) != null) {
+                requested.put(k, placement.get(k));
+            }
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "placement-unavailable");
+        data.put("requested", requested);
+        data.put("reason", "machine-unknown");
+        data.put("retryable", false);
+        data.put("availablePlatforms", List.of());
+        data.put("supportedPlatforms", List.of());
+        data.put("availableOs", List.of());
+        data.put("observedAt", Ids.now());
+        data.put("nodeId", nodeId);
+        return new RpcException(RpcException.INVALID_PARAMS, "No machine " + nodeId + " is exposed to this backend", data);
     }
 
     private void requireRepository(String ws) {
@@ -1532,6 +1563,59 @@ public final class RemoteAgents implements RemoteHost {
         return !rows.isEmpty() && rows.getFirst().get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> m
                 ? new LinkedHashMap<>((Map<String, Object>) m)
                 : new LinkedHashMap<>();
+    }
+
+    /**
+     * Whether the agent is a cloud agent (it runs, or waits to run, on an E2B
+     * sandbox).
+     */
+    boolean cloudAgent(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM remote_agent WHERE agent_id = ?", agentId));
+        return !rows.isEmpty() && rows.getFirst().get("cloud_json") != null;
+    }
+
+    /**
+     * {@code admit} step 1: the sub-agent of a cloud agent with no placement
+     * goes to its parent's sandbox once it runs; the launch must send a profile
+     * environment (a sandbox has no sign-in).
+     */
+    Map<String, Object> admitCloudChild(String ws, String parentId, String providerRef) {
+        var c = cloudStarts;
+        if (c == null) {
+            throw unavailable(true);
+        }
+        var plan = agents.providers == null ? null : agents.providers.remoteLaunchPlan(providerRef, true);
+        if (plan == null || plan.env() == null || plan.env()
+                .entries()
+                .stream()
+                .noneMatch(e -> e.value() != null)) {
+            throw CloudStarts.cloudProfileRequired(providerRef);
+        }
+        var parentWs = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ?", parentId));
+        c.waitLinked(parentWs.isEmpty() ? ws : (String) parentWs.getFirst().get("workspace_id"),
+                parentId);
+        var rows = store.tx(db -> store.rows(db, "SELECT m.* FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
+        if (rows.isEmpty()) {
+            throw unavailable(true);
+        }
+        return rows.getFirst();
+    }
+
+    /**
+     * A cloud parent's sub-agent shares its sandbox: it is a cloud agent too
+     * (its record names the entry).
+     */
+    void markCloudChild(String childId, String parentId) {
+        var parent = cloudOf(parentId);
+        var cloud = new LinkedHashMap<String, Object>();
+        cloud.put("entryName", parent.get("entryName"));
+        // Its view is the parent's: placement target e2b with the parent's entry (on_machine).
+        var placement = new LinkedHashMap<String, Object>();
+        placement.put("target", "e2b");
+        placement.put("checkout", "isolated");
+        placement.put("cloudMachineId", cloudEntry(parentId));
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_json = ? WHERE agent_id = ?",
+                Json.write(cloud), Json.write(placement), childId));
     }
 
     /** Whether the cloud agent runs on its sandbox's machine row. */

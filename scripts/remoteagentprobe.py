@@ -81,7 +81,7 @@ def main():
     finally:
         stop(binary, da, pa)
         stop(binary, db, pb)
-    text = json.dumps(out)
+    text = re.sub(r'"observedAt": "[^"]*"', '"observedAt": "<t>"', json.dumps(out))
     for k, v in ids.items():
         text = text.replace(v, k)
     print(text)

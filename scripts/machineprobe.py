@@ -40,8 +40,16 @@ def upgrade(port, path, headers):
 def daemon(binary, scratch, name, log):
     d = os.path.join(scratch, name)
     os.makedirs(os.path.join(d, "home"), exist_ok=True)
+    # The daemon never downloads or runs a provider package: the first npx on its PATH answers --version like the
+    # host's and refuses everything else, with no npm next to it (so no bundled CLI install either).
+    guard = os.path.join(d, "npx-guard")
+    os.makedirs(guard, exist_ok=True)
+    with open(os.path.join(guard, "npx"), "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = \"--version\" ] && exec /usr/bin/npx --version\n"
+                "echo 'npx is blocked on probe daemons' >&2\nexit 1\n")
+    os.chmod(os.path.join(guard, "npx"), 0o700)
     env = dict(os.environ)
-    env.update({"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"), "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
+    env.update({"PATH": guard + ":/usr/bin:/bin", "HOME": os.path.join(d, "home"), "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
                 "INTENTD_TCP_PORT": "0"})
     proc, sock = start(binary, d, env, log)
     res(Conn(sock).call("settings.update", {"changes": [{"path": "server.wsApi.enabled", "value": True}]}))

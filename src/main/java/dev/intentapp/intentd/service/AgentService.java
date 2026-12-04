@@ -2946,12 +2946,20 @@ public final class AgentService {
         // A remote agent's sub-agent with an open placement goes to its parent's machine first.
         // placement.target "e2b": a new sandbox of an E2B entry (nodes.md "Cloud machines").
         Admitted cloudEntry = remote == null ? null : remote.admitCloud(p.get("placement"), effective);
+        // A cloud agent's sub-agent with no placement shares its parent's sandbox.
+        boolean cloudChild = remote != null
+                && cloudEntry == null
+                && parentAgentId != null
+                && p.get("placement") == null
+                && remote.cloudAgent(parentAgentId);
         Map<String, Object> machine = remote == null || cloudEntry != null
                 ? null
-                : parentAgentId != null && remote.placed(parentAgentId)
-                        ? remote.admitChild(ws, p.get("placement"), parentAgentId)
-                        : remote.admit(ws, p.get("placement"));
-        if (machine != null && providers != null) {
+                : cloudChild
+                        ? remote.admitCloudChild(ws, parentAgentId, effective)
+                        : parentAgentId != null && remote.placed(parentAgentId)
+                                ? remote.admitChild(ws, p.get("placement"), parentAgentId)
+                                : remote.admit(ws, p.get("placement"));
+        if (machine != null && providers != null && !cloudChild) {
             // remote_launch_needs: the launch rules for the selected configuration on a machine.
             providers.remoteLaunchPlan(effective, false);
         }
@@ -3018,6 +3026,9 @@ public final class AgentService {
         }
         if (machine != null) {
             remote.place(ws, s.id, machine, p.get("placement"), parentAgentId);
+            if (cloudChild) {
+                remote.markCloudChild(s.id, parentAgentId);
+            }
         }
         if (cloudEntry != null) {
             remote.placeCloud(ws, s.id, cloudEntry);
