@@ -1566,6 +1566,66 @@ public final class AgentService {
         stats.startReaper();
     }
 
+    /** Workspace discussions (null until wired). */
+    volatile Discussions discussions;
+
+    /**
+     * discussion.* and the discussion turn hooks; recover_discussion_activity
+     * at boot.
+     */
+    public void useDiscussions(Router router) {
+        var d = new Discussions(store, events, this);
+        d.register(router);
+        discussions = d;
+        runtime.discussions = d;
+        try {
+            store.tx(db -> {
+                store.exec(db, "UPDATE discussion_agent_activity SET state='stopped',error='Interrupted by daemon restart.',updated_at=?,version=version+1 WHERE state='working' " + "OR (state='queued' AND NOT EXISTS(SELECT 1 FROM discussion_agent_delivery d WHERE d.message_id=discussion_agent_activity.message_id AND d.agent_id=discussion_agent_activity.agent_id))",
+                        Ids.now());
+                for (var r : store.rows(db, "SELECT DISTINCT message_id FROM discussion_agent_activity")) {
+                    Discussions.refreshActivity(store, db, (String) r.get("message_id"));
+                }
+                return null;
+            });
+            Thread.ofVirtual().start(() -> d.dispatchDeliveries(null));
+        } catch (RuntimeException e) {
+            System.getLogger("intentd.discussions").log(Level.WARNING, "discussion recovery failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * {@code admit_discussion_delivery}: queue an explicit discussion turn and
+     * kick the drain.
+     */
+    void enqueueDiscussion(String agentId, String turnId, String content,
+                           Map<String, Object> metadata, boolean userOrigin) {
+        var s = load(agentId);
+        if (s == null) {
+            return;
+        }
+        queue.nextSubmissionOrder();
+        queue.enqueue(agentId, turnId, content, null, null, metadata,
+                false, userOrigin);
+        queue.persistAndPublish(agentId, s.workspaceId);
+        Thread.ofVirtual().start(() -> runtime.drain(s));
+    }
+
+    /**
+     * A stopped discussion invocation: drop its queued turn, or interrupt it
+     * while it runs.
+     */
+    void dropDiscussionTurn(String agentId, String turnId) {
+        var s = load(agentId);
+        if (s == null) {
+            return;
+        }
+        if (queue.remove(agentId, turnId)) {
+            queue.persistAndPublish(agentId, s.workspaceId);
+        } else if (turnId.equals(runtime.currentTurnId(agentId))) {
+            runtime.interrupt(agentId);
+        }
+    }
+
     /** agent.importableSessions.list / agent.importSession (§5.5). */
     public void useSessionImport(Router router) {
         new SessionImport(store, events, this).register(router);

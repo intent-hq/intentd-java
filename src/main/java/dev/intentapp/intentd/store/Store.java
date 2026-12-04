@@ -1055,7 +1055,105 @@ public final class Store implements AutoCloseable {
           cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
           thought_tokens        INTEGER NOT NULL DEFAULT 0
         ) WITHOUT ROWID;
-        """,
+                """,
+        // workspace discussions (0165-0174): the final schema of the discussion tables, and
+        // host_member (0171) which the eligibility rule reads.
+        """
+        CREATE TABLE IF NOT EXISTS host_member (
+          principal_id TEXT PRIMARY KEY REFERENCES principal(id) ON DELETE CASCADE,
+          added_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS discussion_conversation (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('direct','group')),
+          participants_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS discussion_conversation_workspace ON discussion_conversation(workspace_id,id);
+        CREATE TABLE IF NOT EXISTS discussion_participant (
+          conversation_id TEXT NOT NULL REFERENCES discussion_conversation(id) ON DELETE CASCADE,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          source_principal_id TEXT NOT NULL,
+          principal_id TEXT,
+          PRIMARY KEY(conversation_id,source_principal_id)
+        );
+        CREATE INDEX IF NOT EXISTS discussion_participant_access ON discussion_participant(workspace_id,principal_id,conversation_id);
+        CREATE TABLE IF NOT EXISTS workspace_discussion_message (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          conversation_id TEXT NOT NULL DEFAULT 'default',
+          sequence INTEGER NOT NULL CHECK(sequence > 0),
+          principal_id TEXT,
+          client_message_id TEXT NOT NULL,
+          body TEXT NOT NULL,
+          author_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          reply_to_message_id TEXT,
+          reply_to_json TEXT,
+          reactions_json TEXT NOT NULL DEFAULT '[]',
+          reaction_version INTEGER NOT NULL DEFAULT 0 CHECK (reaction_version >= 0),
+          agent_id TEXT,
+          recipient_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+          agent_activity_json TEXT NOT NULL DEFAULT '[]',
+          agent_mentions_json TEXT NOT NULL DEFAULT '[]',
+          principal_mentions_json TEXT NOT NULL DEFAULT '[]',
+          UNIQUE(workspace_id,conversation_id,sequence),
+          UNIQUE(workspace_id,principal_id,client_message_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS discussion_message_scope ON workspace_discussion_message(workspace_id,id);
+        CREATE UNIQUE INDEX IF NOT EXISTS discussion_agent_retry ON workspace_discussion_message(workspace_id,agent_id,client_message_id);
+        CREATE TABLE IF NOT EXISTS discussion_agent_grant (
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          conversation_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          PRIMARY KEY(workspace_id,conversation_id,agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS discussion_agent_delivery (
+          message_id TEXT NOT NULL REFERENCES workspace_discussion_message(id) ON DELETE CASCADE,
+          agent_id TEXT NOT NULL REFERENCES agent_session(id) ON DELETE CASCADE,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          PRIMARY KEY(message_id,agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS discussion_agent_activity (
+          message_id TEXT NOT NULL REFERENCES workspace_discussion_message(id) ON DELETE CASCADE,
+          agent_id TEXT NOT NULL,
+          attempt INTEGER NOT NULL CHECK(attempt > 0),
+          version INTEGER NOT NULL CHECK(version > 0),
+          state TEXT NOT NULL CHECK(state IN ('queued','working','completed','failed','stopped')),
+          updated_at TEXT NOT NULL,
+          error TEXT,
+          turn_id TEXT NOT NULL UNIQUE,
+          PRIMARY KEY(message_id,agent_id)
+        );
+        CREATE TABLE IF NOT EXISTS discussion_reaction (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          message_id TEXT NOT NULL,
+          principal_id TEXT,
+          agent_id TEXT,
+          reaction TEXT NOT NULL CHECK (reaction IN ('\uD83D\uDC4D','\uD83D\uDC4E','\uD83D\uDC40','\u2705','\uD83D\uDE48','\uD83D\uDE42')),
+          author_json TEXT NOT NULL DEFAULT '{"principalId":null,"login":null,"displayName":null,"avatarUrl":null}',
+          CHECK (principal_id IS NULL OR agent_id IS NULL),
+          FOREIGN KEY(workspace_id,message_id) REFERENCES workspace_discussion_message(workspace_id,id) ON DELETE CASCADE,
+          UNIQUE(message_id, principal_id, reaction),
+          UNIQUE(message_id, agent_id, reaction)
+        );
+        CREATE INDEX IF NOT EXISTS discussion_reaction_workspace ON discussion_reaction(workspace_id);
+        CREATE INDEX IF NOT EXISTS discussion_reaction_sample ON discussion_reaction(message_id,reaction,id);
+        CREATE TABLE IF NOT EXISTS workspace_discussion_conversation (
+          workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+          id TEXT NOT NULL,
+          name TEXT,
+          first_message_id TEXT,
+          first_principal_id TEXT,
+          first_client_message_id TEXT,
+          created_at TEXT NOT NULL,
+          deleted_at TEXT,
+          PRIMARY KEY(workspace_id,id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS workspace_discussion_creation_retry ON workspace_discussion_conversation(workspace_id,first_principal_id,first_client_message_id);
+""",
     };
 
     /**

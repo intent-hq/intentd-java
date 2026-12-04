@@ -22,6 +22,7 @@ import dev.intentapp.intentd.mcp.WorkspaceMcpServer.Bindings;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRpc.CallSpec;
+import dev.intentapp.intentd.service.Discussions.Target;
 import dev.intentapp.intentd.service.TurnAttachments.Attachment;
 import dev.intentapp.intentd.service.TurnAttachments.Policy;
 
@@ -83,6 +84,7 @@ final class AgentBindings implements Bindings {
             case "app" -> app(rest, args);
             case "rpc" -> rpc(rest, args);
             case "secret" -> secret(rest, a);
+            case "discussion" -> discussion(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -91,6 +93,76 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    // ---- discussion (bindings/discussion.rs) -------------------------------------------------------
+
+    private Object discussion(String method, Map<?, ?> a) {
+        var d = runtime.service.discussions;
+        if (d == null) {
+            throw new HostError("host: unknown method `discussion." + method + "`");
+        }
+        int limit = 50;
+        if (a.get("limit") != null) {
+            if (!(a.get("limit") instanceof Long l) || l < 1 || l > 100) {
+                throw new HostError("limit must be an integer from 1 to 100");
+            }
+            limit = l.intValue();
+        }
+        int lim = limit;
+        try {
+            return CallerAgent.runAs(session.id, () -> switch (method) {
+                case "conversations" -> d.conversations(session.workspaceId, discussionOptional(a, "beforeId"), lim);
+                case "list" -> d.history(session.workspaceId, reqStr(a, "conversationId", null), discussionCursor(a, "beforeSequence"),
+                        discussionCursor(a, "afterSequence"), lim);
+                case "react" -> {
+                    if (!(a.get("active") instanceof Boolean active)) {
+                        throw new HostError("active must be a boolean");
+                    }
+                    yield d.react(session.workspaceId, reqStr(a, "conversationId", null), reqStr(a, "messageId", null),
+                            reqStr(a, "reaction", null), active);
+                }
+                case "send" -> {
+                    var t = new Target();
+                    try {
+                        t.recipientAgentIds = Discussions.stringArray(a.get("recipientAgentIds"), "recipientAgentIds must be an array of strings");
+                        t.principalMentions = Discussions.mentions(a.get("principalMentions"), "principalId", "invalid principalMentions");
+                        t.agentMentions = Discussions.mentions(a.get("agentMentions"), "agentId", "invalid agentMentions");
+                    } catch (RpcException e) {
+                        throw new HostError(e.getMessage());
+                    }
+                    t.conversationId = reqStr(a, "conversationId", null);
+                    t.replyToMessageId = discussionOptional(a, "replyToMessageId");
+                    yield d.send(session.workspaceId, reqStr(a, "messageId", null),
+                            reqStr(a, "body", null), t);
+                }
+                default -> throw new HostError("host: unknown method `discussion." + method + "`");
+            });
+        } catch (RpcException e) {
+            throw new HostError(errorText(e));
+        }
+    }
+
+    private static String discussionOptional(Map<?, ?> a, String key) {
+        Object v = a.get(key);
+        if (v == null) {
+            return null;
+        }
+        if (!(v instanceof String s) || s.isBlank()) {
+            throw new HostError(key + " must be a nonblank string");
+        }
+        return s;
+    }
+
+    private static Long discussionCursor(Map<?, ?> a, String key) {
+        Object v = a.get(key);
+        if (v == null) {
+            return null;
+        }
+        if (!(v instanceof Long l)) {
+            throw new HostError(key + " must be an integer");
+        }
+        return l;
     }
 
     // ---- secret (bindings/secret.rs) -------------------------------------------------------------
@@ -1424,6 +1496,12 @@ final class AgentBindings implements Bindings {
     static String errorText(RpcException e) {
         if (e.code() == RpcException.INTERNAL && "Internal error".equals(e.getMessage())) {
             return "internal error: " + e.detail();
+        }
+        if (e.code() == -32003
+                && e.data() instanceof Map<?, ?> d
+                && "forbidden".equals(d.get("code"))
+                && d.get("detail") instanceof String detail) {
+            return "forbidden: " + detail;
         }
         return e.getMessage();
     }

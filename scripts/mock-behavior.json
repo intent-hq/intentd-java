@@ -2,6 +2,20 @@
  "response": "Hi there.\nAll done.",
  "rules": [
   {
+   "ifPromptContains": "EXPLICIT DISCUSSION MESSAGE",
+   "response": "replied",
+   "emitToolBlocks": true,
+   "toolCalls": [
+    {
+     "name": "workspace_api",
+     "arguments": {
+      "summary": "discuss",
+      "code": "const list = await ws.discussion.list('default', { limit: 10 });\nconst sent = await ws.discussion.send('default', 'On it, reviewing now.', { messageId: 'agent-reply-1' });\nconst convs = await ws.discussion.conversations();\nlet denied = 'ok';\ntry { await ws.discussion.send('nope-conv', 'x', { messageId: 'agent-reply-2' }); } catch (e) { denied = e.message.split('\\n')[0]; }\nreturn { seen: list.messages.length, reply: sent.message.body, author: sent.message.author.displayName, convs: convs.conversations.map(c => c.id), denied };"
+     }
+    }
+   ]
+  },
+  {
    "ifPromptContains": "wsapi-diag",
    "response": "diagnosed",
    "emitToolBlocks": true,

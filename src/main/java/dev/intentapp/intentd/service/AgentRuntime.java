@@ -410,6 +410,14 @@ final class AgentRuntime {
     final Set<String> prependPending = ConcurrentHashMap.newKeySet();
 
     /**
+     * The last turn's stop reason and failure text (discussion activity settles
+     * from them).
+     */
+    private final Map<String, String> lastStopReason = new ConcurrentHashMap<>();
+
+    private final Map<String, String> lastFailure = new ConcurrentHashMap<>();
+
+    /**
      * {@code force_recreate}: agents whose next start must open a fresh
      * session instead of reopening the stored one (editAndRegenerate).
      */
@@ -2012,11 +2020,47 @@ final class AgentRuntime {
      * turn releases the slot; a stopped one was already ended by {@code
      * agent.stop}.
      */
+    /** The discussion service (discussion turns report their activity). */
+    volatile Discussions discussions;
+
+    /** The turn each agent is running ({@code track_discussion_turn}). */
+    private final Map<String, String> currentTurns = new ConcurrentHashMap<>();
+
+    String currentTurnId(String agentId) {
+        return currentTurns.get(agentId);
+    }
+
     private void runTurn(Session s, String text, String turnId) {
         String outcome = "failed";
+        var d = discussions;
+        boolean discussion = d != null && turnId != null && turnId.startsWith("discussion:");
+        if (discussion) {
+            if (!d.invocationAllowed(turnId, s.id)) {
+                // A stopped or superseded invocation: the turn does not run.
+                busy.remove(s.id);
+                queue.persist(s.id);
+                drain(s);
+                return;
+            }
+            d.setActivity(turnId, "working", null);
+        }
+        if (turnId != null) {
+            currentTurns.put(s.id, turnId);
+        }
         try {
             outcome = turnBody(s, text, turnId);
         } finally {
+            if (turnId != null) {
+                currentTurns.remove(s.id, turnId);
+            }
+            if (discussion) {
+                String stop = lastStopReason.remove(s.id);
+                switch (outcome) {
+                    case "done" -> d.setActivity(turnId, "cancelled".equals(stop) ? "stopped" : "completed", null);
+                    case "failed" -> d.setActivity(turnId, "failed", lastFailure.getOrDefault(s.id, "Turn failed."));
+                    default -> d.setActivity(turnId, "stopped", null);
+                }
+            }
             if (outcome.equals("done")) {
                 setStatus(s, "idle", false, false);
                 busy.remove(s.id);
@@ -2097,6 +2141,7 @@ final class AgentRuntime {
             }
             boolean persisted = false;
             String stop = outcome.stopReason();
+            lastStopReason.put(s.id, stop);
             boolean abnormal = !stop.equals("end_turn") && !stop.equals("stream_complete");
             if (!t.blocks.isEmpty() || abnormal) {
                 String ended = Ids.now();
@@ -2176,6 +2221,7 @@ final class AgentRuntime {
     }
 
     private void failed(Session s, String error, String turnId) {
+        lastFailure.put(s.id, error);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("error", error);

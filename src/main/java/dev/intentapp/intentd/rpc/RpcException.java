@@ -50,6 +50,17 @@ public final class RpcException extends RuntimeException {
         return new RpcException(INTERNAL, "unsupported: " + detail, null);
     }
 
+    /**
+     * intentd's {@code Error::Forbidden}: -32003 "Forbidden" with {@code data
+     * {code, detail}}.
+     */
+    public static RpcException forbidden(String detail) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "forbidden");
+        data.put("detail", detail);
+        return new RpcException(-32003, "Forbidden", data);
+    }
+
     public static RpcException notFound(String message) {
         return new RpcException(INVALID_PARAMS, message, Map.of("code", "not-found"));
     }
@@ -64,6 +75,11 @@ public final class RpcException extends RuntimeException {
 
     public int code() {
         return code;
+    }
+
+    /** The error's {@code data} (null when none). */
+    public Object data() {
+        return data;
     }
 
     public Map<String, Object> toError() {

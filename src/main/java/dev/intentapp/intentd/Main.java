@@ -254,6 +254,7 @@ public final class Main {
             agents.useHostMethods(settings, secrets, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);
+            agents.useDiscussions(router);
             var hooks = agents.startHooks();
             hooks.register(router);
             workspaces.onArchive(hooks::cancelWorkspaceHooks);
