@@ -17,7 +17,9 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -108,6 +110,12 @@ final class MachineRunner {
 
         /** The bare repository cache the checkout is a worktree of. */
         volatile Path cache;
+
+        /** The prepared checkout's pins (nodeProtocol 10), parents first. */
+        volatile List<Object> pins = List.of();
+
+        volatile long setupSeq;
+        volatile Process setupProcess;
 
         Hosted(String agentId, String workspaceId) {
             this.agentId = agentId;
@@ -450,6 +458,15 @@ final class MachineRunner {
         if (old != null && old.process != null && old.process.isAlive()) {
             old.process.destroyForcibly();
         }
+        Map<String, Object> prepared = null;
+        String preparedError = null;
+        if (f.containsKey("checkout")) {
+            if (protocol() < PREPARED_CHECKOUT_PROTOCOL) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            prepared = preparedCheckout(f.get("checkout"));
+            preparedError = pinPathError(prepared);
+        }
         var a = new Hosted(agentId, ws);
         a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
         a.isSubAgent = Boolean.TRUE.equals(f.get("isSubAgent"));
@@ -463,28 +480,408 @@ final class MachineRunner {
             exited(a, null, PROVIDER + ": provider \"" + provider + "\" is not available on this machine (unknown or disabled)");
             return;
         }
+        final Map<String, Object> spec = prepared;
+        final String specError = preparedError;
         Thread.ofVirtual()
                 .name("machine-launch-" + agentId)
-                .start(() -> {
-                    try {
-                        a.checkout = checkout(ws, agentId, base, repoKey);
-                    } catch (IOException | RuntimeException e) {
-                        exited(a, null, CHECKOUT + ": " + e.getMessage());
-                        return;
+                .start(
+                        () -> {
+                            Path agentDir = dir.resolve("agents").resolve(agentId);
+                            Path setupState = agentDir.resolve("setup.state");
+                            String prior = readState(setupState);
+                            boolean fresh;
+                            try {
+                                if (spec != null && "pending".equals(prior)) {
+                                    // A checkout made before an interrupted first setup is made again.
+                                    deleteTree(agentDir.resolve("checkout"));
+                                }
+                                fresh = !Files.isDirectory(agentDir.resolve("checkout"));
+                                if (spec != null && fresh) {
+                                    Files.createDirectories(agentDir);
+                                    writeState(setupState, "pending");
+                                }
+                                a.checkout = checkout(ws, agentId, base, repoKey);
+                            } catch (IOException | RuntimeException e) {
+                                exited(a, null, CHECKOUT + ": " + e.getMessage());
+                                return;
+                            }
+                            if (spec != null) {
+                                try {
+                                    if (specError != null) {
+                                        throw new IOException(specError);
+                                    }
+                                    checkoutModules(a, ws, agentId, spec);
+                                } catch (IOException | RuntimeException e) {
+                                    // A failed checkout is removed, so the next launch starts fresh; setup does not run.
+                                    deleteTree(agentDir.resolve("checkout"));
+                                    a.checkout = null;
+                                    exited(a, null, CHECKOUT + ": " + e.getMessage());
+                                    return;
+                                }
+                                @SuppressWarnings("unchecked")
+                                var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
+                                if (fresh || "pending".equals(prior)) {
+                                    if (setup != null) {
+                                        runSetup(a, setup, setupState);
+                                    } else {
+                                        finishSetup(a, setupState, "skipped", null, null);
+                                    }
+                                } else if ("running".equals(prior) || prior == null) {
+                                    if (setup != null || "running".equals(prior)) {
+                                        finishSetup(a, setupState, "failed", null, "node-setup-interrupted: the setup of this checkout did not finish");
+                                    } else {
+                                        finishSetup(a, setupState, "skipped", null, null);
+                                    }
+                                }
+                            }
+                            try {
+                                spawn(a, provider, model, effort);
+                            } catch (RuntimeException | AcpConnection.Failure e) {
+                                if (a.process != null) {
+                                    a.process.destroyForcibly();
+                                }
+                                exited(a, null, START + ": " + e.getMessage());
+                                return;
+                            }
+                            var started = body("started");
+                            started.put("baseCommit", base);
+                            journal(a, null, started);
+                        });
+    }
+
+    // ---- prepared checkout (node-link.md "Prepared checkout (nodeProtocol 10)") ------------------
+
+    static final int PREPARED_CHECKOUT_PROTOCOL = 10;
+    static final long SETUP_TIMEOUT_SECS = 30 * 60;
+
+    /**
+     * The closed {@code launch.checkout} member; a bad shape is {@code
+     * node-link-protocol}.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> preparedCheckout(Object raw) {
+        if (!(raw instanceof Map<?, ?> m) || !(m.get("submodules") instanceof List<?> subs)) {
+            throw new IllegalArgumentException("node-link-protocol");
+        }
+        for (Object k : m.keySet()) {
+            if (!k.equals("submodules") && !k.equals("setup")) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+        }
+        for (Object o : subs) {
+            if (!(o instanceof Map<?, ?> pin)
+                    || pin.size() != 4
+                    || !(pin.get("path") instanceof String)
+                    || !(pin.get("name") instanceof String)
+                    || !(pin.get("commit") instanceof String c)
+                    || !c.matches("[0-9a-f]{40}|[0-9a-f]{64}")
+                    || !(pin.get("moduleKey") instanceof String key)
+                    || !Remote.valid(key)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+        }
+        if (m.get("setup") != null) {
+            if (!(m.get("setup") instanceof Map<?, ?> setup)
+                    || !(setup.get("script") instanceof String)
+                    || !(setup.get("branchName") instanceof String)
+                    || !(setup.get("sourceBranch") instanceof String)
+                    || setup.get("timeoutSecs") != null && !(setup.get("timeoutSecs") instanceof Long)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            for (Object k : setup.keySet()) {
+                if (!List.of("script", "branchName", "sourceBranch", "timeoutSecs").contains(k)) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+            }
+        }
+        return (Map<String, Object>) m;
+    }
+
+    /**
+     * A pin path that is empty, absolute, has an empty, "." or ".." segment,
+     * repeats, or comes before its parent.
+     */
+    static String pinPathError(Map<String, Object> spec) {
+        var seen = new HashSet<String>();
+        for (Object o : (List<?>) spec.get("submodules")) {
+            String path = (String) ((Map<?, ?>) o).get("path");
+            boolean bad = path.isEmpty() || path.startsWith("/") || !seen.add(path);
+            for (String seg : path.split("/", -1)) {
+                bad |= seg.isEmpty() || seg.equals(".") || seg.equals("..");
+            }
+            for (String other : seen) {
+                if (!other.equals(path) && other.startsWith(path + "/")) {
+                    bad = true;
+                }
+            }
+            if (bad) {
+                return "invalid submodule path " + path;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Each pin, parents first: fetch its base over its module remote into a
+     * per-module bare cache, check it, add a detached worktree at its path,
+     * and mark it active in its parent's own worktree config.
+     */
+    private void checkoutModules(Hosted a, String ws, String agentId,
+            Map<String, Object> spec)
+            throws IOException {
+        var pins = (List<?>) spec.get("submodules");
+        long seq = 0;
+        var done = new ArrayList<String>();
+        for (Object o : pins) {
+            var pin = (Map<?, ?>) o;
+            String path = (String) pin.get("path");
+            String key = (String) pin.get("moduleKey");
+            String commit = (String) pin.get("commit");
+            setupOutput(a, seq++, "Fetching " + path + "\u2026\n");
+            Path cache = dir.resolve("modules").resolve(key + ".git");
+            if (!Files.isDirectory(cache)) {
+                Files.createDirectories(cache.getParent());
+                git(cache.getParent(), "init", "-q", "--bare",
+                        cache.toString());
+            }
+            var remote = new Remote(ws, agentId, key);
+            String ref = remote.prefix() + "base";
+            try {
+                git(cache, "fetch", "-q", "--no-tags", remote.url(),
+                        "+" + ref + ":" + ref);
+            } catch (IOException e) {
+                throw new IOException(path + ": " + e.getMessage());
+            }
+            String fetched = run(cache, gitEnv(), "git", "rev-parse", ref);
+            if (fetched == null || !fetched.strip().equals(commit)) {
+                throw new IOException(path + ": the fetched base is not the pinned commit");
+            }
+            Path target = a.checkout.resolve(path);
+            String parentPath = "";
+            for (String d : done) {
+                if (path.startsWith(d + "/") && d.length() > parentPath.length()) {
+                    parentPath = d;
+                }
+            }
+            Path parent = parentPath.isEmpty() ? a.checkout : a.checkout.resolve(parentPath);
+            if (!Files.exists(target.resolve(".git"))) {
+                Files.createDirectories(target);
+                try (var list = Files.list(target)) {
+                    if (list.findAny().isPresent()) {
+                        throw new IOException(path + ": the submodule path is not empty");
                     }
-                    try {
-                        spawn(a, provider, model, effort);
-                    } catch (RuntimeException | AcpConnection.Failure e) {
-                        if (a.process != null) {
-                            a.process.destroyForcibly();
-                        }
-                        exited(a, null, START + ": " + e.getMessage());
-                        return;
-                    }
-                    var started = body("started");
-                    started.put("baseCommit", base);
-                    journal(a, null, started);
-                });
+                }
+                try {
+                    git(cache, "worktree", "add", "-q", "--detach",
+                            target.toString(), commit);
+                } catch (IOException e) {
+                    throw new IOException(path + ": " + e.getMessage());
+                }
+            }
+            String name = (String) pin.get("name");
+            try {
+                enableWorktreeConfig(parent);
+                git(parent, "config", "--worktree", "submodule." + name + ".active", "true");
+                git(parent, "config", "--worktree", "submodule." + name + ".fetchRecurseSubmodules", "false");
+                git(parent, "config", "--worktree", "fetch.recurseSubmodules", "false");
+            } catch (IOException e) {
+                throw new IOException(path + ": " + e.getMessage());
+            }
+            done.add(path);
+        }
+        a.pins = new ArrayList<>(pins);
+        a.setupSeq = seq;
+    }
+
+    /**
+     * Turns on per-worktree config in the repository behind {@code worktree}.
+     * The machine's caches are bare, so {@code core.bare} moves to the main
+     * worktree's own config first (git's rule for extensions.worktreeConfig);
+     * otherwise every linked worktree reads core.bare=true and git refuses to
+     * work in the checkout.
+     */
+    private void enableWorktreeConfig(Path worktree) throws IOException {
+        String common = run(worktree, gitEnv(), "git", "rev-parse", "--path-format=absolute",
+                "--git-common-dir");
+        if (common == null) {
+            throw new IOException("not a git checkout: " + worktree);
+        }
+        Path repo = Path.of(common.strip());
+        if ("true".equals(String.valueOf(run(repo, gitEnv(), "git", "config", "--get", "extensions.worktreeConfig"))
+                .strip())) {
+            return;
+        }
+        String bare = run(
+                repo,
+                gitEnv(),
+                "git",
+                "config",
+                "--file",
+                repo.resolve("config").toString(),
+                "--get",
+                "core.bare");
+        git(
+                repo,
+                "config",
+                "--file",
+                repo.resolve("config").toString(),
+                "extensions.worktreeConfig",
+                "true");
+        if (bare != null) {
+            git(
+                    repo,
+                    "config",
+                    "--file",
+                    repo.resolve("config").toString(),
+                    "--unset",
+                    "core.bare");
+            git(
+                    repo,
+                    "config",
+                    "--file",
+                    repo.resolve("config.worktree").toString(),
+                    "core.bare",
+                    bare.strip());
+        }
+    }
+
+    /**
+     * {@code setupOutput} on the script lane: progress lines and the setup
+     * script's output.
+     */
+    private void setupOutput(Hosted a, long seq, String data) {
+        var l = link;
+        if (l != null) {
+            var f = new LinkedHashMap<String, Object>();
+            f.put("type", "setupOutput");
+            f.put("agentId", a.agentId);
+            f.put("seq", seq);
+            f.put("data", data);
+            l.send(f);
+        }
+    }
+
+    /**
+     * Runs the workspace setup script in the checkout, journaling setupStarted
+     * / setupFinished.
+     */
+    private void runSetup(Hosted a, Map<String, Object> setup, Path state) {
+        writeState(state, "running");
+        var started = body("setupStarted");
+        started.put("startedAt", Ids.now());
+        journal(a, null, started);
+        long timeout = setup.get("timeoutSecs") instanceof Long t && t > 0
+                ? t
+                : SETUP_TIMEOUT_SECS;
+        Path file;
+        try {
+            file = Files.createTempFile(a.checkout.getParent(), "setup-", ".sh");
+            Files.writeString(file, (String) setup.get("script"));
+        } catch (IOException e) {
+            finishSetup(a, state, "failed", null, "node-setup-failed: " + e.getMessage());
+            return;
+        }
+        Process p;
+        try {
+            var pb = new ProcessBuilder("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())
+                    .directory(a.checkout.toFile())
+                    .redirectErrorStream(true);
+            for (var e : ScriptRuns.envOverlay(a.checkout, Map.of())) {
+                pb.environment().put(e.getKey(), e.getValue());
+            }
+            pb.environment().put("MAIN_CHECKOUT", a.checkout.toString());
+            pb.environment().put("WORKTREE_PATH", a.checkout.toString());
+            pb.environment().put("BRANCH_NAME", (String) setup.get("branchName"));
+            pb.environment().put("SOURCE_BRANCH", (String) setup.get("sourceBranch"));
+            p = pb.start();
+            p.getOutputStream().close();
+        } catch (IOException e) {
+            finishSetup(a, state, "failed", null, "node-setup-failed: " + e.getMessage());
+            return;
+        }
+        a.setupProcess = p;
+        var reader = Thread.ofVirtual().start(() -> {
+            char[] buf = new char[SCRIPT_CHUNK / 3];
+            try (var in = new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    setupOutput(a, a.setupSeq++, new String(buf, 0, n));
+                }
+            } catch (IOException e) {
+                // The process went away.
+            }
+        });
+        try {
+            boolean exited = p.waitFor(timeout, TimeUnit.SECONDS);
+            if (!exited) {
+                killScript(p);
+                reader.join(2_000);
+                finishSetup(a, state, "failed", null, "node-setup-timeout: the setup script ran past " + timeout + " s");
+                return;
+            }
+            reader.join(2_000);
+            if (a.stopping) {
+                // A stop during setup leaves the result unrecorded; the next launch records it interrupted.
+                return;
+            }
+            int code = p.exitValue();
+            finishSetup(a, state, code == 0 ? "completed" : "failed",
+                    (long) code, null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            a.setupProcess = null;
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+    }
+
+    private void finishSetup(Hosted a, Path state, String result,
+            Long exitCode, String error) {
+        var b = body("setupFinished");
+        b.put("state", result);
+        if (exitCode != null) {
+            b.put("exitCode", exitCode);
+        }
+        if (error != null) {
+            b.put("error", error);
+        }
+        b.put("finishedAt", Ids.now());
+        writeState(state, "done");
+        journal(a, null, b);
+    }
+
+    private static String readState(Path state) {
+        try {
+            return Files.readString(state).strip();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void writeState(Path state, String value) {
+        try {
+            Files.createDirectories(state.getParent());
+            Files.writeString(state, value);
+        } catch (IOException ignored) {
+            // The next launch treats it as unrecorded.
+        }
+    }
+
+    private static void deleteTree(Path root) {
+        if (!Files.exists(root)) {
+            return;
+        }
+        try (var walk = Files.walk(root)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        } catch (IOException ignored) {
+            // best effort
+        }
     }
 
     private Map<String, String> gitEnv() {
@@ -797,33 +1194,75 @@ final class MachineRunner {
         if (a.checkout == null) {
             return false;
         }
-        String prefix = "refs/intent/ws/" + a.workspaceId + "/agents/" + a.agentId + "/";
-        String url = new Remote(a.workspaceId, a.agentId).url();
         try {
-            git(a.checkout, "push", "-q", "--force", url,
-                    "HEAD:" + prefix + "head");
-            Path index = a.checkout.getParent().resolve("wip.index");
-            var env = gitEnv();
-            env.put("GIT_INDEX_FILE", index.toString());
-            String tree = run(a.checkout, env, "git", "add", "-A") == null ? null : run(a.checkout, env, "git", "write-tree");
-            if (tree != null) {
-                var cenv = new LinkedHashMap<String, String>(env);
-                cenv.put("GIT_AUTHOR_NAME", "Intent");
-                cenv.put("GIT_AUTHOR_EMAIL", "noreply@intent.invalid");
-                cenv.put("GIT_COMMITTER_NAME", "Intent");
-                cenv.put("GIT_COMMITTER_EMAIL", "noreply@intent.invalid");
-                String commit = run(a.checkout, cenv, "git", "commit-tree", tree.strip(),
-                        "-p", "HEAD", "-m", "wip");
-                if (commit != null) {
-                    git(a.checkout, "push", "-q", "--force", url,
-                            commit.strip() + ":" + prefix + "wip");
+            // Leaves first (nodeProtocol 10): each pinned submodule, deepest first, then the superproject,
+            // whose wip tree names each submodule's wip commit.
+            var gitlinks = new LinkedHashMap<String, String>();
+            var pins = new ArrayList<Object>(a.pins);
+            Collections.reverse(pins);
+            for (Object o : pins) {
+                var pin = (Map<?, ?>) o;
+                String path = (String) pin.get("path");
+                Path at = a.checkout.resolve(path);
+                if (!Files.exists(at.resolve(".git"))) {
+                    continue;
+                }
+                var remote = new Remote(a.workspaceId, a.agentId, (String) pin.get("moduleKey"));
+                String wip = pushRepo(
+                        at,
+                        remote,
+                        a.checkout.getParent().resolve("wip-" + pin.get("moduleKey") + ".index"),
+                        Map.of());
+                if (wip != null) {
+                    gitlinks.put(path, wip);
                 }
             }
+            pushRepo(a.checkout, new Remote(a.workspaceId, a.agentId),
+                    a.checkout.getParent().resolve("wip.index"), gitlinks);
             return true;
         } catch (IOException ignored) {
             // The next turn pushes again.
             return false;
         }
+    }
+
+    /**
+     * Pushes {@code head} (HEAD) and a {@code wip} commit of the working tree;
+     * the wip commit or null.
+     */
+    private String pushRepo(Path workdir, Remote remote, Path index,
+                            Map<String, String> gitlinks)
+            throws IOException {
+        String prefix = remote.prefix();
+        String url = remote.url();
+        git(workdir, "push", "-q", "--force", url,
+                "HEAD:" + prefix + "head");
+        var env = gitEnv();
+        env.put("GIT_INDEX_FILE", index.toString());
+        if (run(workdir, env, "git", "add", "-A") == null) {
+            return null;
+        }
+        for (var link : gitlinks.entrySet()) {
+            run(workdir, env, "git", "update-index", "--cacheinfo",
+                    "160000," + link.getValue() + "," + link.getKey());
+        }
+        String tree = run(workdir, env, "git", "write-tree");
+        if (tree == null) {
+            return null;
+        }
+        var cenv = new LinkedHashMap<String, String>(env);
+        cenv.put("GIT_AUTHOR_NAME", "Intent");
+        cenv.put("GIT_AUTHOR_EMAIL", "noreply@intent.invalid");
+        cenv.put("GIT_COMMITTER_NAME", "Intent");
+        cenv.put("GIT_COMMITTER_EMAIL", "noreply@intent.invalid");
+        String commit = run(workdir, cenv, "git", "commit-tree", tree.strip(),
+                "-p", "HEAD", "-m", "wip");
+        if (commit == null) {
+            return null;
+        }
+        git(workdir, "push", "-q", "--force", url,
+                commit.strip() + ":" + prefix + "wip");
+        return commit.strip();
     }
 
     private static String run(Path cwd, Map<String, String> env, String... argv) {
@@ -863,6 +1302,11 @@ final class MachineRunner {
         }
         var a = agents.get(agentId);
         boolean running = a != null && a.process != null && a.process.isAlive();
+        var setupProcess = a == null ? null : a.setupProcess;
+        if (setupProcess != null) {
+            a.stopping = true;
+            killScript(setupProcess);
+        }
         if (running) {
             a.stopping = true;
             a.process.destroy();

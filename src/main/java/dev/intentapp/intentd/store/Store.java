@@ -1558,6 +1558,10 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE remote_agent ADD COLUMN pins_json TEXT;
 """,
+        // The remote agent's setup status on its machine (nodeProtocol 10).
+        """
+        ALTER TABLE remote_agent ADD COLUMN setup_json TEXT;
+""",
     };
 
     /**

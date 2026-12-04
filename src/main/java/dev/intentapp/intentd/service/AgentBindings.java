@@ -90,6 +90,7 @@ final class AgentBindings implements Bindings {
             case "pr" -> pr(rest, a);
             case "browser" -> browser(rest, a);
             case "desktop" -> desktop(rest, args);
+            case "mcp" -> mcp(rest, a);
             case "agent" -> {
                 Object out = agent(rest, a);
                 Object copy = out == null ? null : Json.parse(Json.write(out));
@@ -98,6 +99,41 @@ final class AgentBindings implements Bindings {
             }
             default -> throw new HostError("host: unknown method `" + method + "`");
         };
+    }
+
+    /**
+     * {@code ws.mcp.*} ({@code bindings/mcp.rs}): the user's MCP servers in this
+     * daemon's hub; the settings gates are checked live on every call.
+     */
+    private Object mcp(String method, Map<?, ?> a) {
+        McpService hub = runtime.mcp;
+        if (hub == null || !List.of("listServers", "listTools", "callTool").contains(method)) {
+            throw new HostError("host: unknown method `mcp." + method + "`");
+        }
+        String ws = session.workspaceId;
+        try {
+            return switch (method) {
+                case "listServers" -> hub.agentListServers(ws);
+                case "listTools" -> hub.agentListTools(ws, reqStr(a, "serverId", null));
+                default -> {
+                    String server = reqStr(a, "serverId", null);
+                    String tool = reqStr(a, "toolName", null);
+                    Object args = a.get("args") == null ? new LinkedHashMap<String, Object>() : a.get("args");
+                    Long timeout = null;
+                    if (a.get("timeoutMs") != null) {
+                        if (!(a.get("timeoutMs") instanceof Long ms) || ms <= 0) {
+                            throw new HostError("timeoutMs must be a positive integer");
+                        }
+                        timeout = ms;
+                    }
+                    yield hub.agentCallTool(ws, server, tool, args, timeout);
+                }
+            };
+        } catch (HostError e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new HostError(errorText(McpService.asRpc(e)));
+        }
     }
 
     // ---- discussion (bindings/discussion.rs) -------------------------------------------------------

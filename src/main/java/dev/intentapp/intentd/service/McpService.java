@@ -892,6 +892,263 @@ public final class McpService {
         events.publish(STATUS_CHANGED, "", data);
     }
 
+    // ---- tool forwarding (ws.mcp.*; remote agents' proxies) -------------------------------------
+
+    /**
+     * A remote agent's proxied {@code tools/call} (nodeProtocol 11) may run
+     * this long.
+     */
+    static final Duration PROXY_TOOL_TIMEOUT = Duration.ofMinutes(10);
+
+    private record Target(McpConnection conn, String url, Map<String, Object> config,
+                          long generation) {}
+
+    /**
+     * {@code tool_target}: the live stdio connection, or the url of a running
+     * {@code http} server. Untracked or not running is not-found; {@code sse}
+     * takes no tool calls.
+     */
+    private Target toolTarget(String id) {
+        synchronized (servers) {
+            Running r = servers.get(id);
+            if (r == null) {
+                throw notFound("mcp server " + id + " is not running");
+            }
+            if (r.runtime == Runtime.STDIO) {
+                if (r.conn == null) {
+                    throw notFound("mcp server " + id + " is not running (state: error)");
+                }
+                return new Target(r.conn, null, r.config, r.generation);
+            }
+            String transport = r.config.get("transport") instanceof String t ? t : "http";
+            if (transport.equals("sse")) {
+                throw new Fail(Kind.INVALID, "tool calls not supported over sse");
+            }
+            Object state = r.status.get("state");
+            if (!"running".equals(state)) {
+                throw notFound("mcp server "
+                        + id
+                        + " is not running (state: "
+                        + (state == null ? "unknown" : state)
+                        + ")");
+            }
+            if (!(r.config.get("url") instanceof String url) || url.isEmpty()) {
+                throw invalid(transport + " server requires a url");
+            }
+            return new Target(null, url, r.config, r.generation);
+        }
+    }
+
+    boolean isRunning(String id) {
+        try {
+            toolTarget(id);
+            return true;
+        } catch (Fail f) {
+            return f.kind != Kind.NOT_FOUND;
+        }
+    }
+
+    /**
+     * {@code forward}: one tool request on the server's transport, bounded by
+     * {@code timeout}.
+     */
+    Object forward(String id, String method, Object params,
+                   Duration timeout) {
+        Target t = toolTarget(id);
+        if (t.conn() != null) {
+            try {
+                return t.conn().request(method, params, timeout, true);
+            } catch (Failure e) {
+                String m = e.getMessage() == null ? "" : e.getMessage();
+                throw internal(m.contains("timed out") || m.contains("timeout")
+                        ? "mcp " + method + " timed out"
+                        : "mcp " + method + " failed: " + m);
+            }
+        }
+        var headers = remoteHeaders(id, t.config());
+        var client = client();
+        var init = postRpc(client, t.url(), headers, null, null,
+                initBody(), timeout);
+        if (init.statusCode() / 100 != 2) {
+            closeQuietly(init);
+        }
+        try {
+            checkStatus(init.statusCode());
+        } catch (Fail f) {
+            authFailed(id, t.generation(), f);
+            throw f;
+        }
+        String session = init.headers()
+                             .firstValue("mcp-session-id")
+                             .orElse(null);
+        Object result = validateRpcResult(readRpcResponse(init, 1), 1, "initialize");
+        String version = result instanceof Map<?, ?> m && m.get("protocolVersion") instanceof String v
+                ? v
+                : null;
+        try {
+            closeQuietly(postRpc(client, t.url(), headers, session, version,
+                    rpc(null, "notifications/initialized", null), timeout));
+        } catch (Fail ignored) {
+            // The request below reports a dead session.
+        }
+        try {
+            var resp = postRpc(client, t.url(), headers, session, version,
+                    rpc(2L, method, params), timeout);
+            if (resp.statusCode() / 100 != 2) {
+                closeQuietly(resp);
+            }
+            checkStatus(resp.statusCode());
+            return validateRpcResult(readRpcResponse(resp, 2), 2, method);
+        } catch (Fail f) {
+            authFailed(id, t.generation(), f);
+            throw f;
+        } finally {
+            deleteSession(client, t.url(), headers, session, version);
+        }
+    }
+
+    /**
+     * A forwarded HTTP request that got 401/403 moves the tracked server to
+     * auth_required.
+     */
+    private void authFailed(String id, long generation, Fail f) {
+        if (!isAuthFailure(f)) {
+            return;
+        }
+        Map<String, Object> status = null;
+        synchronized (servers) {
+            Running r = servers.get(id);
+            if (r != null
+                    && r.runtime == Runtime.REMOTE
+                    && r.generation == generation
+                    && !"auth_required".equals(r.status.get("state"))) {
+                r.status = authRequired(id, f.getMessage());
+                status = r.status;
+            }
+        }
+        if (status != null) {
+            publish(status);
+        }
+    }
+
+    Object listTools(String id) {
+        return forward(id, "tools/list", new LinkedHashMap<String, Object>(), TOOL_TIMEOUT);
+    }
+
+    Object callTool(String id, String tool, Object args,
+                    Duration timeout) {
+        var params = new LinkedHashMap<String, Object>();
+        params.put("name", tool);
+        params.put("arguments", args == null ? new LinkedHashMap<String, Object>() : args);
+        return forward(id, "tools/call", params, timeout);
+    }
+
+    /**
+     * {@code require_agent_mcp}: {@code agentFeatures.mcpTools} and the
+     * user-servers switch.
+     */
+    private void requireAgentMcp() {
+        Object v = settings == null ? null : settings.effective("agentFeatures.mcpTools");
+        if (Boolean.FALSE.equals(v)) {
+            throw invalid("mcp: disabled in settings (agentFeatures.mcpTools = false)");
+        }
+        requireUserServers();
+    }
+
+    private void requireUserServers() {
+        if (!enableUserServers()) {
+            throw invalid("mcp: user servers disabled in settings (mcp.enableUserServers = false)");
+        }
+    }
+
+    /**
+     * {@code require_enabled_server}: defined, enabled, not globally or
+     * workspace-disabled; its config.
+     */
+    private Map<String, Object> requireEnabledServer(String workspaceId, String id) {
+        var config = requireConfig(id);
+        if (!Boolean.TRUE.equals(config.get("enabled")) || disabledServers().contains(id)) {
+            throw invalid("mcp server " + id + " is disabled");
+        }
+        if (workspaceId != null && store.tx(db -> store.workspaceMcpDisabled(db, workspaceId)).contains(id)) {
+            throw invalid("mcp server " + id + " is disabled for this workspace");
+        }
+        return config;
+    }
+
+    /**
+     * {@code ws.mcp.listServers}: a non-sensitive projection of every
+     * configured server, by id.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> agentListServers(String workspaceId) {
+        requireAgentMcp();
+        List<String> off = workspaceId == null ? List.of() : store.tx(db -> store.workspaceMcpDisabled(db, workspaceId));
+        var rows = new ArrayList<Map<String, Object>>();
+        for (Object c : readAllConfigs(disabledServers()).values()) {
+            if (!(c instanceof Map<?, ?> cm)) {
+                continue;
+            }
+            var config = (Map<String, Object>) cm;
+            String id = configId(config);
+            var st = status(id);
+            var m = new LinkedHashMap<String, Object>();
+            m.put("id", id);
+            m.put("name", config.get("name") instanceof String n ? n : id);
+            m.put("transport", config.get("transport") instanceof String t ? t : "stdio");
+            m.put("enabled", Boolean.TRUE.equals(config.get("enabled")));
+            m.put("state", st.getOrDefault("state", "stopped"));
+            if (st.get("toolCount") != null) {
+                m.put("toolCount", st.get("toolCount"));
+            }
+            if (off.contains(id)) {
+                m.put("workspaceDisabled", true);
+            }
+            rows.add(m);
+        }
+        rows.sort((a, b) -> Plugins.byteOrder(configId(a), configId(b)));
+        return Map.of("servers", new ArrayList<Object>(rows));
+    }
+
+    Object agentListTools(String workspaceId, String id) {
+        requireAgentMcp();
+        requireEnabledServer(workspaceId, id);
+        return listTools(id);
+    }
+
+    Object agentCallTool(String workspaceId, String id, String tool,
+                         Object args, Long timeoutMs) {
+        requireAgentMcp();
+        requireEnabledServer(workspaceId, id);
+        Duration t = timeoutMs == null ? TOOL_TIMEOUT : Duration.ofMillis(timeoutMs);
+        return callTool(id, tool, args,
+                t.compareTo(TOOL_TIMEOUT_CAP) > 0 ? TOOL_TIMEOUT_CAP : t);
+    }
+
+    /**
+     * A remote agent's proxied request (nodeProtocol 11): the launch's server
+     * gates, then the hub must run it; its name.
+     */
+    String requireProxyServer(String workspaceId, String id) {
+        requireUserServers();
+        var config = requireEnabledServer(workspaceId, id);
+        String name = config.get("name") instanceof String n && !n.isEmpty()
+                ? n
+                : id;
+        if (!isRunning(id)) {
+            throw invalid("mcp-proxy-unavailable: MCP server " + name + " is not running on the backend. Start it in Settings → MCP servers.");
+        }
+        return name;
+    }
+
+    /** RpcException of a hub failure, as the bindings render it. */
+    static RpcException asRpc(RuntimeException e) {
+        if (e instanceof Fail f) {
+            return domain(f);
+        }
+        return e instanceof RpcException r ? r : RpcException.internal(e.getMessage());
+    }
+
     Map<String, Object> status(String id) {
         synchronized (servers) {
             Running r = servers.get(id);

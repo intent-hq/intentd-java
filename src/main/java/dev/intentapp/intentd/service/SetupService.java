@@ -251,6 +251,33 @@ public final class SetupService {
      * {@code workspace:created} is out. {@code explicit} is the create's
      * {@code setupScript} (execute-only, never persisted).
      */
+    /**
+     * The setup a remote agent's prepared checkout runs on its machine
+     * ({@code launch.checkout.setup}): the workspace's effective script, with
+     * its branch and source branch; null when it has none.
+     */
+    public Map<String, Object> remoteSetup(String ws) {
+        WorkspaceRow w = store.tx(db -> store.findWorkspace(db, ws)).orElse(null);
+        if (w == null || w.flag("plain_folder")) {
+            return null;
+        }
+        String script = repoSetupScript(GitService.worktreePath(w));
+        if (script == null) {
+            Map<String, Object> old = legacy(w);
+            if (old != null && old.get("script") instanceof String s && !SetContentRules.trimUnicode(s).isEmpty()) {
+                script = SetContentRules.trimUnicode(s);
+            }
+        }
+        if (script == null) {
+            return null;
+        }
+        var setup = new LinkedHashMap<String, Object>();
+        setup.put("script", script);
+        setup.put("branchName", orEmpty(w.str("branch")));
+        setup.put("sourceBranch", orEmpty(w.str("base_ref")));
+        return setup;
+    }
+
     public void afterCreate(WorkspaceRow w, String explicit) {
         String ws = w.id();
         Path worktree = w.flag("skip_worktree") || w.flag("plain_folder")

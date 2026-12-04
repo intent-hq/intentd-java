@@ -320,6 +320,7 @@ public final class Main {
             linkTraffic.register(router, events);
             executor.useTraffic(linkTraffic);
             remoteAgents.useScripts(scripts);
+            remoteAgents.useSetup(setup::remoteSetup);
             remoteAgents.useTraffic(linkTraffic);
             RemoteAgents.configureGitHooks(dataDir);
             WorkspaceMcpServer.remoteMachinesCapability = true;

@@ -68,7 +68,7 @@ def main():
             if any(e["type"] == "agent:idle" and e.get("data", {}).get("agentId", agent) == agent for e in batch):
                 break
         out["turn"] = [any(e["type"] == "agent:idle" for e in got),
-                       [e["data"].get("effectiveIsolation") for e in got if e["type"] == "agent:updated" and "effectiveIsolation" in e.get("data", {})][:1]]
+                       [e["data"].get("effectiveIsolation") for e in got if e["type"] == "agent:updated" and "effectiveIsolation" in e.get("data", {})][-1:]]
         conv = b("agent.getConversation", agentId=agent)
         out["reply"] = [m["contentBlocks"][0].get("text") for m in conv["messages"] if m["role"] == "assistant"][:1]
         got_agent = b("agent.get", agentId=agent)

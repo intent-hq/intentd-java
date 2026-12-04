@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 import dev.intentapp.intentd.Version;
@@ -122,6 +123,22 @@ public final class RemoteAgents implements RemoteHost {
 
     RemoteMachines machines() {
         return machines;
+    }
+
+    /**
+     * The workspace's setup for a remote agent's prepared checkout ({@code
+     * script, branchName, sourceBranch}), or null.
+     */
+    volatile Function<String, Map<String, Object>> setupSource;
+
+    public void useSetup(Function<String, Map<String, Object>> source) {
+        this.setupSource = source;
+    }
+
+    private void setSetup(String ws, String agentId, Map<String, Object> setup) {
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET setup_json = ? WHERE agent_id = ?",
+                Json.write(setup), agentId));
+        agentUpdated(ws, agentId);
     }
 
     /**
@@ -603,6 +620,9 @@ public final class RemoteAgents implements RemoteHost {
         if (r.get("placement_error_json") instanceof String pe) {
             out.put("placementError", Json.parse(pe));
         }
+        if (r.get("setup_json") instanceof String sj) {
+            out.put("setup", Json.parse(sj));
+        }
         return out;
     }
 
@@ -660,6 +680,21 @@ public final class RemoteAgents implements RemoteHost {
         launch.put("agentName", label(s.name));
         if (r.get("ws_title") instanceof String t && label(t) != null) {
             launch.put("workspaceTitle", label(t));
+        }
+        var l = connector.link;
+        if (l != null && l.protocol >= PREPARED_CHECKOUT_PROTOCOL && r.get("pins_json") instanceof String pj) {
+            // A prepared agent (pins captured at creation) gets its checkout on every protocol 10 launch.
+            var checkout = new LinkedHashMap<String, Object>();
+            checkout.put("submodules", Json.parse(pj));
+            var setupFn = setupSource;
+            var setup = setupFn == null ? null : setupFn.apply(s.workspaceId);
+            if (setup != null) {
+                checkout.put("setup", setup);
+            }
+            launch.put("checkout", checkout);
+            if (r.get("setup_json") == null) {
+                setSetup(s.workspaceId, s.id, Map.of("state", "pending"));
+            }
         }
         launch.values().removeIf(v -> v == null);
         if (!connector.send(launch)) {
@@ -996,6 +1031,12 @@ public final class RemoteAgents implements RemoteHost {
                     }
                     finalAcked(String.valueOf(frame.get("agentId")), String.valueOf(frame.get("stopId")));
                 }
+                case "setupOutput" -> {
+                    if (l.protocol < PREPARED_CHECKOUT_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                    }
+                    // The output tail is not kept in this port (agent detail reads have no setup output).
+                }
                 case "scriptStarted", "scriptOutput", "scriptExited" -> {
                     var ms = machineScripts;
                     if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL || ms == null) {
@@ -1162,6 +1203,30 @@ public final class RemoteAgents implements RemoteHost {
         var body = (Map<String, Object>) b;
         var proxy = proxies.get(agentId);
         switch (String.valueOf(body.get("kind"))) {
+            case "setupStarted" -> {
+                var setup = new LinkedHashMap<String, Object>();
+                setup.put("state", "running");
+                setup.put("startedAt", body.get("startedAt"));
+                setSetup(ws, agentId, setup);
+            }
+            case "setupFinished" -> {
+                var setup = new LinkedHashMap<String, Object>();
+                setup.put("state", body.get("state"));
+                for (String k : List.of("exitCode", "error")) {
+                    if (body.get(k) != null) {
+                        setup.put(k, body.get(k));
+                    }
+                }
+                var rows = store.tx(db -> store.rows(db, "SELECT setup_json FROM remote_agent WHERE agent_id = ?", agentId));
+                if (!rows.isEmpty()
+                        && rows.getFirst().get("setup_json") instanceof String sj
+                        && Json.parse(sj) instanceof Map<?, ?> prev
+                        && prev.get("startedAt") != null) {
+                    setup.put("startedAt", prev.get("startedAt"));
+                }
+                setup.put("finishedAt", body.get("finishedAt"));
+                setSetup(ws, agentId, setup);
+            }
             case "started" -> {
                 store.tx(db -> store.exec(db, "UPDATE remote_agent SET effective_isolation = 'isolated', placement_error_json = NULL WHERE agent_id = ?", agentId));
                 agentUpdated(ws, agentId);
