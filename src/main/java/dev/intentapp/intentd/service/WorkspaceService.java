@@ -2419,6 +2419,11 @@ public final class WorkspaceService {
      * A mutation's reply row: the stored columns, {@code activity}, no card
      * aggregates.
      */
+    /** The plain workspace wire (no aggregates) of a row. */
+    static Map<String, Object> plainWire(WorkspaceRow w) {
+        return plain(w);
+    }
+
     private static Map<String, Object> plain(WorkspaceRow w) {
         return toWire(w, null, false);
     }

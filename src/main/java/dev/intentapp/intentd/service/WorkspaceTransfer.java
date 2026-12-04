@@ -97,6 +97,19 @@ public final class WorkspaceTransfer {
                 (p, c) -> Map.of("plan", plan(GitService.requireWorkspace(p))));
     }
 
+    private TransferExport export;
+
+    /**
+     * The export and import halves, which need the agents and workspaces (late
+     * wiring).
+     */
+    public void useAgents(AgentService agents, WorkspaceService workspaces, Router router) {
+        export = new TransferExport(store, events, this, agents, workspaces, files,
+                assetsRoot);
+        export.register(router);
+        export.sweepStaleStaging();
+    }
+
     // ---- plan ------------------------------------------------------------------------------
 
     /**
@@ -350,7 +363,7 @@ public final class WorkspaceTransfer {
         long running = store.tx(db -> store.rows(db, "SELECT is_active, status FROM agent_session WHERE workspace_id = ?", id))
                             .stream()
                             .filter(r ->
-                                    (r.get("is_active") instanceof Number n && n.longValue() != 0) || List.of("pending", "active", "processing").contains(r.get("status")))
+                                    (r.get("is_active") instanceof Number n && n.longValue() != 0) || List.of("pending", "active", "Processing").contains(r.get("status")))
                             .count();
         if (running > 0) {
             warnings.add(warning("agents-running", running + " agent(s) are running or starting; they will be stopped before export and marked interrupted on the target"));

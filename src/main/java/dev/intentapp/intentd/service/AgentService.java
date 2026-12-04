@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -1657,6 +1659,25 @@ public final class AgentService {
     public void useApps(Path dataDir, ProviderService providers, AttachmentService attachments,
                         Router router) {
         new AppLibrary(store, events, dataDir, this, providers, attachments).register(router);
+    }
+
+    /** The agents with a turn in flight. */
+    Set<String> busyAgentIds() {
+        return new HashSet<>(runtime.busyAgents());
+    }
+
+    /**
+     * {@code AgentManager::stop_many}: stop every listed agent (a no-op for an
+     * idle one).
+     */
+    void stopAgents(Collection<String> ids) {
+        for (String id : ids) {
+            try {
+                runtime.interrupt(id);
+            } catch (RuntimeException e) {
+                System.getLogger(AgentService.class.getName()).log(Level.WARNING, "transfer: stopping agent " + id + " failed: " + e.getMessage());
+            }
+        }
     }
 
     /** {@code ws.pr.snapshot}'s reader, set by {@link #useGitHub}. */

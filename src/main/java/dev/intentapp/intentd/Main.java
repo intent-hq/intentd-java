@@ -172,7 +172,8 @@ public final class Main {
             files.register(router);
             var attachments = new AttachmentService(store, files, workspaces);
             attachments.register(router);
-            new WorkspaceTransfer(store, events, files, dataDir.resolve("assets")).register(router);
+            var transfer = new WorkspaceTransfer(store, events, files, dataDir.resolve("assets"));
+            transfer.register(router);
             var pty = new PtyHost();
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
@@ -257,6 +258,7 @@ public final class Main {
             agents.useHostMethods(settings, secrets, router);
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
             agents.useApps(dataDir, providers, attachments, router);
+            transfer.useAgents(agents, workspaces, router);
             agents.useCompleteOnce(router);
             agents.useSessionImport(router);
             agents.useDiscussions(router);
