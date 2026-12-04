@@ -20,6 +20,7 @@ from workersrestartprobe import start, stop  # noqa: E402
 BASE = "https://gitlab.com"
 SHA = "a" * 40
 STATE = {"approvals429": False}
+LIST = []
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -71,11 +72,40 @@ class Stub(BaseHTTPRequestHandler):
             return self.reply(200, [{"name": "test", "status": "success", "allow_failure": False, "web_url": BASE + "/j/1"},
                                     {"name": "lint", "status": "failed", "allow_failure": True},
                                     {"name": "deploy", "status": "manual", "allow_failure": False}])
-        if path == "/api/v4/projects/Team%2FSub%2FApp/merge_requests/17/discussions":
+        if path == "/api/v4/projects/Team%2FSub%2FApp/merge_requests/17/discussions" and "per_page=100" in url.query:
             return self.reply(200, [{"notes": [{"system": False, "resolvable": False}, {"system": True, "resolvable": False}]},
                                     {"notes": [{"system": False, "resolvable": True, "resolved": False},
                                                {"system": False, "resolvable": True, "resolved": False}]},
                                     {"notes": [{"system": False, "resolvable": True, "resolved": True}]}])
+        q = dict(urllib.parse.parse_qsl(url.query))
+        if path == "/api/v4/projects/Team%2FSub%2FApp/merge_requests":
+            LIST.append(["mr", q])
+            rows = [{"iid": 1, "title": "Open one", "state": "opened", "web_url": BASE + "/Team/Sub/App/-/merge_requests/1"},
+                    {"iid": 2, "title": "Merged", "state": "merged", "draft": False, "source_branch": "a", "target_branch": "main",
+                     "web_url": BASE + "/Team/Sub/App/-/merge_requests/2", "author": {"username": "dan"}, "sha": SHA,
+                     "detailed_merge_status": "mergeable", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"},
+                    {"iid": 3, "title": "Closed", "state": "closed", "web_url": BASE + "/Other/-/merge_requests/3"}]
+            page = int(q.get("page", 1))
+            return self.reply(200, rows if page == 1 else [], {"x-next-page": "2" if page == 1 else ""})
+        if path == "/api/v4/projects/Team%2FSub%2FApp/issues":
+            LIST.append(["issue", q])
+            return self.reply(200, [{"iid": 7, "title": "Bug", "description": "x", "state": "opened",
+                                     "web_url": BASE + "/Team/Sub/App/-/issues/7", "author": {"username": "alice"},
+                                     "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"}], {"x-next-page": ""})
+        if path == "/api/v4/projects/Team%2FSub%2FApp/merge_requests/17/discussions" and "page" in q:
+            page = int(q["page"])
+            if page == 1:
+                body = [{"id": "d1", "individual_note": True, "notes": [{"id": 11, "system": False, "resolvable": False, "body": "General",
+                                                                          "author": {"username": "eve"}, "created_at": "2026-01-01T00:00:00Z"}]},
+                        {"id": "d2", "individual_note": False, "notes": [
+                            {"id": 12, "system": False, "resolvable": True, "resolved": False, "body": "Fix", "author": {"username": "fay"},
+                             "created_at": "2026-01-01T00:00:00Z", "position": {"new_path": "a.py", "new_line": 3, "head_sha": SHA}},
+                            {"id": 13, "system": True, "resolvable": False, "body": "changed"},
+                            {"id": 14, "system": False, "resolvable": True, "resolved": False, "body": "Done", "author": {"username": "bob"},
+                             "created_at": "2026-01-02T00:00:00Z"}]}]
+                return self.reply(200, body, {"x-next-page": "2"})
+            return self.reply(200, [{"id": "d3", "individual_note": True, "notes": [{"id": 15, "system": True, "resolvable": False}]}],
+                              {"x-next-page": ""})
         if path.startswith("/api/v4/projects/Team%2FHidden"):
             return self.reply(404, {"message": "404 Project Not Found"}, quota)
         return self.reply(404, {"message": "404 Not Found"})
@@ -135,6 +165,51 @@ def main():
         out["release"] = [rd("release", workspaceId=ws, readLifetimeId=cap["readLifetimeId"]),
                           rd("release", workspaceId=ws, readLifetimeId=cap["readLifetimeId"]),
                           d(tgt("issue", 7))]
+        sc = lambda m, **p: rd(m, **p)
+        out["scopedErrors"] = [sc("captureScoped"), sc("captureScoped", context={"kind": "org"}),
+                               sc("captureScoped", context={"kind": "host", "workspaceId": ws}),
+                               sc("captureScoped", context={"kind": "workspace"})]
+        host = sc("captureScoped", context={"kind": "host"})
+        ids["HOST"] = host["readLifetimeId"]
+        wsc = sc("captureScoped", context={"kind": "workspace", "workspaceId": ws})
+        ids["WSREAD"] = wsc["readLifetimeId"]
+        out["scoped"] = [sorted(host), host["context"], wsc["context"]]
+        hc = {"context": {"kind": "host"}, "readLifetimeId": host["readLifetimeId"]}
+        out["detailScoped"] = [sorted(sc("detailScoped", **hc, target=tgt("issue", 7))),
+                               sc("detailScoped", context={"kind": "workspace", "workspaceId": ws}, readLifetimeId=host["readLifetimeId"],
+                                  target=tgt("issue", 7))]
+        lq = lambda **q: {"state": "open", "filter": "all", "search": "", "limit": 20, **q}
+        mrl = sc("list", **hc, repository=repo, kind="merge-request", query=lq(state="closed"))
+        nxt = mrl["outcome"].get("nextCursor")
+        out["list"] = [mrl["outcome"], mrl["query"],
+                       sc("list", **hc, repository=repo, kind="merge-request", query=lq(state="closed", cursor=nxt))["outcome"],
+                       sc("list", **hc, repository=repo, kind="issue", query=lq(filter="assigned", search="bug fix"))["outcome"],
+                       sc("list", **hc, repository=repo, kind="merge-request", query=lq(filter="involves"))["outcome"],
+                       sc("list", **hc, repository=repo, kind="issue", query=lq(state="merged"))["outcome"],
+                       sc("list", **hc, repository=repo, kind="issue", query=lq(filter="review-requested"))["outcome"]]
+        out["listErrors"] = [sc("list", **hc, repository=repo, kind="merge-request", query=lq(cursor=nxt)),
+                             sc("list", **hc, repository=repo, kind="merge-request", query=lq(limit=0)),
+                             sc("list", **hc, repository=repo, kind="merge-request", query=lq(cursor=None)),
+                             sc("list", **hc, repository=repo, kind="pull-request", query=lq()),
+                             sc("list", **hc, repository=repo, kind="issue", query={"state": "open", "filter": "all", "limit": 5})]
+        out["listCalls"] = LIST
+        dp = sc("discussions", **hc, target=tgt("merge-request", 17), page={"limit": 2})
+        out["discussions"] = [dp["outcome"], sc("discussions", **hc, target=tgt("merge-request", 17),
+                                                page={"limit": 2, "cursor": dp["outcome"]["nextCursor"]})["outcome"],
+                              sc("discussions", **hc, target=tgt("issue", 7), page={"limit": 2})]
+        known = os.path.join(scratch, "known")
+        os.makedirs(known)
+        import subprocess
+        genv = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "init", "-q", known], env=genv, check=True)
+        subprocess.run(["git", "-C", known, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "x"], env=genv, check=True)
+        subprocess.run(["git", "-C", known, "remote", "add", "origin", "https://gitlab.com/Team/Sub/App.git"], env=genv, check=True)
+        call("workspace.create", title="Known", repositoryPath=known)
+        out["known"] = [sc("resolveKnownRepository", **hc, path=known)["selection"],
+                        sc("resolveKnownRepository", **hc, path=os.path.join(scratch, "nope")),
+                        sc("resolveKnownRepository", context={"kind": "workspace", "workspaceId": ws}, readLifetimeId=wsc["readLifetimeId"], path=known)]
+        out["releaseScoped"] = [sc("releaseScoped", context={"kind": "workspace", "workspaceId": ws}, readLifetimeId=host["readLifetimeId"]),
+                                sc("releaseScoped", **hc), sc("releaseScoped", **hc)]
     finally:
         stop(binary, d2, proc)
         stub.shutdown()
@@ -143,6 +218,8 @@ def main():
         text = text.replace(v, k)
     text = re.sub(r'"daemonId": "[0-9a-f-]{36}"', '"daemonId": "DAEMON"', text)
     text = re.sub(r'"authorityGeneration": "\d+"', '"authorityGeneration": "N"', text)
+    text = re.sub(r'"(nextCursor|cursor)": "[0-9a-f-]{36}"', r'"\1": "CURSOR"', text)
+    text = text.replace(scratch, "SCRATCH")
     print(text)
 
 

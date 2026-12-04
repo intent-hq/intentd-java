@@ -252,6 +252,7 @@ public final class SystemService {
                 "repositorySelection",
                 "gitlabChildGitPolicy",
                 "repositoryResourceRead",
+                "repositoryResourcePages",
                 "agentRetire",
                 "scriptLifecycle")) {
             capabilities.put(k, 1L);

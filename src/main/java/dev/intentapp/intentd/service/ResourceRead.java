@@ -9,8 +9,11 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +77,8 @@ final class ResourceRead {
     }
 
     static final class Lease {
+        Map<String, Object> context;
+        final Map<String, Object[]> cursors = new LinkedHashMap<>();
         final String id = UUID.randomUUID().toString();
         final String workspaceId;
         final String instance;
@@ -91,10 +96,75 @@ final class ResourceRead {
         }
     }
 
+    private RepositoryContextService context;
+
+    void useContext(RepositoryContextService context) {
+        this.context = context;
+    }
+
     void register(Router router) {
         router.register("sourceControl.read.capture", (p, c) -> capture(p, c));
         router.register("sourceControl.read.detail", (p, c) -> detail(p, c));
         router.register("sourceControl.read.release", (p, c) -> release(p, c));
+        router.register("sourceControl.read.captureScoped", (p, c) -> captureScoped(p, c));
+        router.register("sourceControl.read.detailScoped", (p, c) -> detailScoped(p, c));
+        router.register("sourceControl.read.releaseScoped", (p, c) -> releaseScoped(p, c));
+        router.register("sourceControl.read.resolveKnownRepository", (p, c) -> resolveKnown(p, c));
+        router.register("sourceControl.read.list", (p, c) -> list(p, c));
+        router.register("sourceControl.read.discussions", (p, c) -> discussions(p, c));
+    }
+
+    /**
+     * The {@code context}: {@code {kind: "workspace", workspaceId}} or {@code
+     * {kind: "host"}}.
+     */
+    static Map<String, Object> context(Object raw) {
+        if (!(raw instanceof Map<?, ?> m)) {
+            throw RpcException.invalidParams("invalid params: invalid type: " + GitLabCheckout.serdeKind(raw) + ", expected internally tagged enum ReadContext");
+        }
+        if (!(m.get("kind") instanceof String kind)) {
+            throw RpcException.invalidParams("invalid params: missing field `kind`");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        switch (kind) {
+            case "workspace" -> {
+                for (Object k : m.keySet()) {
+                    if (!k.equals("kind") && !k.equals("workspaceId")) {
+                        throw RpcException.invalidParams("invalid params: unknown field `" + k + "`, expected `workspaceId`");
+                    }
+                }
+                if (!(m.get("workspaceId") instanceof String ws)) {
+                    throw RpcException.invalidParams(m.containsKey("workspaceId") ? "invalid params: invalid type: " + GitLabCheckout.serdeKind(m.get("workspaceId")) + ", expected a string" : "invalid params: missing field `workspaceId`");
+                }
+                out.put("kind", "workspace");
+                out.put("workspaceId", ws);
+            }
+            case "host" -> {
+                for (Object k : m.keySet()) {
+                    if (!k.equals("kind")) {
+                        throw RpcException.invalidParams("invalid params: unknown field `" + k + "`, there are no fields");
+                    }
+                }
+                out.put("kind", "host");
+            }
+            default -> throw RpcException.invalidParams("invalid params: unknown variant `" + kind + "`, expected `workspace` or `host`");
+        }
+        return out;
+    }
+
+    /**
+     * The context's authority: a workspace's ({@link #authority}) or the host
+     * owner's.
+     */
+    private long authorityFor(Connection c, Map<String, Object> ctx) {
+        if (ctx.get("workspaceId") instanceof String ws) {
+            return authority(c, ws);
+        }
+        if (c == null || c.principalId() != null) {
+            throw unavailable();
+        }
+        var g = store.tx(db -> store.rows(db, "SELECT authorization_generation AS g FROM host_membership_state WHERE id = 1"));
+        return g.isEmpty() ? 0L : (Long) g.getFirst().get("g");
     }
 
     static Map<String, Object> dto(Map<String, Object> raw, Field... fields) {
@@ -174,11 +244,30 @@ final class ResourceRead {
 
     private Object capture(Params p, Connection c) {
         var q = dto(p.raw(), new Field("workspaceId", 's', true));
+        return captureIn(c, workspaceContext((String) q.get("workspaceId")));
+    }
+
+    static Map<String, Object> workspaceContext(String ws) {
+        var ctx = new LinkedHashMap<String, Object>();
+        ctx.put("kind", "workspace");
+        ctx.put("workspaceId", ws);
+        return ctx;
+    }
+
+    private Object captureScoped(Params p, Connection c) {
+        var q = dto(p.raw(), new Field("context", 'o', true));
+        var ctx = context(q.get("context"));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("context", ctx);
+        out.putAll(captureIn(c, ctx));
+        return out;
+    }
+
+    private Map<String, Object> captureIn(Connection c, Map<String, Object> ctx) {
         if (c == null) {
             throw unavailable();
         }
-        String ws = (String) q.get("workspaceId");
-        long generation = authority(c, ws);
+        long generation = authorityFor(c, ctx);
         String instance;
         Host host;
         try {
@@ -188,7 +277,8 @@ final class ResourceRead {
         } catch (RuntimeException e) {
             throw unavailable();
         }
-        var lease = new Lease(ws, instance, host, generation);
+        var lease = new Lease((String) ctx.get("workspaceId"), instance, host, generation);
+        lease.context = ctx;
         var f = feed(c);
         long sequence;
         synchronized (f) {
@@ -222,20 +312,66 @@ final class ResourceRead {
 
     private Object release(Params p, Connection c) {
         var q = dto(p.raw(), new Field("workspaceId", 's', true), new Field("readLifetimeId", 's', true));
+        return releaseIn(c, workspaceContext((String) q.get("workspaceId")),
+                (String) q.get("readLifetimeId"));
+    }
+
+    private Object releaseScoped(Params p, Connection c) {
+        var q = dto(p.raw(), new Field("context", 'o', true), new Field("readLifetimeId", 's', true));
+        return releaseIn(c, context(q.get("context")), (String) q.get("readLifetimeId"));
+    }
+
+    private Object releaseIn(Connection c, Map<String, Object> ctx, String id) {
         if (c == null) {
             throw unavailable();
         }
-        authority(c, (String) q.get("workspaceId"));
+        authorityFor(c, ctx);
         var f = feed(c);
         Lease lease;
         synchronized (f) {
-            lease = f.leases.get((String) q.get("readLifetimeId"));
+            lease = f.leases.get(id);
         }
-        if (lease != null && !lease.workspaceId.equals(q.get("workspaceId"))) {
+        if (lease != null && !lease.context.equals(ctx)) {
             throw unavailable();
         }
-        retire(c, f, (String) q.get("readLifetimeId"));
+        retire(c, f, id);
         return Map.of("released", true);
+    }
+
+    /** The bound lease of this connection for {@code ctx}, counting one read. */
+    private Lease lease(Connection c, Map<String, Object> ctx, String id) {
+        if (id.isEmpty() || id.getBytes(StandardCharsets.UTF_8).length > 128 || id.codePoints().anyMatch(Character::isISOControl)) {
+            throw RpcException.invalidParams("invalid params: invalid read lifetime");
+        }
+        var f = c == null ? null : feeds.get(c);
+        if (f == null) {
+            throw unavailable();
+        }
+        Lease lease;
+        synchronized (f) {
+            lease = f.leases.get(id);
+        }
+        if (lease == null || !lease.context.equals(ctx) || System.currentTimeMillis() >= lease.deadline) {
+            throw unavailable();
+        }
+        synchronized (lease) {
+            if (++lease.reads > READ_LIMIT) {
+                throw unavailable();
+            }
+        }
+        if (authorityFor(c, ctx) != lease.generation) {
+            retire(c, f, lease.id);
+            throw unavailable();
+        }
+        return lease;
+    }
+
+    private Map<String, Object> echo(Lease lease) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("readLifetimeId", lease.id);
+        out.put("scope", scope(lease));
+        out.put("revision", revision(lease));
+        return out;
     }
 
     // ---- the detail request -------------------------------------------------------------------
@@ -317,59 +453,513 @@ final class ResourceRead {
         if (p.raw().containsKey("refresh") && p.raw().get("refresh") == null) {
             throw RpcException.invalidParams("invalid params: invalid type: null, expected a boolean");
         }
-        String id = (String) q.get("readLifetimeId");
+        return detailIn(c, workspaceContext((String) q.get("workspaceId")), (String) q.get("readLifetimeId"),
+                q.get("target"));
+    }
+
+    private Object detailScoped(Params p, Connection c) {
+        var q = dto(p.raw(), new Field("context", 'o', true), new Field("readLifetimeId", 's', true),
+                new Field("target", 'o', true), new Field("refresh", 'b', false));
+        if (p.raw().containsKey("refresh") && p.raw().get("refresh") == null) {
+            throw RpcException.invalidParams("invalid params: invalid type: null, expected a boolean");
+        }
+        var ctx = context(q.get("context"));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("context", ctx);
+        out.putAll(detailIn(c, ctx, (String) q.get("readLifetimeId"),
+                q.get("target")));
+        return out;
+    }
+
+    private Map<String, Object> detailIn(Connection c, Map<String, Object> ctx, String id,
+            Object rawTarget) {
         if (id.isEmpty() || id.getBytes(StandardCharsets.UTF_8).length > 128 || id.codePoints().anyMatch(Character::isISOControl)) {
             throw RpcException.invalidParams("invalid params: invalid read lifetime");
         }
-        var target = target(q.get("target"));
-        var f = c == null ? null : feeds.get(c);
-        Lease lease;
-        if (f == null) {
-            throw unavailable();
-        }
-        synchronized (f) {
-            lease = f.leases.get(id);
-        }
-        if (lease == null || !lease.workspaceId.equals(q.get("workspaceId")) || System.currentTimeMillis() >= lease.deadline) {
-            throw unavailable();
-        }
+        var target = target(rawTarget);
+        Lease lease = lease(c, ctx, id);
         @SuppressWarnings("unchecked")
         var repo = (Map<String, Object>) target.get("repository");
         if (!lease.instance.equals(repo.get("instanceBaseUrl"))) {
             throw unavailable();
         }
-        synchronized (lease) {
-            if (++lease.reads > READ_LIMIT) {
-                throw unavailable();
-            }
-        }
-        if (authority(c, lease.workspaceId) != lease.generation) {
-            retire(c, f, lease.id);
-            throw unavailable();
-        }
-        String token;
-        try {
-            token = gitlab.proofToken(lease.host);
-        } catch (RuntimeException e) {
-            throw unavailable();
-        }
-        var reader = new Reader(lease.host, token);
+        var reader = reader(lease);
         Map<String, Object> outcome;
         try {
             outcome = target.get("kind").equals("issue") ? issue(reader, target) : mergeRequest(reader, target);
         } catch (Failed e) {
-            outcome = new LinkedHashMap<>();
-            outcome.put("kind", "failure");
-            outcome.put("code", e.code);
-            outcome.put("status", e.status);
+            outcome = failure(e);
         }
-        var out = new LinkedHashMap<String, Object>();
-        out.put("readLifetimeId", lease.id);
-        out.put("scope", scope(lease));
-        out.put("revision", revision(lease));
+        var out = echo(lease);
         out.put("target", target);
         out.put("outcome", outcome);
         out.put("quota", reader.quota);
+        return out;
+    }
+
+    private Reader reader(Lease lease) {
+        try {
+            return new Reader(lease.host, gitlab.proofToken(lease.host));
+        } catch (RuntimeException e) {
+            throw unavailable();
+        }
+    }
+
+    static Map<String, Object> failure(Failed e) {
+        var outcome = new LinkedHashMap<String, Object>();
+        outcome.put("kind", "failure");
+        outcome.put("code", e.code);
+        outcome.put("status", e.status);
+        return outcome;
+    }
+
+    // ---- pages -----------------------------------------------------------------------------------
+
+    /**
+     * {@code resolveKnownRepository}: the automatic review selection of a known
+     * local repository (host context).
+     */
+    private Object resolveKnown(Params p, Connection c) {
+        var q = dto(p.raw(), new Field("context", 'o', true), new Field("readLifetimeId", 's', true),
+                new Field("path", 's', true));
+        var ctx = context(q.get("context"));
+        String path = (String) q.get("path");
+        if (path.isEmpty() || path.getBytes(StandardCharsets.UTF_8).length > 4096 || path.codePoints().anyMatch(Character::isISOControl)) {
+            throw RpcException.invalidParams("invalid params: invalid known repository path");
+        }
+        if (!"host".equals(ctx.get("kind"))) {
+            throw unavailable();
+        }
+        Lease lease = lease(c, ctx, (String) q.get("readLifetimeId"));
+        if (!Path.of(path).isAbsolute() || store.tx(db -> store.rows(db, "SELECT 1 FROM known_repo WHERE path = ?", path)).isEmpty() || context == null) {
+            throw unavailable();
+        }
+        var selection = context.knownSelection(Path.of(path));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("context", ctx);
+        out.putAll(echo(lease));
+        out.put("path", path);
+        out.put("selection", selection);
+        return out;
+    }
+
+    /** {@code repository} of a list: the detail target's repository rules. */
+    static Map<String, Object> repository(Object raw) {
+        var t = new LinkedHashMap<String, Object>();
+        t.put("repository", raw);
+        t.put("kind", "issue");
+        t.put("number", 1L);
+        @SuppressWarnings("unchecked")
+        var repo = (Map<String, Object>) target(t).get("repository");
+        return repo;
+    }
+
+    static String limitedText(Object v, String what, int max,
+            boolean allowEmpty) {
+        if (!(v instanceof String s)
+                || !allowEmpty && s.isEmpty()
+                || s.getBytes(StandardCharsets.UTF_8).length > max
+                || s.codePoints().anyMatch(Character::isISOControl)) {
+            throw RpcException.invalidParams("invalid params: invalid " + what);
+        }
+        return s;
+    }
+
+    /** A cursor's stored page of this scope (1 without a cursor). */
+    private static int cursorPage(Lease lease, String cursor, String scopeKey,
+            String what) {
+        if (cursor == null) {
+            return 1;
+        }
+        Object[] saved;
+        synchronized (lease) {
+            saved = lease.cursors.get(cursor);
+        }
+        if (saved == null || !saved[0].equals(scopeKey)) {
+            throw RpcException.invalidParams("invalid params: " + what + " cursor belongs to another request");
+        }
+        return (Integer) saved[1];
+    }
+
+    /** The next page's opaque cursor bound to this scope, or null at the end. */
+    private static String nextCursor(Lease lease, Reader.Resp resp, int count,
+            int limit, int page, String scopeKey) {
+        Integer next = null;
+        var header = resp.headers()
+                         .entrySet()
+                         .stream()
+                         .filter(e -> e.getKey().equalsIgnoreCase("x-next-page"))
+                         .findFirst();
+        if (header.isPresent()) {
+            String text = header.get()
+                                .getValue()
+                                .isEmpty()
+                    ? "" : header.get()
+                                 .getValue()
+                                 .getFirst();
+            if (!text.isEmpty()) {
+                try {
+                    next = Integer.parseInt(text);
+                } catch (NumberFormatException e) {
+                    throw new Failed("unknown", resp.status());
+                }
+            }
+        } else if (count == limit) {
+            next = page + 1;
+        }
+        if (next == null) {
+            return null;
+        }
+        if (next <= page || next > 100) {
+            throw new Failed("unknown", resp.status());
+        }
+        String cursor = UUID.randomUUID().toString();
+        synchronized (lease) {
+            if (lease.cursors.size() >= 1024) {
+                lease.cursors.clear();
+            }
+            lease.cursors.put(cursor, new Object[] {scopeKey, next});
+        }
+        return cursor;
+    }
+
+    private Object list(Params p, Connection c) {
+        var q = dto(
+                p.raw(),
+                new Field("context", 'o', true),
+                new Field("readLifetimeId", 's', true),
+                new Field("repository", 'o', true),
+                new Field("kind", 's', true),
+                new Field("query", 'o', true));
+        var ctx = context(q.get("context"));
+        var repo = repository(q.get("repository"));
+        String kind = (String) q.get("kind");
+        if (!kind.equals("merge-request") && !kind.equals("issue")) {
+            throw RpcException.invalidParams("invalid params: unknown variant `" + kind + "`, expected `merge-request` or `issue`");
+        }
+        if (!(q.get("query") instanceof Map<?, ?> rawQuery)) {
+            throw RpcException.invalidParams("invalid params: invalid type: " + GitLabCheckout.serdeKind(q.get("query")) + ", expected struct ListQuery");
+        }
+        @SuppressWarnings("unchecked")
+        var query = dto(
+                (Map<String, Object>) rawQuery,
+                new Field("state", 's', true),
+                new Field("filter", 's', true),
+                new Field("search", 's', true),
+                new Field("limit", 'u', true),
+                new Field("cursor", 's', false));
+        if (rawQuery.containsKey("cursor") && rawQuery.get("cursor") == null) {
+            throw RpcException.invalidParams("invalid params: invalid type: null, expected a string");
+        }
+        String state = (String) query.get("state");
+        String filter = (String) query.get("filter");
+        if (!List.of("all", "open", "closed", "merged").contains(state)) {
+            throw RpcException.invalidParams("invalid params: unknown variant `" + state + "`, expected one of `all`, `open`, `closed`, `merged`");
+        }
+        if (!List.of("all", "created", "assigned", "review-requested", "involves").contains(filter)) {
+            throw RpcException.invalidParams("invalid params: unknown variant `" + filter + "`, expected one of `all`, `created`, `assigned`, `review-requested`, `involves`");
+        }
+        String search = limitedText(query.get("search"), "list search", 512, true);
+        long limit = (Long) query.get("limit");
+        if (limit < 1 || limit > 100) {
+            throw RpcException.invalidParams("invalid params: list limit must be between 1 and 100");
+        }
+        String cursor = query.get("cursor") == null ? null : limitedText(query.get("cursor"), "list cursor", 128, false);
+        var normalized = new LinkedHashMap<String, Object>();
+        normalized.put("state", state);
+        normalized.put("filter", filter);
+        normalized.put("search", search);
+        normalized.put("limit", limit);
+        if (cursor != null) {
+            normalized.put("cursor", cursor);
+        }
+        Lease lease = lease(c, ctx, (String) q.get("readLifetimeId"));
+        if (!lease.instance.equals(repo.get("instanceBaseUrl"))) {
+            throw unavailable();
+        }
+        String scopeKey = Json.write(List.of(repo, kind, state, filter, search, limit));
+        int page = cursorPage(lease, cursor, scopeKey, "list");
+        var reader = reader(lease);
+        Map<String, Object> outcome;
+        try {
+            outcome = listPage(reader, lease, repo, kind, state, filter,
+                    search, (int) limit, page, scopeKey);
+        } catch (Failed e) {
+            outcome = failure(e);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("context", ctx);
+        out.putAll(echo(lease));
+        out.put("repository", repo);
+        out.put("kind", kind);
+        out.put("query", normalized);
+        out.put("outcome", outcome);
+        out.put("quota", reader.quota);
+        return out;
+    }
+
+    private Map<String, Object> listPage(
+            Reader r,
+            Lease lease,
+            Map<String, Object> repo,
+            String kind,
+            String state,
+            String filter,
+            String search,
+            int limit,
+            int page,
+            String scopeKey) {
+        boolean mr = kind.equals("merge-request");
+        String scope = switch (filter) {
+            case "all" -> "all";
+            case "created" -> "created_by_me";
+            case "assigned" -> "assigned_to_me";
+            case "review-requested" -> mr ? "reviews_for_me" : null;
+            default -> null;
+        };
+        if (scope == null || !mr && state.equals("merged")) {
+            throw new Failed("unsupported", null);
+        }
+        var params = new ArrayList<String>();
+        params.add("scope=" + scope);
+        params.add("state="
+                + (state.equals("open")
+                        ? "opened"
+                        : mr && state.equals("closed") ? "all" : state));
+        if (!search.isEmpty()) {
+            params.add("search=" + URLEncoder.encode(search, StandardCharsets.UTF_8).replace("+", "%20"));
+        }
+        params.add("page=" + page);
+        params.add("per_page=" + limit);
+        var target = new LinkedHashMap<String, Object>();
+        target.put("repository", repo);
+        target.put("kind", kind);
+        target.put("number", 0L);
+        Reader.Resp resp = r.send(projectRoute(target)
+                + (mr ? "/merge_requests" : "/issues")
+                + "?"
+                + String.join("&", params));
+        r.observe(resp);
+        r.check(resp, false);
+        if (!(resp.body() instanceof List<?> rows)) {
+            throw new Failed("unknown", resp.status());
+        }
+        var items = new ArrayList<Object>();
+        long omitted = 0;
+        for (Object row : rows) {
+            if (!(row instanceof Map<?, ?> v) || !(v.get("iid") instanceof Long iid) || iid < 1) {
+                throw new Failed("unknown", resp.status());
+            }
+            if (mr && state.equals("closed") && !List.of("closed", "merged").contains(v.get("state"))) {
+                continue;
+            }
+            target.put("number", iid);
+            if (!resourceUrl(target).equals(v.get("web_url"))) {
+                omitted++;
+                continue;
+            }
+            items.add(mr ? mrItem(v) : issueItem(v));
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("kind", "page");
+        out.put("items", items);
+        out.put(
+                "nextCursor",
+                nextCursor(lease, resp, rows.size(), limit, page,
+                        scopeKey));
+        out.put("omitted", omitted);
+        return out;
+    }
+
+    /** The {@code PullRequest} serialization of a GitLab merge request row. */
+    static Map<String, Object> mrItem(Map<?, ?> v) {
+        String status = v.get("detailed_merge_status") instanceof String s ? s : null;
+        var m = new LinkedHashMap<String, Object>();
+        m.put("number", v.get("iid"));
+        m.put("url", v.get("web_url"));
+        m.put("title", v.get("title"));
+        m.put("body", v.get("description") instanceof String s ? s : null);
+        m.put("state", switch (String.valueOf(v.get("state"))) {
+            case "merged" -> "merged";
+            case "closed" -> "closed";
+            default -> "open";
+        });
+        m.put("draft", Boolean.TRUE.equals(v.get("draft")));
+        m.put("sourceBranch", v.get("source_branch") instanceof String s ? s : "");
+        m.put("targetBranch", v.get("target_branch") instanceof String s ? s : "");
+        m.put("author", author(v));
+        m.put("mergeable", mergeable(status));
+        m.put("mergeableState", status == null ? null : normalizedStatus(status));
+        m.put("headSha", v.get("sha") instanceof String s ? s : null);
+        m.put("createdAt", v.get("created_at"));
+        m.put("updatedAt", v.get("updated_at"));
+        return m;
+    }
+
+    static Map<String, Object> issueItem(Map<?, ?> v) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("number", v.get("iid"));
+        m.put("title", v.get("title"));
+        m.put("body", v.get("description") instanceof String s ? s : null);
+        m.put("state", "opened".equals(v.get("state")) ? "open" : v.get("state"));
+        m.put("url", v.get("web_url"));
+        m.put("author", author(v));
+        m.put("createdAt", v.get("created_at"));
+        m.put("updatedAt", v.get("updated_at"));
+        return m;
+    }
+
+    private Object discussions(Params p, Connection c) {
+        var q = dto(p.raw(), new Field("context", 'o', true), new Field("readLifetimeId", 's', true),
+                new Field("target", 'o', true), new Field("page", 'o', true));
+        var ctx = context(q.get("context"));
+        var target = target(q.get("target"));
+        if (!target.get("kind").equals("merge-request")) {
+            throw RpcException.invalidParams("invalid params: discussions need a merge request target");
+        }
+        if (!(q.get("page") instanceof Map<?, ?> rawPage)) {
+            throw RpcException.invalidParams("invalid params: invalid type: " + GitLabCheckout.serdeKind(q.get("page")) + ", expected struct PageQuery");
+        }
+        @SuppressWarnings("unchecked")
+        var pq = dto((Map<String, Object>) rawPage, new Field("limit", 'u', true), new Field("cursor", 's', false));
+        if (rawPage.containsKey("cursor") && rawPage.get("cursor") == null) {
+            throw RpcException.invalidParams("invalid params: invalid type: null, expected a string");
+        }
+        long limit = (Long) pq.get("limit");
+        if (limit < 1 || limit > 100) {
+            throw RpcException.invalidParams("invalid params: page limit must be between 1 and 100");
+        }
+        String cursor = pq.get("cursor") == null ? null : limitedText(pq.get("cursor"), "page cursor", 128, false);
+        var normalized = new LinkedHashMap<String, Object>();
+        normalized.put("limit", limit);
+        if (cursor != null) {
+            normalized.put("cursor", cursor);
+        }
+        Lease lease = lease(c, ctx, (String) q.get("readLifetimeId"));
+        @SuppressWarnings("unchecked")
+        var repo = (Map<String, Object>) target.get("repository");
+        if (!lease.instance.equals(repo.get("instanceBaseUrl"))) {
+            throw unavailable();
+        }
+        String scopeKey = Json.write(List.of("discussions", target, limit));
+        int page = cursorPage(lease, cursor, scopeKey, "page");
+        var reader = reader(lease);
+        Map<String, Object> outcome;
+        try {
+            outcome = discussionPage(reader, lease, target, (int) limit, page,
+                    scopeKey);
+        } catch (Failed e) {
+            outcome = failure(e);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("context", ctx);
+        out.putAll(echo(lease));
+        out.put("target", target);
+        out.put("page", normalized);
+        out.put("outcome", outcome);
+        out.put("quota", reader.quota);
+        return out;
+    }
+
+    static String encode(Object value) {
+        return Base64.getUrlEncoder()
+                .withoutPadding()
+                .encodeToString(Json.write(value).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * {@code complete_discussions}: one page of user notes grouped by provider
+     * discussion.
+     */
+    private Map<String, Object> discussionPage(Reader r, Lease lease, Map<String, Object> target,
+            int limit, int page, String scopeKey) {
+        @SuppressWarnings("unchecked")
+        var repo = (Map<String, Object>) target.get("repository");
+        Reader.Resp resp = r.send(projectRoute(target)
+                + "/merge_requests/"
+                + target.get("number")
+                + "/discussions?page="
+                + page
+                + "&per_page="
+                + limit);
+        r.observe(resp);
+        r.check(resp, true);
+        if (!(resp.body() instanceof List<?> threads)) {
+            throw new Failed("unknown", resp.status());
+        }
+        var seenThreads = new HashSet<String>();
+        var seenNotes = new HashSet<Long>();
+        var items = new ArrayList<Object>();
+        for (Object t : threads) {
+            if (!(t instanceof Map<?, ?> thread)
+                    || !(thread.get("id") instanceof String rawId)
+                    || rawId.isEmpty()
+                    || !seenThreads.add(rawId)
+                    || !(thread.get("individual_note") instanceof Boolean individual)
+                    || !(thread.get("notes") instanceof List<?> notes)) {
+                throw new Failed("unknown", resp.status());
+            }
+            var out = new ArrayList<Map<String, Object>>();
+            for (Object n : notes) {
+                if (!(n instanceof Map<?, ?> note)) {
+                    throw new Failed("unknown", resp.status());
+                }
+                if (Boolean.TRUE.equals(note.get("system"))) {
+                    continue;
+                }
+                if (!(note.get("id") instanceof Long noteId)
+                        || noteId == 0
+                        || !seenNotes.add(noteId)
+                        || !(note.get("resolvable") instanceof Boolean resolvable)
+                        || !(note.get("body") instanceof String body)
+                        || !(note.get("created_at") instanceof String created)) {
+                    throw new Failed("unknown", resp.status());
+                }
+                Map<?, ?> position = note.get("position") instanceof Map<?, ?> pm ? pm : Map.of();
+                var m = new LinkedHashMap<String, Object>();
+                m.put("id", "gitlab-note:" + encode(List.of(repo.get("instanceBaseUrl"), repo.get("projectPath"), target.get("number"),
+                        noteId)));
+                m.put("inReplyToId",
+                        individual || out.isEmpty()
+                                ? null
+                                : out.getFirst().get("id"));
+                m.put("author", author(note));
+                m.put("body", body);
+                m.put("createdAt", created);
+                m.put("path",
+                        position.get("new_path") instanceof String np
+                                ? np
+                                : position.get("old_path") instanceof String op ? op : null);
+                m.put("line",
+                        position.get("new_line") instanceof Long nl
+                                ? nl
+                                : position.get("old_line") instanceof Long ol ? ol : null);
+                m.put("positionHeadSha", position.get("head_sha") instanceof String hs ? hs : null);
+                m.put("url", note.get("url") instanceof String u ? u : null);
+                m.put("resolvable", resolvable);
+                m.put("resolved", resolvable && note.get("resolved") instanceof Boolean rb ? rb : null);
+                out.add(m);
+            }
+            if (individual && out.size() > 1) {
+                throw new Failed("unknown", resp.status());
+            }
+            if (!out.isEmpty()) {
+                var item = new LinkedHashMap<String, Object>();
+                item.put("id", "gitlab:" + encode(List.of(repo.get("instanceBaseUrl"), repo.get("projectPath"), target.get("number"),
+                        rawId)));
+                item.put("individualNote", individual);
+                item.put("notes", out);
+                items.add(item);
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("kind", "page");
+        out.put("items", items);
+        out.put(
+                "nextCursor",
+                nextCursor(lease, resp, threads.size(), limit, page,
+                        scopeKey));
+        out.put("omitted", 0L);
         return out;
     }
 
@@ -449,6 +1039,35 @@ final class ResourceRead {
                         }
                     }
                 }
+            }
+        }
+
+        /**
+         * A list read's status: the optional purpose (discussions) maps 403/404
+         * to optional failures.
+         */
+        void check(Resp r, boolean optional) {
+            if (r.status() == -1) {
+                throw new Failed("transient", null);
+            }
+            if (r.status() == 429) {
+                throw new Failed("rate-limited", null);
+            }
+            if (r.status() == 401) {
+                throw new Failed("authentication", 401);
+            }
+            if (r.status() == 403) {
+                throw new Failed(optional ? "optional-restricted" : "resource-denied", 403);
+            }
+            if (r.status() == 404
+                    || optional && (r.status() == 405 || r.status() == 501)) {
+                throw new Failed(optional ? "optional-unavailable" : "resource-denied", r.status());
+            }
+            if (r.status() == 408 || r.status() >= 500) {
+                throw new Failed("transient", r.status());
+            }
+            if (r.status() < 200 || r.status() >= 300 || r.body() == Failed.class) {
+                throw new Failed("unknown", r.status());
             }
         }
 

@@ -409,6 +409,30 @@ final class RepositoryContextService {
         } catch (IOException e) {
             throw unavailable();
         }
+        return observeAt(
+                path,
+                root,
+                RepositorySelectionService.savedChoice(store, (String) root.get("workspaceId"),
+                        (String) root.get("gitRootId")));
+    }
+
+    /**
+     * The review selection of a local repository root at {@code path} for the
+     * automatic choice ({@code resolveKnownRepository}).
+     */
+    Map<String, Object> knownSelection(Path path) {
+        Path real;
+        try {
+            real = path.toRealPath();
+        } catch (IOException e) {
+            throw unavailable();
+        }
+        @SuppressWarnings("unchecked")
+        var selection = (Map<String, Object>) observeAt(real, null, Map.of("mode", "automatic")).get("reviewSelection");
+        return selection;
+    }
+
+    private Map<String, Object> observeAt(Path path, Map<String, Object> root, Map<String, Object> saved) {
         String top = line(path, false, "rev-parse", "--show-toplevel");
         try {
             if (top == null || !Path.of(top)
@@ -498,10 +522,7 @@ final class RepositoryContextService {
             remote.put("push", push);
             remotes.add(remote);
         }
-        var selection = selection(
-                RepositorySelectionService.savedChoice(store, (String) root.get("workspaceId"),
-                        (String) root.get("gitRootId")),
-                remotes);
+        var selection = selection(saved, remotes);
         if (selection.get("outcome") instanceof Map<?, ?> o && o.get("target") instanceof Map<?, ?> t) {
             @SuppressWarnings("unchecked")
             var target = (Map<String, Object>) t;
