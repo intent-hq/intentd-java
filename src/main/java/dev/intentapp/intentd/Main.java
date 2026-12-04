@@ -56,6 +56,7 @@ import dev.intentapp.intentd.service.TaskWriteService;
 import dev.intentapp.intentd.service.TerminalService;
 import dev.intentapp.intentd.service.WorkspaceService;
 import dev.intentapp.intentd.service.WorkspaceStats;
+import dev.intentapp.intentd.service.WorkspaceTransfer;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.HostAddresses;
@@ -171,6 +172,7 @@ public final class Main {
             files.register(router);
             var attachments = new AttachmentService(store, files, workspaces);
             attachments.register(router);
+            new WorkspaceTransfer(store, events, files, dataDir.resolve("assets")).register(router);
             var pty = new PtyHost();
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
