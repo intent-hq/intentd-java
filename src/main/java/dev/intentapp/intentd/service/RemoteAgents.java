@@ -27,6 +27,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.logging.Logger;
 import java.util.stream.Stream;
@@ -1319,6 +1320,14 @@ public final class RemoteAgents implements RemoteHost {
     static final long FORGE_WAIT_MS = 10_000;
 
     /**
+     * {@code Backoff::default}: a lost, wanted link is redialed after 500 ms,
+     * doubling to 30 s.
+     */
+    static final long REDIAL_MIN_MS = 500;
+
+    static final long REDIAL_MAX_MS = 30_000;
+
+    /**
      * The GitHub token this backend resolves for its own git (by {@code
      * sourceControl.github.tokenSource}), or null when none resolves or {@code
      * exposeGitCredentialToChildren} is off.
@@ -1958,6 +1967,7 @@ public final class RemoteAgents implements RemoteHost {
         // A paused sandbox never answers the close: its agents are parked here. The next message
         // dials again (resuming the sandbox); a machine that kept its memory still runs them and they
         // stay attached, one that kept only its disk does not, and they launch again.
+        c.pausedClose = true;
         for (var p : proxies.values()) {
             if (p.connector == c) {
                 p.parked = true;
@@ -2763,6 +2773,8 @@ public final class RemoteAgents implements RemoteHost {
             if (link != null && !link.isClosed()) {
                 return;
             }
+            // A use of the machine: a paused sandbox is wanted again.
+            pausedClose = false;
             var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId));
             if (rows.isEmpty()) {
                 throw RpcException.invalidParams("node-agent-unplaced: the machine was removed");
@@ -2850,6 +2862,9 @@ public final class RemoteAgents implements RemoteHost {
                             Thread.ofVirtual()
                                     .name("node-relink-" + machineId)
                                     .start(this::relinkForTurns);
+                        } else if (!pausedClose) {
+                            // A link lost while it is wanted (a live agent) is redialed with backoff.
+                            startRedial();
                         }
                         for (var f : checkoutReplies.values()) {
                             f.complete(null);
@@ -3132,6 +3147,68 @@ public final class RemoteAgents implements RemoteHost {
                 }
                 backoff = Math.min(backoff * 2, 5_000);
             }
+        }
+
+        /**
+         * Set by {@link #closeLink} for a paused sandbox: it is dialed again
+         * only at its next use. Cleared at the next dial.
+         */
+        volatile boolean pausedClose;
+
+        private final AtomicBoolean redialing = new AtomicBoolean();
+
+        /** Whether an agent on this machine is still live (parked or not). */
+        private boolean wantsLink() {
+            for (var p : proxies.values()) {
+                if (p.connector == this && p.isAlive()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * {@code run}'s retry: a link lost while it is wanted is redialed with
+         * backoff (500 ms doubling to 30 s) until a bind comes up, the machine
+         * pauses or is removed, or no live agent wants it.
+         */
+        private void startRedial() {
+            if (!redialing.compareAndSet(false, true)) {
+                return;
+            }
+            Thread.ofVirtual()
+                    .name("node-redial-" + machineId)
+                    .start(() -> {
+                        long backoff = REDIAL_MIN_MS;
+                        try {
+                            while (!pausedClose && wantsLink() && connectors.get(machineId) == this) {
+                                var l = link;
+                                if (l != null && !l.isClosed()) {
+                                    return;
+                                }
+                                try {
+                                    Thread.sleep(backoff);
+                                } catch (InterruptedException e) {
+                                    return;
+                                }
+                                backoff = Math.min(backoff * 2, REDIAL_MAX_MS);
+                                if (pausedClose) {
+                                    return;
+                                }
+                                try {
+                                    ensure();
+                                } catch (RpcException e) {
+                                    if (String.valueOf(e.getMessage()).startsWith("node-agent-unplaced")) {
+                                        return;
+                                    }
+                                } catch (RuntimeException e) {
+                                    // Down still: retry after the backoff.
+                                }
+                            }
+                        } finally {
+                            redialing.set(false);
+                        }
+                    });
         }
 
         /**
