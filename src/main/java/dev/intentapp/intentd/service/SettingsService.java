@@ -192,6 +192,15 @@ public final class SettingsService {
     private BiConsumer<List<Map<String, Object>>, Connection> serverHook = (applied, c) -> {};
     private BiConsumer<List<Map<String, Object>>, Connection> serverCheck = (changes, c) -> {};
 
+    /**
+     * The usable GitHub token for {@code sourceControl.github.tokenSource}, or
+     * null (a background remote read uses it for an HTTPS GitHub remote).
+     */
+    String githubToken() {
+        String source = effective("sourceControl.github.tokenSource") instanceof String t ? t : "auto";
+        return GitHub.usableToken(GitHub.resolve(source, secrets, new ArrayList<>()));
+    }
+
     public SettingsService(Config config, SecretStore secrets, Store store,
                            EventBus events, Map<String, Pin> pins)
             throws IOException {

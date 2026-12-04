@@ -7,9 +7,12 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitCli.Result;
@@ -20,11 +23,19 @@ import dev.intentapp.intentd.service.GitCli.Result;
  * (with git commands for libgit2): every repository under the folder — the
  * checkout, populated submodules, nested clones, linked worktrees and bare
  * repositories, plus {@code .git/modules/*} — blocks a purge on uncommitted or
- * untracked changes, a commit no {@code refs/remotes/*} ref reaches (a merged
- * PR head covering HEAD lifts HEAD's commits), a stash, or a linked worktree
+ * untracked changes, a commit the remotes do not hold (a merged PR head
+ * covering HEAD lifts HEAD's commits), a stash, or a linked worktree
  * outside the folder. The walk skips symlinks, {@code .git}, {@code
  * node_modules} and {@code CACHEDIR.TAG} folders; anything unreadable is an
  * error (the caller blocks).
+ *
+ * <p>A commit a {@code refs/remotes/*} ref reaches is held; when one is not,
+ * the branches and tags each HTTPS remote advertises ({@link RemoteLookup},
+ * {@code git ls-remote}) are consulted too, because git keeps no
+ * remote-tracking refs for tags: a release tag fetched from origin would
+ * otherwise block forever (intentd 035f8adfe, intent-hq/intent#10665). Other
+ * remotes are not read in the background, and a remote that cannot be read
+ * holds nothing.
  */
 final class StandaloneWork {
     private StandaloneWork() {}
@@ -54,8 +65,145 @@ final class StandaloneWork {
         return GitCli.run(dir, args);
     }
 
-    /** {@code standalone_work}: null when nothing would be lost. */
+    /**
+     * {@code REMOTE_REFS_TTL}: one hourly purge sweep evaluates many
+     * workspaces that share remotes and reads each remote once.
+     */
+    static final long REMOTE_REFS_TTL_NANOS = 10L * 60 * 1_000_000_000L;
+
+    /**
+     * {@code RemoteRefCache}: what each remote URL advertises, kept for the
+     * TTL. A failed read is kept too (it holds nothing), so an unreachable
+     * remote is not retried for every workspace.
+     */
+    static final class RemoteRefCache {
+        private record Entry(long at, List<String> oids) {}
+
+        private final long ttlNanos;
+        private final Map<String, Object> locks = new HashMap<>();
+        private final Map<String, Entry> entries = new HashMap<>();
+
+        static final RemoteRefCache SHARED = new RemoteRefCache(REMOTE_REFS_TTL_NANOS);
+
+        RemoteRefCache(long ttlNanos) {
+            this.ttlNanos = ttlNanos;
+        }
+
+        List<String> objects(String url, String token) {
+            Object lock;
+            synchronized (this) {
+                lock = locks.computeIfAbsent(url, k -> new Object());
+            }
+            synchronized (lock) {
+                Entry e;
+                synchronized (this) {
+                    e = entries.get(url);
+                }
+                if (e != null && System.nanoTime() - e.at() < ttlNanos) {
+                    return e.oids();
+                }
+                List<String> read = GitHubMethods.lsRemoteObjects(url, token);
+                var fresh = new Entry(System.nanoTime(),
+                        read == null ? List.of() : List.copyOf(read));
+                synchronized (this) {
+                    entries.put(url, fresh);
+                }
+                return fresh.oids();
+            }
+        }
+    }
+
+    /**
+     * {@code RemoteLookup}: reads what a repository's HTTPS remotes advertise
+     * through the cache (the GitHub token for an HTTPS GitHub remote,
+     * resolved once). {@code INTENTD_TEST_STANDALONE_FILE_REMOTES=1}, a Java
+     * test seam standing in for an HTTPS server, also reads {@code file://}
+     * remotes.
+     */
+    static final class RemoteLookup {
+        private final RemoteRefCache cache;
+        private final Supplier<String> githubToken;
+        private final boolean fileRemotes = "1".equals(System.getenv("INTENTD_TEST_STANDALONE_FILE_REMOTES"));
+        private String token;
+        private boolean tokenRead;
+
+        RemoteLookup(RemoteRefCache cache, Supplier<String> githubToken) {
+            this.cache = cache;
+            this.githubToken = githubToken;
+        }
+
+        /**
+         * {@code held_commits}: commits in {@code dir} one of its HTTPS
+         * remotes advertises on a branch or tag (the URL with {@code
+         * insteadOf} rewrites applied).
+         */
+        List<String> heldCommits(Path dir) {
+            var held = new ArrayList<String>();
+            var names = git(dir, "remote");
+            if (!names.ok()) {
+                return held;
+            }
+            for (String name : names.out().split("\n")) {
+                if (name.isBlank()) {
+                    continue;
+                }
+                var u = git(dir, "remote", "get-url", "--", name.strip());
+                if (!u.ok()) {
+                    continue;
+                }
+                String url = u.out().strip();
+                boolean file = fileRemotes && url.startsWith("file://");
+                if (!(file || url.startsWith("https://"))) {
+                    continue;
+                }
+                String tok = null;
+                if (GitHub.isHttpsGithubUrl(url)) {
+                    if (!tokenRead) {
+                        tokenRead = true;
+                        try {
+                            token = githubToken == null ? null : githubToken.get();
+                        } catch (RuntimeException e) {
+                            token = null;
+                        }
+                    }
+                    tok = token;
+                }
+                for (String oid : cache.objects(url, tok)) {
+                    String c = rev(dir, oid + "^{commit}");
+                    if (c != null) {
+                        held.add(c);
+                    }
+                }
+            }
+            return held;
+        }
+    }
+
+    private static final ThreadLocal<RemoteLookup> LOOKUP = new ThreadLocal<>();
+
+    /**
+     * {@code standalone_work} without reading remotes (remote-tracking refs
+     * only).
+     */
     static Work scan(Path scanRoot, List<String> mergedHeads) {
+        return scan(scanRoot, mergedHeads, null);
+    }
+
+    /**
+     * {@code standalone_work}: null when nothing would be lost; {@code remote}
+     * reads what the remotes advertise.
+     */
+    static Work scan(Path scanRoot, List<String> mergedHeads, RemoteLookup remote) {
+        var prior = LOOKUP.get();
+        LOOKUP.set(remote);
+        try {
+            return scanWith(scanRoot, mergedHeads);
+        } finally {
+            LOOKUP.set(prior);
+        }
+    }
+
+    private static Work scanWith(Path scanRoot, List<String> mergedHeads) {
         if (!Files.exists(scanRoot, LinkOption.NOFOLLOW_LINKS)) {
             return null;
         }
@@ -299,7 +447,7 @@ final class StandaloneWork {
             if (!git(sub, "cat-file", "-e", staged + "^{commit}").ok()) {
                 return false;
             }
-            return countUnreached(sub, List.of(staged), List.of()) == 0;
+            return !anyUnheld(sub, List.of(staged), new ArrayList<>());
         }
         return true;
     }
@@ -344,6 +492,25 @@ final class StandaloneWork {
         return r.out().isBlank() ? 0 : 1;
     }
 
+    /**
+     * {@code any_unheld}: whether {@code tips} reach a commit the remotes do
+     * not hold — first against the remote-tracking refs alone (offline), then,
+     * only if one is left, also against what the remotes advertise, which are
+     * added to {@code held}.
+     */
+    private static boolean anyUnheld(Path dir, List<String> tips, List<String> held) {
+        if (countUnreached(dir, tips, held) == 0) {
+            return false;
+        }
+        var lookup = LOOKUP.get();
+        List<String> advertised = lookup == null ? List.of() : lookup.heldCommits(dir);
+        if (advertised.isEmpty()) {
+            return true;
+        }
+        held.addAll(advertised);
+        return countUnreached(dir, tips, held) > 0;
+    }
+
     /** {@code has_unpushed}. */
     private static boolean hasUnpushed(Path dir, List<String> mergedHeads, boolean bare) {
         String head = rev(dir, "HEAD^{commit}");
@@ -366,14 +533,16 @@ final class StandaloneWork {
                 throw error(dir + ": the branch " + name + " does not resolve to a commit");
             }
         }
-        if (countUnreached(dir, tips, List.of()) == 0) {
+        var covered = new ArrayList<String>();
+        if (!anyUnheld(dir, tips, covered)) {
             return false;
         }
         if (!bare
                 && head != null
                 && !mergedHeads.isEmpty()
                 && headReachedBy(dir, head, mergedHeads)) {
-            return countUnreached(dir, tips, List.of(head)) > 0;
+            covered.add(head);
+            return countUnreached(dir, tips, covered) > 0;
         }
         return true;
     }

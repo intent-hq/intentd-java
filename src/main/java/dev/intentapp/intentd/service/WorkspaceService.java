@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 
 import dev.intentapp.intentd.config.Toml;
@@ -45,6 +46,8 @@ import dev.intentapp.intentd.service.GitClone.Sink;
 import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 import dev.intentapp.intentd.service.PlainFolder.Guard;
 import dev.intentapp.intentd.service.PlainFolder.Target;
+import dev.intentapp.intentd.service.StandaloneWork.RemoteLookup;
+import dev.intentapp.intentd.service.StandaloneWork.RemoteRefCache;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -603,7 +606,14 @@ public final class WorkspaceService {
     private final Map<Path, Object> repoLocks = new ConcurrentHashMap<>();
 
     /** Late wiring: the settings registry is built after this service. */
+    /**
+     * The GitHub token source a purge check's remote read uses (set with the
+     * settings).
+     */
+    private static volatile Supplier<String> purgeGithubToken;
+
     public void useSettings(SettingsService settings) {
+        purgeGithubToken = settings == null ? null : settings::githubToken;
         this.settings = settings;
     }
 
@@ -1968,7 +1978,7 @@ public final class WorkspaceService {
                     ? parent
                     : co;
             try {
-                var work = StandaloneWork.scan(scanRoot, mergedPrHeads(w));
+                var work = StandaloneWork.scan(scanRoot, mergedPrHeads(w), new RemoteLookup(RemoteRefCache.SHARED, purgeGithubToken));
                 reason = work == null ? null : work.kind().text;
             } catch (RpcException e) {
                 System.err.println("purge: workspace folder could not be evaluated; kept: " + w.id() + ": " + e.detail());

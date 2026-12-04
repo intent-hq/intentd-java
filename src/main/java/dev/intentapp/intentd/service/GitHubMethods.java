@@ -1867,13 +1867,44 @@ final class GitHubMethods {
      * ls-remote}, or null.
      */
     static Entry<List<String>, String> lsRemote(String url, String token) {
+        String out = runLsRemote(token, "--symref", "--", url, "HEAD", "refs/heads/*");
+        return out == null ? null : parseLsRemote(out);
+    }
+
+    /**
+     * {@code ls_remote_objects_blocking}: the objects {@code url}'s branches
+     * and tags name (annotated tags with their peeled {@code ^{}} commits), or
+     * null when the read fails.
+     */
+    static List<String> lsRemoteObjects(String url, String token) {
+        String out = runLsRemote(token, "--", url, "refs/heads/*", "refs/tags/*");
+        if (out == null) {
+            return null;
+        }
+        var oids = new ArrayList<String>();
+        for (String line : out.split("\n")) {
+            int tab = line.indexOf('\t');
+            String oid = tab < 0 ? line : line.substring(0, tab);
+            if (oid.matches("[0-9a-f]{40}|[0-9a-f]{64}")) {
+                oids.add(oid);
+            }
+        }
+        return oids;
+    }
+
+    /**
+     * {@code run_ls_remote}: {@code git ls-remote <args>}'s stdout (both pipes
+     * drained, a 10 s deadline kill), or null.
+     */
+    private static String runLsRemote(String token, String... args) {
         var cmd = new ArrayList<String>();
         cmd.add("git");
         if (token != null) {
             cmd.add("-c");
             cmd.add(GitHub.TOKEN_HELPER_CONFIG);
         }
-        cmd.addAll(List.of("ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"));
+        cmd.add("ls-remote");
+        cmd.addAll(List.of(args));
         try {
             var pb = new ProcessBuilder(cmd);
             pb.environment().put("GIT_TERMINAL_PROMPT", "0");
@@ -1898,7 +1929,7 @@ final class GitHubMethods {
             if (proc.exitValue() != 0) {
                 return null;
             }
-            return parseLsRemote(stdout.get(5, TimeUnit.SECONDS));
+            return stdout.get(5, TimeUnit.SECONDS);
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
