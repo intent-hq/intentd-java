@@ -100,6 +100,7 @@ public final class WorkspaceService {
                 (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
         router.register("workspace.delete", (p, c) -> delete(p));
         router.register("workspace.initializeRepository", (p, c) -> initializeRepository(p));
+        router.register("workspace.cleanup", (p, c) -> cleanupWorkspace(workspaceIdParam(p)));
         router.register("repo.list", (p, c) -> listKnownRepos());
         router.register("repo.warmCache", (p, c) -> warmCache(GitService.requireStr(p, "githubUrl")));
         router.register("repo.remove", (p, c) -> removeKnownRepo(GitService.requireStr(p, "path")));
@@ -2081,7 +2082,7 @@ public final class WorkspaceService {
 
     // ---- autoCommit / git config / capabilities ------------------------------------------------
 
-    private static String workspaceIdParam(Params p) {
+    static String workspaceIdParam(Params p) {
         if (p.raw().get("workspaceId") instanceof String s && !s.isEmpty()) {
             return s;
         }
@@ -2610,6 +2611,45 @@ public final class WorkspaceService {
         } catch (RuntimeException e) {
             System.getLogger("intentd.workspaces").log(Level.WARNING, "workspace.delete cleanup failed: " + e.getMessage());
         }
+    }
+
+    /**
+     * {@code cleanup_workspace}: best-effort removal of the daemon-owned
+     * {@code <dir>/cache} folders (never inside a plain folder) and a {@code
+     * git gc --auto} in the worktree.
+     */
+    private Map<String, Object> cleanupWorkspace(String id) {
+        if (id.equals("__chief__")) {
+            return Map.of("success", true);
+        }
+        var w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found"));
+        Guard guard = plainFolderGuard();
+        String wt = nonEmpty(w.str("worktree_path"));
+        Path location = configuredWorktreesLocation();
+        var dirs = new ArrayList<Path>();
+        if (wt != null) {
+            var parent = Path.of(wt).getParent();
+            if (parent != null && parent.getFileName() != null && parent.getFileName()
+                    .toString()
+                    .equals(id)) {
+                dirs.add(parent);
+            }
+        }
+        for (var dir : location == null ? List.of(bootRoot.resolve(id)) : List.of(bootRoot.resolve(id), location.resolve(id))) {
+            if (!dirs.contains(dir)) {
+                dirs.add(dir);
+            }
+        }
+        for (Path dir : dirs) {
+            Path cache = dir.resolve("cache");
+            if (!guard.protects(cache)) {
+                deleteTree(cache);
+            }
+        }
+        if (wt != null && Files.exists(Path.of(wt))) {
+            GitCli.run(Path.of(wt), "gc", "--auto");
+        }
+        return Map.of("success", true);
     }
 
     /** {@code workspace_dir_candidates}. */

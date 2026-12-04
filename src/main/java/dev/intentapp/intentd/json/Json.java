@@ -33,6 +33,16 @@ public final class Json {
         return value;
     }
 
+    /**
+     * The first JSON value of {@code text}, ignoring whatever follows it
+     * (serde_json's {@code StreamDeserializer::next}).
+     */
+    public static Object parsePrefix(String text) {
+        var parser = new Parser(text);
+        parser.skipWhitespace();
+        return parser.readValue();
+    }
+
     public static String write(Object value) {
         var out = new StringBuilder();
         write(value, out);

@@ -1,6 +1,8 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
 import java.lang.System.Logger.Level;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -21,6 +23,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.GitDiff.Delta;
 import dev.intentapp.intentd.store.Store;
 
@@ -567,8 +570,8 @@ public final class FileTracking {
                 || !Files.isDirectory(GitService.worktreePath(w))) {
             return;
         }
-        String subject = null;
-        if (s.taskNoteId != null) {
+        String subject = generateMessage(GitService.worktreePath(w), s);
+        if (subject == null && s.taskNoteId != null) {
             var note = store.tx(db -> store.findNote(db, s.workspaceId, s.taskNoteId));
             if (note.isPresent() && !note.get()
                     .title()
@@ -591,6 +594,149 @@ public final class FileTracking {
         } catch (RpcException e) {
             // auto-commit disabled, nothing attributed, a clean tree or a pending merge: skipped
         }
+    }
+
+    static final int DIFF_CAP_BYTES = 64 * 1024;
+    static final int AGENTS_MD_CAP_BYTES = 8 * 1024;
+    static final int RECENT_COMMITS_LIMIT = 10;
+    static final long GENERATION_TIMEOUT_MS = 60_000;
+    static final long GENERATION_COOLDOWN_MS = 10 * 60 * 1000;
+
+    /** Workspaces whose last generation timed out ({@code auto_commit_cooldowns}). */
+    private final Map<String, Long> cooldowns = new ConcurrentHashMap<>();
+
+    private static long cooldownMs() {
+        String env = System.getenv("INTENTD_AUTO_COMMIT_COOLDOWN_MS");
+        if (env != null) {
+            try {
+                return Long.parseUnsignedLong(env);
+            } catch (NumberFormatException ignored) {
+                // default
+            }
+        }
+        return GENERATION_COOLDOWN_MS;
+    }
+
+    /**
+     * {@code generate_auto_commit_message}: a model-written message through
+     * {@code agent.completeOnce} (type "commit"), or null (no runner, no
+     * unstaged diff, cool-down, failure or an unparseable reply).
+     */
+    String generateMessage(Path worktree, Session s) {
+        var runner = agents.completeOnce;
+        if (runner == null || worktree == null) {
+            return null;
+        }
+        Long timedOutAt = cooldowns.get(s.workspaceId);
+        if (timedOutAt != null) {
+            if (System.currentTimeMillis() - timedOutAt < cooldownMs()) {
+                return null;
+            }
+            cooldowns.remove(s.workspaceId);
+        }
+        var diff = GitCli.run(worktree, "diff", "--numstat", "-z", "--no-renames");
+        if (!diff.ok() || diff.out().isEmpty()) {
+            return null;
+        }
+        var text = new StringBuilder();
+        for (String rec : diff.out().split("\0")) {
+            String[] parts = rec.split("\t", 3);
+            if (parts.length < 3) {
+                continue;
+            }
+            String line = parts[2]
+                    + " | +"
+                    + (parts[0].equals("-") ? "0" : parts[0])
+                    + " -"
+                    + (parts[1].equals("-") ? "0" : parts[1])
+                    + "\n";
+            if (text.length() + line.length() > DIFF_CAP_BYTES) {
+                text.append("... (diff truncated)\n");
+                break;
+            }
+            text.append(line);
+        }
+        if (text.isEmpty()) {
+            return null;
+        }
+        var recent = GitHistory.history(worktree, RECENT_COMMITS_LIMIT, "--first-parent", "HEAD");
+        String agentsMd = null;
+        Path md = worktree.resolve("AGENTS.md");
+        if (Files.exists(md)) {
+            try {
+                String content = Files.readString(md);
+                byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > AGENTS_MD_CAP_BYTES) {
+                    int end = AGENTS_MD_CAP_BYTES;
+                    while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+                        end--;
+                    }
+                    content = new String(bytes, 0, end, StandardCharsets.UTF_8) + "... (truncated)";
+                }
+                agentsMd = content;
+            } catch (IOException | RuntimeException ignored) {
+                // unreadable: no conventions section
+            }
+        }
+        String taskTitle = null;
+        if (s.taskNoteId != null) {
+            var note = store.tx(db -> store.findNote(db, s.workspaceId, s.taskNoteId));
+            taskTitle = note.map(n -> n.title()).orElse(null);
+        }
+        var parts = new ArrayList<String>();
+        parts.add("# Uncommitted Changes\n\n```\n" + text + "\n```");
+        if (!recent.isEmpty()) {
+            var lines = new ArrayList<String>();
+            recent.forEach(c -> lines.add("- " + c.message()));
+            parts.add("\n# Recent Commit Messages (for style reference)\n\n" + String.join("\n", lines));
+        }
+        if (agentsMd != null) {
+            parts.add("\n# Repository Conventions (AGENTS.md)\n\n" + agentsMd);
+        }
+        parts.add(taskTitle != null ? "\n# Task Context\n\nTask: " + taskTitle + "\nAgent: " + s.name : "\n# Agent\n\nAgent: " + s.name);
+        String system = Instructions.withCommon(Instructions.forHarness(s.harnessVersion), "commit-message",
+                k -> true, false);
+        try {
+            var reply = runner.completeOnce(String.join("\n", parts), system, null, "commit", s.workspaceId,
+                    GENERATION_TIMEOUT_MS, null);
+            return reply.get("text") instanceof String t ? parseCommitMessageJson(t) : null;
+        } catch (RpcException e) {
+            String detail = e.detail();
+            if (detail != null && detail.contains("timed out") && cooldownMs() > 0) {
+                cooldowns.put(s.workspaceId, System.currentTimeMillis());
+            }
+            return null;
+        }
+    }
+
+    /**
+     * {@code parse_commit_message_json}: the first JSON object with a non-empty
+     * subject.
+     */
+    static String parseCommitMessageJson(String output) {
+        for (int i = output.indexOf('{');
+             i >= 0;
+             i = output.indexOf('{', i + 1)) {
+            Object v;
+            try {
+                v = Json.parsePrefix(output.substring(i));
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!(v instanceof Map<?, ?> m) || !(m.get("subject") instanceof String subject)) {
+                continue;
+            }
+            if (m.get("body") != null && !(m.get("body") instanceof String)) {
+                continue;
+            }
+            subject = SkillService.rustTrim(subject);
+            if (subject.isEmpty()) {
+                continue;
+            }
+            String body = m.get("body") instanceof String b ? SkillService.rustTrim(b) : "";
+            return body.isEmpty() ? subject : subject + "\n\n" + body;
+        }
+        return null;
     }
 
     // ---- reads ---------------------------------------------------------------------------------

@@ -1568,8 +1568,12 @@ public final class AgentService {
 
     /** agent.completeOnce (§5.32). */
     public void useCompleteOnce(Router router) {
-        new CompleteOnce(store, this).register(router);
+        completeOnce = new CompleteOnce(store, this);
+        completeOnce.register(router);
     }
+
+    /** The one-shot runner (null until wired). */
+    volatile CompleteOnce completeOnce;
 
     /** host.executionContext, workspace.findRepositories. */
     public void useHostMethods(SettingsService settings, SecretStore secrets, Router router) {
@@ -2154,6 +2158,10 @@ public final class AgentService {
             return s;
         }
         throw RpcException.invalidParams("Missing required parameter: agentId");
+    }
+
+    Store store() {
+        return store;
     }
 
     /** An effective setting value (null without a settings service). */

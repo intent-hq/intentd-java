@@ -44,6 +44,7 @@ final class CompleteOnce {
 
     void register(Router router) {
         router.register("agent.completeOnce", (p, c) -> completeOnceRpc(p));
+        router.register("agent.enhancePrompt", (p, c) -> enhancePromptRpc(p));
     }
 
     private Object completeOnceRpc(Params p) {
@@ -81,6 +82,45 @@ final class CompleteOnce {
         }
         return completeOnce(prompt, system, model, type, ws, timeout,
                 effort);
+    }
+
+    /**
+     * {@code agent.enhancePrompt} (§5.31): the checks and the availability
+     * gate. Its only route is the auggie print path, which this port skips,
+     * so an auggie default answers unavailable too.
+     */
+    private Object enhancePromptRpc(Params p) {
+        var raw = p.raw();
+        String prompt = GitService.requireStr(p, "prompt");
+        if (SkillService.rustTrim(prompt).isEmpty()) {
+            throw RpcException.invalidParams("prompt cannot be empty");
+        }
+        String mode = raw.get("mode") instanceof String s ? s : "enhance";
+        if (!mode.equals("enhance") && !mode.equals("layout")) {
+            throw RpcException.invalidParams("mode must be \"enhance\" or \"layout\"");
+        }
+        Object t = raw.get("timeoutMs");
+        if (t != null && (!(t instanceof Long l) || l <= 0)) {
+            throw RpcException.invalidParams("timeoutMs must be a positive integer");
+        }
+        String ws = raw.get("workspaceId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        if (raw.get("model") instanceof String model) {
+            SpecialistService.rejectCompoundModel("model", model);
+        }
+        String effective = agents.derivedDefaultProvider();
+        if (effective == null || !base(effective).equals("auggie")) {
+            return unavailable("enhance-prompt requires auggie as the effective default provider");
+        }
+        if (agents.providerDisabled("auggie")) {
+            var cfg = AgentService.provider("auggie");
+            return unavailable("invalid params: agent.enhancePrompt: provider \"auggie\" (" + cfg.get("displayName") + ") is not enabled \u2014 enable it in Settings > Providers, or choose an enabled provider or model.");
+        }
+        if (ws != null) {
+            store.tx(db -> store.findWorkspace(db, ws)).orElseThrow(() -> RpcException.notFound("Workspace not found: " + ws));
+        }
+        return unavailable("enhance-prompt runs auggie --print, which intentd-java does not port");
     }
 
     static Map<String, Object> unavailable(String reason) {

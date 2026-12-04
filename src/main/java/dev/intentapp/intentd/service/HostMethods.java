@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.RpcException;
 
 /**
  * Small host-level reads: {@code host.executionContext} (the presence-only
@@ -35,6 +36,19 @@ final class HostMethods {
 
     void register(Router router) {
         router.register("host.executionContext", (p, c) -> executionContext());
+        // workspace.setHome: homes exist only on an orchestrator, which this port never is.
+        router.register("workspace.setHome",
+                (p, c) -> {
+                    String id = WorkspaceService.workspaceIdParam(p);
+                    if (agents.store()
+                              .tx(db -> agents.store().findWorkspace(db, id))
+                              .isEmpty()) {
+                        throw RpcException.notFound("Workspace not found");
+                    }
+                    throw new RpcException(-32602, "This backend doesn't keep workspace homes.", Map.of("code", "homes-unsupported"));
+                });
+        var autocomplete = new Autocomplete(settings, secrets);
+        router.register("input.autocomplete", (p, c) -> autocomplete.complete(p.raw()));
         router.register(
                 "workspace.findRepositories",
                 (p, c) -> {
