@@ -80,7 +80,7 @@ public final class AgentService {
             "peerAgents",
             "mcpTools");
 
-    private final Store store;
+    final Store store;
     private final EventBus events;
     private volatile SettingsService settings;
     volatile GitService git;

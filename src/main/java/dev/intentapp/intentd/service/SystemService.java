@@ -1,11 +1,14 @@
 package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger.Level;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.IntSupplier;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.json.Json;
@@ -72,6 +75,7 @@ public final class SystemService {
                     return snapshot;
                 });
         router.register("system.status", (p, c) -> status());
+        router.register("system.requestUpdate", (p, c) -> requestUpdate(p));
         router.register("system.shutdown",
                 (p, c) -> {
                     if (!c.isLocal()) {
@@ -165,6 +169,46 @@ public final class SystemService {
         return result;
     }
 
+    private volatile Path dataDir;
+
+    /** The data directory, for the sitter pidfile path in update errors. */
+    public void useDataDir(Path dataDir) {
+        this.dataDir = dataDir;
+    }
+
+    /**
+     * {@code SemVer} release: MAJOR.MINOR.PATCH, optional pre-release, no build
+     * metadata here.
+     */
+    private static final Pattern SEMVER = Pattern.compile("(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-(0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?");
+
+    /**
+     * {@code system.requestUpdate} (§5.7): this daemon is never supervised
+     * by intentd-sitter, so an update request fails as intentd's does
+     * without a supervising sitter, and exact-version updates are
+     * unsupported.
+     */
+    private Object requestUpdate(Params p) {
+        Map<String, Object> raw = p.raw();
+        Function<String, RpcException> invalid = m -> new RpcException(RpcException.INVALID_PARAMS, m, Map.of("code", "invalid-params"));
+        if (!raw.keySet()
+                .stream()
+                .allMatch("targetVersion"::equals)
+                || raw.containsKey("targetVersion") && !(raw.get("targetVersion") instanceof String)) {
+            throw invalid.apply("expected optional targetVersion string");
+        }
+        if (raw.get("targetVersion") instanceof String target) {
+            if (target.length() > 128 || !SEMVER.matcher(target).matches()) {
+                throw invalid.apply("targetVersion must be a release semver without prefix or build metadata");
+            }
+            throw new RpcException(RpcException.INTERNAL, "exact-version updates are not supported", null);
+        }
+        String pidPath = (dataDir == null ? Path.of(".") : dataDir).resolve("sitter")
+                .resolve("sitter.pid")
+                .toString();
+        throw new RpcException(RpcException.INTERNAL, "daemon is not supervised by intentd-sitter (pid in " + pidPath + " is not the daemon's parent)", null);
+    }
+
     private static Map<String, Object> server() {
         var server = new LinkedHashMap<String, Object>();
         server.put("locality", "local");
@@ -174,7 +218,7 @@ public final class SystemService {
         server.put("implementation", "intentd-java");
         server.put("protocolVersion", Version.PROTOCOL);
         // Exact integer flags, in intentd's order, for the contracts this port serves whole.
-        // Not advertised (not ported or not complete): liveState,
+        // Not advertised (not ported or not complete):
         // eventStreamRecovery, the multiplayer and pairing flags, repositoryContext,
         // repositorySelection, nativeReview*, repositoryResource*, gitlab*,
         // submissionCorrelation and remoteAgentSkills.
@@ -187,10 +231,12 @@ public final class SystemService {
                 "discussionAgentMessaging",
                 "discussionAgentActivity",
                 "discussionPrincipalMentions",
-                "discussionManagement",
-                "collaborationIdentity",
-                "agentRetire",
-                "scriptLifecycle")) {
+                "discussionManagement")) {
+            capabilities.put(k, 1L);
+        }
+        // §6.9: every snapshot+delta channel (note, task, comment, agent, workspace, chat) is served.
+        capabilities.put("liveState", true);
+        for (String k : List.of("collaborationIdentity", "agentRetire", "scriptLifecycle")) {
             capabilities.put(k, 1L);
         }
         capabilities.put("scriptMonitors", 2L);

@@ -78,6 +78,61 @@ final class Conversation {
                 inProgress);
     }
 
+    /**
+     * {@code agent_history_batch_op}: up to {@code limit} served slim rows
+     * before {@code beforeSeq} (all rows when null), newest first, each cut
+     * to the page budget alone, with the transcript-wide total.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> historyBatch(Session session, String agentId, Long beforeSeq,
+            int limit) {
+        var rows = store.tx(db -> store.rows(db, "SELECT id, agent_id, seq, role, content, metadata, created_at FROM agent_message WHERE agent_id = ? " + "AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT ?",
+                agentId, beforeSeq, beforeSeq, (long) limit));
+        long total = store.tx(db -> (Long) store.rows(db, "SELECT COUNT(*) AS n FROM agent_message WHERE agent_id = ?", agentId)
+                .getFirst()
+                .get("n"));
+        var page = new ArrayList<Map<String, Object>>();
+        for (var r : rows) {
+            Object content = SerdeJson.parse((String) r.get("content"));
+            Object metadata = r.get("metadata") instanceof String m ? SerdeJson.parse(m) : null;
+            if (isQualifiedMonitor(content, metadata)) {
+                continue;
+            }
+            page.add(
+                    served(
+                            (String) r.get("id"),
+                            agentId,
+                            (Long) r.get("seq"),
+                            (String) r.get("role"),
+                            content,
+                            metadata,
+                            (String) r.get("created_at")));
+        }
+        for (var m : page) {
+            if ("user".equals(m.get("role"))) {
+                var author = Principals.author(store, session.workspaceId, (Map<String, Object>) m.get("metadata"));
+                if (author != null) {
+                    m.put("author", author);
+                }
+            }
+        }
+        var thumbs = thumbnails(agentId,
+                page.stream()
+                    .map(m -> (String) m.get("id"))
+                    .toList());
+        for (var m : page) {
+            if (m.get("contentBlocks") instanceof List<?> blocks) {
+                ToolBlocks.slimMessageBlocks((List<Object>) blocks, thumbs.get((String) m.get("id")));
+            }
+            fitSlimRow(m);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", agentId);
+        out.put("messages", page);
+        out.put("totalMessages", total);
+        return out;
+    }
+
     private sealed interface Anchor permits Newest, Oldest, Target {}
 
     private record Newest() implements Anchor {}

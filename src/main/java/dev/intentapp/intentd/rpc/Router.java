@@ -140,6 +140,11 @@ public final class Router {
         return result == JSON_NULL ? null : result;
     }
 
+    /** The registered handler of {@code method}, or null. */
+    public Handler handler(String method) {
+        return handlers.get(method);
+    }
+
     /** Whether {@code method} has a registered handler. */
     public boolean has(String method) {
         return handlers.containsKey(method);

@@ -493,7 +493,11 @@ public final class EventBus {
                                     continue;
                                 }
                                 if (frame != null) {
-                                    connection.send(frame);
+                                    // A channel may hand several frames at once, separated by NUL
+                                    // (never present in serialized JSON).
+                                    for (String part : frame.split("\u0000")) {
+                                        connection.send(part);
+                                    }
                                 }
                             }
                         } catch (InterruptedException e) {

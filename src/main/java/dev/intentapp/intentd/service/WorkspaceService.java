@@ -475,8 +475,18 @@ public final class WorkspaceService {
             throw RpcException.invalidParams("nextToken must be a string");
         }
         int limit = l == null ? LIST_DEFAULT_LIMIT : (int) Math.min(Math.max((Long) l, 1), LIST_MAX_LIMIT);
+        return listPage(includeArchived, includeRetired, limit, (String) t, false);
+    }
+
+    /**
+     * {@code list_workspaces_page}: one keyset page of list rows; {@code
+     * lite} (the {@code workspace.subscribe} seq-0 page) omits {@code
+     * agentSummary}. Lite and enriched pages share one token scope.
+     */
+    Map<String, Object> listPage(boolean includeArchived, boolean includeRetired, int limit,
+            String t, boolean lite) {
         var scope = new ArrayList<Object>(List.of("workspace.list", includeArchived, includeRetired));
-        String[] after = t == null ? null : decodeKeyset((String) t, scope);
+        String[] after = t == null ? null : decodeKeyset(t, scope);
         List<WorkspaceRow> rows = new ArrayList<>(
                 store.tx(
                         db -> store.listWorkspacesPage(
@@ -493,7 +503,11 @@ public final class WorkspaceService {
         String lastScanned = rows.isEmpty() ? null : encodeKeyset(scope, rows.getLast());
         var out = new ArrayList<Object>();
         for (WorkspaceRow w : rows) {
-            out.add(toWire(w, derive(w), true));
+            var row = toWire(w, derive(w), true);
+            if (lite) {
+                row.remove("agentSummary");
+            }
+            out.add(row);
         }
         int kept = out.size();
         long total = 2;
@@ -516,6 +530,15 @@ public final class WorkspaceService {
         result.put("workspaces", out);
         result.put("nextToken", next);
         return result;
+    }
+
+    /**
+     * A workspace re-read in the {@code workspace.list} row shape, or null when
+     * unknown.
+     */
+    Map<String, Object> listRow(String id) {
+        var w = store.tx(db -> store.findWorkspace(db, id));
+        return w.isEmpty() ? null : toWire(w.get(), derive(w.get()), true);
     }
 
     /** {@code encode_keyset_token}. */
