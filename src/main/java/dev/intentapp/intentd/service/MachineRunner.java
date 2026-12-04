@@ -18,6 +18,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -231,6 +232,7 @@ final class MachineRunner {
         }
         h.checkout = checkout;
         homes.put(homeId, h);
+        startHomeEvents();
         var spec = (Map<String, Object>) f.get("checkout");
         var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
         Path state = checkout.getParent().resolve("setup.state");
@@ -1371,6 +1373,172 @@ final class MachineRunner {
         }
     }
 
+    // ---- file and git events of a home (nodeProtocol 19) -------------------------------------------------
+
+    static final Set<String> HOME_EVENT_TYPES = Set.of("file:changed", "file:created", "file:deleted", "git:commit", "git:pull", "changes:git-status");
+    static final int HOME_EVENTS_MAX = 256;
+
+    /** Events waiting per homeId (oldest first). */
+    private final Map<String, ArrayDeque<Map<String, Object>>> homeEvents = new ConcurrentHashMap<>();
+
+    /** The last git status signature sent per homeId (cleared at each bind). */
+    private final Map<String, String> homeStatus = new ConcurrentHashMap<>();
+
+    private volatile boolean homeEventsStarted;
+
+    /**
+     * Relay the home's events: the machine's own events for a home's workspace
+     * (home calls give git:commit, git:pull and changes:git-status), and a
+     * changes:git-status when the home checkout's git status changes (polled;
+     * this port has no file watcher). At most one homeEvents per home every 250
+     * ms.
+     */
+    private void startHomeEvents() {
+        synchronized (this) {
+            if (homeEventsStarted || runtime == null || runtime.events == null) {
+                return;
+            }
+            homeEventsStarted = true;
+        }
+        runtime.events.listen(event -> {
+            if (!(event.get("type") instanceof String type) || !HOME_EVENT_TYPES.contains(type) || event.get("sessionId") != null) {
+                // Agent session events travel as they do for any remote agent.
+                return;
+            }
+            for (var h : homes.values()) {
+                if (h.workspaceId.equals(event.get("workspaceId")) && h.checkout != null) {
+                    var e = new LinkedHashMap<String, Object>();
+                    e.put("type", type);
+                    e.put("data", event.get("data"));
+                    homeEvents.computeIfAbsent(h.agentId, k -> new ArrayDeque<>()).add(e);
+                }
+            }
+        });
+        Thread.ofVirtual()
+                .name("home-events")
+                .start(() -> {
+                    long tick = 0;
+                    while (true) {
+                        try {
+                            Thread.sleep(250);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        tick++;
+                        for (var h : List.copyOf(homes.values())) {
+                            if (h.checkout == null) {
+                                continue;
+                            }
+                            if (tick % 8 == 0 || !homeStatus.containsKey(h.agentId)) {
+                                pollHomeStatus(h);
+                            }
+                            flushHomeEvents(h);
+                        }
+                        homeEvents.keySet().removeIf(id -> !homes.containsKey(id));
+                    }
+                });
+    }
+
+    private void pollHomeStatus(Hosted h) {
+        try {
+            String sig = run(h.checkout, gitEnv(), "git", "status", "--porcelain=v2",
+                    "--branch");
+            if (sig == null || sig.equals(homeStatus.get(h.agentId))) {
+                return;
+            }
+            homeStatus.put(h.agentId, sig);
+            var data = new LinkedHashMap<String, Object>();
+            data.put("workspaceId", h.workspaceId);
+            Map<String, Object> st;
+            try {
+                st = GitStatus.toWire(GitStatus.status(h.checkout));
+            } catch (RpcException e) {
+                st = GitStatus.emptyWire();
+            }
+            data.put("status", st);
+            var e = new LinkedHashMap<String, Object>();
+            e.put("type", "changes:git-status");
+            e.put("data", data);
+            homeEvents.computeIfAbsent(h.agentId, k -> new ArrayDeque<>()).add(e);
+        } catch (RuntimeException e) {
+            // The next poll tries again.
+        }
+    }
+
+    private void flushHomeEvents(Hosted h) {
+        var q = homeEvents.get(h.agentId);
+        var l = link;
+        if (q == null || q.isEmpty()) {
+            return;
+        }
+        if (l == null || l.isClosed() || protocol() < HOMES_PROTOCOL) {
+            // Events that arrive while no link is bound are dropped.
+            q.clear();
+            return;
+        }
+        var drained = new ArrayList<Map<String, Object>>();
+        synchronized (q) {
+            while (!q.isEmpty()) {
+                drained.add(q.poll());
+            }
+        }
+        // Within one frame only the latest changes:git-status.
+        Map<String, Object> status = null;
+        var files = new ArrayList<Map<String, Object>>();
+        var others = new ArrayList<Map<String, Object>>();
+        for (var e : drained) {
+            String type = (String) e.get("type");
+            if (type.equals("changes:git-status")) {
+                status = e;
+            } else if (type.startsWith("file:")) {
+                files.add(e);
+            } else {
+                others.add(e);
+            }
+        }
+        var out = new ArrayList<Map<String, Object>>(others);
+        int room = HOME_EVENTS_MAX
+                - out.size()
+                - (status == null ? 0 : 1);
+        if (files.size() > room) {
+            // As the watcher's own burst summary.
+            int creates = 0;
+            int deletes = 0;
+            int modifies = 0;
+            for (var f : files) {
+                switch ((String) f.get("type")) {
+                    case "file:created" -> creates++;
+                    case "file:deleted" -> deletes++;
+                    default -> modifies++;
+                }
+            }
+            var data = new LinkedHashMap<String, Object>();
+            data.put("path", ".");
+            data.put("relativePath", ".");
+            data.put("action", "modify");
+            data.put("burst", true);
+            data.put("affectedCount", (long) files.size());
+            data.put("creates", (long) creates);
+            data.put("deletes", (long) deletes);
+            data.put("modifies", (long) modifies);
+            out.add(new LinkedHashMap<>(Map.of("type", "file:changed", "data", data)));
+        } else {
+            out.addAll(files);
+        }
+        if (status != null) {
+            out.add(status);
+        }
+        while (out.size() > HOME_EVENTS_MAX) {
+            out.removeFirst();
+        }
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "homeEvents");
+        frame.put("workspaceId", h.workspaceId);
+        frame.put("homeId", h.agentId);
+        frame.put("events", out);
+        l.send(frame);
+    }
+
     // ---- journal -----------------------------------------------------------------------------------
 
     /** Appends and fsyncs a record, then sends it on the live link. */
@@ -1599,6 +1767,9 @@ final class MachineRunner {
 
     synchronized void attach(NodeLink l, long ackedSeq) {
         link = l;
+        // After each bind every open home sends a fresh changes:git-status (node-link.md "File and git events of a home").
+        homeStatus.clear();
+        startHomeEvents();
         // A backend that acknowledged more than this machine remembers (a lost journal) still gets new seqs.
         seq = Math.max(seq, ackedSeq);
         ack(ackedSeq);

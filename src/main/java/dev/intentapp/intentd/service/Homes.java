@@ -1343,6 +1343,42 @@ final class Homes {
         }
     }
 
+    // ---- file and git events of a home -----------------------------------------------------------------
+
+    private static final Set<String> HOME_EVENT_TYPES = Set.of("file:changed", "file:created", "file:deleted", "git:commit", "git:pull", "changes:git-status");
+
+    /**
+     * {@code homeEvents}: re-publish each event as the client event of its type
+     * for the orchestrator's workspace ({@code file:*} transient, the others as
+     * their local emitters do). A frame for a home that is not the workspace's
+     * current home on that machine is dropped, as is any other type.
+     */
+    @SuppressWarnings("unchecked")
+    void onEvents(String nodeId, Map<String, Object> frame) {
+        if (!(frame.get("workspaceId") instanceof String ws) || !(frame.get("homeId") instanceof String homeId) || !(frame.get("events") instanceof List<?> list)) {
+            return;
+        }
+        var h = get(ws);
+        if (h == null || !homeId.equals(h.homeId()) || !nodeId.equals(h.nodeId())) {
+            return;
+        }
+        for (Object o : list) {
+            if (!(o instanceof Map<?, ?> e)
+                    || !(e.get("type") instanceof String type)
+                    || !HOME_EVENT_TYPES.contains(type)
+                    || !(e.get("data") instanceof Map<?, ?> d)) {
+                continue;
+            }
+            var data = new LinkedHashMap<String, Object>((Map<String, Object>) d);
+            data.put("workspaceId", ws);
+            if (type.startsWith("file:")) {
+                events.publishTransient(type, ws, data);
+            } else {
+                events.publish(type, ws, data);
+            }
+        }
+    }
+
     // ---- home runs of saved scripts ---------------------------------------------------------------------
 
     /** {@code start_auto_start} of a workspace (set with the script service). */

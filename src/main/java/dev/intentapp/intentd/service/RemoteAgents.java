@@ -2923,6 +2923,13 @@ public final class RemoteAgents implements RemoteHost {
                     }
                     homes.stopAcked(machineId, frame);
                 }
+                case "homeEvents" -> {
+                    if (l.protocol < Homes.HOMES_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    homes.onEvents(machineId, frame);
+                }
                 case "ptyOutput", "ptyExited" -> {
                     if (l.protocol < Homes.HOMES_PROTOCOL) {
                         l.close(1008, "node-link-protocol");
