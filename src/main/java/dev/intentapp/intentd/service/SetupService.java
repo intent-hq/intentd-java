@@ -235,6 +235,15 @@ public final class SetupService {
     }
 
     private void kickAutoStart(String ws) {
+        // kick_auto_start(after_local_setup): a workspace whose home is on a machine or a cloud entry
+        // starts them when the home's own setup finishes.
+        var homes = WorkspaceService.homes;
+        if (DaemonMode.orchestrator() && homes != null) {
+            var h = homes.get(ws);
+            if (h != null && (h.nodeId() != null || h.cloudMachineId() != null)) {
+                return;
+            }
+        }
         Thread.ofVirtual()
                 .name("autostart-" + ws)
                 .start(() -> {

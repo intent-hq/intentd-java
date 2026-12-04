@@ -11,21 +11,26 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.pty.PtyHost.RemoteIo;
+import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.ScriptDef;
 
 /**
  * Workspace homes on an orchestrator (nodes.md "Workspace homes"; intentd
@@ -744,6 +749,11 @@ final class Homes {
                 }
                 setups.put(homeId, s);
                 changed(ws);
+                // autoStart scripts start once a new checkout's setup completed or was skipped (once per homeId).
+                var auto = autoStart;
+                if (auto != null && List.of("completed", "skipped").contains(s.get("state")) && autoStarted.add(homeId)) {
+                    Thread.ofVirtual().start(() -> auto.accept(ws));
+                }
             }
             case "homePushed" -> {
                 backupSucceeded(ws, homeId);
@@ -981,6 +991,144 @@ final class Homes {
                 t.pty.remoteOutput(t.ptyId, ("\r\n" + error + "\r\n").getBytes(StandardCharsets.UTF_8));
             }
             t.pty.remoteExit(t.ptyId, frame.get("exitCode") instanceof Long c ? (int) (long) c : null);
+        }
+    }
+
+    // ---- home runs of saved scripts ---------------------------------------------------------------------
+
+    /** {@code start_auto_start} of a workspace (set with the script service). */
+    volatile Consumer<String> autoStart;
+
+    /** The homeIds whose autoStart ran. */
+    private final Set<String> autoStarted = ConcurrentHashMap.newKeySet();
+
+    /** One home run process: its remote PTY session on the orchestrator. */
+    private record HomeRun(
+            String ws,
+            String homeId,
+            String nodeId,
+            String scriptId,
+            String spawnId,
+            PtyHost pty,
+            long ptyId) {}
+
+    /** Home runs in flight, by spawnId. */
+    private final Map<String, HomeRun> homeRuns = new ConcurrentHashMap<>();
+
+    /**
+     * {@code home_scripts::open}: start one process of the workspace's home run
+     * of a saved script as a remote PTY in {@code pty} (node-link.md "Home runs
+     * and setup"); null when the workspace has no home on a machine, so the
+     * caller runs it here. Its output, exit and stop go through the script
+     * frames with workspaceId + homeId.
+     */
+    Long openScript(String ws, ScriptDef def, Spec spec,
+                    PtyHost pty) {
+        if (!DaemonMode.orchestrator() || get(ws) == null) {
+            return null;
+        }
+        var h = ready(ws);
+        redialIfDetached(h);
+        if (h == null
+                || h.nodeId() == null
+                || !"attached".equals(h.state())
+                || remote.connectedProtocol(h.nodeId()) < HOMES_PROTOCOL) {
+            throw homeUnavailable("the workspace's home"
+                    + (h == null ? "" : " on " + h.name())
+                    + " cannot be reached");
+        }
+        String spawnId = UUID.randomUUID().toString();
+        String nodeId = h.nodeId();
+        var frame = new LinkedHashMap<String, Object>();
+        frame.put("type", "scriptStart");
+        frame.put("workspaceId", ws);
+        frame.put("homeId", h.homeId());
+        frame.put("scriptId", def.id());
+        frame.put("spawnId", spawnId);
+        frame.put("command", def.command());
+        frame.put("mode", def.mode() == null ? "command" : def.mode());
+        if (def.cwd() != null && !def.cwd().isEmpty()) {
+            frame.put("cwd", def.cwd());
+        }
+        if (def.env() != null && !def.env().isEmpty()) {
+            var env = new ArrayList<Object>();
+            def.env().forEach((k, v) -> env.add(Map.of("key", k, "value", v)));
+            frame.put("env", env);
+        }
+        String homeId = h.homeId();
+        long[] id = new long[1];
+        id[0] = pty.spawnRemote(spec, ".", new RemoteIo() {
+            @Override
+            public void input(byte[] data) {
+                // A script run has no stdin.
+            }
+
+            @Override
+            public void resize(int rows, int cols) {
+                // A script run has no terminal size.
+            }
+
+            @Override
+            public void kill() {
+                var stop = new LinkedHashMap<String, Object>();
+                stop.put("type", "scriptStop");
+                stop.put("workspaceId", ws);
+                stop.put("homeId", homeId);
+                stop.put("scriptId", def.id());
+                stop.put("spawnId", spawnId);
+                remote.homeSend(nodeId, stop);
+            }
+        });
+        homeRuns.put(
+                spawnId,
+                new HomeRun(ws, homeId, nodeId, def.id(), spawnId,
+                        pty, id[0]));
+        if (!remote.homeSend(nodeId, frame)) {
+            homeRuns.remove(spawnId);
+            pty.remoteOutput(id[0], "remote-script-lost: the link to the home's machine is down\r\n".getBytes(StandardCharsets.UTF_8));
+            pty.remoteExit(id[0], null);
+        }
+        return id[0];
+    }
+
+    /**
+     * {@code scriptStarted} / {@code scriptOutput} / {@code scriptExited} of a
+     * home run.
+     */
+    void onScript(String nodeId, Map<String, Object> f) {
+        var r = f.get("spawnId") instanceof String spawnId ? homeRuns.get(spawnId) : null;
+        if (r == null || !r.nodeId().equals(nodeId) || !r.homeId().equals(f.get("homeId"))) {
+            return;
+        }
+        switch (String.valueOf(f.get("type"))) {
+            case "scriptOutput" -> {
+                if (f.get("data") instanceof String data) {
+                    r.pty().remoteOutput(r.ptyId(), data.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            case "scriptExited" -> {
+                homeRuns.remove(r.spawnId());
+                if (f.get("error") instanceof String error) {
+                    r.pty().remoteOutput(r.ptyId(), (error + "\r\n").getBytes(StandardCharsets.UTF_8));
+                }
+                r.pty().remoteExit(r.ptyId(),
+                        f.get("exitCode") instanceof Long c && c >= 0
+                                ? (int) (long) c
+                                : null);
+            }
+            default -> {
+                // scriptStarted: the run is already running on the orchestrator's side.
+            }
+        }
+    }
+
+    /** A lost link ends the machine's home runs (what a lost link does to a run). */
+    void scriptsLinkLost(String nodeId) {
+        for (var r : List.copyOf(homeRuns.values())) {
+            if (r.nodeId().equals(nodeId) && homeRuns.remove(r.spawnId(), r)) {
+                r.pty().remoteOutput(r.ptyId(), "remote-script-lost: the link to the home's machine closed\r\n".getBytes(StandardCharsets.UTF_8));
+                r.pty().remoteExit(r.ptyId(), null);
+            }
         }
     }
 

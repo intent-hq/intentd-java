@@ -96,6 +96,7 @@ public final class RemoteAgents implements RemoteHost {
         CompleteOnce.machines = this::quickComplete;
         this.homes = new Homes(store, events, this, workspaces);
         homes.resumeWarnings();
+        ScriptService.homeRuns = homes::openScript;
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
         workspaces.onArchive(ws -> homes.stop(ws, false));
@@ -421,6 +422,7 @@ public final class RemoteAgents implements RemoteHost {
     private volatile MachineScripts machineScripts;
 
     public void useScripts(ScriptService scripts) {
+        homes.autoStart = scripts::startAutoStart;
         this.machineScripts = newMachineScripts(scripts);
         this.machineScripts.waker = (ws, agentId, text, metadata) -> {
             try {
@@ -2613,33 +2615,35 @@ public final class RemoteAgents implements RemoteHost {
                 l.tap(t, peer);
             }
             l.onFrame(frame -> onFrame(l, frame));
-            l.onClose(() -> {
-                synchronized (Connector.this) {
-                    if (link == l) {
-                        link = null;
-                    }
-                }
-                // Its homes are detached if the link stays down for the grace.
-                homes.linkLost(machineId, () -> {
-                    var now = connectors.get(machineId);
-                    return now != null && now.link != null && !now.link.isClosed();
-                });
-                for (var p : proxies.values()) {
-                    if (p.connector == this) {
-                        p.lost();
-                    }
-                }
-                for (var f : checkoutReplies.values()) {
-                    f.complete(null);
-                }
-                for (var f : oneShotReplies.values()) {
-                    f.complete(null);
-                }
-                var ms = machineScripts;
-                if (ms != null) {
-                    Thread.ofVirtual().start(() -> ms.lost(machineId));
-                }
-            });
+            l.onClose(
+                    () -> {
+                        synchronized (Connector.this) {
+                            if (link == l) {
+                                link = null;
+                            }
+                        }
+                        homes.scriptsLinkLost(machineId);
+                        // Its homes are detached if the link stays down for the grace.
+                        homes.linkLost(machineId, () -> {
+                            var now = connectors.get(machineId);
+                            return now != null && now.link != null && !now.link.isClosed();
+                        });
+                        for (var p : proxies.values()) {
+                            if (p.connector == this) {
+                                p.lost();
+                            }
+                        }
+                        for (var f : checkoutReplies.values()) {
+                            f.complete(null);
+                        }
+                        for (var f : oneShotReplies.values()) {
+                            f.complete(null);
+                        }
+                        var ms = machineScripts;
+                        if (ms != null) {
+                            Thread.ofVirtual().start(() -> ms.lost(machineId));
+                        }
+                    });
             link = l;
             lease = leaseId;
             l.start();
@@ -2971,6 +2975,9 @@ public final class RemoteAgents implements RemoteHost {
                     var ms = machineScripts;
                     if (l.protocol < RemoteRouting.SCRIPT_PROTOCOL || ms == null) {
                         l.close(1008, "node-link-protocol");
+                    } else if (frame.containsKey("homeId")) {
+                        // A home run's frames (nodeProtocol 19).
+                        homes.onScript(machineId, frame);
                     } else {
                         ms.onFrame(machineId, frame);
                     }

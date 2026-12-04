@@ -3526,11 +3526,26 @@ final class MachineRunner {
 
     private final Map<String, ScriptRun> scripts = new ConcurrentHashMap<>();
 
+    /**
+     * The owner key of a home run (nodeProtocol 19): it never collides with an
+     * agent id.
+     */
+    static String homeOwner(String ws, String homeId) {
+        return "\u0001home\u0000" + ws + "\u0000" + homeId;
+    }
+
     private static Map<String, Object> scriptFrame(String type, String agentId, String scriptId,
             String spawnId) {
         var f = new LinkedHashMap<String, Object>();
         f.put("type", type);
-        f.put("agentId", agentId);
+        if (agentId.startsWith("\u0001home\u0000")) {
+            // A home run's frames carry workspaceId + homeId instead of agentId.
+            String[] parts = agentId.split("\u0000", -1);
+            f.put("workspaceId", parts[1]);
+            f.put("homeId", parts[2]);
+        } else {
+            f.put("agentId", agentId);
+        }
         f.put("scriptId", scriptId);
         f.put("spawnId", spawnId);
         return f;
@@ -3546,13 +3561,24 @@ final class MachineRunner {
     @SuppressWarnings("unchecked")
     private void scriptStart(NodeLink l, Map<String, Object> f) {
         for (Object k : f.keySet()) {
-            if (!List.of("type", "agentId", "scriptId", "spawnId", "command", "mode",
-                    "cwd", "env")
+            if (!List.of("type", "agentId", "workspaceId", "homeId", "scriptId", "spawnId",
+                    "command", "mode", "cwd", "env")
                     .contains(k)) {
                 throw new IllegalArgumentException("node-link-protocol");
             }
         }
-        if (!(f.get("agentId") instanceof String agentId)
+        boolean homeRun = f.containsKey("workspaceId") || f.containsKey("homeId");
+        if (homeRun
+                && (f.containsKey("agentId")
+                        || protocol() < HOMES_PROTOCOL
+                        || !(f.get("workspaceId") instanceof String)
+                        || !(f.get("homeId") instanceof String))) {
+            throw new IllegalArgumentException("node-link-protocol");
+        }
+        String owner = homeRun
+                ? homeOwner((String) f.get("workspaceId"), (String) f.get("homeId"))
+                : f.get("agentId") instanceof String ag ? ag : null;
+        if (owner == null
                 || !(f.get("scriptId") instanceof String scriptId)
                 || !(f.get("spawnId") instanceof String spawnId)
                 || !(f.get("command") instanceof String command)
@@ -3573,10 +3599,12 @@ final class MachineRunner {
                 env.add(new String[] {k, v});
             }
         }
-        var a = agents.get(agentId);
+        String agentId = owner;
+        var a = homeRun ? homes.get((String) f.get("homeId")) : agents.get(agentId);
         Path checkout = a == null ? null : a.checkout;
         if (checkout == null || !Files.isDirectory(checkout)) {
-            scriptRefused(l, agentId, scriptId, spawnId, "node-script-agent-unknown: the agent has no checkout on this machine");
+            scriptRefused(l, agentId, scriptId, spawnId,
+                    homeRun ? "node-script-agent-unknown: the home has no checkout on this machine" : "node-script-agent-unknown: the agent has no checkout on this machine");
             return;
         }
         Path cwd = checkout;
@@ -3656,8 +3684,13 @@ final class MachineRunner {
     }
 
     private void scriptStop(NodeLink l, Map<String, Object> f) {
-        if (f.size() != 4
-                || !(f.get("agentId") instanceof String agentId)
+        boolean homeRun = f.get("workspaceId") instanceof String && f.get("homeId") instanceof String && !f.containsKey("agentId");
+        String owner = homeRun
+                ? homeOwner((String) f.get("workspaceId"), (String) f.get("homeId"))
+                : f.get("agentId") instanceof String ag ? ag : null;
+        if (f.size() != (homeRun ? 5 : 4)
+                || owner == null
+                || !(owner instanceof String agentId)
                 || !(f.get("scriptId") instanceof String scriptId)
                 || !(f.get("spawnId") instanceof String spawnId)) {
             throw new IllegalArgumentException("node-link-protocol");

@@ -492,6 +492,17 @@ public final class ScriptService {
     }
 
     /**
+     * Opens a homed workspace's run on its home: the remote PTY id, or null to
+     * run it here.
+     */
+    interface HomeRuns {
+        Long open(String ws, ScriptDef def, Spec spec,
+                  PtyHost pty);
+    }
+
+    static volatile HomeRuns homeRuns;
+
+    /**
      * Stops and drops a script's machine runs when its definition is replaced
      * or removed.
      */
@@ -1984,7 +1995,10 @@ public final class ScriptService {
         }
         long ptyId;
         try {
-            ptyId = pty.spawn(spec);
+            // On an orchestrator a homed workspace's run is a home run (node-link.md "Home runs and setup").
+            var hr = homeRuns;
+            Long remote = hr == null ? null : hr.open(ws, def, spec, pty);
+            ptyId = remote != null ? remote : pty.spawn(spec);
         } catch (PtyException e) {
             if (writer != null) {
                 writer.close();
