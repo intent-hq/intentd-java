@@ -1756,6 +1756,18 @@ public final class RemoteAgents implements RemoteHost {
         agentUpdated(ws, agentId);
     }
 
+    Homes homesOf() {
+        return homes;
+    }
+
+    /** A cloud entry's name (its id when it is gone). */
+    String cloudEntryName(String id) {
+        var rows = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", id));
+        return !rows.isEmpty() && Json.parse((String) rows.getFirst().get("json")) instanceof Map<?, ?> m && m.get("name") instanceof String n
+                ? n
+                : id;
+    }
+
     List<Home> homesOn(String machineId) {
         return homes.onMachine(machineId);
     }

@@ -10,6 +10,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -49,7 +52,8 @@ final class Homes {
             String state,
             String since,
             String lastBackupAt,
-            boolean backupWarning) {}
+            boolean backupWarning,
+            String cloudMachineId) {}
 
     private final Store store;
     private final EventBus events;
@@ -76,7 +80,8 @@ final class Homes {
                 (String) r.get("state"),
                 (String) r.get("since"),
                 (String) r.get("last_backup_at"),
-                r.get("backup_warning") instanceof Long b && b != 0);
+                r.get("backup_warning") instanceof Long b && b != 0,
+                (String) r.get("cloud_machine_id"));
     }
 
     Home get(String ws) {
@@ -134,6 +139,9 @@ final class Homes {
         if (h.nodeId() != null) {
             m.put("nodeId", h.nodeId());
         }
+        if (h.cloudMachineId() != null) {
+            m.put("cloudMachineId", h.cloudMachineId());
+        }
         m.put("name", h.name());
         m.put("state", h.state());
         m.put("since", h.since());
@@ -173,6 +181,14 @@ final class Homes {
     Map<String, Object> choose() {
         String tooOld = null;
         for (var key : remote.walkOrder()) {
+            if ("cloud".equals(key.get("kind"))) {
+                // A cloud entry as home: recorded with no machine; its sandbox starts on first use.
+                var home = new LinkedHashMap<String, Object>();
+                home.put("homeId", UUID.randomUUID().toString());
+                home.put("cloudMachineId", key.get("cloudMachineId"));
+                home.put("name", remote.cloudEntryName((String) key.get("cloudMachineId")));
+                return home;
+            }
             if (!"machine".equals(key.get("kind"))) {
                 continue;
             }
@@ -227,14 +243,180 @@ final class Homes {
     void record(String ws, Map<String, Object> chosen) {
         String homeId = (String) chosen.get("homeId");
         String now = Ids.now();
-        store.tx(db -> store.exec(db, "INSERT OR REPLACE INTO workspace_home (workspace_id, home_id, node_id, name, state, since) VALUES (?, ?, ?, ?, 'attached', ?)",
-                ws, homeId, chosen.get("nodeId"), chosen.get("name"), now));
+        store.tx(db -> store.exec(db, "INSERT OR REPLACE INTO workspace_home (workspace_id, home_id, node_id, name, state, since, cloud_machine_id) VALUES (?, ?, ?, ?, 'attached', ?, ?)",
+                ws, homeId, chosen.get("nodeId"), chosen.get("name"), now, chosen.get("cloudMachineId")));
+        if (chosen.get("nodeId") == null) {
+            // A cloud home: its sandbox starts lazily (home calls, terminals, or the first agent's sandbox).
+            seedHead(ws);
+            return;
+        }
         var setup = new LinkedHashMap<String, Object>();
         setup.put("state", "pending");
         setups.put(homeId, setup);
         Thread.ofVirtual()
                 .name("home-open-" + ws)
                 .start(() -> open(ws));
+    }
+
+    // ---- cloud homes ------------------------------------------------------------------------------
+
+    /** How long a call waits for a starting cloud home. */
+    static final long START_WAIT_MS = 10_000;
+
+    /**
+     * Seed the hub's {@code home/head} at the workspace checkout's HEAD unless
+     * it has one.
+     */
+    void seedHead(String ws) {
+        Path repo = workspaces.repositoryPath(ws);
+        String base = base(ws);
+        if (repo == null || base == null) {
+            return;
+        }
+        String headRef = "refs/intent/ws/" + ws + "/home/head";
+        if (RemoteAgents.git(repo, "rev-parse", "--verify", "-q", headRef) == null) {
+            RemoteAgents.git(repo, "update-ref", headRef, base);
+        }
+    }
+
+    private void setState(String ws, String homeId, String state) {
+        store.tx(db -> store.exec(db, "UPDATE workspace_home SET state = ?, since = ? WHERE workspace_id = ? AND home_id = ? AND state != ?",
+                state, Ids.now(), ws, homeId, state));
+        changed(ws);
+    }
+
+    /**
+     * {@code ready}: the workspace's home once it can take a call. A cloud home
+     * that runs nowhere starts a home-only sandbox ("starting"); the call waits
+     * up to 10 s, then fails home-unavailable with {@code starting: true}.
+     */
+    Home ready(String ws) {
+        var h = get(ws);
+        if (h == null
+                || h.cloudMachineId() == null
+                || h.nodeId() != null && "attached".equals(h.state())) {
+            return h;
+        }
+        if ("detached".equals(h.state()) || "moving".equals(h.state())) {
+            return h;
+        }
+        var c = remote.cloudStarts;
+        if (c == null) {
+            return h;
+        }
+        try {
+            if ("starting".equals(h.state()) && !c.homeStartInFlight(ws)) {
+                // An agent's new sandbox is becoming the home: wait for it, start nothing.
+                long deadline = System.currentTimeMillis() + START_WAIT_MS;
+                while (System.currentTimeMillis() < deadline) {
+                    var now = get(ws);
+                    if (now == null || !"starting".equals(now.state())) {
+                        return now;
+                    }
+                    Thread.sleep(200);
+                }
+                throw new TimeoutException();
+            }
+            var started = c.startHome(ws, h.homeId(), h.cloudMachineId());
+            started.get(START_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            var err = homeUnavailable("the workspace's home on " + h.name() + " is starting; try again in a moment");
+            if (err.data() instanceof Map<?, ?> d) {
+                @SuppressWarnings("unchecked")
+                var data = (Map<String, Object>) d;
+                data.put("starting", true);
+                data.put("retryable", true);
+            }
+            throw err;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            // The home is detached now; the caller reports it.
+        }
+        return get(ws);
+    }
+
+    /**
+     * {@code claimable}: a cloud home of {@code entryId} that runs nowhere and
+     * is not moving.
+     */
+    Home claimable(String ws, String entryId) {
+        var h = get(ws);
+        return h != null
+                        && entryId.equals(h.cloudMachineId())
+                        && h.nodeId() == null
+                        && List.of("attached", "starting").contains(h.state())
+                ? h
+                : null;
+    }
+
+    /** {@code mark_starting}. */
+    void markStarting(String ws, String homeId) {
+        setState(ws, homeId, "starting");
+    }
+
+    /**
+     * {@code take}: the new sandbox {@code machineId} becomes the cloud home
+     * {@code homeId} (if it still runs nowhere); its checkout is opened (and
+     * its setup run), then the home is attached. Returns whether it took it.
+     */
+    boolean take(String ws, String homeId, String machineId) {
+        var name = store.tx(db -> store.rows(db, "SELECT name FROM exposed_machine WHERE id = ?", machineId));
+        boolean took = store.tx(db -> store.exec(db, "UPDATE workspace_home SET node_id = ?, state = 'starting', since = ? WHERE workspace_id = ? AND home_id = ? AND node_id IS NULL",
+                machineId, Ids.now(), ws, homeId))
+                > 0;
+        if (!took) {
+            return false;
+        }
+        setups.put(homeId, new LinkedHashMap<>(Map.of("state", "pending")));
+        changed(ws);
+        open(ws);
+        var setup = setups.get(homeId);
+        if (setup != null && "failed".equals(setup.get("state"))) {
+            startFailed(ws, homeId);
+            return true;
+        }
+        setState(ws, homeId, "attached");
+        return true;
+    }
+
+    /**
+     * {@code start_failed}: a start, resume or rebuild that fails makes the
+     * home detached at once.
+     */
+    void startFailed(String ws, String homeId) {
+        setState(ws, homeId, "detached");
+    }
+
+    /**
+     * {@code sandbox_removed}: the sandbox of a cloud home was deleted; the
+     * home is rebuilt (a new homeId with no sandbox), so its next use starts a
+     * new sandbox of the same entry from the hub's home/head and home/wip.
+     * Never detached for the loss.
+     */
+    void sandboxRemoved(String machineId) {
+        for (var h : onMachine(machineId)) {
+            if (h.cloudMachineId() == null) {
+                continue;
+            }
+            String fresh = UUID.randomUUID().toString();
+            String ws = h.workspaceId();
+            String headRef = "refs/intent/ws/" + ws + "/home/head";
+            Path repo = workspaces.repositoryPath(ws);
+            if (repo != null) {
+                // The new homeId's refs start from the old home's backup.
+                for (String ref : List.of("head", "wip")) {
+                    String at = RemoteAgents.git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/" + ref);
+                    if (at != null && ref.equals("head")) {
+                        RemoteAgents.git(repo, "update-ref", headRef, at.strip());
+                    }
+                }
+            }
+            setups.remove(h.homeId());
+            store.tx(db -> store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = NULL, state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ?",
+                    fresh, Ids.now(), ws, h.homeId()));
+            changed(ws);
+        }
     }
 
     /** The commit a home starts from: the workspace checkout's HEAD. */
@@ -245,7 +427,16 @@ final class Homes {
     }
 
     /** {@code open_home}: send {@code homeOpen} and record how it ended. */
+    private final Map<String, Object> openLocks = new ConcurrentHashMap<>();
+
     void open(String ws) {
+        // One open of a workspace's home at a time (a take and a bind's reopen can race).
+        synchronized (openLocks.computeIfAbsent(ws, k -> new Object())) {
+            openOnce(ws);
+        }
+    }
+
+    private void openOnce(String ws) {
         var h = get(ws);
         if (h == null || h.nodeId() == null || "moving".equals(h.state())) {
             return;
@@ -424,7 +615,7 @@ final class Homes {
     /** One home call: the method's own result, or its error unchanged. */
     @SuppressWarnings("unchecked")
     Object call(String ws, String method, Map<String, Object> params) {
-        var h = get(ws);
+        var h = ready(ws);
         if (h == null || h.nodeId() == null || !"attached".equals(h.state())) {
             throw homeUnavailable("the workspace's home is " + (h == null ? "missing" : h.state()));
         }
@@ -494,7 +685,7 @@ final class Homes {
     final HomeTerminals homeTerminals = new HomeTerminals() {
         @Override
         public boolean homed(String ws) {
-            var h = get(ws);
+            var h = ready(ws);
             if (h == null) {
                 return false;
             }

@@ -1605,6 +1605,10 @@ public final class Store implements AutoCloseable {
         ALTER TABLE exposed_machine ADD COLUMN cloud_json TEXT;
         ALTER TABLE remote_agent ADD COLUMN cloud_json TEXT;
 """,
+        // Cloud homes (nodes.md "Cloud homes"): a home on a cloud entry, its sandbox started lazily.
+        """
+        ALTER TABLE workspace_home ADD COLUMN cloud_machine_id TEXT;
+""",
     };
 
     /**

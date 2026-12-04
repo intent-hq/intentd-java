@@ -249,15 +249,28 @@ final class MachineRunner {
      * The home checkout at {@code homes/<homeId>/checkout}, from {@code
      * home/head} in the repository's cache.
      */
+    private final Map<Path, Object> bareLocks = new ConcurrentHashMap<>();
+
+    /**
+     * Make the bare repository cache {@code cache} unless it exists; concurrent
+     * opens of the same repository (a home open and a launch, or two home
+     * opens) make it once.
+     */
+    private void ensureBare(Path cache) throws IOException {
+        synchronized (bareLocks.computeIfAbsent(cache, k -> new Object())) {
+            if (!Files.isDirectory(cache)) {
+                Files.createDirectories(cache.getParent());
+                git(cache.getParent(), "init", "-q", "--bare",
+                        cache.toString());
+            }
+        }
+    }
+
     private Path checkoutHome(String ws, String homeId, String base,
             String repoKey, Hosted h)
             throws IOException {
         Path cache = dir.resolve("cache").resolve(repoKey + ".git");
-        if (!Files.isDirectory(cache)) {
-            Files.createDirectories(cache.getParent());
-            git(cache.getParent(), "init", "-q", "--bare",
-                    cache.toString());
-        }
+        ensureBare(cache);
         var remote = Remote.home(ws, homeId, null);
         String prefix = remote.prefix();
         git(cache, "fetch", "-q", "--no-tags", remote.url(),
@@ -2586,11 +2599,7 @@ final class MachineRunner {
             String commit = (String) pin.get("commit");
             setupOutput(a, seq++, "Fetching " + path + "\u2026\n");
             Path cache = dir.resolve("modules").resolve(key + ".git");
-            if (!Files.isDirectory(cache)) {
-                Files.createDirectories(cache.getParent());
-                git(cache.getParent(), "init", "-q", "--bare",
-                        cache.toString());
-            }
+            ensureBare(cache);
             var remote = new Remote(ws, agentId, key);
             String ref = remote.prefix() + "base";
             try {
@@ -2904,11 +2913,7 @@ final class MachineRunner {
                   String repoKey)
             throws IOException {
         Path cache = dir.resolve("cache").resolve(repoKey + ".git");
-        if (!Files.isDirectory(cache)) {
-            Files.createDirectories(cache.getParent());
-            git(cache.getParent(), "init", "-q", "--bare",
-                    cache.toString());
-        }
+        ensureBare(cache);
         String url = new Remote(ws, agentId).url();
         String prefix = "refs/intent/ws/" + ws + "/agents/" + agentId + "/";
         git(cache, "fetch", "-q", "--no-tags", url,

@@ -18,6 +18,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.Version;
@@ -327,6 +329,88 @@ final class CloudStarts {
             agents.setCloudEntry(ws, agentId, entryId,
                     (String) picked.getValue().get("name"));
         }
+        // The workspace's cloud home of this entry that runs nowhere yet: this sandbox becomes it.
+        var homes = agents.homesOf();
+        var home = homes == null ? null : homes.claimable(ws, entryId);
+        if (home != null) {
+            homes.markStarting(ws, home.homeId());
+        }
+        String entry = entryId;
+        var made = new String[1];
+        try {
+            startSandbox(
+                    ws,
+                    agentId,
+                    entryId,
+                    step -> agents.cloudStep(ws, agentId, step),
+                    name -> machineName(name, agents.agentName(agentId)),
+                    machineId -> {
+                        made[0] = machineId;
+                        if (home != null) {
+                            homes.take(ws, home.homeId(), machineId);
+                        }
+                        agents.cloudLink(ws, agentId, machineId,
+                                (String) cloud.find(entry).get("name"));
+                    });
+        } catch (RuntimeException e) {
+            if (home != null) {
+                homes.startFailed(ws, home.homeId());
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * {@code start_home}: a home-only sandbox (no agent) that becomes the
+     * workspace's cloud home {@code homeId}; its start registers under {@code
+     * home-<ws>}.
+     */
+    boolean homeStartInFlight(String ws) {
+        var f = starts.get("home-" + ws);
+        return f != null && !f.isDone();
+    }
+
+    CompletableFuture<Void> startHome(String ws, String homeId, String entryId) {
+        String startKey = "home-" + ws;
+        var fresh = new CompletableFuture<Void>();
+        var running = starts.putIfAbsent(startKey, fresh);
+        if (running != null) {
+            return running;
+        }
+        var homes = agents.homesOf();
+        homes.markStarting(ws, homeId);
+        Thread.ofVirtual()
+                .name("cloud-home-" + ws)
+                .start(() -> {
+                    try {
+                        if (cloud.find(entryId) == null) {
+                            throw CloudMachines.notConfigured(entryId);
+                        }
+                        startSandbox(ws, startKey, entryId, step -> {},
+                                name -> machineName(name, "home"), machineId -> {
+                                    if (!homes.take(ws, homeId, machineId)) {
+                                        throw CloudMachines.unavailable("api-error", true, null, "another start became the home first", entryId);
+                                    }
+                                });
+                        fresh.complete(null);
+                    } catch (RuntimeException e) {
+                        LOG.warning("cloud home: the sandbox did not start");
+                        homes.startFailed(ws, homeId);
+                        fresh.completeExceptionally(e);
+                    } finally {
+                        starts.remove(startKey, fresh);
+                    }
+                });
+        return fresh;
+    }
+
+    /**
+     * One sandbox start for {@code owner} (an agent id, or a home-only start's
+     * key): create, bootstrap, add the machine row, then {@code linked} with
+     * its id. The sandbox (and row) are deleted when a later step fails.
+     */
+    private void startSandbox(String ws, String owner, String entryId,
+            Consumer<String> step, UnaryOperator<String> rowName, Consumer<String> linked) {
         var saved = cloud.find(entryId);
         String key = saved == null ? null : cloud.savedKey(entryId);
         if (saved == null || key == null) {
@@ -339,12 +423,12 @@ final class CloudStarts {
         var metadata = new LinkedHashMap<String, String>();
         metadata.put("intentBackendId", store.daemonId());
         metadata.put("workspaceId", ws);
-        metadata.put("agentId", agentId);
+        metadata.put("agentId", owner);
         metadata.put("intentEntryId", entryId);
         metadata.put("intentdVersion", Version.DAEMON);
         Sandbox sandbox;
         try {
-            sandbox = client.create(template, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(agentId));
+            sandbox = client.create(template, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(owner));
         } catch (RpcException e) {
             if (e.data() instanceof Map<?, ?> d && "key-rejected".equals(d.get("reason"))) {
                 cloud.noteKeyRejected(entryId);
@@ -353,9 +437,9 @@ final class CloudStarts {
         }
         String machineId = null;
         try {
-            agents.cloudStep(ws, agentId, "starting-daemon");
+            step.accept("starting-daemon");
             var minted = bootstrap(client, sandbox);
-            agents.cloudStep(ws, agentId, "connecting");
+            step.accept("connecting");
             machineId = (String) minted.get("machineId");
             var row = new LinkedHashMap<String, Object>();
             row.put("provider", CloudMachines.E2B);
@@ -365,7 +449,7 @@ final class CloudStarts {
             row.put("template", template);
             row.put("size", size);
             row.put("startedBy", startedBy());
-            row.put("agentId", agentId);
+            row.put("agentId", owner);
             row.put("workspaceId", ws);
             String now = Ids.now();
             row.put("startedAt", now);
@@ -376,7 +460,7 @@ final class CloudStarts {
             machines.addMachine(
                     new AddParams(
                             machineId,
-                            machineName(entryName, agents.agentName(agentId)),
+                            rowName.apply(entryName),
                             hosts,
                             (Integer) minted.get("port"),
                             (String) minted.get("tcAddress"),
@@ -388,7 +472,7 @@ final class CloudStarts {
                 // cloudMachines.remove ran meanwhile: nothing would be left to delete this sandbox.
                 throw CloudMachines.notConfigured(entryId);
             }
-            agents.cloudLink(ws, agentId, machineId, entryName);
+            linked.accept(machineId);
         } catch (RuntimeException e) {
             if (machineId != null) {
                 agents.dropCloudRow(machineId);
@@ -1104,6 +1188,10 @@ final class CloudStarts {
         var r = row(machineId);
         String ws = r == null ? "" : String.valueOf(cloudOf(r).get("workspaceId"));
         agents.unlinkAgentsOf(machineId, error);
+        var homes = agents.homesOf();
+        if (homes != null) {
+            homes.sandboxRemoved(machineId);
+        }
         agents.dropCloudRow(machineId);
         cloud.events().publish("cloudMachine:changed", ws, Map.of("machineId", machineId, "removed", true));
     }
