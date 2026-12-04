@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -34,7 +35,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -49,10 +52,12 @@ import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Failure;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
+import dev.intentapp.intentd.service.AgentRuntime.ProviderReturnHooks;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.Pagination.Newest;
+import dev.intentapp.intentd.service.ProviderReturn.State;
 import dev.intentapp.intentd.service.WorkspaceService.InitialAgents;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
@@ -1859,7 +1864,366 @@ public final class AgentService {
             return providers.resolveLocalProfileEnv(ref);
         };
         runtime.profileProcess = providers::registerProcess;
+        runtime.quotaFailover = this::switchForQuota;
+        runtime.providerReturn = new ProviderReturnHooks() {
+            @Override
+            public void begin(String agentId) {
+                beginProviderReturn(agentId);
+            }
+
+            @Override
+            public void announce(String workspaceId, String agentId) {
+                announceProviderReturn(workspaceId, agentId);
+            }
+
+            @Override
+            public void working(String agentId, String provider, Instant attemptStarted) {
+                var pr = providers;
+                if (pr != null && provider != null && !provider.isBlank()) {
+                    pr.quotaCache.markWorking(pr.liveActivation.processRead(agentId, provider), attemptStarted, Instant.now());
+                }
+            }
+        };
         providers.agentUpdated = (ws, data) -> events.publishAgent("agent:updated", ws, (String) data.get("agentId"), data);
+    }
+
+    /**
+     * {@code candidate_walk}: the {@code backup} profiles of {@code current}'s
+     * base in saved order, then the conversation's {@code home} (same base,
+     * still saved, not itself a backup), taken in a cycle starting after
+     * {@code current}, skipping it and every tried reference.
+     */
+    static List<String> candidateWalk(String current, List<String> tried, List<String> backups,
+            String home, List<String> savedRefs) {
+        var rotation = new ArrayList<>(backups);
+        if (home != null) {
+            int at = current.indexOf('@');
+            String base = at < 0 ? current : current.substring(0, at);
+            int hat = home.indexOf('@');
+            String homeBase = hat < 0 ? home : home.substring(0, hat);
+            boolean exists = hat < 0 || savedRefs.contains(home);
+            if (homeBase.equals(base) && exists && !rotation.contains(home)) {
+                rotation.add(home);
+            }
+        }
+        var out = new ArrayList<String>();
+        int start = rotation.indexOf(current) + 1;
+        for (int offset = 0; offset < rotation.size(); offset++) {
+            String candidate = rotation.get((start + offset) % rotation.size());
+            if (!candidate.equals(current) && !tried.contains(candidate)) {
+                out.add(candidate);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * {@code next_candidate_avoiding}: the first candidate the shared quota
+     * cache does not mark exhausted, else the first (a mark is advisory).
+     */
+    static String nextCandidateAvoiding(List<String> walk, List<String> exhausted) {
+        if (walk.isEmpty()) {
+            return null;
+        }
+        for (String c : walk) {
+            if (!exhausted.contains(c)) {
+                return c;
+            }
+        }
+        return walk.getFirst();
+    }
+
+    private static String baseOf(String selection) {
+        int at = selection.indexOf('@');
+        return at < 0 ? selection : selection.substring(0, at);
+    }
+
+    /**
+     * {@code try_quota_failover}: a turn that failed for quota marks its
+     * configuration exhausted for every conversation, then (while the session
+     * still carries the failed attempt's identity: a user switch always wins)
+     * moves the agent onto the next candidate of its rotation (backups of its
+     * own base in saved order, then home), preferring unmarked ones. Null when
+     * nothing moved (no candidate left, base disabled, identity changed, a
+     * remote agent); when home rejected a return with nothing left, the return
+     * timer moves to the reported reset or the next backoff step.
+     */
+    String switchForQuota(Session s, List<String> tried, String error) {
+        var pr = providers;
+        if (pr == null || s.provider == null || s.provider.isBlank()) {
+            return null;
+        }
+        Instant now = Instant.now();
+        Instant reported = ProviderReturn.parseResetTime(error, now, ZoneId.systemDefault());
+        // Every other conversation learns of the spent quota now, whether or not this one moves.
+        pr.quotaCache.markExhausted(pr.liveActivation.processRead(s.id, s.provider), reported, now);
+        var current = load(s.id);
+        if (current == null
+                || current.provider == null
+                || !current.provider.equals(s.provider)
+                || !Objects.equals(current.model, s.model)) {
+            return null;
+        }
+        if (runtime.remoteHost != null && runtime.remoteHost.placed(s.id)) {
+            return null; // Port difference: a remote agent's failover is not ported.
+        }
+        String from = current.provider;
+        if (providerDisabled(baseOf(from))) {
+            return null;
+        }
+        if (!tried.contains(from)) {
+            tried.add(from);
+        }
+        State state = ProviderReturn.read(current.metadata);
+        var walk = candidateWalk(from, tried, pr.backupRefs(baseOf(from)),
+                state == null ? null : state.home, pr.savedRefs());
+        String target = nextCandidateAvoiding(walk, pr.quotaCache.exhausted(now));
+        if (target == null) {
+            if (state != null && state.home.equals(from)) {
+                var failedReturn = ProviderReturn.onFailedReturn(state, reported, now);
+                store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)), updated_at = ? WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ?",
+                        Json.write(failedReturn.toJson()), Ids.now(), s.id, current.workspaceId, from, current.model));
+            }
+            return null;
+        }
+        tried.add(target);
+        var next = ProviderReturn.onSwitch(state, from, target, reported, now);
+        return landQuotaSwitch(current, target, next, false) ? target : null;
+    }
+
+    /**
+     * {@code switch_provider_for_quota}'s landing: the target and the return
+     * state in one compare-and-set on provider and model ({@code
+     * yieldToManualChoice}: also not when a manual choice was saved since),
+     * then {@code agent:updated} and one {@code provider_failover} row.
+     */
+    private boolean landQuotaSwitch(Session current, String target, State next,
+            boolean yieldToManualChoice) {
+        var pr = providers;
+        String from = current.provider;
+        String now = Ids.now();
+        String manualGuard = yieldToManualChoice ? " AND (metadata IS NULL OR NOT json_valid(metadata) OR json_extract(metadata, '$.manualChoice') IS NULL)" : "";
+        int landed = store.tx(db -> store.exec(db, "UPDATE agent_session SET provider = ?, metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)), updated_at = ? WHERE id = ? AND workspace_id = ? AND provider = ? AND model IS ?" + manualGuard,
+                target, Json.write(next.toJson()), now, current.id, current.workspaceId, from, current.model));
+        if (landed == 0) {
+            return false;
+        }
+        Logger.getLogger(AgentService.class.getName()).info("provider quota exhausted; switching to backup profile: agent " + current.id + " " + from + " -> " + target);
+        returnAnnouncements.remove(current.id);
+        if (next.returning != null) {
+            returnAnnouncements.add(current.id);
+        }
+        String model = current.model == null || current.model.isEmpty()
+                ? null
+                : current.model;
+        var updated = new LinkedHashMap<String, Object>();
+        updated.put("agentId", current.id);
+        updated.put("modelId", model);
+        updated.put("providerId", target);
+        events.publishSession("agent:updated", current.workspaceId, current.id, updated);
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", pr.readableSelection(from) + " ran out of quota. Switched to the backup " + pr.readableSelection(target) + ".");
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put("type", "provider_failover");
+        meta.put("fromProvider", from);
+        meta.put("toProvider", target);
+        meta.put("model", model);
+        meta.put("reason", QuotaErrors.QUOTA_EXCEEDED_ERROR_CODE);
+        try {
+            var message = runtime.appendMessage(current.id, "msg-" + UUID.randomUUID(), "system", blocks, meta,
+                    Ids.now());
+            runtime.publishMessageEvents(current.workspaceId, current.id, message, null);
+        } catch (RuntimeException e) {
+            Logger.getLogger(AgentService.class.getName()).warning("failed to persist provider failover notice: " + e.getMessage());
+        }
+        return true;
+    }
+
+    /**
+     * {@code avoid_exhausted_provider}: a turn whose configuration the shared
+     * cache marks out of quota starts on the first unmarked candidate instead
+     * (the backup gets the message itself); with every candidate marked it
+     * tries its own.
+     */
+    void avoidExhaustedProvider(String agentId) {
+        var pr = providers;
+        var s = load(agentId);
+        if (pr == null
+                || s == null
+                || s.provider == null
+                || s.provider.isBlank()) {
+            return;
+        }
+        Instant now = Instant.now();
+        Instant until = pr.quotaCache.exhaustedUntil(s.provider, now);
+        if (until == null || (runtime.remoteHost != null && runtime.remoteHost.placed(agentId))) {
+            return;
+        }
+        if (providerDisabled(baseOf(s.provider))) {
+            return;
+        }
+        State state = ProviderReturn.read(s.metadata);
+        var exhausted = pr.quotaCache.exhausted(now);
+        String target = null;
+        for (String c : candidateWalk(s.provider, List.of(), pr.backupRefs(baseOf(s.provider)),
+                state == null ? null : state.home, pr.savedRefs())) {
+            if (!exhausted.contains(c)) {
+                target = c;
+                break;
+            }
+        }
+        if (target == null) {
+            return;
+        }
+        var next = ProviderReturn.onSkip(state, s.provider, target, until, now);
+        landQuotaSwitch(s, target, next, true);
+    }
+
+    /**
+     * The session metadata as a JSON object for json_set (a non-object is kept
+     * under priorNonObjectMetadata).
+     */
+    static final String METADATA_OBJECT = "CASE WHEN metadata IS NULL OR NOT json_valid(metadata) THEN '{}' " + "WHEN json_type(metadata) = 'object' THEN metadata ELSE json_object('priorNonObjectMetadata', json(metadata)) END";
+
+    /** Agents whose current message is a return home not yet announced. */
+    private final Set<String> returnAnnouncements = ConcurrentHashMap.newKeySet();
+
+    /**
+     * {@code begin_provider_return} / {@code return_home_if_due}: at the start
+     * of a new turn an earlier unaccepted return is over; a pending manual
+     * choice is consumed (its first turn tries it); an agent already on home
+     * while away is a return attempt (rotation); otherwise a due return moves
+     * the agent onto home (compare-and-set, {@code agent:updated}) and arms the
+     * announcement.
+     */
+    void beginProviderReturn(String agentId) {
+        returnAnnouncements.remove(agentId);
+        var s = load(agentId);
+        if (s == null) {
+            return;
+        }
+        Map<?, ?> md = s.metadata instanceof Map<?, ?> m ? m : Map.of();
+        if (md.get("manualChoice") instanceof String token) {
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_remove(metadata, '$.manualChoice') WHERE id = ? AND json_valid(metadata) AND json_extract(metadata, '$.manualChoice') = ?",
+                    agentId, token));
+            return;
+        }
+        returnHomeIfDue(s);
+        avoidExhaustedProvider(agentId);
+    }
+
+    /** {@code return_home_if_due_from}. */
+    private void returnHomeIfDue(Session s) {
+        String agentId = s.id;
+        State state = ProviderReturn.read(s.metadata);
+        if (state == null || s.provider == null || s.provider.isBlank()) {
+            return;
+        }
+        if (s.provider.equals(state.home)) {
+            if (state.returning == null) {
+                state.returning = "rotation";
+            }
+            int landed = store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)) WHERE id = ? AND provider = ? AND model IS ?",
+                    Json.write(state.toJson()), agentId, s.provider, s.model));
+            if (landed > 0) {
+                returnAnnouncements.add(agentId);
+            }
+            return;
+        }
+        var pr = providers;
+        Instant nowInstant = Instant.now();
+        // Home known working again goes back now; a due return to a home still marked out of quota waits.
+        if (pr == null || !pr.quotaCache.isKnownWorking(state.home)) {
+            if (!ProviderReturn.returnDue(state, nowInstant)) {
+                return;
+            }
+            if (pr != null && pr.quotaCache.isExhausted(state.home, nowInstant)) {
+                return;
+            }
+        }
+        int hat = state.home.indexOf('@');
+        String homeBase = hat < 0 ? state.home : state.home.substring(0, hat);
+        if ((pr != null && pr.replacementReason(state.home) != null) || providerDisabled(homeBase)) {
+            // Home is no longer available: stay on the current provider.
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_remove(metadata, '$." + ProviderReturn.METADATA_KEY + "') WHERE id = ? AND json_valid(metadata)", agentId));
+            return;
+        }
+        if (runtime.remoteHost != null && runtime.remoteHost.placed(agentId)) {
+            return;
+        }
+        String current = s.provider;
+        state.awayOn = current;
+        state.returning = "timer";
+        int landed = store.tx(db -> store.exec(db, "UPDATE agent_session SET provider = ?, metadata = json_set(" + METADATA_OBJECT + ", '$." + ProviderReturn.METADATA_KEY + "', json(?)), updated_at = ? WHERE id = ? AND provider = ? AND model IS ? AND (metadata IS NULL OR NOT json_valid(metadata) OR json_extract(metadata, '$.manualChoice') IS NULL)",
+                state.home, Json.write(state.toJson()), Ids.now(), agentId, current, s.model));
+        if (landed == 0) {
+            return;
+        }
+        var updated = new LinkedHashMap<String, Object>();
+        updated.put("agentId", agentId);
+        updated.put("modelId",
+                s.model == null || s.model.isEmpty()
+                        ? null
+                        : s.model);
+        updated.put("providerId", state.home);
+        events.publishSession("agent:updated", s.workspaceId, agentId, updated);
+        returnAnnouncements.add(agentId);
+    }
+
+    /**
+     * {@code announce_provider_return_if_pending}: home accepted the turn —
+     * the state is cleared and a timed return gets its {@code
+     * provider_returned} notice.
+     */
+    void announceProviderReturn(String workspaceId, String agentId) {
+        if (!returnAnnouncements.remove(agentId)) {
+            return;
+        }
+        var s = load(agentId);
+        if (s == null) {
+            return;
+        }
+        State state = ProviderReturn.read(s.metadata);
+        if (state == null
+                || state.returning == null
+                || s.provider == null
+                || !s.provider.equals(state.home)) {
+            return;
+        }
+        store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_remove(metadata, '$." + ProviderReturn.METADATA_KEY + "') WHERE id = ? AND json_valid(metadata)", agentId));
+        if (!"timer".equals(state.returning)) {
+            return;
+        }
+        var pr = providers;
+        Function<String, String> label = sel -> pr == null ? sel : pr.readableSelection(sel);
+        var block = new LinkedHashMap<String, Object>();
+        block.put("type", "text");
+        block.put("text", "Quota on "
+                + label.apply(state.home)
+                + " has reset. Switched back from "
+                + label.apply(state.awayOn)
+                + ".");
+        var blocks = new ArrayList<Map<String, Object>>();
+        blocks.add(block);
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put("type", ProviderReturn.RETURNED_NOTICE_TYPE);
+        meta.put("fromProvider", state.awayOn);
+        meta.put("toProvider", state.home);
+        meta.put("model",
+                s.model == null || s.model.isEmpty()
+                        ? null
+                        : s.model);
+        meta.put("reason", ProviderReturn.QUOTA_RESET_REASON);
+        try {
+            var message = runtime.appendMessage(agentId, "msg-" + UUID.randomUUID(), "system", blocks, meta,
+                    Ids.now());
+            runtime.publishMessageEvents(workspaceId, agentId, message, null);
+        } catch (RuntimeException e) {
+            Logger.getLogger(AgentService.class.getName()).warning("failed to persist provider returned notice: " + e.getMessage());
+        }
     }
 
     /** The provider profiles (set by {@link #useApps}); null in tests. */
@@ -3724,6 +4088,8 @@ public final class AgentService {
                             ? new LinkedHashMap<>((Map<String, Object>) m)
                             : new LinkedHashMap<>();
                     doc.put("manualChoice", choice);
+                    // A manual choice is the new home provider: a pending return is dropped (§5.54).
+                    doc.remove(ProviderReturn.METADATA_KEY);
                     store.exec(
                             db,
                             "UPDATE agent_session SET " + "reasoning_effort = CASE WHEN reasoning_effort_auto = 1 AND model IS NOT ? THEN NULL ELSE reasoning_effort END, " + "reasoning_effort_auto = CASE WHEN reasoning_effort_auto = 1 AND model IS NOT ? THEN 0 ELSE reasoning_effort_auto END, " + "model = ?, provider = ?, updated_at = ?, metadata = ?, resolved_model = NULL WHERE id = ? AND workspace_id = ?",

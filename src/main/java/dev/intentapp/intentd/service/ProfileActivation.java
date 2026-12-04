@@ -186,4 +186,50 @@ final class ProfileActivation {
         LiveProcess p = live.get(agentId);
         return p != null && stale(p);
     }
+
+    /**
+     * {@code SettingsRead}: what a run read of a configuration's settings when
+     * it started — no settings (a bare id that carries none), a fingerprint, or
+     * untracked (a process this daemon did not see start).
+     */
+    record SettingsRead(String selection, String kind, String fingerprint) {
+        static final String NO_SETTINGS = "none";
+        static final String FINGERPRINT = "fingerprint";
+        static final String UNTRACKED = "untracked";
+    }
+
+    /**
+     * {@code process_read}: the settings {@code agentId}'s live process runs
+     * for {@code selection}.
+     */
+    synchronized SettingsRead processRead(String agentId, String selection) {
+        String profileId = profileIdOf(selection);
+        if (profileId == null) {
+            return new SettingsRead(selection, SettingsRead.NO_SETTINGS, null);
+        }
+        LiveProcess p = live.get(agentId);
+        if (p != null && p.profileId().equals(profileId)) {
+            return new SettingsRead(selection, SettingsRead.FINGERPRINT, p.fingerprint());
+        }
+        return new SettingsRead(selection, SettingsRead.UNTRACKED, null);
+    }
+
+    /**
+     * {@code is_current}: false once an edit moved the saved fingerprint away
+     * from the one read, or the profile was deleted.
+     */
+    synchronized boolean isCurrent(SettingsRead read) {
+        String profileId = profileIdOf(read.selection());
+        if (profileId == null) {
+            return true;
+        }
+        if (deleted.contains(profileId)) {
+            return false;
+        }
+        if (!SettingsRead.FINGERPRINT.equals(read.kind())) {
+            return true;
+        }
+        String saved = this.saved.get(profileId);
+        return saved == null || saved.equals(read.fingerprint());
+    }
 }

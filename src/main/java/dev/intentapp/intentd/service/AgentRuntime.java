@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -112,6 +113,43 @@ final class AgentRuntime {
     }
 
     volatile ProfileProcess profileProcess = (w, a, r, f) -> null;
+
+    /**
+     * Quota failover ({@code try_quota_failover}): moves the agent of a turn
+     * that failed for quota onto the next untried backup and returns the new
+     * selection, or null when nothing moved. {@code tried} is the turn's chain.
+     */
+    interface QuotaFailover {
+        String trySwitch(Session s, List<String> tried, String error);
+    }
+
+    volatile QuotaFailover quotaFailover = (s, tried, error) -> null;
+
+    /** The timed return to the home provider (provider_return.rs). */
+    interface ProviderReturnHooks {
+        /** {@code begin_provider_return} at the start of a new turn. */
+        void begin(String agentId);
+
+        /** {@code announce_provider_return_if_pending} once home accepted the turn. */
+        void announce(String workspaceId, String agentId);
+
+        /** {@code note_provider_working}: the attempt produced output. */
+        void working(String agentId, String provider, Instant attemptStarted);
+    }
+
+    volatile ProviderReturnHooks providerReturn = new ProviderReturnHooks() {
+        @Override
+        public void begin(String agentId) {}
+
+        @Override
+        public void announce(String workspaceId, String agentId) {}
+
+        @Override
+        public void working(String agentId, String provider, Instant attemptStarted) {}
+    };
+
+    /** Per-agent failover chain of the user turn in flight (references tried). */
+    private final Map<String, List<String>> failoverChains = new ConcurrentHashMap<>();
 
     /** The RPC router the workspace_api bindings call into. */
     volatile Router router;
@@ -632,6 +670,12 @@ final class AgentRuntime {
 
         /** The §5.5b worker generation of this outer connection. */
         String workerGeneration;
+
+        /**
+         * The provider selection the process started with (null: not tracked,
+         * e.g. remote).
+         */
+        String provider;
     }
 
     static final class Failure extends RuntimeException {
@@ -657,7 +701,13 @@ final class AgentRuntime {
     private Live ensureLive(Session s) {
         Live existing = live.get(s.id);
         if (existing != null && existing.process.isAlive() && !existing.conn.stdoutClosed()) {
-            return existing;
+            if (existing.provider == null || Objects.equals(existing.provider, s.provider)) {
+                return existing;
+            }
+            // The selection changed since the process started (a provider or profile switch, a
+            // quota failover): the process read the other configuration's settings and owns its
+            // native session, so it is replaced and the new session gets the history replay.
+            forceRecreate.add(s.id);
         }
         if (existing != null) {
             McpService.reapProcess(existing.process);
@@ -677,7 +727,9 @@ final class AgentRuntime {
             throw DaemonMode.refusal("starting a local agent");
         }
         if (!"mock".equals(s.provider)) {
-            return launchProvider(s);
+            Live started = launchProvider(s);
+            started.provider = s.provider;
+            return started;
         }
         String script = System.getenv("MOCK_AGENT_SCRIPT_PATH");
         if (script == null) {
@@ -2330,9 +2382,32 @@ final class AgentRuntime {
         if (turnId != null) {
             currentTurns.put(s.id, turnId);
         }
+        failoverChains.put(s.id, new ArrayList<>());
         try {
+            // Timed return to the home provider at the start of every new turn (never on a redrive).
+            try {
+                providerReturn.begin(s.id);
+                Session fresh = loadSession.apply(s.id);
+                if (fresh != null) {
+                    s = fresh;
+                }
+            } catch (RuntimeException e) {
+                LOG.warning("provider return check failed: " + e.getMessage());
+            }
             outcome = turnBody(s, text, turnId);
+            // A quota failover swallowed the failed attempt: the same message runs again on the
+            // backup (bounded: every reference tried is never picked again for this turn).
+            while (outcome.equals("failover")) {
+                Session next = loadSession.apply(s.id);
+                if (next == null) {
+                    outcome = "failed";
+                    break;
+                }
+                s = next;
+                outcome = turnBody(s, text, turnId);
+            }
         } finally {
+            failoverChains.remove(s.id);
             if (turnId != null) {
                 currentTurns.remove(s.id, turnId);
             }
@@ -2361,11 +2436,35 @@ final class AgentRuntime {
         }
     }
 
+    /**
+     * {@code try_quota_failover} at a failed step: true when the agent moved
+     * onto a backup (the attempt is swallowed and redriven).
+     */
+    private boolean failover(Session s, String error) {
+        List<String> tried = failoverChains.get(s.id);
+        if (tried == null || !QuotaErrors.messageIsQuotaExceeded(error)) {
+            return false;
+        }
+        try {
+            return quotaFailover.trySwitch(s, tried, error) != null;
+        } catch (RuntimeException e) {
+            LOG.warning("quota failover failed: " + e.getMessage());
+            return false;
+        }
+    }
+
     private String turnBody(Session s, String text, String turnId) {
+        // A failover redrive sends the same message with the same attachments and hints.
+        var hintsBefore = pendingTurnOptions.get(s.id);
+        Instant attemptStarted = Instant.now();
+        var attachedBefore = pendingAttachments.get(s.id);
         Live l;
         try {
             l = ensureLive(s);
         } catch (Failure f) {
+            if (failover(s, f.getMessage())) {
+                return "failover";
+            }
             failed(s, f.getMessage(), turnId);
             return "failed";
         }
@@ -2447,18 +2546,39 @@ final class AgentRuntime {
                     // Cut by a graceful shutdown: left in flight for the next start's heal.
                     return "aborted";
                 }
+                boolean quotaClassifiable = "rpc".equals(f.kind) || "auth".equals(f.kind);
+                if (quotaClassifiable && failover(s, f.getMessage())) {
+                    if (hintsBefore != null) {
+                        pendingTurnOptions.put(s.id, hintsBefore);
+                    }
+                    if (attachedBefore != null) {
+                        pendingAttachments.put(s.id, attachedBefore);
+                    }
+                    turnBookkeeping(s, t, null, false);
+                    return "failover";
+                }
                 setStatus(s, "error", false, false);
                 if (pending != null) {
                     pending.attachments.finishTurn(s.id);
                 }
                 turnBookkeeping(s, t, null, false);
-                failed(s, f.getMessage(), turnId);
+                failed(s, f.getMessage(), turnId, quotaClassifiable);
                 return "failed";
             }
             if (!release(l, t)) {
                 return "aborted";
             }
             clearImportHandoff(s.id);
+            // A turn that went back to the home provider and completed there is home (§5.54): the
+            // provider_returned notice lands before the reply.
+            try {
+                if (!t.blocks.isEmpty() || t.text.length() > 0) {
+                    providerReturn.working(s.id, s.provider, attemptStarted);
+                }
+                providerReturn.announce(s.workspaceId, s.id);
+            } catch (RuntimeException e) {
+                LOG.warning("provider return announcement failed: " + e.getMessage());
+            }
             t.flushText();
             // Turn-end attachment drain (§7.1): registered question cards become trailing blocks.
             var trailing = new ArrayList<Map<String, Object>>();
@@ -2549,12 +2669,35 @@ final class AgentRuntime {
     }
 
     private void failed(Session s, String error, String turnId) {
+        failed(s, error, turnId, true);
+    }
+
+    /**
+     * {@code agent:failed}; a failure whose text classifies as a provider
+     * quota rejection ({@code quotaClassifiable}: a spawn failure's text, or a
+     * prompt failure that is an RPC or auth error) carries the additive {@code
+     * errorCode: "quota-exceeded"} and the {@code providerId} whose allowance
+     * ran out (omitted when unresolved).
+     */
+    private void failed(Session s, String error, String turnId,
+                        boolean quotaClassifiable) {
         lastFailure.put(s.id, error);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);
         data.put("error", error);
         if (turnId != null) {
             data.put("turnId", turnId);
+        }
+        if (quotaClassifiable && QuotaErrors.messageIsQuotaExceeded(error)) {
+            data.put("errorCode", QuotaErrors.QUOTA_EXCEEDED_ERROR_CODE);
+            String provider = s.provider != null && !s.provider.isEmpty()
+                    ? s.provider
+                    : setting.apply("model.defaultProvider") instanceof String d && !d.isEmpty()
+                            ? d
+                            : null;
+            if (provider != null) {
+                data.put("providerId", provider);
+            }
         }
         events.publishAgent("agent:failed", s.workspaceId, s.id, data);
     }

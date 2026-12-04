@@ -1001,6 +1001,9 @@ public final class ProviderService {
     /** The live-process activation registry (PROTOCOL §5.54 activation). */
     final ProfileActivation liveActivation = new ProfileActivation();
 
+    /** The shared quota state of configurations (§5.54 "Shared quota state"). */
+    final ProviderQuotaCache quotaCache = new ProviderQuotaCache(liveActivation);
+
     /**
      * Publishes {@code agent:updated} for an agent whose earlier-settings flag
      * flipped.
@@ -1402,6 +1405,8 @@ public final class ProviderService {
             }
             // Running processes keep the settings they started with; only the saved fingerprint moves.
             var activationChanges = envChanged ? liveActivation.savedChanged(profileId, env.fingerprint()) : null;
+            // Every saved edit resets the shared quota state before anyone reads the new revision.
+            quotaCache.forget(meta.ref());
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
@@ -1511,6 +1516,7 @@ public final class ProviderService {
             }
             forgetChoice(profileId);
             var activationChanges = liveActivation.savedChanged(profileId, null);
+            quotaCache.forget(reference);
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
@@ -1740,6 +1746,7 @@ public final class ProviderService {
             }
             String key = ProfileActivation.DEFAULT_KEY_PREFIX + base;
             var activationChanges = envChanged ? liveActivation.savedChanged(key, env.fingerprint()) : null;
+            quotaCache.forget(base);
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
@@ -1951,6 +1958,54 @@ public final class ProviderService {
         data.put("reason", reason);
         data.put("keys", new ArrayList<Object>(keys));
         return new RpcException(RpcException.INVALID_PARAMS, message, data);
+    }
+
+    /** Every saved profile reference. */
+    List<String> savedRefs() {
+        synchronized (mutation) {
+            return profiles == null ? List.of() : profiles.stream()
+                    .map(Meta::ref)
+                    .toList();
+        }
+    }
+
+    /**
+     * The {@code backup: true} profiles of {@code base}, in saved order
+     * (references).
+     */
+    List<String> backupRefs(String base) {
+        synchronized (mutation) {
+            if (profiles == null) {
+                return List.of();
+            }
+            return profiles.stream()
+                           .filter(m -> m.backup() && m.baseProvider().equals(base))
+                           .map(Meta::ref)
+                           .toList();
+        }
+    }
+
+    /**
+     * {@code readable_selection}: a bare id as is, a profile reference as
+     * {@code base (Name)}, or {@code base (removed profile)}.
+     */
+    String readableSelection(String selection) {
+        int at = selection.indexOf('@');
+        if (at < 0) {
+            return selection;
+        }
+        String base = selection.substring(0, at);
+        String id = selection.substring(at + 1);
+        synchronized (mutation) {
+            if (profiles != null) {
+                for (Meta m : profiles) {
+                    if (m.id().equals(id) && m.baseProvider().equals(base)) {
+                        return base + " (" + m.name() + ")";
+                    }
+                }
+            }
+        }
+        return base + " (removed profile)";
     }
 
     /** {@code reference_not_found}. */
