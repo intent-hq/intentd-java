@@ -194,7 +194,25 @@ public final class WorkspaceService {
     static volatile Predicate<String> backgroundTasksRunning;
 
     /** intentd's {@code Workspace} in serde's field order. */
+    /** The orchestrator's workspace homes, when remote machines are on. */
+    static volatile Homes homes;
+
+    /** The home chosen for the workspace this thread is creating. */
+    private static final ThreadLocal<Map<String, Object>> PENDING_HOME = new ThreadLocal<>();
+
     static Map<String, Object> toWire(WorkspaceRow w, Derived d, boolean slim) {
+        var m = toWireBase(w, d, slim);
+        var h = homes;
+        if (h != null && DaemonMode.orchestrator()) {
+            var home = h.wire(w.id());
+            if (home != null) {
+                m.put("home", home);
+            }
+        }
+        return m;
+    }
+
+    private static Map<String, Object> toWireBase(WorkspaceRow w, Derived d, boolean slim) {
         var m = new LinkedHashMap<String, Object>();
         m.put("id", w.id());
         m.put("title", w.title());
@@ -1075,6 +1093,10 @@ public final class WorkspaceService {
         String clonePathArg = createString(raw, "clonePath");
         PlainFolder.validateCreateShape(raw);
         refuseLocalFolderOnOrchestrator(plainFolder, isNewRepo, clonePathArg, worktreePath, path, repositoryPath);
+        // An orchestrator's workspace gets a home, chosen before any write (nodes.md "Choosing the home").
+        PENDING_HOME.set(DaemonMode.orchestrator() && homes != null
+                ? homes.choose()
+                : null);
         String prompt = null;
         Object agentPlan = null;
         Object rawAgent = raw.get("initialAgent");
@@ -1651,6 +1673,11 @@ public final class WorkspaceService {
                 removeDirIfEmpty(plain.path());
             }
             throw e;
+        }
+        var homeChoice = PENDING_HOME.get();
+        PENDING_HOME.remove();
+        if (homeChoice != null) {
+            homes.record(id, homeChoice);
         }
         Map<String, Object> workspace = toWire(inserted, null, false);
         writeMetadataFile(root, id, workspace);

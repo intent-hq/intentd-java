@@ -49,7 +49,7 @@ public final class Executor implements NodeEndpoints {
     /** The link versions this daemon speaks. */
     static final int PROTOCOL_MIN = 7;
 
-    static final int PROTOCOL_MAX = 18;
+    static final int PROTOCOL_MAX = 19;
     static final long DEFAULT_EXPIRES_SECS = 86_400;
     static final long MIN_EXPIRES_SECS = 300;
     static final long MAX_EXPIRES_SECS = 604_800;
@@ -783,6 +783,7 @@ public final class Executor implements NodeEndpoints {
             links.put(credentialId, link);
             bindings.put(credentialId, binding);
             runner.adoptHead(hello.get("headSession"), hello.get("leaseAgents"), protocol);
+            runner.adoptLeaseHomes(hello.get("leaseHomes"));
             link.start();
             runner.attach(link, counter(hello.get("ackedSeq")));
         }
@@ -864,6 +865,8 @@ public final class Executor implements NodeEndpoints {
             providers.add(row);
         }
         caps.put("providers", providers);
+        // nodeProtocol 19: whether this machine holds workspace homes (remoteAgents.allowHomes).
+        caps.put("homes", !Boolean.FALSE.equals(settings == null ? null : settings.effective("remoteAgents.allowHomes")));
         if (!disabled.isEmpty()) {
             caps.put("disabledProviders", disabled);
         }

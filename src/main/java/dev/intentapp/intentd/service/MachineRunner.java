@@ -130,6 +130,206 @@ final class MachineRunner {
      */
     private volatile String forgeToken;
 
+    // ---- workspace homes (nodeProtocol 19) ----
+    static final int HOMES_PROTOCOL = 19;
+    static final long HOME_WATCH_MS = 2_000;
+
+    /** The homes this machine holds, by homeId. */
+    final Map<String, Hosted> homes = new ConcurrentHashMap<>();
+
+    /** The homes of the newest bound hello's {@code leaseHomes}. */
+    private final Set<String> leaseHomes = ConcurrentHashMap.newKeySet();
+
+    void adoptLeaseHomes(Object lease) {
+        leaseHomes.clear();
+        if (lease instanceof List<?> rows) {
+            for (Object o : rows) {
+                if (o instanceof Map<?, ?> m && m.get("homeId") instanceof String id) {
+                    leaseHomes.add(id);
+                }
+            }
+        }
+    }
+
+    boolean allowHomes() {
+        return !Boolean.FALSE.equals(setting.apply("remoteAgents.allowHomes"));
+    }
+
+    static boolean validHomeOpen(Map<String, Object> f) {
+        return Set.of("type", "requestId", "workspaceId", "homeId", "baseCommit", "repoKey",
+                        "checkout", "restore")
+                        .containsAll(f.keySet())
+                && f.get("requestId") instanceof String
+                && f.get("workspaceId") instanceof String ws
+                && Remote.valid(ws)
+                && f.get("homeId") instanceof String id
+                && Remote.valid(id)
+                && f.get("baseCommit") instanceof String base
+                && base.matches("[0-9a-f]{40}|[0-9a-f]{64}")
+                && f.get("repoKey") instanceof String key
+                && key.matches("[A-Za-z0-9_.-]{1,128}")
+                && f.get("checkout") instanceof Map<?, ?>;
+    }
+
+    private static Map<String, Object> homeReply(Map<String, Object> f, String type) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", type);
+        reply.put("requestId", f.get("requestId"));
+        reply.put("workspaceId", f.get("workspaceId"));
+        reply.put("homeId", f.get("homeId"));
+        return reply;
+    }
+
+    /**
+     * {@code homeOpen}: make the workspace checkout owned by no agent, answer
+     * {@code ready} once it exists (after {@code setupStarted} when a setup
+     * script runs, after {@code setupFinished skipped} otherwise), then run
+     * the setup. A held home answers {@code ready} at once.
+     */
+    @SuppressWarnings("unchecked")
+    private void homeOpen(NodeLink l, Map<String, Object> f) {
+        String homeId = (String) f.get("homeId");
+        String ws = (String) f.get("workspaceId");
+        var reply = homeReply(f, "homeOpenReply");
+        if (!allowHomes()) {
+            reply.put("outcome", "failed");
+            reply.put("error", "node-home-unsupported: this machine does not hold workspace homes");
+            l.send(reply);
+            return;
+        }
+        leaseHomes.add(homeId);
+        var held = homes.get(homeId);
+        if (held != null && held.checkout != null && Files.isDirectory(held.checkout)) {
+            reply.put("outcome", "ready");
+            l.send(reply);
+            return;
+        }
+        var h = new Hosted(homeId, ws);
+        h.isHome = true;
+        Path checkout;
+        try {
+            checkout = checkoutHome(ws, homeId, (String) f.get("baseCommit"),
+                    (String) f.get("repoKey"), h);
+        } catch (IOException | RuntimeException e) {
+            reply.put("outcome", "failed");
+            reply.put("error", CHECKOUT + ": " + e.getMessage());
+            l.send(reply);
+            return;
+        }
+        h.checkout = checkout;
+        homes.put(homeId, h);
+        var spec = (Map<String, Object>) f.get("checkout");
+        var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
+        Path state = checkout.getParent().resolve("setup.state");
+        if (setup == null) {
+            finishSetup(h, state, "skipped", null, null);
+            reply.put("outcome", "ready");
+            l.send(reply);
+        } else {
+            runSetup(h, setup, state,
+                    () -> {
+                        reply.put("outcome", "ready");
+                        l.send(reply);
+                    });
+        }
+        watchHome(h);
+    }
+
+    /**
+     * The home checkout at {@code homes/<homeId>/checkout}, from {@code
+     * home/head} in the repository's cache.
+     */
+    private Path checkoutHome(String ws, String homeId, String base,
+            String repoKey, Hosted h)
+            throws IOException {
+        Path cache = dir.resolve("cache").resolve(repoKey + ".git");
+        if (!Files.isDirectory(cache)) {
+            Files.createDirectories(cache.getParent());
+            git(cache.getParent(), "init", "-q", "--bare",
+                    cache.toString());
+        }
+        var remote = Remote.home(ws, homeId, null);
+        String prefix = remote.prefix();
+        git(cache, "fetch", "-q", "--no-tags", remote.url(),
+                "+" + prefix + "head:" + prefix + "head");
+        h.cache = cache;
+        Path checkout = dir.resolve("homes")
+                           .resolve(homeId)
+                           .resolve("checkout");
+        if (Files.isDirectory(checkout.resolve(".git")) || Files.isRegularFile(checkout.resolve(".git"))) {
+            return checkout;
+        }
+        Files.createDirectories(checkout.getParent());
+        git(cache, "worktree", "add", "-q", "--detach",
+                checkout.toString(), base);
+        return checkout;
+    }
+
+    /**
+     * Pushes {@code home/head} about 2 s after HEAD moves (a commit in the home
+     * checkout).
+     */
+    private void watchHome(Hosted h) {
+        Thread.ofVirtual()
+                .name("home-watch-" + h.agentId)
+                .start(() -> {
+                    String last = headOf(h.checkout);
+                    while (homes.get(h.agentId) == h) {
+                        try {
+                            Thread.sleep(HOME_WATCH_MS);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        String now = headOf(h.checkout);
+                        if (now != null && !now.equals(last)) {
+                            last = now;
+                            push(h);
+                        }
+                    }
+                });
+    }
+
+    private String headOf(Path checkout) {
+        if (checkout == null) {
+            return null;
+        }
+        String head = run(checkout, gitEnv(), "git", "rev-parse", "--verify",
+                "-q", "HEAD");
+        return head == null ? null : head.strip();
+    }
+
+    /** {@code homePush}: both home refs now, one answer within 60 s. */
+    private void homePush(NodeLink l, Map<String, Object> f) {
+        var reply = homeReply(f, "homePushReply");
+        var h = homes.get(String.valueOf(f.get("homeId")));
+        if (h == null || !h.workspaceId.equals(f.get("workspaceId"))) {
+            reply.put("outcome", "failed");
+            reply.put("error", "node-home-unknown");
+        } else {
+            var pushed = CompletableFuture.supplyAsync(() -> push(h),
+                    r -> Thread.ofVirtual().start(r));
+            boolean ok;
+            try {
+                ok = pushed.get(FINAL_PUSH_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                ok = false;
+            }
+            reply.put("outcome", ok ? "pushed" : "failed");
+            if (ok) {
+                String head = headOf(h.checkout);
+                if (head != null) {
+                    reply.put("head", head);
+                }
+                if (h.lastWip != null) {
+                    reply.put("wip", h.lastWip);
+                }
+            } else {
+                reply.put("error", "node-push-failed: the home checkout could not be pushed in time");
+            }
+        }
+        l.send(reply);
+    }
+
     // ---- quick actions on the machine (nodeProtocol 18) ----
     static final int QUICK_ACTIONS_PROTOCOL = 18;
 
@@ -452,6 +652,18 @@ final class MachineRunner {
         /** The first turn's note on the GitHub branch, or null. */
         volatile String forgeNote;
 
+        /**
+         * A workspace home (nodeProtocol 19): {@code agentId} is the homeId,
+         * the checkout is the workspace's.
+         */
+        volatile boolean isHome;
+
+        /** A sharing agent's owner is a home ({@code owner} holds the homeId). */
+        volatile boolean ownerIsHome;
+
+        /** A home's last pushed wip commit. */
+        volatile String lastWip;
+
         /** {@code launch.forgeFetch.remoteUrl} (nodeProtocol 17), or null. */
         volatile String forgeFetch;
 
@@ -573,7 +785,7 @@ final class MachineRunner {
         var record = new LinkedHashMap<String, Object>();
         record.put("type", "journal");
         record.put("seq", Long.toString(++seq));
-        record.put("agentId", agent.agentId);
+        record.put(agent.isHome ? "homeId" : "agentId", agent.agentId);
         record.put("workspaceId", agent.workspaceId);
         if (turnId != null) {
             record.put("turnId", turnId);
@@ -944,6 +1156,20 @@ final class MachineRunner {
                 }
             }
             case "stop" -> stop(l, frame);
+            case "homeOpen" -> {
+                if (l.protocol < HOMES_PROTOCOL || !validHomeOpen(frame)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("home-open")
+                        .start(() -> homeOpen(l, frame));
+            }
+            case "homePush" -> {
+                if (l.protocol < HOMES_PROTOCOL || !Set.of("type", "requestId", "workspaceId", "homeId").equals(frame.keySet())) {
+                    return false;
+                }
+                Thread.ofVirtual().start(() -> homePush(l, frame));
+            }
             case "oneShot" -> {
                 if (l.protocol < QUICK_ACTIONS_PROTOCOL || !validOneShot(frame)) {
                     return false;
@@ -1149,6 +1375,52 @@ final class MachineRunner {
         boolean known = "mock".equals(provider) || ProviderService.provider(provider) != null;
         if (!known || providerDisabled.test(provider)) {
             exited(a, null, PROVIDER + ": provider \"" + provider + "\" is not available on this machine (unknown or disabled)");
+            return;
+        }
+        if (f.get("checkoutOf") instanceof Map<?, ?> homeRef) {
+            // A home-sharing agent (nodeProtocol 19): it works in that home checkout.
+            if (protocol() < HOMES_PROTOCOL
+                    || homeRef.size() != 2
+                    || !(homeRef.get("homeId") instanceof String homeId)
+                    || !(homeRef.get("workspaceId") instanceof String)
+                    || !Remote.valid(homeId)) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            var home = homes.get(homeId);
+            if (prepared != null
+                    || home == null
+                    || home.checkout == null
+                    || !Files.isDirectory(home.checkout)) {
+                exited(a, null, CHECKOUT + ": the home " + homeId + " is not on this machine");
+                return;
+            }
+            a.owner = homeId;
+            a.ownerIsHome = true;
+            a.checkout = home.checkout;
+            Thread.ofVirtual()
+                    .name("machine-launch-" + agentId)
+                    .start(() -> {
+                        // A launch that arrives while the home's setup runs waits for setupFinished.
+                        while (home.setupProcess != null) {
+                            try {
+                                Thread.sleep(200);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                        }
+                        try {
+                            spawn(a, provider, model, effort);
+                        } catch (RuntimeException | AcpConnection.Failure e) {
+                            if (a.process != null) {
+                                a.process.destroyForcibly();
+                            }
+                            exited(a, null, START + ": " + e.getMessage());
+                            return;
+                        }
+                        var started = body("started");
+                        started.put("baseCommit", base);
+                        journal(a, null, started);
+                    });
             return;
         }
         if (f.containsKey("checkoutOf")) {
@@ -1718,7 +1990,12 @@ final class MachineRunner {
         if (l != null) {
             var f = new LinkedHashMap<String, Object>();
             f.put("type", "setupOutput");
-            f.put("agentId", a.agentId);
+            if (a.isHome) {
+                f.put("workspaceId", a.workspaceId);
+                f.put("homeId", a.agentId);
+            } else {
+                f.put("agentId", a.agentId);
+            }
             f.put("seq", seq);
             f.put("data", data);
             l.send(f);
@@ -1730,10 +2007,16 @@ final class MachineRunner {
      * / setupFinished.
      */
     private void runSetup(Hosted a, Map<String, Object> setup, Path state) {
+        runSetup(a, setup, state, () -> {});
+    }
+
+    private void runSetup(Hosted a, Map<String, Object> setup, Path state,
+                          Runnable afterStarted) {
         writeState(state, "running");
         var started = body("setupStarted");
         started.put("startedAt", Ids.now());
         journal(a, null, started);
+        afterStarted.run();
         long timeout = setup.get("timeoutSecs") instanceof Long t && t > 0
                 ? t
                 : SETUP_TIMEOUT_SECS;
@@ -2214,7 +2497,7 @@ final class MachineRunner {
      */
     boolean push(Hosted agent) {
         // A sharing agent has no refs of its own: its checkout is pushed to the owner's.
-        Hosted a = agent.owner != null && agents.get(agent.owner) instanceof Hosted owner
+        Hosted a = agent.owner != null && (agent.ownerIsHome ? homes.get(agent.owner) : agents.get(agent.owner)) instanceof Hosted owner
                 ? owner
                 : agent;
         if (a.checkout == null) {
@@ -2249,8 +2532,24 @@ final class MachineRunner {
                     gitlinks.put(path, wip);
                 }
             }
-            pushRepo(a.checkout, new Remote(a.workspaceId, a.agentId),
-                    a.checkout.getParent().resolve("wip.index"), gitlinks);
+            String wip = pushRepo(
+                    a.checkout,
+                    a.isHome ? Remote.home(a.workspaceId, a.agentId, null) : new Remote(a.workspaceId, a.agentId),
+                    a.checkout.getParent().resolve("wip.index"),
+                    gitlinks);
+            if (a.isHome) {
+                // Each push of the home checkout is journaled for lastBackupAt.
+                a.lastWip = wip;
+                var pushed = body("homePushed");
+                String head = headOf(a.checkout);
+                if (head != null) {
+                    pushed.put("head", head);
+                }
+                if (wip != null) {
+                    pushed.put("wip", wip);
+                }
+                journal(a, null, pushed);
+            }
             return true;
         } catch (IOException ignored) {
             // The next turn pushes again.

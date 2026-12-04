@@ -1,0 +1,374 @@
+package dev.intentapp.intentd.service;
+
+import java.lang.System.Logger.Level;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * Workspace homes on an orchestrator (nodes.md "Workspace homes"; intentd
+ * {@code intent-svc-remote/src/homes.rs}): each workspace has one home, an
+ * exposed machine that holds the workspace's home checkout. The backend
+ * chooses it at {@code workspace.create} (the first listed machine online on
+ * nodeProtocol 19 whose report does not say {@code homes: false}), records it
+ * with a new {@code homeId}, seeds {@code home/head} and opens it with {@code
+ * homeOpen}; the machine's setup journal moves {@code home.setup} (in memory)
+ * and its {@code homePushed} records move {@code lastBackupAt}. Agents placed
+ * on the home's machine without an explicit checkout work in the home
+ * checkout.
+ *
+ * <p>Port differences: the initial agent's machine is not preferred (the list
+ * is walked); no cloud homes, moves, detach, imports, home calls, terminals or
+ * home runs yet; the home checkout gets no submodules; {@code workspace.get}
+ * carries no setup {@code output}.
+ */
+final class Homes {
+    static final int HOMES_PROTOCOL = 19;
+    static final long OPEN_WAIT_MS = 5 * 60_000L + 30_000L;
+
+    /** One workspace's home. */
+    record Home(
+            String workspaceId,
+            String homeId,
+            String nodeId,
+            String name,
+            String state,
+            String since,
+            String lastBackupAt,
+            boolean backupWarning) {}
+
+    private final Store store;
+    private final EventBus events;
+    private final RemoteAgents remote;
+    private final WorkspaceService workspaces;
+
+    /** {@code home.setup} by homeId, in memory (not persisted). */
+    private final Map<String, Map<String, Object>> setups = new ConcurrentHashMap<>();
+
+    Homes(Store store, EventBus events, RemoteAgents remote,
+          WorkspaceService workspaces) {
+        this.store = store;
+        this.events = events;
+        this.remote = remote;
+        this.workspaces = workspaces;
+    }
+
+    private static Home of(Map<String, Object> r) {
+        return new Home(
+                (String) r.get("workspace_id"),
+                (String) r.get("home_id"),
+                (String) r.get("node_id"),
+                (String) r.get("name"),
+                (String) r.get("state"),
+                (String) r.get("since"),
+                (String) r.get("last_backup_at"),
+                r.get("backup_warning") instanceof Long b && b != 0);
+    }
+
+    Home get(String ws) {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM workspace_home WHERE workspace_id = ?", ws));
+        return rows.isEmpty() ? null : of(rows.getFirst());
+    }
+
+    List<Home> onMachine(String nodeId) {
+        var out = new ArrayList<Home>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT * FROM workspace_home WHERE node_id = ? ORDER BY workspace_id", nodeId))) {
+            out.add(of(r));
+        }
+        return out;
+    }
+
+    /** {@code WorkspaceHome} for the workspace rows; null without a home. */
+    Map<String, Object> wire(String ws) {
+        var h = get(ws);
+        if (h == null) {
+            return null;
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("homeId", h.homeId());
+        if (h.nodeId() != null) {
+            m.put("nodeId", h.nodeId());
+        }
+        m.put("name", h.name());
+        m.put("state", h.state());
+        m.put("since", h.since());
+        if (h.lastBackupAt() != null) {
+            m.put("lastBackupAt", h.lastBackupAt());
+        }
+        if (h.backupWarning()) {
+            m.put("backupWarning", true);
+        }
+        var setup = setups.get(h.homeId());
+        if (setup != null) {
+            m.put("setup", new LinkedHashMap<>(setup));
+        }
+        return m;
+    }
+
+    private void changed(String ws) {
+        var home = wire(ws);
+        if (home == null) {
+            return;
+        }
+        var changes = new LinkedHashMap<String, Object>();
+        changes.put("home", home);
+        var data = new LinkedHashMap<String, Object>();
+        data.put("workspaceId", ws);
+        data.put("changes", changes);
+        events.publish("workspace:updated", ws, data);
+    }
+
+    // ---- choosing ------------------------------------------------------------------------------------
+
+    /**
+     * {@code choose_home}: the first listed machine that can be a home now;
+     * {@code machine-update-required} when only older ones are online, else
+     * {@code placement-unavailable} {@code no-agent-machine}. Before any write.
+     */
+    Map<String, Object> choose() {
+        String tooOld = null;
+        for (var key : remote.walkOrder()) {
+            if (!"machine".equals(key.get("kind"))) {
+                continue;
+            }
+            String nodeId = String.valueOf(key.get("nodeId"));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state != 'revoked'", nodeId));
+            if (rows.isEmpty() || !allowsHomes(rows.getFirst())) {
+                continue;
+            }
+            int protocol = remote.connectedProtocol(nodeId);
+            if (protocol < 0) {
+                continue;
+            }
+            if (protocol < HOMES_PROTOCOL) {
+                if (tooOld == null) {
+                    tooOld = String.valueOf(rows.getFirst().get("name"));
+                }
+                continue;
+            }
+            var fresh = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", nodeId));
+            if (fresh.isEmpty() || !allowsHomes(fresh.getFirst())) {
+                continue;
+            }
+            var home = new LinkedHashMap<String, Object>();
+            home.put("homeId", UUID.randomUUID().toString());
+            home.put("nodeId", nodeId);
+            home.put("name", fresh.getFirst().get("name"));
+            return home;
+        }
+        if (tooOld != null) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "machine-update-required");
+            data.put("machineName", tooOld);
+            data.put("update", "machine");
+            throw new RpcException(RpcException.INVALID_PARAMS, "machine-update-required: update Intent on " + tooOld + " to keep a workspace's files there", data);
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "placement-unavailable");
+        data.put("reason", "no-agent-machine");
+        data.put("retryable", false);
+        throw new RpcException(RpcException.INVALID_PARAMS, "placement-unavailable: Add a machine under Settings → Machines; agents on this backend only run on other machines.",
+                data);
+    }
+
+    static boolean allowsHomes(Map<String, Object> row) {
+        return !(row.get("capabilities_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> caps && Boolean.FALSE.equals(caps.get("homes")));
+    }
+
+    /**
+     * Records the chosen home of a new workspace, seeds {@code home/head} and
+     * opens it in the background.
+     */
+    void record(String ws, Map<String, Object> chosen) {
+        String homeId = (String) chosen.get("homeId");
+        String now = Ids.now();
+        store.tx(db -> store.exec(db, "INSERT OR REPLACE INTO workspace_home (workspace_id, home_id, node_id, name, state, since) VALUES (?, ?, ?, ?, 'attached', ?)",
+                ws, homeId, chosen.get("nodeId"), chosen.get("name"), now));
+        var setup = new LinkedHashMap<String, Object>();
+        setup.put("state", "pending");
+        setups.put(homeId, setup);
+        Thread.ofVirtual()
+                .name("home-open-" + ws)
+                .start(() -> open(ws));
+    }
+
+    /** The commit a home starts from: the workspace checkout's HEAD. */
+    private String base(String ws) {
+        Path repo = workspaces.repositoryPath(ws);
+        String head = repo == null ? null : RemoteAgents.git(repo, "rev-parse", "--verify", "HEAD");
+        return head == null ? null : head.strip();
+    }
+
+    /** {@code open_home}: send {@code homeOpen} and record how it ended. */
+    void open(String ws) {
+        var h = get(ws);
+        if (h == null || h.nodeId() == null || "moving".equals(h.state())) {
+            return;
+        }
+        var setup = setups.get(h.homeId());
+        if (setup != null && "failed".equals(setup.get("state"))) {
+            // A home whose open failed reports again.
+            setups.put(h.homeId(), new LinkedHashMap<>(Map.of("state", "pending")));
+            changed(ws);
+        }
+        String error;
+        try {
+            Path repo = workspaces.repositoryPath(ws);
+            String base = base(ws);
+            if (repo == null || base == null) {
+                throw new IllegalStateException("a workspace home needs a workspace with a git repository");
+            }
+            String headRef = "refs/intent/ws/" + ws + "/home/head";
+            if (RemoteAgents.git(repo, "rev-parse", "--verify", "-q", headRef) == null) {
+                RemoteAgents.git(repo, "update-ref", headRef, base);
+            }
+            String startFrom = RemoteAgents.git(repo, "rev-parse", "--verify", "-q", headRef);
+            var checkout = new LinkedHashMap<String, Object>();
+            checkout.put("submodules", List.of());
+            var setupFn = remote.setupSource;
+            var script = setupFn == null ? null : setupFn.apply(ws);
+            if (script != null) {
+                checkout.put("setup", script);
+            }
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "homeOpen");
+            frame.put("requestId", UUID.randomUUID().toString());
+            frame.put("workspaceId", ws);
+            frame.put("homeId", h.homeId());
+            frame.put("baseCommit", startFrom == null ? base : startFrom.strip());
+            frame.put("repoKey", remote.repoKey(ws));
+            frame.put("checkout", checkout);
+            var reply = remote.homeRequest(h.nodeId(), frame, OPEN_WAIT_MS);
+            if (reply == null) {
+                error = "the machine could not be reached";
+            } else if ("ready".equals(reply.get("outcome"))) {
+                var now = setups.get(h.homeId());
+                if (now == null || "pending".equals(now.get("state"))) {
+                    // Ready with nothing reported: the machine already held the checkout.
+                    setups.put(h.homeId(), new LinkedHashMap<>(Map.of("state", "completed")));
+                    changed(ws);
+                }
+                return;
+            } else {
+                error = reply.get("error") instanceof String e ? e : "node-checkout-failed: the home did not open";
+            }
+        } catch (RuntimeException e) {
+            error = String.valueOf(e.getMessage());
+        }
+        var failed = new LinkedHashMap<String, Object>();
+        failed.put("state", "failed");
+        failed.put("error", error);
+        setups.put(h.homeId(), failed);
+        changed(ws);
+        System.getLogger("intentd.homes").log(Level.WARNING, "the home of " + ws + " did not open: " + error);
+    }
+
+    /** {@code after_bind}: a 19+ bind opens each of the machine's homes again. */
+    void afterBind(String nodeId) {
+        for (var h : onMachine(nodeId)) {
+            Thread.ofVirtual().start(() -> open(h.workspaceId()));
+        }
+    }
+
+    /** {@code hello.leaseHomes}: the homes this backend expects on the machine. */
+    List<Object> leaseHomes(String nodeId) {
+        var out = new ArrayList<Object>();
+        for (var h : onMachine(nodeId)) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("workspaceId", h.workspaceId());
+            m.put("homeId", h.homeId());
+            out.add(m);
+        }
+        return out;
+    }
+
+    /**
+     * A home's journal record: setup moves {@code home.setup}, {@code
+     * homePushed} moves {@code lastBackupAt}; a record for a home that is not
+     * the workspace's current one is dropped.
+     */
+    @SuppressWarnings("unchecked")
+    void ingest(String nodeId, Map<String, Object> record) {
+        String ws = String.valueOf(record.get("workspaceId"));
+        String homeId = String.valueOf(record.get("homeId"));
+        var h = get(ws);
+        if (h == null
+                || !h.homeId().equals(homeId)
+                || !nodeId.equals(h.nodeId())
+                || !(record.get("body") instanceof Map<?, ?> b)) {
+            return;
+        }
+        var body = (Map<String, Object>) b;
+        switch (String.valueOf(body.get("kind"))) {
+            case "setupStarted" -> {
+                var s = new LinkedHashMap<String, Object>();
+                s.put("state", "running");
+                s.put("startedAt", body.get("startedAt") instanceof String t ? t : Ids.now());
+                setups.put(homeId, s);
+                changed(ws);
+            }
+            case "setupFinished" -> {
+                var s = new LinkedHashMap<String, Object>();
+                Object state = body.get("state");
+                s.put("state", state instanceof String st ? st : "completed");
+                var before = setups.get(homeId);
+                if (body.get("startedAt") == null && before != null && before.get("startedAt") != null) {
+                    s.put("startedAt", before.get("startedAt"));
+                }
+                for (String k : List.of("startedAt", "finishedAt", "exitCode", "error")) {
+                    if (body.get(k) != null) {
+                        s.put(k, body.get(k));
+                    }
+                }
+                setups.put(homeId, s);
+                changed(ws);
+            }
+            case "homePushed" -> {
+                store.tx(db -> store.exec(db, "UPDATE workspace_home SET last_backup_at = ?, backup_warning = 0 WHERE workspace_id = ? AND home_id = ?",
+                        Ids.now(), ws, homeId));
+                changed(ws);
+            }
+            default -> {
+                // Other home records are not ported yet.
+            }
+        }
+    }
+
+    /** Forgets the workspace's home (archive or delete): its in-memory setup goes. */
+    void forget(String ws) {
+        var h = get(ws);
+        if (h != null) {
+            setups.remove(h.homeId());
+        }
+    }
+
+    /**
+     * {@code home_checkout_for}: the homeId an agent placed on {@code nodeId}
+     * shares, or null: the workspace's home must be on that machine (not
+     * moving), the placement names no checkout, and the machine's link speaks
+     * nodeProtocol 19.
+     */
+    String shareFor(String ws, String nodeId, Object placement) {
+        if (!DaemonMode.orchestrator() || placement instanceof Map<?, ?> p && p.get("checkout") != null) {
+            return null;
+        }
+        var h = get(ws);
+        if (h == null || !nodeId.equals(h.nodeId()) || "moving".equals(h.state())) {
+            return null;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT node_protocol FROM exposed_machine WHERE id = ?", nodeId));
+        long protocol = rows.isEmpty() || !(rows.getFirst().get("node_protocol") instanceof Long v)
+                ? 0
+                : v;
+        return protocol >= HOMES_PROTOCOL ? h.homeId() : null;
+    }
+}

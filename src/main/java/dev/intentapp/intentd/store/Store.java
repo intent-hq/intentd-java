@@ -1570,6 +1570,19 @@ public final class Store implements AutoCloseable {
         """
         ALTER TABLE remote_agent ADD COLUMN checkout_of TEXT;
 """,
+        // Workspace homes (nodes.md "Workspace homes", nodeProtocol 19): one home per orchestrator workspace.
+        """
+        CREATE TABLE IF NOT EXISTS workspace_home (
+          workspace_id TEXT PRIMARY KEY,
+          home_id TEXT NOT NULL,
+          node_id TEXT,
+          name TEXT NOT NULL,
+          state TEXT NOT NULL,
+          since TEXT NOT NULL,
+          last_backup_at TEXT,
+          backup_warning INTEGER NOT NULL DEFAULT 0
+        );
+""",
     };
 
     /**

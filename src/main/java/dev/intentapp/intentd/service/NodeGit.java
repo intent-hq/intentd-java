@@ -79,7 +79,26 @@ final class NodeGit {
             *) refuse "not this session's ref" ;;
             esac
             case "$name" in
-            head|wip)
+            head)
+              # A home's head accepts a rewrite only with its pin at home/rewritten/<old sha> (nodeProtocol 19).
+              case "$prefix" in
+              */home/)
+                case "$old" in
+                *[!0]*)
+                  case "$new" in
+                  *[!0]*)
+                    if ! git merge-base --is-ancestor "$old" "$new" 2>/dev/null; then
+                      git update-ref "${prefix}rewritten/$old" "$old" "" || refuse "could not pin the rewritten head"
+                    fi
+                    ;;
+                  esac
+                  ;;
+                esac
+                ;;
+              esac
+              exit 0
+              ;;
+            wip)
               exit 0
               ;;
             unapplied/*)
@@ -125,13 +144,26 @@ final class NodeGit {
      * protocol 7).
      */
     record Remote(String workspaceId, String agentId, String moduleKey,
-                  boolean forge) {
+                  boolean forge, boolean home) {
         Remote(String workspaceId, String agentId) {
-            this(workspaceId, agentId, null, false);
+            this(workspaceId, agentId, null, false, false);
         }
 
         Remote(String workspaceId, String agentId, String moduleKey) {
-            this(workspaceId, agentId, moduleKey, false);
+            this(workspaceId, agentId, moduleKey, false, false);
+        }
+
+        Remote(String workspaceId, String agentId, String moduleKey,
+               boolean forge) {
+            this(workspaceId, agentId, moduleKey, forge, false);
+        }
+
+        /**
+         * A workspace home's remote (nodeProtocol 19): {@code agentId} holds
+         * the homeId.
+         */
+        static Remote home(String workspaceId, String homeId, String moduleKey) {
+            return new Remote(workspaceId, homeId, moduleKey, false, true);
         }
 
         static Remote parse(String url) {
@@ -139,6 +171,24 @@ final class NodeGit {
                 return null;
             }
             String rest = url.substring("intent://ws/".length());
+            int homes = rest.indexOf("/homes/");
+            if (homes > 0 && rest.indexOf("/agents/") < 0) {
+                // intent://ws/<ws>/homes/<homeId>[/modules/<moduleKey>]
+                String ws = rest.substring(0, homes);
+                String id = rest.substring(homes + "/homes/".length());
+                String module = null;
+                int m = id.indexOf("/modules/");
+                if (m >= 0) {
+                    module = id.substring(m + "/modules/".length());
+                    id = id.substring(0, m);
+                    if (!valid(module)) {
+                        return null;
+                    }
+                }
+                return valid(ws) && valid(id)
+                        ? home(ws, id, module)
+                        : null;
+            }
             int at = rest.indexOf("/agents/");
             if (at <= 0) {
                 return null;
@@ -173,6 +223,13 @@ final class NodeGit {
         }
 
         String url() {
+            if (home) {
+                return "intent://ws/"
+                        + workspaceId
+                        + "/homes/"
+                        + agentId
+                        + (moduleKey == null ? "" : "/modules/" + moduleKey);
+            }
             return "intent://ws/"
                     + workspaceId
                     + "/agents/"
@@ -182,6 +239,9 @@ final class NodeGit {
         }
 
         String prefix() {
+            if (home) {
+                return "refs/intent/ws/" + workspaceId + "/home/";
+            }
             return "refs/intent/ws/" + workspaceId + "/agents/" + agentId + "/";
         }
     }
@@ -273,6 +333,11 @@ final class NodeGit {
                 "receive.denyDeletes=false")) {
             argv.add("-c");
             argv.add(c);
+        }
+        if (remote.home()) {
+            // A home's session also reads every agent's refs of its own workspace (nodeProtocol 19).
+            argv.add("-c");
+            argv.add("transfer.hideRefs=!refs/intent/ws/" + remote.workspaceId() + "/agents/");
         }
         argv.add("-c");
         if (service.equals("git-receive-pack")) {

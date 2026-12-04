@@ -3,8 +3,8 @@
 restarts. Its ordered list has no "This computer" row; with no machine an agent create is placement-unavailable
 no-agent-machine; local work is refused with -32003 orchestrator-mode before any write (a local placement, a local
 agent created before the switch, the provider test prompt, session import, executor.mint and invite.create); a
-workspace from a local folder is refused, one on an existing workspace's repository passes; with machine A added an
-agent create walks to A. Machine C, saved before it became an orchestrator, refuses B's bind
+workspace from a local folder is refused; with machine A added a workspace on an existing workspace's repository
+passes (its home is A) and an agent create walks to A. Machine C, saved before it became an orchestrator, refuses B's bind
 (machine-orchestrator). Args: binary, scratch dir."""
 import json
 import os
@@ -67,12 +67,13 @@ def main():
         out["oldStill"] = [x["id"] for x in b("agent.list", workspaceId=ws)["agents"]] == [old]
         out["localFolders"] = [b("workspace.create", title="P", plainFolder=True, repositoryPath=other),
                                b("workspace.create", title="R", repositoryPath=other)]
-        again = b("workspace.create", title="Same repo", repositoryPath=repo)
-        out["sameRepo"] = "workspace" in again
         mint = a("executor.mint", backendId=info["backendId"], backendName="Backend B")
         ids["A"] = mint["machine"]["daemonId"]
         b("remoteMachines.add", machineId=ids["A"], name="Machine A", hosts=["127.0.0.1"], port=a("system.status")["port"],
           fingerprint=a("server.pairingInfo")["certFingerprint"], credentialId=mint["credentialId"], token=mint["token"])
+        # With a machine to be its home (nodeProtocol 19), a workspace on an existing workspace's repository passes.
+        again = b("workspace.create", title="Same repo", repositoryPath=repo)
+        out["sameRepo"] = ["workspace" in again, (again.get("workspace", {}).get("home") or {}).get("name") if isinstance(again, dict) else None]
         walked = b("agent.create", workspaceId=ws, provider="mock", name="Walker")
         out["walk"] = [walked["agent"].get("nodeName"), (walked["agent"].get("placement") or {}).get("target")]
         # C becomes an orchestrator: a backend that saved it gets machine-orchestrator at bind.

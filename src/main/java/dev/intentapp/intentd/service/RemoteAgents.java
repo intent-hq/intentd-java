@@ -89,6 +89,8 @@ public final class RemoteAgents implements RemoteHost {
         this.workspaces = workspaces;
         this.agents = agents;
         CompleteOnce.machines = this::quickComplete;
+        this.homes = new Homes(store, events, this, workspaces);
+        WorkspaceService.homes = homes;
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
@@ -747,6 +749,10 @@ public final class RemoteAgents implements RemoteHost {
      */
     Map<String, Object> place(String ws, String agentId, Map<String, Object> machine,
             Object placement, String parentId) {
+        String sharedHome = homes.shareFor(ws, String.valueOf(machine.get("id")), placement);
+        if (sharedHome != null) {
+            return placeHome(ws, agentId, machine, sharedHome);
+        }
         String owner = null;
         String ownerNode = null;
         int ownerProtocol = 0;
@@ -985,7 +991,13 @@ public final class RemoteAgents implements RemoteHost {
             launch.put("workspaceTitle", label(t));
         }
         var l = connector.link;
-        if (r.get("checkout_of") instanceof String sharedOwner && l != null && l.protocol >= SUB_AGENT_CHECKOUT_PROTOCOL) {
+        if (r.get("checkout_of") instanceof String sharedHome && sharedHome.startsWith("home:")) {
+            // A home-sharing agent works in the workspace's home checkout (nodeProtocol 19).
+            if (l == null || l.protocol < Homes.HOMES_PROTOCOL) {
+                throw new IllegalStateException("machine-update-required: the machine's link is below nodeProtocol 19");
+            }
+            launch.put("checkoutOf", Map.of("workspaceId", s.workspaceId, "homeId", sharedHome.substring("home:".length())));
+        } else if (r.get("checkout_of") instanceof String sharedOwner && l != null && l.protocol >= SUB_AGENT_CHECKOUT_PROTOCOL) {
             // A sharing agent works in its owner's checkout: no checkout of its own.
             launch.put("checkoutOf", sharedOwner);
         } else if (l != null && l.protocol >= PREPARED_CHECKOUT_PROTOCOL && r.get("pins_json") instanceof String pj) {
@@ -1219,6 +1231,94 @@ public final class RemoteAgents implements RemoteHost {
                 + ".git");
         forge.put("branch", branch);
         return forge;
+    }
+
+    // ---- workspace homes (nodeProtocol 19) -------------------------------------------------------------
+
+    /** The orchestrator's workspace homes. */
+    final Homes homes;
+
+    /**
+     * The machine's negotiated protocol after connecting (on demand), or -1
+     * when it cannot be reached.
+     */
+    int connectedProtocol(String nodeId) {
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        try {
+            c.ensure();
+        } catch (RuntimeException e) {
+            return -1;
+        }
+        var l = c.link;
+        return l == null ? -1 : l.protocol;
+    }
+
+    /**
+     * One home frame and its reply (homeOpenReply, homePushReply), or null
+     * without a 19+ link or an answer in time.
+     */
+    Map<String, Object> homeRequest(String nodeId, Map<String, Object> frame, long timeoutMs) {
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        try {
+            c.ensure();
+        } catch (RuntimeException e) {
+            return null;
+        }
+        var l = c.link;
+        if (l == null || l.protocol < Homes.HOMES_PROTOCOL) {
+            return null;
+        }
+        String requestId = String.valueOf(frame.get("requestId"));
+        var reply = new CompletableFuture<Map<String, Object>>();
+        c.homeReplies.put(requestId, reply);
+        try {
+            if (!l.send(frame)) {
+                return null;
+            }
+            return reply.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            c.homeReplies.remove(requestId);
+        }
+    }
+
+    /**
+     * An agent placed on the home's machine works in the home checkout
+     * (nodes.md "The home checkout" 1).
+     */
+    private Map<String, Object> placeHome(String ws, String agentId, Map<String, Object> machine,
+            String homeId) {
+        Path repo = workspaces.repositoryPath(ws);
+        String head = repo == null ? null : git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/head");
+        if (head == null && repo != null) {
+            head = git(repo, "rev-parse", "HEAD");
+        }
+        if (head == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
+        }
+        String common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        String repoPath = common != null && !common.isBlank()
+                ? common.strip()
+                : repo.toString();
+        var resolved = new LinkedHashMap<String, Object>();
+        resolved.put("target", "remote");
+        resolved.put("nodeId", machine.get("id"));
+        String base = head.strip();
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, checkout_of) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        agentId,
+                        ws,
+                        machine.get("id"),
+                        machine.get("lease_id"),
+                        base,
+                        Json.write(resolved),
+                        Ids.now(),
+                        repoPath,
+                        "home:" + homeId));
+        return fields(agentId);
     }
 
     // ---- quick actions on a machine (nodeProtocol 18) ------------------------------------------------
@@ -1777,6 +1877,7 @@ public final class RemoteAgents implements RemoteHost {
         private final Map<String, CompletableFuture<Map<String, Object>>> forgeReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> checkoutReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> oneShotReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> homeReplies = new ConcurrentHashMap<>();
 
         /**
          * The SHA-256 of the token the machine last confirmed ("" for none), or
@@ -1880,6 +1981,7 @@ public final class RemoteAgents implements RemoteHost {
                                 lease.add(r.get("agent_id"));
                             }
                             hello.put("leaseAgents", lease);
+                            hello.put("leaseHomes", homes.leaseHomes(machineId));
                             sentHello[0] = hello;
                             return hello;
                         });
@@ -1923,6 +2025,10 @@ public final class RemoteAgents implements RemoteHost {
             link = l;
             lease = leaseId;
             l.start();
+            if (l.protocol >= Homes.HOMES_PROTOCOL) {
+                // A machine's homes are opened again after each bind (it answers ready at once for one it holds).
+                Thread.ofVirtual().start(() -> homes.afterBind(machineId));
+            }
             if (l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL) {
                 // Right after every bind, before any launch on it: the current token or null.
                 forgeConfirmed = null;
@@ -1991,6 +2097,21 @@ public final class RemoteAgents implements RemoteHost {
          * workspace repository.
          */
         Path repository(Remote remote, String service) throws Refused {
+            if (remote.home()) {
+                // A home's session: only the workspace's current home, on this machine.
+                if (remote.moduleKey() != null) {
+                    throw new Refused("node-git-invalid");
+                }
+                var h = homes.get(remote.workspaceId());
+                if (h == null || !h.homeId().equals(remote.agentId()) || !machineId.equals(h.nodeId())) {
+                    throw new Refused("node-git-denied");
+                }
+                Path repo = workspaces.repositoryPath(remote.workspaceId());
+                if (repo == null) {
+                    throw new Refused("node-git-unavailable");
+                }
+                return repo;
+            }
             // A final stop's push: receive-pack only, into the repository recorded with the stop.
             var finals = store.tx(db -> store.rows(db, "SELECT f.repo_path FROM remote_final_stop f JOIN exposed_machine m ON m.id = f.machine_id AND m.lease_id = f.lease_id " + "WHERE f.agent_id = ? AND f.workspace_id = ? AND f.machine_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
@@ -2134,6 +2255,16 @@ public final class RemoteAgents implements RemoteHost {
                     var f = pushWipReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(String.valueOf(frame.get("outcome")));
+                    }
+                }
+                case "homeOpenReply", "homePushReply" -> {
+                    if (l.protocol < Homes.HOMES_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = homeReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
                     }
                 }
                 case "oneShotReply" -> {
@@ -2365,7 +2496,11 @@ public final class RemoteAgents implements RemoteHost {
             }
             long watermark = Long.parseLong((String) rows.getFirst().get("acked_seq"));
             if (seq > watermark) {
-                deliver(record);
+                if (record.get("agentId") == null && record.get("homeId") != null) {
+                    homes.ingest(machineId, record);
+                } else {
+                    deliver(record);
+                }
                 store.tx(db -> store.exec(db, "UPDATE exposed_machine SET acked_seq = ? WHERE id = ?",
                         Long.toString(seq), machineId));
             }
