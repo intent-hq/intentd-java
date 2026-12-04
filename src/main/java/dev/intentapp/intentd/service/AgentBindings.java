@@ -3409,6 +3409,10 @@ final class AgentBindings implements Bindings {
                 String kind = method.equals("reportBlocker") ? "blocker" : "discussion";
                 Map<String, Object> v;
                 try {
+                    // The daemon's provider-stall blocker prefixes are reserved (intent#7182).
+                    if (AgentRuntime.isDaemonStallBlockerReason(reason.strip())) {
+                        throw RpcException.invalidParams("invalid params: reason uses a prefix reserved for daemon-raised provider-stall blockers");
+                    }
                     v = CallerAgent.runAs(session.id, () -> runtime.service.requestAttention(session.workspaceId, kind, reason, session.id));
                 } catch (RpcException e) {
                     throw new HostError(errorText(e));

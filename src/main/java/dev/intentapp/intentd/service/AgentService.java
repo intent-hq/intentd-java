@@ -776,6 +776,52 @@ public final class AgentService {
         return out;
     }
 
+    /**
+     * {@code clear_daemon_stall_blocker_after_success}: a successful turn
+     * clears the agent's daemon-raised provider-stall blocker (still the
+     * observed one); best effort.
+     */
+    void clearDaemonStallBlocker(String ws, String agentId) {
+        var s = load(agentId);
+        if (s == null
+                || !s.workspaceId.equals(ws)
+                || !"blocker".equals(s.attentionRequestKind)
+                || !AgentRuntime.isDaemonStallBlockerReason(s.attentionRequestReason)) {
+            return;
+        }
+        try {
+            var r = resolveBlocker(ws, agentId, s.attentionRequestReason);
+            if (Boolean.TRUE.equals(r.get("resolved"))) {
+                Logger.getLogger(AgentService.class.getName()).info("provider-stall blocker cleared after a successful turn: " + agentId);
+            }
+        } catch (RuntimeException e) {
+            Logger.getLogger(AgentService.class.getName()).warning("failed to clear provider-stall blocker after a successful turn: " + e.getMessage());
+        }
+    }
+
+    /**
+     * {@code truncation_redrive_eligible}: a delegated agent (with a parent),
+     * no completion report, whose linked task is still in progress. Fails
+     * closed.
+     */
+    boolean truncationRedriveEligible(String agentId) {
+        try {
+            var s = load(agentId);
+            if (s == null
+                    || s.parentAgentId == null
+                    || (s.completionReport != null && !s.completionReport.isEmpty())
+                    || s.taskNoteId == null) {
+                return false;
+            }
+            String noteId = s.taskNoteId;
+            var note = store.tx(db -> store.findNote(db, s.workspaceId, noteId));
+            TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+            return task != null && "in_progress".equals(task.status());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     record DeferredAttention(String workspaceId, String metaKind, String reason,
             String savedAt, Map<String, Object> data, boolean muted) {}
 

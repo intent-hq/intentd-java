@@ -148,6 +148,14 @@ final class Harness {
     }
 
     /**
+     * {@code truncation_redrive_nudge}: the auto-redrive turn after a suspected
+     * truncation.
+     */
+    String truncationRedriveNudge() {
+        return "[SYSTEM NOTE] Automatic redrive (monorepo#2863): your last turn appears truncated — it ended after a sustained period of silence without completing your assigned task. Assess where you left off and continue the work.";
+    }
+
+    /**
      * {@code idle_timeout_warning}: the warning turn after a silent prompt
      * timed out.
      */

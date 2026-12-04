@@ -51,6 +51,7 @@ import dev.intentapp.intentd.service.AcpMapping.ToolCall;
 import dev.intentapp.intentd.service.AcpMapping.Usage;
 import dev.intentapp.intentd.service.AcpSession.Activity;
 import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
+import dev.intentapp.intentd.service.AcpSession.Watchdog;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
 import dev.intentapp.intentd.service.AgentWorkers.Frame;
@@ -132,6 +133,200 @@ final class AgentRuntime {
     volatile QuotaFailover quotaFailover = (s, tried, error) -> null;
 
     static final int MAX_SPAWN_ATTEMPTS = 3;
+
+    static final String PROVIDER_STALL_BLOCKER_PREFIX = "Turn ended after a provider stall: ";
+    static final String UNSOLICITED_STALL_BLOCKER_PREFIX = "Unsolicited provider activity stopped: ";
+
+    /**
+     * {@code is_daemon_stall_blocker_reason}: a reserved, daemon-raised blocker
+     * reason.
+     */
+    static boolean isDaemonStallBlockerReason(String reason) {
+        return reason != null && (reason.startsWith(PROVIDER_STALL_BLOCKER_PREFIX) || reason.startsWith(UNSOLICITED_STALL_BLOCKER_PREFIX));
+    }
+
+    private static long envMs(String name, long fallback) {
+        String v = System.getenv(name);
+        if (v != null) {
+            try {
+                return Long.parseUnsignedLong(v);
+            } catch (NumberFormatException e) {
+                // the default
+            }
+        }
+        return fallback;
+    }
+
+    /** {@code stream_stall_ms}: the mid-turn stall advisory threshold (5 min). */
+    static long streamStallMs() {
+        return envMs("INTENTD_STREAM_STALL_MS", 5 * 60_000L);
+    }
+
+    /**
+     * {@code open_tool_call_stall_ms}: the advisory ceiling while a tool call
+     * is open (15 min).
+     */
+    static long openToolCallStallMs() {
+        return envMs("INTENTD_OPEN_TOOL_CALL_STALL_MS", 15 * 60_000L);
+    }
+
+    /**
+     * {@code provider_stall_terminal_ms}: tool-free silence that fails the turn
+     * (20 min).
+     */
+    static long providerStallTerminalMs() {
+        return envMs("INTENTD_PROVIDER_STALL_TERMINAL_MS", 20 * 60_000L);
+    }
+
+    /**
+     * {@code open_tool_call_terminal_ms}: silence under an open tool call that
+     * fails the turn (25 min).
+     */
+    static long openToolCallTerminalMs() {
+        return envMs("INTENTD_OPEN_TOOL_CALL_TERMINAL_MS", 25 * 60_000L);
+    }
+
+    /** The watchdog's poll: a sixth of the smallest threshold, 10 ms to 15 s. */
+    static long stallCheckMs() {
+        long min = Math.min(
+                Math.min(streamStallMs(), openToolCallStallMs()),
+                Math.min(providerStallTerminalMs(), openToolCallTerminalMs()));
+        return Math.max(10, Math.min(15_000, min / 6));
+    }
+
+    /**
+     * {@code open_tool_call_label}: {@code "{id} ({name}: {title})"} of the
+     * smallest open id.
+     */
+    static String openToolCallLabel(Transcript t) {
+        if (t.openToolCalls.isEmpty()) {
+            return null;
+        }
+        String id = t.openToolCalls.iterator().next();
+        Integer index = t.toolUse.get(id);
+        Map<String, Object> block = index == null || index >= t.blocks.size()
+                ? null
+                : t.blocks.get(index);
+        String name = block != null && block.get("name") instanceof String n
+                ? n
+                : "unknown tool";
+        String title = block != null
+                        && block.get("input") instanceof Map<?, ?> in
+                        && in.get("_acpTitle") instanceof String ti
+                        && !ti.isEmpty()
+                ? ti
+                : null;
+        return title == null ? id + " (" + name + ")" : id + " (" + name + ": " + title + ")";
+    }
+
+    /**
+     * The mid-turn stall watchdog (monorepo#3402, intent#5395): past the
+     * advisory threshold (the open-tool ceiling while a tool call is open) one
+     * {@code agent:stream:status} {@code stalled}; activity after it a {@code
+     * resumed}; past the terminal threshold the turn fails with a provider
+     * stall.
+     */
+    private Watchdog stallWatchdog(Session s, Transcript t) {
+        long advisory = streamStallMs();
+        long openAdvisory = openToolCallStallMs();
+        long terminal = providerStallTerminalMs();
+        long openTerminal = openToolCallTerminalMs();
+        boolean[] stalled = {false};
+        long[] last = {0};
+        return new Watchdog() {
+            @Override
+            public void settle(long silent) {
+                if (stalled[0] && silent < last[0]) {
+                    stalled[0] = false;
+                    publishStatus(s, "resumed", "Stream activity resumed", "info", null);
+                }
+            }
+
+            @Override
+            public void tick(long silent) throws AcpConnection.Failure {
+                settle(silent);
+                last[0] = silent;
+                stallTick(s, t, silent, stalled, advisory, openAdvisory,
+                        terminal, openTerminal);
+            }
+        };
+    }
+
+    private void stallTick(
+            Session s,
+            Transcript t,
+            long silent,
+            boolean[] stalled,
+            long advisory,
+            long openAdvisory,
+            long terminal,
+            long openTerminal)
+            throws AcpConnection.Failure {
+        {
+            boolean open = !t.openToolCalls.isEmpty();
+            if (!stalled[0] && silent >= (open ? openAdvisory : advisory)) {
+                stalled[0] = true;
+                LOG.warning("mid-turn stream stall — no session/update past threshold: " + s.id + " " + silent + " ms");
+                publishStatus(s, "stalled", "No model activity for " + silent / 1000 + "s", "warn", silent);
+            }
+            if (silent >= (open ? openTerminal : terminal)) {
+                String label = openToolCallLabel(t);
+                String d = AcpSession.rustDurationDebug(Duration.ofMillis(silent));
+                throw new AcpConnection.Failure(
+                        "stall",
+                        label != null ? "provider stall: no session/update for " + d + " with tool call " + label + " still open" : "provider stall: no session/update for " + d + " with no tool call in flight",
+                        null);
+            }
+        }
+    }
+
+    /**
+     * The terminal provider stall's blocker-style attention (intent#5395),
+     * under the reserved prefix so the agent's next successful turn clears it.
+     */
+    private void raiseStallBlocker(Session s, Transcript t, long silent) {
+        String label = openToolCallLabel(t);
+        String d = AcpSession.rustDurationDebug(Duration.ofMillis(silent));
+        String reason = label != null ? PROVIDER_STALL_BLOCKER_PREFIX
+                + "no session/update from the provider for "
+                + d
+                + " with tool call "
+                + label
+                + " still open (open-tool terminal threshold "
+                + AcpSession.rustDurationDebug(Duration.ofMillis(openToolCallTerminalMs()))
+                + "; error class: provider stall). The tool call never reported completion and emitted nothing for the whole window, so the turn was failed instead of waiting for the idle timeout; the agent is stopping with status error and its provider process is restarted on the next turn. Retry the turn to continue."
+                : PROVIDER_STALL_BLOCKER_PREFIX
+                + "no session/update from the provider for "
+                + d
+                + " with no tool call in flight (terminal threshold "
+                + AcpSession.rustDurationDebug(Duration.ofMillis(providerStallTerminalMs()))
+                + "; error class: provider stall). The provider is neither streaming nor running a tool, so the turn was failed instead of waiting for the idle timeout; the agent is stopping with status error and its provider process is restarted on the next turn. Retry the turn to continue.";
+        var svc = service;
+        if (svc == null) {
+            return;
+        }
+        try {
+            CallerAgent.runAs(s.id, () -> svc.requestAttention(s.workspaceId, "blocker", reason, s.id));
+        } catch (RuntimeException e) {
+            LOG.warning("failed to raise attention for the provider stall: " + e.getMessage());
+        }
+    }
+
+    private void publishStatus(Session s, String phase, String message,
+            String level, Long silentMs) {
+        var status = new LinkedHashMap<String, Object>();
+        status.put("agentId", s.id);
+        status.put("workspaceId", s.workspaceId);
+        status.put("phase", phase);
+        status.put("message", message);
+        status.put("level", level);
+        if (silentMs != null) {
+            status.put("silentMs", silentMs);
+        }
+        status.put("timestamp", System.currentTimeMillis());
+        events.publishAgent("agent:stream:status", s.workspaceId, s.id, status);
+    }
+
     static final int MAX_TRANSIENT_PROMPT_FETCH_RETRIES = 2;
 
     /**
@@ -230,6 +425,18 @@ final class AgentRuntime {
     final Set<String> failoverReplays = ConcurrentHashMap.newKeySet();
 
     static final int MAX_CONSECUTIVE_IDLE_TIMEOUT_REDRIVES = 3;
+    static final int MAX_CONSECUTIVE_TRUNCATION_REDRIVES = 3;
+
+    /** Consecutive truncation redrives per agent (cleared by a clean completion). */
+    private final Map<String, Integer> truncationStreak = new ConcurrentHashMap<>();
+
+    /**
+     * {@code silent_tail_suspect_ms}: 8 minutes, or {@code
+     * INTENTD_SILENT_TAIL_SUSPECT_MS}.
+     */
+    static long silentTailSuspectMs() {
+        return envMs("INTENTD_SILENT_TAIL_SUSPECT_MS", 8 * 60_000L);
+    }
 
     /** Back-to-back prompt idle timeouts of the current worker run. */
     private final Map<String, Integer> idleTimeoutStreak = new ConcurrentHashMap<>();
@@ -2543,14 +2750,17 @@ final class AgentRuntime {
             outcome = turnBody(s, text, turnId);
             // A quota failover swallowed the failed attempt: the same message runs again on the
             // backup (bounded: every reference tried is never picked again for this turn).
-            while (outcome.equals("failover") || outcome.equals("redrive") || outcome.equals("idle-warn")) {
+            while (outcome.equals("failover")
+                    || outcome.equals("redrive")
+                    || outcome.equals("idle-warn")
+                    || outcome.equals("trunc-redrive")) {
                 Session next = loadSession.apply(s.id);
                 if (next == null) {
                     outcome = "failed";
                     break;
                 }
                 s = next;
-                if (outcome.equals("idle-warn")) {
+                if (outcome.equals("idle-warn") || outcome.equals("trunc-redrive")) {
                     // The warning is a new user turn with its own id.
                     String[] warning = idleWarnings.remove(s.id);
                     text = warning[0];
@@ -2581,6 +2791,10 @@ final class AgentRuntime {
                 }
             }
             if (outcome.equals("done")) {
+                var svc = service;
+                if (svc != null) {
+                    svc.clearDaemonStallBlocker(s.workspaceId, s.id);
+                }
                 setStatus(s, "idle", false, false);
                 busy.remove(s.id);
                 if (service != null) {
@@ -2749,7 +2963,8 @@ final class AgentRuntime {
                 int fetchRetry = 0;
                 while (true) {
                     try {
-                        outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity);
+                        outcome = AcpSession.prompt(l.conn, l.acpSessionId, prompt, l.activity, stallWatchdog(s, t),
+                                stallCheckMs());
                         break;
                     } catch (AcpConnection.Failure retryable) {
                         boolean noOutput = t.blocks.isEmpty()
@@ -2869,6 +3084,14 @@ final class AgentRuntime {
                     pending.attachments.finishTurn(s.id);
                 }
                 turnBookkeeping(s, t, null, false);
+                if ("stall".equals(f.kind)) {
+                    // Raised before the terminal agent:failed, as intentd does.
+                    raiseStallBlocker(s, t, l.activity.idleMs());
+                }
+                // A turn error ends the turn: a mid-turn attention raise surfaces now, before agent:failed.
+                if (service != null) {
+                    service.flushDeferredAttention(s.id);
+                }
                 failed(s, failureText, turnId, quotaClassifiable);
                 return "failed";
             }
@@ -2876,6 +3099,8 @@ final class AgentRuntime {
                 return "aborted";
             }
             clearImportHandoff(s.id);
+            // The silent tail: how long the provider was quiet before the prompt resolved.
+            long silentTailMs = l.activity.idleMs();
             // A turn that went back to the home provider and completed there is home (§5.54): the
             // provider_returned notice lands before the reply.
             try {
@@ -2946,6 +3171,45 @@ final class AgentRuntime {
                 if (!waitingOnHooks.isEmpty()) {
                     idle.put("waitingOnHooks", waitingOnHooks);
                 }
+            }
+            // Suspicious bare normal ending (monorepo#2669): a normal stop after a sustained silent
+            // tail is the signature of a silently truncated turn. Advisory fields on agent:idle; a
+            // delegated agent whose task is still in progress is redriven with a nudge instead
+            // (monorepo#2863), at most 3 times in a row.
+            boolean suspected = silentTailMs >= silentTailSuspectMs() && (stop.equals("end_turn") || stop.equals("stream_complete"));
+            if (suspected) {
+                LOG.warning("turn resolved normally after a sustained silent tail — suspected truncation: " + s.id + " " + silentTailMs + " ms");
+                idle.put("silentTailMs", silentTailMs);
+                idle.put("suspectedTruncated", true);
+                var svc = service;
+                if (trailing.isEmpty()
+                        && !queue.hasReadyToSend(s.id)
+                        && svc != null
+                        && svc.truncationRedriveEligible(s.id)) {
+                    if (!t.blocks.isEmpty()) {
+                        truncationStreak.remove(s.id);
+                    }
+                    int streak = truncationStreak.merge(s.id, 1, Integer::sum);
+                    if (streak <= MAX_CONSECUTIVE_TRUNCATION_REDRIVES) {
+                        LOG.warning("suspected-truncated turn — injecting the auto-redrive nudge: " + s.id + " streak " + streak);
+                        String nudge = Harness.latest().truncationRedriveNudge();
+                        String nudgeTurn = "user-msg-" + UUID.randomUUID();
+                        var nudgeBlock = new LinkedHashMap<String, Object>();
+                        nudgeBlock.put("type", "text");
+                        nudgeBlock.put("text", nudge);
+                        var nudgeBlocks = new ArrayList<Map<String, Object>>();
+                        nudgeBlocks.add(nudgeBlock);
+                        var nudgeMeta = new LinkedHashMap<String, Object>();
+                        nudgeMeta.put("type", "auto_redrive");
+                        var row = appendMessage(s.id, nudgeTurn, "user", nudgeBlocks, nudgeMeta,
+                                Ids.now());
+                        publishMessageEvents(s.workspaceId, s.id, row, nudgeTurn);
+                        idleWarnings.put(s.id, new String[] {nudge, nudgeTurn});
+                        return "trunc-redrive";
+                    }
+                }
+            } else {
+                truncationStreak.remove(s.id);
             }
             if (!queue.hasReadyToSend(s.id)) {
                 events.publishAgent("agent:idle", s.workspaceId, s.id, idle);

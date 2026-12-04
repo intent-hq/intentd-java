@@ -146,6 +146,24 @@ final class AcpSession {
     static PromptOutcome prompt(AcpConnection conn, String sessionId, List<Object> prompt,
             Activity activity)
             throws Failure {
+        return prompt(conn, sessionId, prompt, activity, null, 1000);
+    }
+
+    /**
+     * A turn's stall watchdog: called each poll with the current silence; may
+     * end the turn.
+     */
+    interface Watchdog {
+        void tick(long silentMs) throws Failure;
+
+        /** The prompt resolved: activity since the last tick counts as resumed. */
+        default void settle(long silentMs) {}
+    }
+
+    /** {@code session/prompt} with a stall watchdog polled every {@code pollMs}. */
+    static PromptOutcome prompt(AcpConnection conn, String sessionId, List<Object> prompt,
+            Activity activity, Watchdog watchdog, long pollMs)
+            throws Failure {
         var params = new LinkedHashMap<String, Object>();
         params.put("sessionId", sessionId);
         params.put("prompt", prompt);
@@ -160,7 +178,10 @@ final class AcpSession {
         });
         while (true) {
             try {
-                Object r = result.get(1, TimeUnit.SECONDS);
+                Object r = result.get(Math.max(10, Math.min(1000, pollMs)), TimeUnit.MILLISECONDS);
+                if (watchdog != null) {
+                    watchdog.settle(activity.idleMs());
+                }
                 var res = object(r, "session/prompt");
                 if (!(res.get("stopReason") instanceof String stop)) {
                     throw Failure.protocol("invalid session/prompt response: missing field `stopReason`");
@@ -169,6 +190,9 @@ final class AcpSession {
             } catch (TimeoutException e) {
                 if (activity.idleMs() >= idle.toMillis()) {
                     throw new Failure("idle", idleTimeoutText(idle), null);
+                }
+                if (watchdog != null) {
+                    watchdog.tick(activity.idleMs());
                 }
             } catch (ExecutionException e) {
                 if (e.getCause() instanceof Failure f) {
