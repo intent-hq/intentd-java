@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.UUID;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.config.SecretStore;
@@ -42,6 +43,8 @@ import dev.intentapp.intentd.store.Store;
  * not-found and no capability flag is advertised.
  */
 final class CloudMachines {
+    private static final Logger LOG = Logger.getLogger(CloudMachines.class.getName());
+
     static final String E2B = "e2b";
     static final String LEGACY_ENTRY = "e2b";
     static final String E2B_NAME = "E2B";
@@ -155,11 +158,36 @@ final class CloudMachines {
     List<Entry<String, Map<String, Object>>> entries() {
         var out = new ArrayList<Entry<String, Map<String, Object>>>();
         for (var r : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
-            if (Json.parse((String) r.get("json")) instanceof Map<?, ?> m) {
+            if (Json.parse((String) r.get("json")) instanceof Map<?, ?> m && !m.containsKey("retiredFrom")) {
                 out.add(Map.entry((String) r.get("id"), (Map<String, Object>) m));
             }
         }
         return out;
+    }
+
+    /**
+     * {@code load_retired}: removed entries' keys kept for the reaper (row id,
+     * the entry it was).
+     */
+    @SuppressWarnings("unchecked")
+    List<Entry<String, String>> retired() {
+        var out = new ArrayList<Entry<String, String>>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
+            if (Json.parse((String) r.get("json")) instanceof Map<?, ?> m && m.get("retiredFrom") instanceof String from) {
+                out.add(Map.entry((String) r.get("id"), from));
+            }
+        }
+        return out;
+    }
+
+    /** Forget a retired key and its row once E2B has no sandbox of the entry left. */
+    void dropRetired(String rowId) {
+        try {
+            secrets.delete(account(rowId));
+        } catch (IOException e) {
+            return;
+        }
+        store.tx(db -> store.exec(db, "DELETE FROM cloud_provider WHERE id = ?", rowId));
     }
 
     Map<String, Object> find(String id) {
@@ -606,7 +634,13 @@ final class CloudMachines {
         if (id == null) {
             id = LEGACY_ENTRY;
         }
-        boolParam(p, "stopAgents");
+        boolean stopAgents = boolParam(p, "stopAgents");
+        String asked = id;
+        var raw = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", asked));
+        if (!raw.isEmpty() && Json.parse((String) raw.getFirst().get("json")) instanceof Map<?, ?> rm && rm.containsKey("retiredFrom")) {
+            // A removed entry's key kept for the reaper names no entry.
+            return new LinkedHashMap<>(Map.of("ok", true, "unconfirmedStops", new ArrayList<>()));
+        }
         var saved = find(id);
         if (provider != null && saved != null && !provider.equals(saved.getOrDefault("provider", E2B))) {
             throw RpcException.invalidParams("the entry " + id + " is a E2B entry, not " + provider);
@@ -614,11 +648,51 @@ final class CloudMachines {
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", true);
         out.put("unconfirmedStops", new ArrayList<>());
-        if (saved == null && secrets.load(account(id)) == null) {
+        var s = starts;
+        var rows = s == null ? List.<String>of() : s.entryMachines(id);
+        int starting = s == null ? 0 : s.entryStarts(id);
+        if (saved == null && rows.isEmpty() && secrets.load(account(id)) == null) {
             return out;
         }
+        if ((!rows.isEmpty() || starting > 0) && !stopAgents) {
+            int running = rows.size() + starting;
+            String name = saved == null ? E2B_NAME : String.valueOf(saved.get("name"));
+            throw RemoteMachines.coded(false, "machine-in-use", running + " remote agent(s) still run on " + name + "; stop them or pass stopAgents: true.",
+                    Map.of("runningAgents", (long) running));
+        }
+        // Order matters, so no sandbox outlives the key that can delete it: forget the settings (new
+        // starts are refused; a start past create deletes its own sandbox), wait for the entry's starts,
+        // stop and delete its sandboxes, clear the entry on its agents, then forget the key, keeping it
+        // hidden for the reaper while E2B still has a sandbox of the entry.
+        String key = secrets.load(account(id));
         String gone = id;
         store.tx(db -> store.exec(db, "DELETE FROM cloud_provider WHERE id = ?", gone));
+        if (s != null) {
+            s.waitEntryStarts(id);
+            var unconfirmed = new ArrayList<Object>();
+            for (String machineId : s.entryMachines(id)) {
+                if (s.kill(machineId).get("unconfirmedStops") instanceof List<?> l) {
+                    unconfirmed.addAll(l);
+                }
+            }
+            out.put("unconfirmedStops", unconfirmed);
+            s.forgetEntryOnAgents(id);
+        }
+        if (key != null && new E2bClient(key, id).sandboxesLeft(store.daemonId(), id)) {
+            String retiredId = "retired-" + E2B + "-" + UUID.randomUUID()
+                    .toString()
+                    .replace("-", "")
+                    .substring(0, 12);
+            var row = new LinkedHashMap<String, Object>(saved == null ? Map.of() : saved);
+            row.put("retiredFrom", id);
+            try {
+                secrets.store(account(retiredId), key);
+            } catch (IOException e) {
+                throw RpcException.internal("could not keep the removed entry's key: " + e.getMessage());
+            }
+            save(retiredId, row);
+            LOG.info("cloud machines: E2B kept a sandbox of a removed entry; its key stays for the reaper");
+        }
         try {
             secrets.delete(account(id));
         } catch (IOException e) {

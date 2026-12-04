@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -319,6 +320,13 @@ final class CloudStarts {
     private void start(String ws, String agentId) {
         agents.cloudStep(ws, agentId, "creating-sandbox");
         String entryId = agents.cloudEntry(agentId);
+        if (entryId == null) {
+            // agent_entry: its entry was removed; pick one again (as for an omitted cloudMachineId) and keep it.
+            var picked = resolve(null);
+            entryId = picked.getKey();
+            agents.setCloudEntry(ws, agentId, entryId,
+                    (String) picked.getValue().get("name"));
+        }
         var saved = cloud.find(entryId);
         String key = saved == null ? null : cloud.savedKey(entryId);
         if (saved == null || key == null) {
@@ -717,6 +725,56 @@ final class CloudStarts {
         }
     }
 
+    // ---- an entry's removal --------------------------------------------------------------------------
+
+    /** The machine rows of entry {@code id}. */
+    List<String> entryMachines(String id) {
+        var out = new ArrayList<String>();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id, cloud_json FROM exposed_machine WHERE cloud_json IS NOT NULL ORDER BY added_at, id"))) {
+            if (id.equals(cloudOf(r).getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY))) {
+                out.add((String) r.get("id"));
+            }
+        }
+        return out;
+    }
+
+    /** The starts in flight for agents of entry {@code id}. */
+    int entryStarts(String id) {
+        int n = 0;
+        for (var e : starts.entrySet()) {
+            if (!e.getValue().isDone() && id.equals(agents.cloudEntry(e.getKey()))) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Wait (within one start's wait) for the starts in flight of entry {@code
+     * id}.
+     */
+    void waitEntryStarts(String id) {
+        long deadline = System.nanoTime() + START_WAIT.toNanos();
+        for (var e : starts.entrySet()) {
+            if (!id.equals(agents.cloudEntry(e.getKey()))) {
+                continue;
+            }
+            try {
+                e.getValue().get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (Exception ignored) {
+                // Its outcome is on the agent.
+            }
+        }
+    }
+
+    /**
+     * {@code forget_entry_on_agents}: agents of a removed entry pick one again
+     * at their next start.
+     */
+    void forgetEntryOnAgents(String id) {
+        agents.forgetCloudEntry(id);
+    }
+
     // ---- the supervisor ----------------------------------------------------------------------------
 
     static final int RENEW_MINUTES = 10;
@@ -773,43 +831,60 @@ final class CloudStarts {
                 known.add(sid);
             }
         }
+        // A removed entry's key, kept while E2B has a sandbox of it (reap_retired).
+        for (var retired : cloud.retired()) {
+            String key = cloud.savedKey(retired.getKey());
+            if (key == null) {
+                cloud.dropRetired(retired.getKey());
+                continue;
+            }
+            var client = new E2bClient(key, retired.getValue());
+            reapWith(client, known, clock);
+            if (!client.sandboxesLeft(store.daemonId(), retired.getValue())) {
+                cloud.dropRetired(retired.getKey());
+                LOG.info("cloud machines: no sandbox of the removed entry is left; its key is gone");
+            }
+        }
         var keys = new HashSet<String>();
         for (var e : cloud.entries()) {
             String key = cloud.savedKey(e.getKey());
             if (key == null || "key-rejected".equals(e.getValue().get("state")) || !keys.add(key)) {
                 continue;
             }
-            var client = new E2bClient(key, e.getKey());
-            List<Listed> listed;
-            try {
-                listed = client.list(Map.of("intentBackendId", store.daemonId()));
-            } catch (RpcException ex) {
-                LOG.warning("cloud machines: could not list sandboxes for the reaper");
+            reapWith(new E2bClient(key, e.getKey()), known, clock);
+        }
+    }
+
+    private void reapWith(E2bClient client, Set<String> known, Clock clock) {
+        List<Listed> listed;
+        try {
+            listed = client.list(Map.of("intentBackendId", store.daemonId()));
+        } catch (RpcException ex) {
+            LOG.warning("cloud machines: could not list sandboxes for the reaper");
+            return;
+        }
+        for (var sb : listed) {
+            if (known.contains(sb.id()) || sb.metadata().get("agentId") instanceof String agent && starts.containsKey(agent)) {
                 continue;
             }
-            for (var sb : listed) {
-                if (known.contains(sb.id()) || sb.metadata().get("agentId") instanceof String agent && starts.containsKey(agent)) {
-                    continue;
-                }
-                long ageMs;
-                try {
-                    ageMs = sb.startedAt() == null ? -1 : Duration.between(Instant.parse(sb.startedAt()), Instant.now()).toMillis();
-                } catch (DateTimeParseException ex) {
-                    ageMs = -1;
-                }
-                if (ageMs < 0) {
-                    ageMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstSeen.computeIfAbsent(sb.id(), k -> System.nanoTime()));
-                }
-                if (ageMs < clock.minuteMs() * REAP_GRACE_MINUTES) {
-                    continue;
-                }
-                try {
-                    client.delete(sb.id());
-                    firstSeen.remove(sb.id());
-                    LOG.info("cloud machines: deleted a sandbox no machine knows");
-                } catch (RpcException ex) {
-                    LOG.warning("cloud machines: could not delete an orphan sandbox");
-                }
+            long ageMs;
+            try {
+                ageMs = sb.startedAt() == null ? -1 : Duration.between(Instant.parse(sb.startedAt()), Instant.now()).toMillis();
+            } catch (DateTimeParseException ex) {
+                ageMs = -1;
+            }
+            if (ageMs < 0) {
+                ageMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstSeen.computeIfAbsent(sb.id(), k -> System.nanoTime()));
+            }
+            if (ageMs < clock.minuteMs() * REAP_GRACE_MINUTES) {
+                continue;
+            }
+            try {
+                client.delete(sb.id());
+                firstSeen.remove(sb.id());
+                LOG.info("cloud machines: deleted a sandbox no machine knows");
+            } catch (RpcException ex) {
+                LOG.warning("cloud machines: could not delete an orphan sandbox");
             }
         }
     }
@@ -856,7 +931,7 @@ final class CloudStarts {
      * a transition a restart cut.
      */
     void tick(Clock clock) {
-        if (cloud.entries().isEmpty()) {
+        if (cloud.entries().isEmpty() && cloud.retired().isEmpty()) {
             return;
         }
         long now0 = System.nanoTime();

@@ -1630,7 +1630,41 @@ public final class RemoteAgents implements RemoteHost {
         if (!rows.isEmpty() && Json.parse((String) rows.getFirst().get("placement_json")) instanceof Map<?, ?> p && p.get("cloudMachineId") instanceof String id) {
             return id;
         }
-        return CloudMachines.LEGACY_ENTRY;
+        return null;
+    }
+
+    /**
+     * Clear {@code placement.cloudMachineId} on every agent still on entry
+     * {@code id}.
+     */
+    void forgetCloudEntry(String id) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id, placement_json FROM remote_agent WHERE cloud_json IS NOT NULL"))) {
+            if (Json.parse((String) r.get("placement_json")) instanceof Map<?, ?> p && id.equals(p.get("cloudMachineId"))) {
+                var next = new LinkedHashMap<String, Object>();
+                p.forEach((k, v) -> next.put(String.valueOf(k), v));
+                next.remove("cloudMachineId");
+                store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_json = ? WHERE agent_id = ?",
+                        Json.write(next), r.get("agent_id")));
+                agentUpdated((String) r.get("workspace_id"), (String) r.get("agent_id"));
+            }
+        }
+    }
+
+    /** Keep the entry picked again for a cloud agent (its view names it). */
+    void setCloudEntry(String ws, String agentId, String entryId,
+                       String entryName) {
+        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM remote_agent WHERE agent_id = ?", agentId));
+        if (rows.isEmpty() || !(Json.parse((String) rows.getFirst().get("placement_json")) instanceof Map<?, ?> p)) {
+            return;
+        }
+        var next = new LinkedHashMap<String, Object>();
+        p.forEach((k, v) -> next.put(String.valueOf(k), v));
+        next.put("cloudMachineId", entryId);
+        var cloud = cloudOf(agentId);
+        cloud.put("entryName", entryName);
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_json = ?, cloud_json = ? WHERE agent_id = ?",
+                Json.write(next), Json.write(cloud), agentId));
+        agentUpdated(ws, agentId);
     }
 
     String agentName(String agentId) {

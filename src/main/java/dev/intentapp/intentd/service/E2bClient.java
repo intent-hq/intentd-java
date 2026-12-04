@@ -338,6 +338,21 @@ final class E2bClient {
         throw CloudMachines.unavailable("api-error", true, null, "E2B failed: the sandbox list did not end", entry);
     }
 
+    /**
+     * {@code entry_sandboxes_left}: whether E2B still lists a sandbox of this
+     * backend started with entry {@code id} (one without an entry tag counts
+     * for {@code "e2b"}); true when E2B cannot answer.
+     */
+    boolean sandboxesLeft(String backendId, String id) {
+        try {
+            return list(Map.of("intentBackendId", backendId))
+                    .stream()
+                    .anyMatch(sb -> sb.metadata().get("intentEntryId") instanceof String e ? e.equals(id) : id.equals(CloudMachines.LEGACY_ENTRY));
+        } catch (RpcException e) {
+            return true;
+        }
+    }
+
     /** {@code delete}: false when the sandbox was already gone. */
     boolean delete(String sandboxId) {
         var request = HttpRequest.newBuilder(URI.create(CloudMachines.apiUrl() + "/sandboxes/" + sandboxId))
