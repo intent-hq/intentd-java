@@ -1600,6 +1600,11 @@ public final class Store implements AutoCloseable {
           recorded_at TEXT NOT NULL
         );
 """,
+        // Cloud machines (nodes.md "Cloud machines"): a sandbox's hidden machine row and an agent's start.
+        """
+        ALTER TABLE exposed_machine ADD COLUMN cloud_json TEXT;
+        ALTER TABLE remote_agent ADD COLUMN cloud_json TEXT;
+""",
     };
 
     /**

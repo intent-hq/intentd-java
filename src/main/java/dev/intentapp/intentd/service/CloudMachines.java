@@ -162,7 +162,7 @@ final class CloudMachines {
         return out;
     }
 
-    private Map<String, Object> find(String id) {
+    Map<String, Object> find(String id) {
         for (var e : entries()) {
             if (e.getKey().equals(id)) {
                 return e.getValue();
@@ -171,10 +171,31 @@ final class CloudMachines {
         return null;
     }
 
-    private void save(String id, Map<String, Object> entry) {
+    void save(String id, Map<String, Object> entry) {
         String json = Json.write(entry);
         store.tx(db -> store.exec(db, "INSERT INTO cloud_provider (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
                 id, json));
+    }
+
+    /** The entry's saved key, or null. */
+    String savedKey(String id) {
+        return secrets.load(account(id));
+    }
+
+    /**
+     * {@code note_key_rejected}: E2B rejected the entry's key; the entry shows
+     * key-rejected until a working key is saved, and new sandboxes are refused
+     * before any call.
+     */
+    void noteKeyRejected(String id) {
+        var entry = find(id);
+        if (entry == null || "key-rejected".equals(entry.get("state"))) {
+            return;
+        }
+        var next = new LinkedHashMap<>(entry);
+        next.put("state", "key-rejected");
+        save(id, next);
+        changed(Map.of("provider", toWire(id, next)));
     }
 
     // ---- E2B HTTP ------------------------------------------------------------------------------------
@@ -304,7 +325,7 @@ final class CloudMachines {
         return out;
     }
 
-    private void changed(Map<String, Object> data) {
+    void changed(Map<String, Object> data) {
         events.publish("cloudMachine:changed", "", data);
     }
 
@@ -562,7 +583,11 @@ final class CloudMachines {
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("providers", providers);
-        out.put("machines", new ArrayList<>());
+        var machines = new ArrayList<Object>();
+        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NOT NULL ORDER BY added_at, id"))) {
+            machines.add(RemoteMachines.machineJson(row));
+        }
+        out.put("machines", machines);
         return out;
     }
 

@@ -6,6 +6,9 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -227,7 +230,7 @@ public final class RemoteMachines {
 
     private Map<String, Object> list() {
         var machines = new ArrayList<Map<String, Object>>();
-        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine ORDER BY added_at, id"))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"))) {
             machines.add(machineJson(row));
         }
         return Map.of("machines", machines);
@@ -262,7 +265,31 @@ public final class RemoteMachines {
         if (row.get("node_protocol") != null) {
             m.put("nodeProtocol", row.get("node_protocol"));
         }
+        if (row.get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> cloud) {
+            m.put("cloud", cloudWire(cloud));
+        }
         return m;
+    }
+
+    /**
+     * {@code CloudMachine::to_wire}: {@code runningSeconds} counted to now; no
+     * {@code runningSince} / {@code pausedAt}.
+     */
+    static Map<String, Object> cloudWire(Map<?, ?> cloud) {
+        var out = new LinkedHashMap<String, Object>();
+        cloud.forEach((k, v) -> out.put(String.valueOf(k), v));
+        long seconds = out.get("runningSeconds") instanceof Number n ? n.longValue() : 0;
+        if (out.remove("runningSince") instanceof String since) {
+            try {
+                seconds += Math.max(0, Duration.between(Instant.parse(since), Instant.now())
+                        .toSeconds());
+            } catch (DateTimeParseException e) {
+                // Unreadable: the stored seconds only.
+            }
+        }
+        out.remove("pausedAt");
+        out.put("runningSeconds", seconds);
+        return out;
     }
 
     private void publish(Map<String, Object> data) {
@@ -388,7 +415,7 @@ public final class RemoteMachines {
         if (!orchestrator) {
             pending.add(local);
         }
-        for (var row : store.tx(db -> store.rows(db, "SELECT id, name FROM exposed_machine ORDER BY added_at, id"))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT id, name FROM exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"))) {
             var m = new LinkedHashMap<String, Object>();
             m.put("kind", "machine");
             m.put("nodeId", row.get("id"));
@@ -451,7 +478,7 @@ public final class RemoteMachines {
         String nodeId = text(p, "nodeId", false);
         String provider = text(p, "provider", false);
         String model = text(p, "model", false);
-        var all = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine ORDER BY added_at, id"));
+        var all = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"));
         if (nodeId != null && all.stream().noneMatch(r -> nodeId.equals(r.get("id")))) {
             throw coded(false, "machine-unknown", "No exposed machine has id " + nodeId + ".", Map.of());
         }
@@ -725,6 +752,15 @@ public final class RemoteMachines {
 
     /** {@code add_machine}: probe, then save the row, token and lease. */
     Map<String, Object> addMachine(AddParams p) {
+        return addMachine(p, null);
+    }
+
+    /**
+     * {@code add_machine}; with {@code cloud} the row is a cloud machine's
+     * hidden row (nodes.md "Cloud machines"): {@code cloudMachine:changed},
+     * never {@code remoteMachine:changed}, and not in the order.
+     */
+    Map<String, Object> addMachine(AddParams p, Map<String, Object> cloud) {
         synchronized (lifecycle.computeIfAbsent(p.machineId(), k -> new Object())) {
             var prev = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", p.machineId()));
             var previous = prev.isEmpty() ? null : prev.getFirst();
@@ -806,10 +842,19 @@ public final class RemoteMachines {
                             welcome.get("protocol"),
                             leaseId,
                             Long.toString(generation[0])));
+            if (cloud != null) {
+                store.tx(db -> store.exec(db, "UPDATE exposed_machine SET cloud_json = ? WHERE id = ?",
+                        Json.write(cloud), p.machineId()));
+            }
             var row = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", p.machineId())).getFirst();
             var machine = machineJson(row);
-            publish(Map.of("machine", machine));
-            announceOrder(null);
+            if (cloud != null) {
+                events.publish("cloudMachine:changed", cloud.get("workspaceId") instanceof String w ? w : "",
+                        Map.of("machine", machine));
+            } else {
+                publish(Map.of("machine", machine));
+                announceOrder(null);
+            }
             var out = new LinkedHashMap<String, Object>();
             out.put("machine", machine);
             if (replaced != null) {

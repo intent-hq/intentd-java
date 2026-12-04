@@ -122,7 +122,12 @@ public final class Main {
                 if (i + 1 >= args.length) {
                     fail("call needs a method");
                 }
-                String params = i + 2 < args.length ? args[i + 2] : "{}";
+                // intentd's form is `call <method> --params <json>`; a bare JSON argument works too.
+                String params = i + 3 < args.length && args[i + 2].equals("--params")
+                        ? args[i + 3]
+                        : i + 2 < args.length && !args[i + 2].equals("--params")
+                                ? args[i + 2]
+                                : "{}";
                 System.exit(call(socket, args[i + 1], params));
             }
             case "status" -> System.exit(call(socket, "system.status", "{}"));
@@ -157,6 +162,11 @@ public final class Main {
         String env = System.getenv("INTENTD_JAVA_DATA_DIR");
         if (env != null && !env.isBlank()) {
             return Path.of(env);
+        }
+        // intentd's INTENTD_DATA_DIR (a cloud sandbox's bootstrap scripts set it).
+        String rustEnv = System.getenv("INTENTD_DATA_DIR");
+        if (rustEnv != null && !rustEnv.isBlank()) {
+            return Path.of(rustEnv);
         }
         return Path.of(System.getProperty("user.home"), ".local", "share", "intentd-java");
     }

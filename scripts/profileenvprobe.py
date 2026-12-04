@@ -64,6 +64,7 @@ def main():
     os.makedirs(os.path.join(home, ".claude-work"), exist_ok=True)
     env = dict(os.environ)
     env.pop("GIT_CONFIG_PARAMETERS", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
     env.update({"PATH": fake + ":/usr/bin:/bin", "HOME": home, "INTENTD_WORKSPACES_DIR": os.path.join(d, "workspaces"),
                 "MOCK_AGENT_BEHAVIOR": json.dumps({"response": "Profile reply."}), "PROBE_HOME_TAG": home,
                 "ANTHROPIC_API_KEY": "inherited-fake", "PROBE_DROP": "inherited", "PROBE_KEEP": "inherited"})

@@ -50,6 +50,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentPreview.Preview;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
+import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.service.WorkspaceService.InitialAgents;
 import dev.intentapp.intentd.store.Store;
@@ -2943,7 +2944,9 @@ public final class AgentService {
             }
         }
         // A remote agent's sub-agent with an open placement goes to its parent's machine first.
-        Map<String, Object> machine = remote == null
+        // placement.target "e2b": a new sandbox of an E2B entry (nodes.md "Cloud machines").
+        Admitted cloudEntry = remote == null ? null : remote.admitCloud(p.get("placement"), effective);
+        Map<String, Object> machine = remote == null || cloudEntry != null
                 ? null
                 : parentAgentId != null && remote.placed(parentAgentId)
                         ? remote.admitChild(ws, p.get("placement"), parentAgentId)
@@ -3015,6 +3018,9 @@ public final class AgentService {
         }
         if (machine != null) {
             remote.place(ws, s.id, machine, p.get("placement"), parentAgentId);
+        }
+        if (cloudEntry != null) {
+            remote.placeCloud(ws, s.id, cloudEntry);
         }
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", s.id);

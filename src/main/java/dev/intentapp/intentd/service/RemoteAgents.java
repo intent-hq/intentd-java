@@ -41,6 +41,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteHost;
 import dev.intentapp.intentd.service.CheckoutTransfer.Piece;
 import dev.intentapp.intentd.service.CheckoutTransfer.PieceRequest;
+import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.FilePulls.RemoteSource;
 import dev.intentapp.intentd.service.LinkTraffic.Peer;
 import dev.intentapp.intentd.service.MachineScripts.Link;
@@ -929,8 +930,15 @@ public final class RemoteAgents implements RemoteHost {
         }
         var r = rows.getFirst();
         var out = new LinkedHashMap<String, Object>();
+        var cloud = r.get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> cm
+                ? cm
+                : null;
         out.put("nodeId", r.get("node_id"));
-        out.put("nodeName", r.get("node_name"));
+        // A cloud agent's view names its E2B entry (the machine row's name is "<entry> · <agent>").
+        out.put("nodeName",
+                cloud != null && cloud.get("entryName") != null
+                        ? cloud.get("entryName")
+                        : r.get("node_name"));
         out.put("placement", Json.parse((String) r.get("placement_json")));
         out.put("effectiveIsolation", r.get("effective_isolation"));
         if (r.get("placement_error_json") instanceof String pe) {
@@ -938,6 +946,9 @@ public final class RemoteAgents implements RemoteHost {
         }
         if (r.get("setup_json") instanceof String sj) {
             out.put("setup", Json.parse(sj));
+        }
+        if (cloud != null && cloud.get("step") instanceof String step) {
+            out.put("cloudStart", Map.of("step", step));
         }
         return out;
     }
@@ -961,6 +972,16 @@ public final class RemoteAgents implements RemoteHost {
             throw new IllegalStateException("node-agent-unplaced: the agent has no lease on a machine");
         }
         var r = rows.getFirst();
+        if ("".equals(r.get("node_id")) && cloudStarts != null && r.get("cloud_json") != null) {
+            // wait_linked: a cloud agent starts on its sandbox once it runs (a new one when it has none).
+            try {
+                cloudStarts.waitLinked(s.workspaceId, s.id);
+            } catch (RpcException e) {
+                throw new IllegalStateException(e.getMessage());
+            }
+            rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM remote_agent r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
+            r = rows.getFirst();
+        }
         var connector = connectors.computeIfAbsent((String) r.get("node_id"), Connector::new);
         try {
             connector.ensure();
@@ -999,7 +1020,7 @@ public final class RemoteAgents implements RemoteHost {
             // a configuration unmarked since placement is refused, and an unmarked Default sends nothing.
             RemotePlan plan;
             try {
-                plan = providers.remoteLaunchPlan(s.provider, false);
+                plan = providers.remoteLaunchPlan(s.provider, r.get("cloud_json") != null);
             } catch (RpcException e) {
                 proxies.remove(s.id, proxy);
                 fail(s.workspaceId, s.id, "node-profile-unavailable", e.getMessage());
@@ -1434,7 +1455,163 @@ public final class RemoteAgents implements RemoteHost {
 
     /** Startup wiring: the owner's cloud machine entries (E2B). */
     public void useCloudMachines(Router router) {
-        new CloudMachines(store, events, secrets).register(router);
+        var cloud = new CloudMachines(store, events, secrets);
+        cloud.register(router);
+        this.cloudStarts = new CloudStarts(store, cloud, machines, this);
+    }
+
+    /** E2B sandbox starts (set by {@link #useCloudMachines}). */
+    volatile CloudStarts cloudStarts;
+
+    /**
+     * {@code admit} for {@code placement.target: "e2b"}: null when the
+     * placement is not about a cloud machine.
+     */
+    Admitted admitCloud(Object placement, String providerRef) {
+        var c = cloudStarts;
+        if (c == null || !CloudStarts.isCloud(placement)) {
+            return null;
+        }
+        return c.admit(placement, providerRef, agents.providers);
+    }
+
+    /**
+     * Places an agent on a new sandbox of {@code entry}: its base ref at the
+     * workspace's HEAD, no machine yet ({@code cloudStart} creating-sandbox),
+     * then the start in the background.
+     */
+    Map<String, Object> placeCloud(String ws, String agentId, Admitted entry) {
+        Path repo = workspaces.repositoryPath(ws);
+        if (repo == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no git repository to start a remote agent from");
+        }
+        String head = git(repo, "rev-parse", "HEAD");
+        if (head == null) {
+            throw RpcException.invalidParams("invalid params: placement: the workspace has no commit to start a remote agent from");
+        }
+        String base = head.strip();
+        if (git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/base", base) == null) {
+            throw RpcException.internal("remote-launch-failed: could not write the agent's base ref");
+        }
+        String common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        String repoPath = common != null && !common.isBlank()
+                ? common.strip()
+                : repo.toString();
+        String pins = Json.write(capturePins(repo, ws, agentId));
+        var resolved = new LinkedHashMap<String, Object>();
+        resolved.put("target", "e2b");
+        resolved.put("checkout", "isolated");
+        resolved.put("cloudMachineId", entry.entryId());
+        var cloud = new LinkedHashMap<String, Object>();
+        cloud.put("entryName", entry.entryName());
+        cloud.put("step", "creating-sandbox");
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json, cloud_json) " + "VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?)",
+                        agentId,
+                        ws,
+                        base,
+                        Json.write(resolved),
+                        Ids.now(),
+                        repoPath,
+                        pins,
+                        Json.write(cloud)));
+        cloudStarts.begin(ws, agentId);
+        return fields(agentId);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> cloudOf(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM remote_agent WHERE agent_id = ?", agentId));
+        return !rows.isEmpty() && rows.getFirst().get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> m
+                ? new LinkedHashMap<>((Map<String, Object>) m)
+                : new LinkedHashMap<>();
+    }
+
+    /** Whether the cloud agent runs on its sandbox's machine row. */
+    boolean cloudLinked(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", agentId));
+        return !rows.isEmpty() && rows.getFirst().get("node_id") instanceof String n && !n.isEmpty();
+    }
+
+    /** The E2B entry a cloud agent's sandbox starts with. */
+    String cloudEntry(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM remote_agent WHERE agent_id = ?", agentId));
+        if (!rows.isEmpty() && Json.parse((String) rows.getFirst().get("placement_json")) instanceof Map<?, ?> p && p.get("cloudMachineId") instanceof String id) {
+            return id;
+        }
+        return CloudMachines.LEGACY_ENTRY;
+    }
+
+    String agentName(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", agentId));
+        return rows.isEmpty() ? "" : String.valueOf(rows.getFirst().get("name"));
+    }
+
+    String backendName() {
+        return machines.backendName();
+    }
+
+    /**
+     * {@code step}: the agent's start step, announced; clears an earlier
+     * placement error.
+     */
+    void cloudStep(String ws, String agentId, String step) {
+        var cloud = cloudOf(agentId);
+        cloud.put("step", step);
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = NULL WHERE agent_id = ?",
+                Json.write(cloud), agentId));
+        agentUpdated(ws, agentId);
+    }
+
+    /** The link: the agent runs on the sandbox's machine row, with its lease. */
+    void cloudLink(String ws, String agentId, String machineId,
+                   String entryName) {
+        var rows = store.tx(db -> store.rows(db, "SELECT lease_id FROM exposed_machine WHERE id = ?", machineId));
+        if (rows.isEmpty()) {
+            throw CloudMachines.unavailable("api-error", true, null, "the cloud machine's row is gone", null);
+        }
+        var cloud = new LinkedHashMap<String, Object>();
+        cloud.put("entryName", entryName);
+        store.tx(
+                db -> store.exec(
+                        db,
+                        "UPDATE remote_agent SET node_id = ?, lease_id = ?, cloud_json = ?, placement_error_json = NULL WHERE agent_id = ?",
+                        machineId,
+                        rows.getFirst().get("lease_id"),
+                        Json.write(cloud),
+                        agentId));
+        agentUpdated(ws, agentId);
+    }
+
+    /**
+     * {@code record_failure}: the placement error; no {@code cloudStart};
+     * unlinked again.
+     */
+    void cloudFailed(String ws, String agentId, Map<String, Object> error) {
+        var cloud = cloudOf(agentId);
+        cloud.remove("step");
+        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = ?, node_id = '', lease_id = '' WHERE agent_id = ?",
+                Json.write(cloud), Json.write(error), agentId));
+        agentUpdated(ws, agentId);
+    }
+
+    /**
+     * Remove a failed start's machine row and its token (no event: it was never
+     * linked).
+     */
+    void dropCloudRow(String machineId) {
+        var c = connectors.remove(machineId);
+        if (c != null && c.link != null) {
+            c.link.close(1000, "");
+        }
+        try {
+            secrets.delete(RemoteMachines.account(machineId));
+        } catch (IOException | RuntimeException e) {
+            // Best effort: the row goes either way.
+        }
+        store.tx(db -> store.exec(db, "DELETE FROM exposed_machine WHERE id = ?", machineId));
     }
 
     /**

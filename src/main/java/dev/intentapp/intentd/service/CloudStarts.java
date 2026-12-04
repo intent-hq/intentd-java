@@ -1,0 +1,579 @@
+package dev.intentapp.intentd.service;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Map.Entry;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.logging.Logger;
+
+import dev.intentapp.intentd.Version;
+import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.E2bClient.Sandbox;
+import dev.intentapp.intentd.service.RemoteMachines.AddParams;
+import dev.intentapp.intentd.store.Store;
+
+/**
+ * intent-svc-remote's cloud {@code start.rs} and {@code bootstrap.rs} for E2B:
+ * admission of {@code placement.target: "e2b"}, then the background start of
+ * the agent's own sandbox (create it, start intentd in it and mint this
+ * backend's credential through envd, add its hidden machine row) and the link
+ * of the agent to that row. A failed start deletes the sandbox and leaves the
+ * agent unlinked with a {@code placementError}; its next message starts a new
+ * sandbox.
+ */
+final class CloudStarts {
+    private static final Logger LOG = Logger.getLogger(CloudStarts.class.getName());
+
+    static final Duration START_WAIT = Duration.ofMinutes(10);
+    static final int SANDBOX_TIMEOUT_SECS = 30 * 60;
+    static final int DAEMON_WAIT_SECS = 120;
+    static final int MAX_NAME_BYTES = 128;
+    static final int MAX_TAIL_CHARS = 600;
+
+    /**
+     * intentd's {@code START_SCRIPT}, unchanged: settings, then {@code intentd
+     * serve} unless it answers.
+     */
+    static final String START_SCRIPT =
+            """
+            set -eu
+            export INTENTD_DATA_DIR="${INTENTD_DATA_DIR:-$HOME/.intent}"
+            dir="$INTENTD_DATA_DIR"
+            mkdir -p "$dir"
+            if [ ! -f "$dir/config.toml" ]; then
+              printf '[server.wsApi]\\nenabled = true\\n\\n[server.tunnel]\\nenabled = true\\n' > "$dir/config.toml"
+            fi
+            if ! intentd call system.status >/dev/null 2>&1; then
+              awk -v url="${INTENT_RELAY_URL:-}" '
+                function put() { if (url != "") print "derpUrl = \\"" url "\\""; done = 1 }
+                /^[[:space:]]*\\[/ { if (insec && !done) put(); insec = ($0 ~ /^[[:space:]]*\\[server\\.tunnel\\][[:space:]]*$/) }
+                insec && /^[[:space:]]*derpUrl[[:space:]]*=/ { next }
+                { print }
+                END { if (!done) { if (!insec && url != "") print "\\n[server.tunnel]"; put() } }
+              ' "$dir/config.toml" > "$dir/config.toml.new"
+              mv "$dir/config.toml.new" "$dir/config.toml"
+              if command -v setsid >/dev/null 2>&1; then
+                setsid nohup intentd serve >"$dir/serve.log" 2>&1 </dev/null &
+              else
+                nohup intentd serve >"$dir/serve.log" 2>&1 </dev/null &
+              fi
+              echo started
+              i=0
+              until intentd call system.status >/dev/null 2>&1; do
+                i=$((i + 1))
+                [ "$i" -ge 50 ] && break
+                sleep 1
+              done
+            fi
+            """;
+
+    /**
+     * intentd's {@code MINT_SCRIPT}, unchanged: wait for the daemon (and its
+     * tunnel), then mint.
+     */
+    static final String MINT_SCRIPT =
+            """
+            set -u
+            export INTENTD_DATA_DIR="${INTENTD_DATA_DIR:-$HOME/.intent}"
+            i=0
+            status=""
+            mint_error=""
+            errf=$(mktemp)
+            while :; do
+              if status=$(intentd call system.status 2>/dev/null); then
+                if [ -n "${INTENT_DIRECT_ROUTE:-}" ] || printf '%s' "$status" | grep -q '"tcAddress"'; then
+                  if out=$(intentd call executor.mint --params "$INTENT_MINT_PARAMS" 2>"$errf"); then
+                    printf '%s\\n' "$out"
+                    exit 0
+                  fi
+                  mint_error=$(grep -o '"message": *"[^"]*"' "$errf" | head -n 1)
+                fi
+              else
+                status=""
+              fi
+              i=$((i + 1))
+              if [ "$i" -ge "$INTENT_WAIT_SECS" ]; then
+                if [ -z "$status" ]; then
+                  echo "intentd did not answer on its local socket within ${INTENT_WAIT_SECS}s." >&2
+                elif printf '%s' "$status" | grep -q '"port": *null'; then
+                  echo "intentd started with no external listener (its settings did not turn it on), so it has no tunnel." >&2
+                elif ! printf '%s' "$status" | grep -q '"tcAddress"'; then
+                  echo "intentd has no tunnel address within ${INTENT_WAIT_SECS}s." >&2
+                else
+                  echo "the credential mint failed: ${mint_error:-no reason given}." >&2
+                fi
+                if pgrep -x tailcat >/dev/null 2>&1; then echo "tailcat is running." >&2; else echo "tailcat is not running." >&2; fi
+                if [ -f "$INTENTD_DATA_DIR/serve.log" ]; then
+                  grep -E ' (WARN|ERROR) ' "$INTENTD_DATA_DIR/serve.log" | tail -n 4 >&2
+                fi
+                exit 3
+              fi
+              sleep 1
+            done
+            """;
+
+    private final Store store;
+    private final CloudMachines cloud;
+    private final RemoteMachines machines;
+    private final RemoteAgents agents;
+
+    /** Starts in flight, by agent id. */
+    private final Map<String, CompletableFuture<Void>> starts = new ConcurrentHashMap<>();
+
+    CloudStarts(Store store, CloudMachines cloud, RemoteMachines machines,
+                RemoteAgents agents) {
+        this.store = store;
+        this.cloud = cloud;
+        this.machines = machines;
+        this.agents = agents;
+    }
+
+    /** An admitted placement: the entry a new sandbox starts with. */
+    record Admitted(String entryId, String entryName) {}
+
+    static boolean isCloud(Object placement) {
+        return placement instanceof Map<?, ?> m && "e2b".equals(m.get("target"));
+    }
+
+    /**
+     * {@code admit} for an explicit {@code target: "e2b"}: the closed fields,
+     * the entry ({@code resolve}), then {@code admit_entry}: its key is not
+     * known to be rejected, the launch sends a profile that sets a variable,
+     * and the base provider is in the template.
+     */
+    Admitted admit(Object raw, String providerRef, ProviderService providers) {
+        var m = (Map<?, ?>) raw;
+        for (Object k : m.keySet()) {
+            if (!List.of("target", "checkout", "cloudMachineId").contains(k)) {
+                throw RpcException.invalidParams("invalid params: placement: unknown field `" + k + "`");
+            }
+        }
+        if (m.get("checkout") != null && !"isolated".equals(m.get("checkout"))) {
+            throw RpcException.invalidParams("invalid params: placement: checkout must be \"isolated\"");
+        }
+        Object requested = m.get("cloudMachineId");
+        if (requested != null && !(requested instanceof String)) {
+            throw RpcException.invalidParams("invalid params: placement: cloudMachineId must be a string");
+        }
+        var entry = resolve((String) requested);
+        String id = entry.getKey();
+        var saved = entry.getValue();
+        if ("key-rejected".equals(saved.get("state"))) {
+            throw CloudMachines.keyRejected(null, id);
+        }
+        ProfileEnv env = providers == null ? null : providers.remoteLaunchPlan(providerRef, true).env();
+        if (env == null || env.entries()
+                              .stream()
+                              .noneMatch(e -> e.value() != null)) {
+            throw cloudProfileRequired(providerRef);
+        }
+        String base = providerRef.contains("@") ? providerRef.substring(0, providerRef.indexOf('@')) : providerRef;
+        if (!CloudMachines.agentProviders().contains(base)) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "model-unavailable");
+            data.put("provider", base);
+            data.put("model", "");
+            data.put("machines", List.of());
+            data.put("retryable", false);
+            throw new RpcException(RpcException.INVALID_PARAMS, "Provider \"" + base + "\" isn't available: no machine is exposed to this backend.", data);
+        }
+        return new Admitted(id, (String) saved.get("name"));
+    }
+
+    /** {@code cloud_profile_required}. */
+    static RpcException cloudProfileRequired(String providerRef) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "cloud-profile-required");
+        data.put("provider", CloudMachines.E2B);
+        data.put("providerRef", providerRef);
+        return new RpcException(RpcException.INVALID_PARAMS, "\"" + providerRef + "\" uses this backend's own sign-in, which a cloud machine can't use; pick a profile with an API key or token.",
+                data);
+    }
+
+    /**
+     * {@code config::resolve} for an E2B entry: the requested one; else the
+     * only E2B entry; else the legacy {@code "e2b"}; else entry-required. Not
+     * ported: the creating agent's chain.
+     */
+    Entry<String, Map<String, Object>> resolve(String requested) {
+        var all = cloud.entries();
+        if (all.isEmpty()) {
+            throw CloudMachines.notConfigured(requested);
+        }
+        if (requested != null) {
+            return all.stream()
+                      .filter(e -> e.getKey().equals(requested))
+                      .findFirst()
+                      .orElseThrow(() -> CloudMachines.notConfigured(requested));
+        }
+        var e2b = all.stream()
+                     .filter(e -> CloudMachines.E2B.equals(e.getValue().getOrDefault("provider", CloudMachines.E2B)))
+                     .toList();
+        if (e2b.isEmpty()) {
+            throw CloudMachines.notConfigured(null);
+        }
+        if (e2b.size() == 1) {
+            return e2b.getFirst();
+        }
+        for (var e : e2b) {
+            if (e.getKey().equals(CloudMachines.LEGACY_ENTRY)) {
+                return e;
+            }
+        }
+        var names = e2b.stream()
+                       .map(e -> String.valueOf(e.getValue().get("name")))
+                       .toList();
+        var entries = new ArrayList<Object>();
+        for (var e : e2b) {
+            entries.add(Map.of("id", e.getKey(), "name",
+                    String.valueOf(e.getValue().get("name"))));
+        }
+        var data = new LinkedHashMap<String, Object>();
+        data.put("provider", CloudMachines.E2B);
+        data.put("reason", "entry-required");
+        data.put("retryable", false);
+        data.put("entries", entries);
+        return failWith(RemoteMachines.coded(false, "cloud-machine-unavailable", "Several E2B entries are set up; pick one of: " + String.join(", ", names) + ".", data));
+    }
+
+    private static <T> T failWith(RpcException e) {
+        throw e;
+    }
+
+    // ---- the start ---------------------------------------------------------------------------------
+
+    /**
+     * {@code begin_start}: start the agent's sandbox in the background; one
+     * start per agent.
+     */
+    CompletableFuture<Void> begin(String ws, String agentId) {
+        var fresh = new CompletableFuture<Void>();
+        var running = starts.putIfAbsent(agentId, fresh);
+        if (running != null) {
+            return running;
+        }
+        Thread.ofVirtual()
+                .name("cloud-start-" + agentId)
+                .start(() -> {
+                    try {
+                        start(ws, agentId);
+                        fresh.complete(null);
+                    } catch (RpcException e) {
+                        recordFailure(ws, agentId, e);
+                        fresh.completeExceptionally(e);
+                    } catch (RuntimeException e) {
+                        LOG.warning("cloud machine: the start failed: " + e);
+                        var err = CloudMachines.unavailable("api-error", true, null, "the cloud machine did not start: " + e.getClass().getSimpleName(), null);
+                        recordFailure(ws, agentId, err);
+                        fresh.completeExceptionally(err);
+                    } finally {
+                        starts.remove(agentId, fresh);
+                    }
+                });
+        return fresh;
+    }
+
+    /**
+     * {@code wait_linked}: wait until the cloud agent runs on its sandbox,
+     * starting one when it has none and no start is in flight.
+     */
+    void waitLinked(String ws, String agentId) {
+        var f = starts.get(agentId);
+        if (f == null) {
+            if (agents.cloudLinked(agentId)) {
+                return;
+            }
+            f = begin(ws, agentId);
+        }
+        try {
+            f.get(START_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw CloudMachines.unavailable("api-error", true, null, "the cloud machine did not start in time", null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw CloudMachines.unavailable("api-error", true, null, "the cloud machine did not start in time", null);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof RpcException r) {
+                throw r;
+            }
+            throw CloudMachines.unavailable("api-error", true, null, "the cloud machine did not start", null);
+        }
+    }
+
+    private void start(String ws, String agentId) {
+        agents.cloudStep(ws, agentId, "creating-sandbox");
+        String entryId = agents.cloudEntry(agentId);
+        var saved = cloud.find(entryId);
+        String key = saved == null ? null : cloud.savedKey(entryId);
+        if (saved == null || key == null) {
+            throw CloudMachines.notConfigured(entryId);
+        }
+        String entryName = (String) saved.get("name");
+        var client = new E2bClient(key, entryId);
+        String size = (String) saved.getOrDefault("size", CloudMachines.DEFAULT_SIZE);
+        String template = CloudMachines.template(saved, size);
+        var metadata = new LinkedHashMap<String, String>();
+        metadata.put("intentBackendId", store.daemonId());
+        metadata.put("workspaceId", ws);
+        metadata.put("agentId", agentId);
+        metadata.put("intentEntryId", entryId);
+        metadata.put("intentdVersion", Version.DAEMON);
+        Sandbox sandbox;
+        try {
+            sandbox = client.create(template, SANDBOX_TIMEOUT_SECS, metadata, idempotencyKey(agentId));
+        } catch (RpcException e) {
+            if (e.data() instanceof Map<?, ?> d && "key-rejected".equals(d.get("reason"))) {
+                cloud.noteKeyRejected(entryId);
+            }
+            throw e;
+        }
+        String machineId = null;
+        try {
+            agents.cloudStep(ws, agentId, "starting-daemon");
+            var minted = bootstrap(client, sandbox);
+            agents.cloudStep(ws, agentId, "connecting");
+            machineId = (String) minted.get("machineId");
+            var row = new LinkedHashMap<String, Object>();
+            row.put("provider", CloudMachines.E2B);
+            row.put("cloudMachineId", entryId);
+            row.put("sandboxId", sandbox.id());
+            row.put("state", "running");
+            row.put("template", template);
+            row.put("size", size);
+            row.put("startedBy", startedBy());
+            row.put("agentId", agentId);
+            row.put("workspaceId", ws);
+            String now = Ids.now();
+            row.put("startedAt", now);
+            row.put("runningSeconds", 0L);
+            row.put("runningSince", now);
+            @SuppressWarnings("unchecked")
+            var hosts = (List<String>) minted.get("hosts");
+            machines.addMachine(
+                    new AddParams(
+                            machineId,
+                            machineName(entryName, agents.agentName(agentId)),
+                            hosts,
+                            (Integer) minted.get("port"),
+                            (String) minted.get("tcAddress"),
+                            (String) minted.get("fingerprint"),
+                            (String) minted.get("credentialId"),
+                            (String) minted.get("token")),
+                    row);
+            if (cloud.find(entryId) == null) {
+                // cloudMachines.remove ran meanwhile: nothing would be left to delete this sandbox.
+                throw CloudMachines.notConfigured(entryId);
+            }
+            agents.cloudLink(ws, agentId, machineId, entryName);
+        } catch (RuntimeException e) {
+            if (machineId != null) {
+                agents.dropCloudRow(machineId);
+            }
+            try {
+                client.delete(sandbox.id());
+            } catch (RuntimeException d) {
+                LOG.warning("cloud machine: could not delete the sandbox of a failed start");
+            }
+            throw e;
+        }
+    }
+
+    private Map<String, Object> startedBy() {
+        var m = new LinkedHashMap<String, Object>();
+        String principal = store.primaryPrincipalId();
+        m.put("principalId", principal == null ? "" : principal);
+        return m;
+    }
+
+    /**
+     * {@code bootstrap::run} without a relay: start intentd, then mint this
+     * backend's credential.
+     */
+    private Map<String, Object> bootstrap(E2bClient client, Sandbox sandbox) {
+        var started = client.run(sandbox, "/bin/sh", List.of("-c", START_SCRIPT), Map.of("INTENT_RELAY_URL", ""),
+                Duration.ofSeconds(120));
+        if (!started.success()) {
+            throw failed("intentd could not start in the sandbox (exit " + started.exitCode() + "): " + tail(started.stderr()));
+        }
+        String direct = System.getenv("INTENTD_E2B_DIRECT_HOST");
+        direct = direct == null || direct.isEmpty()
+                ? null
+                : direct;
+        int wait = DAEMON_WAIT_SECS;
+        try {
+            String w = System.getenv("INTENTD_E2B_DAEMON_WAIT_SECS");
+            if (w != null && Integer.parseInt(w) > 0) {
+                wait = Integer.parseInt(w);
+            }
+        } catch (NumberFormatException e) {
+            // The default wait.
+        }
+        var params = new LinkedHashMap<String, Object>();
+        params.put("backendId", store.daemonId());
+        params.put("backendName", agents.backendName());
+        var envs = new LinkedHashMap<String, String>();
+        envs.put("INTENT_MINT_PARAMS", Json.write(params));
+        envs.put("INTENT_WAIT_SECS", Integer.toString(wait));
+        if (direct != null) {
+            envs.put("INTENT_DIRECT_ROUTE", "1");
+        }
+        var minted = client.run(sandbox, "/bin/sh", List.of("-c", MINT_SCRIPT), envs,
+                Duration.ofSeconds(wait + 60L));
+        if (!minted.success()) {
+            throw failed("the sandbox's intentd did not mint a credential (exit " + minted.exitCode() + "): " + tail(minted.stderr()));
+        }
+        return parse(minted.stdout(), direct);
+    }
+
+    /** {@code parse}: the mint result ({@code { credentialId, token, machine }}). */
+    private static Map<String, Object> parse(byte[] stdout, String direct) {
+        Object value;
+        try {
+            value = Json.parse(new String(stdout, StandardCharsets.UTF_8).strip());
+        } catch (RuntimeException e) {
+            throw failed("the sandbox's intentd printed an unreadable mint result.");
+        }
+        if (!(value instanceof Map<?, ?> v) || !(v.get("machine") instanceof Map<?, ?> machine)) {
+            throw failed("the sandbox's mint result is incomplete.");
+        }
+        String machineId = text(machine.get("daemonId"));
+        String credentialId = text(v.get("credentialId"));
+        String token = text(v.get("token"));
+        String fingerprint = text(machine.get("fingerprint"));
+        if (machineId == null
+                || credentialId == null
+                || token == null
+                || fingerprint == null) {
+            throw failed("the sandbox's mint result is incomplete.");
+        }
+        if (!(machine.get("port") instanceof Number port) || port.intValue() <= 0 || port.intValue() > 65535) {
+            throw failed("the sandbox's mint result has no port.");
+        }
+        String tc = text(machine.get("tcAddress"));
+        List<String> hosts;
+        if (direct != null) {
+            hosts = List.of(direct);
+        } else if (tc != null) {
+            hosts = List.of();
+        } else {
+            throw failed("the sandbox's tunnel has no address.");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("machineId", machineId);
+        out.put("credentialId", credentialId);
+        out.put("token", token);
+        out.put("fingerprint", fingerprint);
+        out.put("port", port.intValue());
+        out.put("tcAddress", tc);
+        out.put("hosts", hosts);
+        return out;
+    }
+
+    private static String text(Object o) {
+        return o instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+    }
+
+    private static RpcException failed(String message) {
+        return CloudMachines.unavailable("bootstrap-failed", true, null, message + " The sandbox was deleted; no machine was added.", null);
+    }
+
+    /**
+     * {@code tail}: process stderr made safe for an error message: no control
+     * characters, every token-like run (32 or more letters, digits, {@code -}
+     * or {@code _}) replaced, the end kept.
+     */
+    static String tail(byte[] stderr) {
+        String text = new String(stderr, StandardCharsets.UTF_8).strip();
+        var cleaned = new StringBuilder();
+        var run = new StringBuilder();
+        Runnable flush = () -> {
+            cleaned.append(run.length() >= 32 ? "<redacted>" : run);
+            run.setLength(0);
+        };
+        text.codePoints().forEach(c -> {
+            if (c < 128
+                    && (Character.isLetterOrDigit(c) || c == '-' || c == '_')) {
+                run.appendCodePoint(c);
+                return;
+            }
+            flush.run();
+            cleaned.appendCodePoint(Character.isISOControl(c) ? ' ' : c);
+        });
+        flush.run();
+        String s = cleaned.toString();
+        int count = s.codePointCount(0, s.length());
+        return count <= MAX_TAIL_CHARS ? s : s.substring(s.offsetByCodePoints(0, count - MAX_TAIL_CHARS));
+    }
+
+    /**
+     * {@code machine_name}: {@code "<entry name> · <agent name>"}, cut to the
+     * row name limit.
+     */
+    static String machineName(String entryName, String agentName) {
+        String name = entryName.strip()
+                + " · "
+                + (agentName == null ? "" : agentName.strip());
+        byte[] bytes = name.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_NAME_BYTES) {
+            int end = MAX_NAME_BYTES;
+            while (end > 0 && (bytes[end] & 0xC0) == 0x80) {
+                end--;
+            }
+            name = new String(bytes, 0, end, StandardCharsets.UTF_8);
+        }
+        var out = new StringBuilder();
+        name.codePoints().forEach(c -> out.appendCodePoint(Character.isISOControl(c) ? ' ' : c));
+        return out.toString();
+    }
+
+    /** {@code idempotency_key}: E2B keys match {@code [a-z0-9-]{1,255}}. */
+    static String idempotencyKey(String startFor) {
+        var starter = new StringBuilder();
+        startFor.toLowerCase(Locale.ROOT)
+                .chars()
+                .forEach(c ->
+                        starter.append(c < 128 && Character.isLetterOrDigit(c)
+                                ? (char) c
+                                : '-'));
+        return "intent-" + starter + "-" + UUID.randomUUID()
+                .toString()
+                .replace("-", "");
+    }
+
+    /**
+     * {@code record_failure}: {@code placementError} from the error's data, no
+     * {@code cloudStart}, unlinked.
+     */
+    private void recordFailure(String ws, String agentId, RpcException e) {
+        LOG.warning("cloud machine: the sandbox did not start");
+        var data = new LinkedHashMap<String, Object>();
+        if (e.data() instanceof Map<?, ?> d) {
+            d.forEach((k, v) -> data.put(String.valueOf(k), v));
+        }
+        Object code = data.remove("code");
+        Object retryable = data.remove("retryable");
+        var err = new LinkedHashMap<String, Object>();
+        err.put("code", code instanceof String c ? c : "remote-launch-failed");
+        err.put("detail", e.getMessage());
+        if (!data.isEmpty()) {
+            err.put("data", data);
+        }
+        if (retryable instanceof Boolean r) {
+            err.put("retryable", r);
+        }
+        agents.cloudFailed(ws, agentId, err);
+    }
+}
