@@ -2094,6 +2094,18 @@ public final class RemoteAgents implements RemoteHost {
             store.tx(db -> store.exec(db, "UPDATE remote_agent SET checkout_of = NULL, pins_json = '[]', base_commit = COALESCE(?, base_commit) WHERE agent_id = ?",
                     head == null ? null : head.strip(), agentId));
             agentUpdated(ws, agentId);
+            // home_moved_notice: the agent learns at its next prompt (and in its transcript) that it now
+            // works on its own copy.
+            var names = store.tx(db -> store.rows(db, "SELECT m.name FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+            String machineName = names.isEmpty() ? "" : String.valueOf(names.getFirst().get("name"));
+            String notice = "The workspace's home moved. This agent stays on \"" + machineName + "\" with its own copy of the home's last saved work. Changes here and in the home no longer reach each other.";
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(COALESCE(metadata, '{}'), '$.pendingHomeMovedNotice', ?) WHERE id = ?",
+                    notice, agentId));
+            try {
+                agents.appendSystemMessage(agentId, notice, null);
+            } catch (RuntimeException e) {
+                LOG.warning("could not add the home-moved notice to the transcript");
+            }
         }
     }
 

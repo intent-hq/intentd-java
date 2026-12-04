@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
@@ -147,6 +148,105 @@ public final class AgentService {
     /** The session's effective {@code agentFeatures.desktopControl}. */
     boolean desktopFeature(Session s) {
         return runtime.feature(s, "desktopControl");
+    }
+
+    /** Whether workspace {@code ws} is archived. */
+    boolean workspaceArchived(String ws) {
+        var rows = store.tx(db -> store.rows(db, "SELECT archived FROM workspace WHERE id = ?", ws));
+        return !rows.isEmpty() && rows.getFirst().get("archived") instanceof Number n && n.longValue() != 0;
+    }
+
+    /**
+     * The archive sweep ({@code archive_workspace} tail, {@code
+     * agent_resources}) and the unarchive drain kick: on archive, busy agents
+     * of the workspace are interrupted (not the calling agent), their hooks and
+     * PR monitors are cancelled silently, and each owner gets ONE notice naming
+     * what was cancelled, parked behind the archived gate until the workspace
+     * is active again; on unarchive, parked queues drain. A turn starting in an
+     * archived workspace unarchives it ({@code autoUnarchive}).
+     */
+    public void useArchiveSweeps(WorkspaceService workspaces) {
+        runtime.autoUnarchive = (ws, s) -> workspaces.autoUnarchive(ws, s.id, s.name);
+        workspaces.onArchive(this::archiveSweep);
+        workspaces.onUnarchive(ws -> Thread.ofVirtual().start(() -> {
+            for (var r : store.tx(db -> store.rows(db, "SELECT id FROM agent_session WHERE workspace_id = ?", ws))) {
+                var s = load((String) r.get("id"));
+                if (s != null) {
+                    runtime.drain(s);
+                }
+            }
+        }));
+    }
+
+    void archiveSweep(String ws) {
+        String caller = CallerAgent.id();
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM agent_session WHERE workspace_id = ?", ws))) {
+            String id = (String) r.get("id");
+            if (!id.equals(caller) && runtime.isBusy(id)) {
+                try {
+                    runtime.interrupt(id);
+                } catch (RuntimeException e) {
+                    System.getLogger("intentd.archive").log(Level.WARNING, "archive sweep: interrupt failed: " + e.getMessage());
+                }
+            }
+        }
+        var hooksByOwner = new TreeMap<String, List<String[]>>();
+        var hookService = runtime.hooks;
+        if (hookService != null) {
+            for (var h : hookService.cancelWorkspaceHooks(ws)) {
+                if (h.get("agentId") instanceof String owner) {
+                    hooksByOwner.computeIfAbsent(owner, k -> new ArrayList<>()).add(new String[] {String.valueOf(h.get("name")), String.valueOf(h.get("hookId"))});
+                }
+            }
+        }
+        var monitorsByOwner = new TreeMap<String, List<String[]>>();
+        var monitors = prMonitors;
+        if (monitors != null) {
+            for (var m : monitors.cancelWorkspaceMonitors(ws)) {
+                monitorsByOwner.computeIfAbsent(m.agentId(), k -> new ArrayList<>()).add(new String[] {m.label(), m.monitorId()});
+            }
+        }
+        var owners = new TreeSet<String>();
+        owners.addAll(hooksByOwner.keySet());
+        owners.addAll(monitorsByOwner.keySet());
+        for (String owner : owners) {
+            var hs = hooksByOwner.getOrDefault(owner, List.of());
+            var ms = monitorsByOwner.getOrDefault(owner, List.of());
+            var items = new ArrayList<String>();
+            hs.forEach(h -> items.add("hook \"" + h[0] + "\" (" + h[1] + ")"));
+            ms.forEach(m -> items.add("PR monitor " + m[0]));
+            var reArm = new ArrayList<String>();
+            if (!hs.isEmpty()) {
+                reArm.add("ws.hook.get(hookId) recovers a hook's script for ws.hook.schedule");
+            }
+            if (!ms.isEmpty()) {
+                reArm.add("ws.pr.monitor re-registers a PR");
+            }
+            String notice = "[SYSTEM NOTICE] This workspace was archived and has since been unarchived. While it was archived, "
+                    + (items.size() == 1 ? "this background watch was cancelled and was NOT resumed" : "these background watches were cancelled and were NOT resumed")
+                    + ": "
+                    + String.join(", ", items)
+                    + ". If a condition still matters, re-arm it: "
+                    + String.join("; ", reArm)
+                    + ".";
+            var metadata = new LinkedHashMap<String, Object>();
+            metadata.put("type", "workspace_archive_wake");
+            metadata.put("hookIds",
+                    hs.stream()
+                      .map(h -> h[1])
+                      .toList());
+            metadata.put("prMonitorIds",
+                    ms.stream()
+                      .map(m -> m[1])
+                      .toList());
+            try {
+                var s = load(owner);
+                deliverWake(s == null ? ws : s.workspaceId, owner, notice,
+                        metadata, null);
+            } catch (RuntimeException e) {
+                System.getLogger("intentd.archive").log(Level.WARNING, "archive sweep: consolidated watch-cancel wake delivery failed: " + e.getMessage());
+            }
+        }
     }
 
     /** A system message on a terminal agent's conversation, without a turn. */
@@ -4896,7 +4996,9 @@ public final class AgentService {
         var blocks = new ArrayList<Map<String, Object>>();
         blocks.add(block);
         queue.nextSubmissionOrder();
-        if (!runtime.tryBegin(agentId)) {
+        // The archived gate: a wake to an agent of an archived workspace parks in its queue and is
+        // delivered by the unarchive drain kick (or folded into a later user send).
+        if (workspaceArchived(s.workspaceId) || !runtime.tryBegin(agentId)) {
             var queued = queue.enqueue(agentId, id, content, null, null, metadata,
                     false, false);
             queue.persistAndPublish(agentId, s.workspaceId);

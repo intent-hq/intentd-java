@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.logging.Logger;
 
+import dev.intentapp.intentd.service.MessagePayloads.Decoded;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -18,9 +19,9 @@ import dev.intentapp.intentd.store.Store;
  * {@code PRAGMA optimize}. The interval is about four ticks per TTL, 5 to 60
  * minutes; the first tick waits 30 s.
  *
- * <p>Port differences: the tool-payload compaction ({@code
- * agents.toolPayloadRetentionDays}) and the paced incremental-vacuum drain are
- * not ported; the TTL is read live at each tick.
+ * <p>Each tick also compacts old tool bodies ({@code agents.toolPayloadRetentionDays}).
+ * Port differences: the paced incremental-vacuum drain is not ported; the TTL is
+ * read live at each tick.
  */
 public final class EventRetention {
     private static final Logger LOG = Logger.getLogger(EventRetention.class.getName());
@@ -121,11 +122,81 @@ public final class EventRetention {
             }
         }
         try {
+            compactToolPayloads(now);
+        } catch (RuntimeException e) {
+            LOG.warning("tool-payload retention sweep failed: " + e.getMessage());
+        }
+        try {
             store.tx(db -> store.exec(db, "PRAGMA optimize"));
         } catch (RuntimeException e) {
             LOG.warning("PRAGMA optimize failed: " + e.getMessage());
         }
         return new long[] {ephemeral, toolCalls};
+    }
+
+    /**
+     * {@code run_tool_payload_compaction_tick} / {@code
+     * compact_tool_payloads_before}: with {@code
+     * agents.toolPayloadRetentionDays > 0} every full tool body whose message
+     * is older than that is replaced by its {@code *_replay} preview at {@code
+     * agents.historyReplayToolContentChars}; the full body is deleted. Returns
+     * the rows compacted.
+     */
+    long compactToolPayloads(Instant now) {
+        Object d = settings == null ? null : settings.effective("agents.toolPayloadRetentionDays");
+        long days = d instanceof Number n ? n.longValue() : 0;
+        if (days <= 0) {
+            return 0;
+        }
+        Object c = settings.effective("agents.historyReplayToolContentChars");
+        int replayChars = c instanceof Number n && n.intValue() > 0
+                ? n.intValue()
+                : HistoryXml.DEFAULT_TOOL_CONTENT_CHARS;
+        String cutoff = Ids.iso(now.minus(Duration.ofDays(days)));
+        long total = 0;
+        long after = 0;
+        while (true) {
+            long from = after;
+            var rows = store.tx(db -> store.rows(db, "SELECT p.rowid AS rid, p.message_id, p.agent_id, p.block_ordinal, p.kind, p.encoding, p.body FROM agent_message_payload p JOIN agent_message m ON m.id = p.message_id " + "WHERE p.rowid > ? AND p.kind IN ('tool_use_input', 'tool_result_output') AND m.created_at < ? ORDER BY p.rowid LIMIT 500",
+                    from, cutoff));
+            if (rows.isEmpty()) {
+                break;
+            }
+            for (var r : rows) {
+                after = (Long) r.get("rid");
+                if (!(MessagePayloads.decode((String) r.get("encoding"), (byte[]) r.get("body")) instanceof Decoded dec)) {
+                    LOG.warning("decode tool payload failed; leaving full row in place");
+                    continue;
+                }
+                String kind = (String) r.get("kind");
+                Object[] enc = MessagePayloads.encode(MessagePayloads.replayPreview(dec.value(), replayChars));
+                int done = store.tx(db -> {
+                    int deleted = store.exec(db, "DELETE FROM agent_message_payload WHERE message_id = ? AND block_ordinal = ? AND kind = ?",
+                            r.get("message_id"), r.get("block_ordinal"), kind);
+                    if (deleted == 0) {
+                        return 0;
+                    }
+                    store.exec(
+                            db,
+                            "INSERT INTO agent_message_payload (message_id, agent_id, block_ordinal, kind, encoding, body) VALUES (?,?,?,?,?,?) " + "ON CONFLICT(message_id, block_ordinal, kind) DO UPDATE SET encoding = excluded.encoding, body = excluded.body",
+                            r.get("message_id"),
+                            r.get("agent_id"),
+                            r.get("block_ordinal"),
+                            kind + "_replay",
+                            enc[0],
+                            enc[1]);
+                    return 1;
+                });
+                total += done;
+            }
+            if (rows.size() < 500) {
+                break;
+            }
+        }
+        if (total > 0) {
+            LOG.info("tool-payload retention sweep compacted " + total + " full tool bodies into replay previews");
+        }
+        return total;
     }
 
     /**

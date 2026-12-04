@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
@@ -430,6 +431,12 @@ final class AgentRuntime {
      * prompt.
      */
     final Set<String> prependPending = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Unarchives a turn's archived workspace (set by the agent service); true
+     * when it flipped it.
+     */
+    volatile BiFunction<String, Session, Boolean> autoUnarchive = (ws, s) -> false;
 
     /**
      * {@code recreated}: agents whose stored ACP session could not be reopened
@@ -2310,6 +2317,31 @@ final class AgentRuntime {
         }
         l.turn.lock();
         try {
+            // auto-unarchive on agent activity: a real turn starting in an archived workspace flips it Active
+            // before the turn's own events, with a system transcript row and a prompt notice.
+            boolean unarchivedNow = false;
+            var archivedRows = store.tx(db -> store.rows(db, "SELECT archived FROM workspace WHERE id = ?", s.workspaceId));
+            if (!archivedRows.isEmpty() && archivedRows.getFirst().get("archived") instanceof Number a && a.longValue() != 0) {
+                try {
+                    unarchivedNow = Boolean.TRUE.equals(autoUnarchive.apply(s.workspaceId, s));
+                } catch (RuntimeException e) {
+                    LOG.warning("auto-unarchive failed: " + e.getMessage());
+                }
+                if (unarchivedNow) {
+                    var meta = new LinkedHashMap<String, Object>();
+                    meta.put("type", "auto_unarchived");
+                    meta.put("reason", "agent_activity");
+                    var row = new ArrayList<Object>();
+                    row.add(new LinkedHashMap<>(Map.of("type", "text", "text", "Workspace was automatically unarchived because a message was sent to this agent.")));
+                    try {
+                        var message = appendMessage(s.id, "msg-" + UUID.randomUUID(), "system", row, meta,
+                                Ids.now());
+                        publishMessageEvents(s.workspaceId, s.id, message, null);
+                    } catch (RuntimeException e) {
+                        LOG.warning("failed to persist auto-unarchive notice");
+                    }
+                }
+            }
             setStatus(s, "active", true, true);
             var t = new Transcript(EventBus.uuidV7());
             String started = Ids.now();
@@ -2322,6 +2354,22 @@ final class AgentRuntime {
             block.put("type", "text");
             block.put("text", buildTurnPrompt(s, text));
             prompt.add(block);
+            if (unarchivedNow) {
+                // The one-shot prompt notice of the turn that unarchived its workspace.
+                var notice = new LinkedHashMap<String, Object>();
+                notice.put("type", "text");
+                notice.put("text", "[SYSTEM NOTICE] This workspace was archived; it has been automatically unarchived because this message was sent.");
+                prompt.add(notice);
+            }
+            // The home-moved notice left by the start that gave this agent a checkout of its own.
+            var pendingMoved = store.tx(db -> store.rows(db, "SELECT json_extract(metadata, '$.pendingHomeMovedNotice') AS n FROM agent_session WHERE id = ?", s.id));
+            if (!pendingMoved.isEmpty() && pendingMoved.getFirst().get("n") instanceof String moved && !moved.isEmpty()) {
+                store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_remove(metadata, '$.pendingHomeMovedNotice') WHERE id = ?", s.id));
+                var notice = new LinkedHashMap<String, Object>();
+                notice.put("type", "text");
+                notice.put("text", moved);
+                prompt.add(notice);
+            }
             var status = new LinkedHashMap<String, Object>();
             status.put("agentId", s.id);
             status.put("workspaceId", s.workspaceId);
@@ -2602,6 +2650,11 @@ final class AgentRuntime {
      */
     void drain(Session s) {
         if (isBusy(s.id) || !queue.hasReadyToSend(s.id)) {
+            return;
+        }
+        // The archived gate: queued entries of an archived workspace's agent wait for the unarchive kick.
+        var archivedRows = store.tx(db -> store.rows(db, "SELECT archived FROM workspace WHERE id = ?", s.workspaceId));
+        if (!archivedRows.isEmpty() && archivedRows.getFirst().get("archived") instanceof Number a && a.longValue() != 0) {
             return;
         }
         var rows = store.tx(db -> store.rows(db, "SELECT status, retired_at, workspace_id FROM agent_session WHERE id = ?", s.id));

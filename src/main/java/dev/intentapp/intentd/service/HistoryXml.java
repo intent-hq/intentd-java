@@ -176,7 +176,8 @@ final class HistoryXml {
             if (len >= original) {
                 return InterruptedAgents.truncateMarked(preview, max);
             }
-            // A preview cut shorter than its body: it stands, marked with the original size.
+            // A preview cut shorter than its body stands, never expanded. Port difference: a preview stored
+            // under a larger cap than today's is not cut again.
             return new String[] {preview, " truncated=\"true\" original_chars=\"" + original + "\""};
         }
         return InterruptedAgents.truncateMarked(safeStringify(heavy), max);
@@ -252,7 +253,7 @@ final class HistoryXml {
     static List<Map<String, Object>> readForReplay(Store store, String agentId) {
         var rows = store.tx(db -> store.rows(db, "SELECT id, role, content, metadata FROM agent_message WHERE agent_id = ? ORDER BY seq", agentId));
         var payloads = new HashMap<String, List<Map<String, Object>>>();
-        for (var pr : store.tx(db -> store.rows(db, "SELECT message_id, block_ordinal, kind, encoding, body FROM agent_message_payload WHERE agent_id = ? AND kind IN ('tool_use_input', 'tool_result_output')",
+        for (var pr : store.tx(db -> store.rows(db, "SELECT message_id, block_ordinal, kind, encoding, body FROM agent_message_payload WHERE agent_id = ? AND kind IN ('tool_use_input', 'tool_result_output', 'tool_use_input_replay', 'tool_result_output_replay') ORDER BY kind DESC",
                 agentId))) {
             payloads.computeIfAbsent((String) pr.get("message_id"), k -> new ArrayList<>()).add(pr);
         }
@@ -266,8 +267,15 @@ final class HistoryXml {
             if (content instanceof List<?> blocks) {
                 for (var pr : payloads.getOrDefault((String) r.get("id"), List.of())) {
                     if (MessagePayloads.decode((String) pr.get("encoding"), (byte[]) pr.get("body")) instanceof Decoded d) {
-                        MessagePayloads.splice((List<Object>) blocks, (Long) pr.get("block_ordinal"),
-                                (String) pr.get("kind"), d.value());
+                        String kind = (String) pr.get("kind");
+                        if (kind.endsWith("_replay")) {
+                            // A retention-pruned body: its replay preview (a full row, when kept, wins below).
+                            MessagePayloads.spliceReplay((List<Object>) blocks, (Long) pr.get("block_ordinal"), kind,
+                                    d.value());
+                        } else {
+                            MessagePayloads.splice((List<Object>) blocks, (Long) pr.get("block_ordinal"), kind,
+                                    d.value());
+                        }
                     }
                 }
             }

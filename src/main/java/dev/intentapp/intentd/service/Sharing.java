@@ -107,8 +107,15 @@ public final class Sharing {
      */
     final ReentrantLock authority = new ReentrantLock();
 
+    /**
+     * The backend's sharing (for permission checks of methods registered
+     * elsewhere).
+     */
+    static volatile Sharing current;
+
     public Sharing(Store store, EventBus events, SettingsService settings,
                    SecretStore secrets, SelfSignedCert cert, WssController wss) {
+        current = this;
         this.store = store;
         this.events = events;
         this.settings = settings;

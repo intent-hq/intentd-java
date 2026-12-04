@@ -2685,6 +2685,28 @@ public final class WorkspaceService {
     }
 
     Map<String, Object> unarchive(String id) {
+        return unarchive(id, null);
+    }
+
+    /**
+     * {@code auto_unarchive_on_turn_start}: a real turn starting in an archived
+     * workspace flips it Active; the delta carries {@code autoUnarchive:
+     * {reason, agentId, agentName}}. True when this call flipped it.
+     */
+    public boolean autoUnarchive(String id, String agentId, String agentName) {
+        var w = store.tx(db -> store.findWorkspace(db, id)).orElse(null);
+        if (w == null || !w.archived() || "Retired".equals(w.str("status"))) {
+            return false;
+        }
+        var stamp = new LinkedHashMap<String, Object>();
+        stamp.put("reason", "agent_activity");
+        stamp.put("agentId", agentId);
+        stamp.put("agentName", agentName);
+        unarchive(id, stamp);
+        return true;
+    }
+
+    Map<String, Object> unarchive(String id, Map<String, Object> autoStamp) {
         if (CHIEF_ID.equals(id)) {
             return plain(chief());
         }
@@ -2711,6 +2733,9 @@ public final class WorkspaceService {
         changes.put("archived", false);
         changes.put("status", stored.str("status"));
         changes.put("archivedAt", null);
+        if (autoStamp != null) {
+            changes.put("autoUnarchive", autoStamp);
+        }
         publishUpdated(id, changes);
         if (w.archived()) {
             unarchiveHooks.forEach(h -> h.accept(id));

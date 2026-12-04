@@ -125,6 +125,16 @@ final class VercelClient implements CloudApi {
         return Integer.parseInt(size.substring(0, size.indexOf('x')));
     }
 
+    /**
+     * {@code CloudErrorKind::SessionCap}: the session cannot outlive the plan's
+     * cap.
+     */
+    static final class SessionCap extends RuntimeException {
+        SessionCap() {
+            super("the Vercel session reached the plan's cap");
+        }
+    }
+
     @Override
     public String kind() {
         return KIND;
@@ -231,6 +241,9 @@ final class VercelClient implements CloudApi {
                         entry, KIND);
             }
             return new Lost();
+        }
+        if (status == 400 && code.equals("sandbox_timeout_invalid")) {
+            return new SessionCap();
         }
         if (status == 400 && code.equals("bad_request") && message.contains("resources.vcpus")) {
             return quota("plan", "The Vercel plan does not allow this sandbox size: pick a smaller size in Settings → Nodes, or change the Vercel plan.");
@@ -398,10 +411,8 @@ final class VercelClient implements CloudApi {
         }
         try {
             setTimeout(id, timeoutSecs);
-        } catch (RpcException e) {
-            if (!(e.data() instanceof Map<?, ?> d && "session-cap".equals(d.get("reason")))) {
-                throw e;
-            }
+        } catch (SessionCap e) {
+            // At the plan's cap the session cannot be extended: the supervisor's renewal plans the stop and resume.
         }
         return resumed;
     }

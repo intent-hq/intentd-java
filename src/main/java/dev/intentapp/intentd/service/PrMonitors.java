@@ -192,6 +192,26 @@ final class PrMonitors {
                     .toList();
     }
 
+    /**
+     * {@code cancel_workspace_pr_monitors}: the archive sweep cancels every
+     * active monitor of the workspace silently (no per-monitor wake); the
+     * cancelled rows, for the owners' consolidated notice.
+     */
+    List<Row> cancelWorkspaceMonitors(String ws) {
+        var out = new ArrayList<Row>();
+        String now = Ids.now();
+        for (Row m : rows("SELECT * FROM pr_monitor WHERE workspace_id = ? AND state = 'active' ORDER BY created_at", ws)) {
+            int n = store.tx(db -> store.exec(db, "UPDATE pr_monitor SET state = 'cancelled', updated_at = ? WHERE monitor_id = ? AND state = 'active'",
+                    now, m.monitorId()));
+            if (n > 0) {
+                var done = get(m.monitorId());
+                event("prMonitor:cancelled", done, null);
+                out.add(done);
+            }
+        }
+        return out;
+    }
+
     private Row get(String id) {
         var r = rows("SELECT * FROM pr_monitor WHERE monitor_id = ?", id);
         return r.isEmpty() ? null : r.getFirst();

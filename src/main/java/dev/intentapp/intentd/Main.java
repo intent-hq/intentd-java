@@ -356,6 +356,7 @@ public final class Main {
             RemoteAgents.configureGitHooks(dataDir);
             WorkspaceMcpServer.remoteMachinesCapability = true;
             agents.useGitHub(settings, secrets, workspaces::cacheReadParent, router);
+            agents.useArchiveSweeps(workspaces);
             agents.useApps(dataDir, providers, attachments, router);
             transfer.useAgents(agents, workspaces, setup, router);
             agents.useCompleteOnce(router);

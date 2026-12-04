@@ -306,6 +306,37 @@ final class Homes {
             return null;
         }
         var m = new LinkedHashMap<String, Object>();
+        // HomeMove::shown: once the old home's last backup landed, a move to a cloud home shows its new home
+        // starting until the switch; the store keeps the old home moving, so calls stay refused.
+        Map<?, ?> shownTarget = null;
+        if ("moving".equals(h.state())) {
+            var mv = store.tx(db -> store.rows(db, "SELECT target_json, from_home_id, pushed FROM home_move WHERE workspace_id = ?", ws));
+            if (!mv.isEmpty()
+                    && h.homeId().equals(mv.getFirst().get("from_home_id"))
+                    && mv.getFirst().get("pushed") instanceof Number pushed
+                    && pushed.longValue() != 0
+                    && Json.parse((String) mv.getFirst().get("target_json")) instanceof Map<?, ?> t
+                    && t.get("cloudMachineId") != null) {
+                shownTarget = t;
+            }
+        }
+        if (shownTarget != null) {
+            m.put("homeId", shownTarget.get("homeId"));
+            if (shownTarget.get("nodeId") != null) {
+                m.put("nodeId", shownTarget.get("nodeId"));
+            }
+            m.put("cloudMachineId", shownTarget.get("cloudMachineId"));
+            m.put("name", shownTarget.get("name"));
+            m.put("state", "starting");
+            m.put("since", h.since());
+            if (h.lastBackupAt() != null) {
+                m.put("lastBackupAt", h.lastBackupAt());
+            }
+            if (h.backupWarning()) {
+                m.put("backupWarning", true);
+            }
+            return m;
+        }
         m.put("homeId", h.homeId());
         if (h.nodeId() != null) {
             m.put("nodeId", h.nodeId());
@@ -1286,6 +1317,10 @@ final class Homes {
                 }
             }
             store.tx(db -> store.exec(db, "UPDATE home_move SET pushed = 1 WHERE workspace_id = ?", ws));
+            if (target.get("cloudMachineId") != null) {
+                // Clients now see the new cloud home starting.
+                changed(ws);
+            }
         }
         // 2. Open the new home (a move to a cloud entry first starts a home-only sandbox).
         String nodeId = (String) target.get("nodeId");
@@ -1436,12 +1471,18 @@ final class Homes {
                 continue;
             }
             var data = new LinkedHashMap<String, Object>((Map<String, Object>) d);
-            data.put("workspaceId", ws);
-            if (type.startsWith("file:")) {
-                events.publishTransient(type, ws, data);
-            } else {
-                events.publish(type, ws, data);
+            if (!type.startsWith("file:")) {
+                data.put("workspaceId", ws);
             }
+            if (type.equals("changes:git-status") && data.get("status") instanceof Map<?, ?> status) {
+                // The home holds no PR record: the workspace's is this backend's.
+                var w = store.tx(db -> store.findWorkspace(db, ws)).orElse(null);
+                var patched = new LinkedHashMap<String, Object>((Map<String, Object>) status);
+                patched.put("existingPR", w == null ? null : AcceptChanges.existingPr(w));
+                data.put("status", patched);
+            }
+            // file:* is broadcast only (the bus keeps no system-attributed file event).
+            events.publish(type, ws, data);
         }
     }
 

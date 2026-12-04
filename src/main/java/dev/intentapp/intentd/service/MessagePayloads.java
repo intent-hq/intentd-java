@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.zip.DataFormatException;
@@ -85,7 +86,7 @@ final class MessagePayloads {
         return false;
     }
 
-    private static byte[] deflate(byte[] in) {
+    static byte[] deflate(byte[] in) {
         var d = new Deflater(Deflater.DEFAULT_COMPRESSION);
         d.setInput(in);
         d.finish();
@@ -132,6 +133,57 @@ final class MessagePayloads {
      * failure).
      */
     record Decoded(Object value) {}
+
+    static final String KIND_INPUT_REPLAY = "tool_use_input_replay";
+    static final String KIND_OUTPUT_REPLAY = "tool_result_output_replay";
+
+    /**
+     * {@code ReplayPreview::from_body}: the replay-shaped preview of a full
+     * body, {@code {text, originalChars}} ({@code text} middle-truncated to
+     * {@code replayChars}).
+     */
+    static Map<String, Object> replayPreview(Object body, int replayChars) {
+        String full = HistoryXml.safeStringify(body);
+        String[] cut = InterruptedAgents.truncateMarked(full, replayChars);
+        var m = new LinkedHashMap<String, Object>();
+        m.put("text", cut[0]);
+        m.put("originalChars", (long) full.codePointCount(0, full.length()));
+        return m;
+    }
+
+    /** {@code encode_body}: zlib when smaller, else plain JSON. */
+    static Object[] encode(Object value) {
+        byte[] json = Json.write(value).getBytes(StandardCharsets.UTF_8);
+        byte[] zipped = deflate(json);
+        return zipped.length > 0 && zipped.length < json.length
+                ? new Object[] {"zlib", zipped}
+                : new Object[] {"none", json};
+    }
+
+    /**
+     * {@code splice_replay_preview} without re-truncation: the heavy field
+     * becomes the stored preview.
+     */
+    @SuppressWarnings("unchecked")
+    static void spliceReplay(List<Object> content, long ordinal, String kind,
+            Object preview) {
+        boolean input = KIND_INPUT_REPLAY.equals(kind);
+        String expected = input ? "tool_use" : KIND_OUTPUT_REPLAY.equals(kind) ? "tool_result" : null;
+        if (expected == null
+                || ordinal < 0
+                || ordinal >= content.size()
+                || !(preview instanceof Map<?, ?> p)
+                || !(p.get("text") instanceof String text)) {
+            return;
+        }
+        if (content.get((int) ordinal) instanceof Map<?, ?> b && expected.equals(b.get("type"))) {
+            var block = (Map<String, Object>) b;
+            block.put(input ? "input" : "output", text);
+            block.put(input ? "inputReplayOriginalChars" : "outputReplayOriginalChars", p.get("originalChars"));
+            block.remove(input ? "inputTruncated" : "outputTruncated");
+            block.remove(input ? "inputBytes" : "outputBytes");
+        }
+    }
 
     /**
      * {@code splice_payload}: restore one body into its block, dropping the

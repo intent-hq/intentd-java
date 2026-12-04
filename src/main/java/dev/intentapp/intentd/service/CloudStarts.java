@@ -29,6 +29,7 @@ import dev.intentapp.intentd.service.E2bClient.Listed;
 import dev.intentapp.intentd.service.E2bClient.Lost;
 import dev.intentapp.intentd.service.E2bClient.Sandbox;
 import dev.intentapp.intentd.service.RemoteMachines.AddParams;
+import dev.intentapp.intentd.service.VercelClient.SessionCap;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -229,6 +230,12 @@ final class CloudStarts {
             return null;
         }
     }
+
+    /**
+     * Machines whose session reached the provider's cap (a refused renewal):
+     * paused at the next idle tick.
+     */
+    private final Set<String> sessionCapped = ConcurrentHashMap.newKeySet();
 
     /** Machines whose last relay step failed: the next resume tries it again. */
     private final Set<String> relayUnsettled = ConcurrentHashMap.newKeySet();
@@ -1360,6 +1367,11 @@ final class CloudStarts {
                             agents.closeLink(machineId);
                             setState(machineId, "paused");
                             continue;
+                        } catch (SessionCap e) {
+                            // The session cannot outlive the provider's cap: a planned pause at the next idle moment
+                            // (the next use resumes it) starts a new one.
+                            LOG.info("cloud machine: the session reached the provider's cap; pausing when idle");
+                            sessionCapped.add(machineId);
                         } catch (RpcException e) {
                             LOG.warning("cloud machine: could not renew the sandbox's timeout");
                         }
@@ -1370,7 +1382,7 @@ final class CloudStarts {
                     }
                     long idleMinutes = saved.get("idlePauseMinutes") instanceof Number n ? n.longValue() : 10;
                     boolean idle = now - a.lastBusy >= TimeUnit.MILLISECONDS.toNanos(clock.minuteMs() * idleMinutes);
-                    boolean capped = capsRun(c) && since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
+                    boolean capped = sessionCapped.remove(machineId) || capsRun(c) && since(c.get("runningSince")) >= clock.minuteMs() * clock.runCapMinutes();
                     if (idle && !pushedBeforePause(machineId)) {
                         a.lastBusy = now;
                         continue;

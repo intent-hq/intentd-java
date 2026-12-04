@@ -433,6 +433,21 @@ final class Conversation {
                                 (String) pr.get("kind"), d.value());
                     }
                 }
+                // mark_pruned_tool_bodies: a block whose full body the retention sweep replaced keeps its
+                // preview and flags and gains inputPruned / outputPruned.
+                var kinds = store.tx(db -> store.rows(db, "SELECT block_ordinal, kind FROM agent_message_payload WHERE message_id = ? AND block_ordinal >= 0", messageId));
+                for (var k : kinds) {
+                    String kind = (String) k.get("kind");
+                    if (!kind.endsWith("_replay")) {
+                        continue;
+                    }
+                    String full = kind.substring(0, kind.length() - "_replay".length());
+                    long ordinal = (Long) k.get("block_ordinal");
+                    boolean kept = kinds.stream().anyMatch(o -> full.equals(o.get("kind")) && Long.valueOf(ordinal).equals(o.get("block_ordinal")));
+                    if (!kept && ordinal < ((List<Object>) blocks).size() && ((List<Object>) blocks).get((int) ordinal) instanceof Map<?, ?> b) {
+                        ((Map<String, Object>) b).put(full.equals("tool_use_input") ? "inputPruned" : "outputPruned", true);
+                    }
+                }
             }
             if (isQualifiedMonitor(content, metadata)) {
                 throw RpcException.notFound("Agent not found");

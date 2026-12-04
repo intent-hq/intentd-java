@@ -77,8 +77,11 @@ final class HostMethods {
                     if (!DaemonMode.orchestrator() || homes == null) {
                         throw new RpcException(-32602, "This backend doesn't keep workspace homes.", Map.of("code", "homes-unsupported"));
                     }
-                    if (c != null && c.principalId() != null) {
-                        // Port difference: only the host owner moves a home (workspace managers are not checked here).
+                    // require_workspace_manager: the host owner, a host member, or the workspace's manager.
+                    var sharing = Sharing.current;
+                    if (sharing != null) {
+                        sharing.requireWorkspaceManager(id, "workspace.setHome");
+                    } else if (c != null && c.principalId() != null) {
                         throw new RpcException(-32003, "Forbidden", new LinkedHashMap<>(Map.of("code", "forbidden", "detail", "workspace.setHome is for the workspace owner")));
                     }
                     return homes.setHome(id, p.raw());

@@ -175,7 +175,13 @@ public final class EventBus {
             event.put("metadata", metadata);
         }
         event.put("data", data);
-        if (store != null && !TRANSIENT.contains(type) && !transientOnly) {
+        // is_transient_file_event: only agent-attributed file changes are stored; watcher-observed
+        // ones are broadcast only.
+        boolean transientFile = type.startsWith("file:") && !(actor != null && "agent".equals(actor.get("type")));
+        if (store != null
+                && !TRANSIENT.contains(type)
+                && !transientOnly
+                && !transientFile) {
             store.tx(db -> {
                 store.insertEvent(
                         db,

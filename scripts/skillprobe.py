@@ -61,12 +61,14 @@ def main():
 
     first = call("skill.list", workspaceId=ws["id"])
     out["list"] = hide(first)
-    out["eventFirst"] = hide([e["event"]["data"] for e in sub.events(0.5)])
+    # Only this workspace's events: the skills watcher announces a user-tier change for every workspace.
+    mine = lambda evs: [e for e in evs if e["event"]["data"].get("workspaceId") == ws["id"]]
+    out["eventFirst"] = hide([e["event"]["data"] for e in mine(sub.events(0.5))])
     call("skill.list", workspaceId=ws["id"])
-    out["eventSame"] = len(sub.events(0.4))
+    out["eventSame"] = len(mine(sub.events(0.4)))
     write(os.path.join(wt, ".intent/skills/added/SKILL.md"), skill("added"))
     out["added"] = names(call("skill.list", workspaceId=ws["id"]))
-    out["eventAdded"] = len(sub.events(0.5))
+    out["eventAdded"] = len(mine(sub.events(0.5)))
     page1 = call("skill.list", workspaceId=ws["id"], limit=2)
     page2 = call("skill.list", workspaceId=ws["id"], limit=2, nextToken=page1["nextToken"])
     out["paged"] = [names(page1["skills"]), json.loads(page1["nextToken"]) | {"scope": "<scope>"}, names(page2["skills"])]
