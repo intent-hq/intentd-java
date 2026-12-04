@@ -1312,6 +1312,23 @@ public final class Store implements AutoCloseable {
             PRIMARY KEY (app_id, key)
         );
 """,
+        // intent_app_audit and intent_app_secret_index (0206): the M3 audit log and the
+        // non-secret index of app secret names held in the credential store.
+        """
+        CREATE TABLE IF NOT EXISTS intent_app_audit (
+            app_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            at TEXT NOT NULL,
+            entry_json TEXT NOT NULL,
+            PRIMARY KEY (app_id, id)
+        );
+        CREATE TABLE IF NOT EXISTS intent_app_secret_index (
+            app_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            pending_delete INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (app_id, name)
+        );
+""",
     };
 
     /**

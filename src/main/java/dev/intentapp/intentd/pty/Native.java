@@ -70,6 +70,8 @@ public final class Native {
             FunctionDescriptor.of(INT, INT, LONG, PTR), Option.firstVariadicArg(2), Option.captureCallState("errno"));
     private static final MethodHandle WAITPID = handle("waitpid", FunctionDescriptor.of(INT, INT, PTR, INT), true);
     private static final MethodHandle KILL = handle("kill", FunctionDescriptor.of(INT, INT, INT), true);
+    private static final MethodHandle PIPE2 = handle("pipe2", FunctionDescriptor.of(INT, PTR, INT), false);
+    private static final MethodHandle AT_PGROUP = handle("posix_spawnattr_setpgroup", FunctionDescriptor.of(INT, PTR, INT), false);
     private static final MethodHandle TCGETPGRP = handle("tcgetpgrp", FunctionDescriptor.of(INT, INT), false);
     private static final MethodHandle FCNTL = LINKER.downcallHandle(LIBC.find("fcntl").orElseThrow(),
             FunctionDescriptor.of(INT, INT, INT, INT), Option.firstVariadicArg(2));
@@ -85,6 +87,8 @@ public final class Native {
     private static final short POSIX_SPAWN_SETSIGMASK = 0x08;
     private static final short POSIX_SPAWN_SETSIGDEF = 0x04;
     private static final short POSIX_SPAWN_SETSID = 0x80;
+    private static final short POSIX_SPAWN_SETPGROUP = 0x02;
+    private static final int O_CLOEXEC = 0x80000;
     private static final long TIOCSWINSZ = 0x5414;
     private static final int O_RDWR = 2;
     private static final int F_SETFD = 2;
@@ -229,6 +233,120 @@ public final class Native {
         } catch (Throwable t) {
             throw rethrow(t);
         }
+    }
+
+    /** {@code pipe2(O_CLOEXEC)}: {@code [read end, write end]}. */
+    public static int[] pipe() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment fds = arena.allocate(INT, 2);
+            int rc = (int) PIPE2.invokeExact(fds, O_CLOEXEC);
+            if (rc != 0) {
+                throw new NativeException("pipe2", rc);
+            }
+            return new int[] {fds.getAtIndex(INT, 0), fds.getAtIndex(INT, 1)};
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Spawn {@code program} (an absolute path) with {@code argv} in a new
+     * process group of its own, {@code stdin} / {@code stdout} / {@code
+     * stderr} as fds 0-2 (every other pipe end is close-on-exec), default
+     * signal dispositions and an empty mask; returns the pid. Throws a
+     * {@link NativeException} with the {@code posix_spawn} errno.
+     */
+    public static int spawnPiped(
+            String program,
+            List<String> argv,
+            Map<String, String> env,
+            String cwd,
+            int stdin,
+            int stdout,
+            int stderr) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment fa = arena.allocate(256);
+            MemorySegment attr = arena.allocate(1024);
+            MemorySegment sigs = arena.allocate(256);
+            int rc = (int) FA_INIT.invokeExact(fa);
+            rc |= (int) AT_INIT.invokeExact(attr);
+            try {
+                rc |= (int) SIGFILLSET.invokeExact(sigs);
+                rc |= (int) AT_SIGDEFAULT.invokeExact(attr, sigs);
+                MemorySegment empty = arena.allocate(256);
+                rc |= (int) SIGEMPTYSET.invokeExact(empty);
+                rc |= (int) AT_SIGMASK.invokeExact(attr, empty);
+                rc |= (int) AT_PGROUP.invokeExact(attr, 0);
+                rc |= (int) AT_FLAGS.invokeExact(attr, (short) (POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK));
+                if (cwd != null) {
+                    rc |= (int) FA_CHDIR.invokeExact(fa, arena.allocateFrom(cwd));
+                }
+                rc |= (int) FA_DUP2.invokeExact(fa, stdin, 0);
+                rc |= (int) FA_DUP2.invokeExact(fa, stdout, 1);
+                rc |= (int) FA_DUP2.invokeExact(fa, stderr, 2);
+                if (rc != 0) {
+                    throw new NativeException("posix_spawn setup", rc);
+                }
+                MemorySegment pid = arena.allocate(INT);
+                var envList = env.entrySet()
+                                 .stream()
+                                 .map(e -> e.getKey() + "=" + e.getValue())
+                                 .toList();
+                int spawned = (int) SPAWN.invokeExact(pid, arena.allocateFrom(program), fa, attr,
+                        cStrings(arena, argv), cStrings(arena, envList));
+                if (spawned != 0) {
+                    throw new NativeException("posix_spawn", spawned);
+                }
+                return pid.get(INT, 0);
+            } finally {
+                int d1 = (int) FA_DESTROY.invokeExact(fa);
+                int d2 = (int) AT_DESTROY.invokeExact(attr);
+            }
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /**
+     * Blocking {@code waitpid(pid, 0)}: the raw status, or {@code
+     * Integer.MIN_VALUE} (ECHILD).
+     */
+    public static int waitBlocking(int pid) {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment state = arena.allocate(CALL_STATE);
+            MemorySegment status = arena.allocate(INT);
+            while (true) {
+                int rc = (int) WAITPID.invokeExact(state, pid, status, 0);
+                if (rc > 0) {
+                    return status.get(INT, 0);
+                }
+                if (rc < 0 && errno(state) != EINTR) {
+                    return Integer.MIN_VALUE;
+                }
+            }
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** {@link #read} for other packages. */
+    public static int readFd(int fd, byte[] buf) {
+        return read(fd, buf);
+    }
+
+    /** {@link #writeAll} for other packages. */
+    public static void writeFd(int fd, byte[] data) {
+        writeAll(fd, data);
+    }
+
+    /** {@link #close} for other packages. */
+    public static void closeFd(int fd) {
+        close(fd);
+    }
+
+    /** {@link #kill} for other packages: a negative pid signals the group. */
+    public static int signal(int pid, int sig) {
+        return kill(pid, sig);
     }
 
     /**

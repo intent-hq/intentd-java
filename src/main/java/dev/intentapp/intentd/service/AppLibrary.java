@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -60,6 +61,25 @@ final class AppLibrary implements AppGate {
     static final int NOTIFY_LIMIT = 10;
     static final Duration NOTIFY_WINDOW = Duration.ofSeconds(60);
     static final List<String> LEVEL1_METHODS = List.of("app.storage.delete", "app.storage.get", "app.storage.list", "app.storage.set", "principal.me");
+    static final List<String> LEVEL3_METHODS = List.of(
+            "app.complete",
+            "app.exec.run",
+            "app.fs.delete",
+            "app.fs.list",
+            "app.fs.mkdir",
+            "app.fs.read",
+            "app.fs.stat",
+            "app.fs.write",
+            "app.models.list",
+            "app.network.fetch",
+            "app.notify",
+            "app.secrets.list",
+            "app.secrets.request",
+            "app.storage.delete",
+            "app.storage.get",
+            "app.storage.list",
+            "app.storage.set",
+            "principal.me");
     static final List<String> LEVEL2_METHODS = List.of(
             "app.complete",
             "app.models.list",
@@ -95,6 +115,44 @@ final class AppLibrary implements AppGate {
     /** M3: the blocked and sensitive paths. */
     final Policy policy;
 
+    /** M3: the privileged calls, prompts, path grants and audit log. */
+    AppPrivileged privileged;
+
+    Object sessionsLock() {
+        return sessions;
+    }
+
+    /** The live session (callers hold {@link #sessionsLock()}). */
+    Session sessionLocked(String sessionId) {
+        return sessions.get(sessionId);
+    }
+
+    Session session(String sessionId) {
+        synchronized (sessions) {
+            return sessions.get(sessionId);
+        }
+    }
+
+    /** The secret values of the app held in memory (secrets are ported later). */
+    Map<String, String> memorySecretValues(String appId) {
+        return Map.of();
+    }
+
+    /**
+     * {@code app_secret_values}: memory, then the credential store (ported
+     * later).
+     */
+    Map<String, String> secretValues(String appId) {
+        return memorySecretValues(appId);
+    }
+
+    private void audit(String appId, String action, String summary) {
+        if (privileged != null) {
+            privileged.audit(appId, null, action, "ok", null, summary,
+                    null);
+        }
+    }
+
     /** App id → running {@code app.complete} calls; guarded by itself. */
     private final Map<String, Integer> inFlight = new HashMap<>();
 
@@ -127,7 +185,8 @@ final class AppLibrary implements AppGate {
             boolean pickWrite,
             List<Root> pathGrants,
             List<String[]> secretRequests,
-            List<Path> hostBlocked) {}
+            List<Path> hostBlocked,
+            CompletableFuture<Void> ended) {}
 
     AppLibrary(Store store, EventBus events, Path dataDir,
                AgentService agents, ProviderService providers, AttachmentService attachments) {
@@ -211,7 +270,7 @@ final class AppLibrary implements AppGate {
         return app;
     }
 
-    private Principal liveApp() {
+    Principal liveApp() {
         Principal app = requireApp();
         synchronized (sessions) {
             if (!sessions.containsKey(app.sessionId())) {
@@ -224,7 +283,7 @@ final class AppLibrary implements AppGate {
     // ---- records ---------------------------------------------------------------------------
 
     @SuppressWarnings("unchecked")
-    private Map<String, Object> load(String appId) {
+    Map<String, Object> load(String appId) {
         var rows = store.tx(db -> store.rows(db, "SELECT record_json FROM intent_app WHERE app_id = ?", appId));
         if (rows.isEmpty()) {
             return null;
@@ -370,6 +429,8 @@ final class AppLibrary implements AppGate {
         router.register("app.storage.list", (p, c) -> storageList(p));
         router.register("app.notify", (p, c) -> notify(p));
         router.register("app.models.list", (p, c) -> modelsList());
+        privileged = new AppPrivileged(this, store, events);
+        privileged.register(router);
         router.register("app.complete", (p, c) -> complete(p));
         router.useAppGate(this);
     }
@@ -604,6 +665,7 @@ final class AppLibrary implements AppGate {
             installed.put("replaced", replaced);
             publish("app:installed", installed);
             if (reset) {
+                audit(manifest.id(), "approval-reset", "new bundle " + bundle.hash());
                 publishApprovalChanged(record);
             }
             var out = new LinkedHashMap<String, Object>();
@@ -724,6 +786,8 @@ final class AppLibrary implements AppGate {
             endApp(appId);
             int removed = store.tx(db -> {
                 store.exec(db, "DELETE FROM intent_app_storage WHERE app_id = ?", appId);
+                store.exec(db, "DELETE FROM intent_app_audit WHERE app_id = ?", appId);
+                store.exec(db, "DELETE FROM intent_app_secret_index WHERE app_id = ? AND pending_delete = 0", appId);
                 return store.exec(db, "DELETE FROM intent_app WHERE app_id = ?", appId);
             });
             if (removed == 0) {
@@ -805,6 +869,7 @@ final class AppLibrary implements AppGate {
             if (grantChanged) {
                 endApp(appId);
             }
+            audit(appId, "approve", "level " + level + ", features [" + String.join(", ", features) + "]");
             publishApprovalChanged(record);
             return Map.of("app", wire(record));
         }
@@ -827,6 +892,7 @@ final class AppLibrary implements AppGate {
             approval(record).put("status", "revoked");
             record.put("updatedAt", Ids.now());
             save(record);
+            audit(appId, "revoke", "");
             publishApprovalChanged(record);
             out.put("app", wire(record));
             out.put("revoked", true);
@@ -940,7 +1006,8 @@ final class AppLibrary implements AppGate {
                                 pickWrite,
                                 new ArrayList<>(),
                                 new ArrayList<>(),
-                                hostBlocked));
+                                hostBlocked,
+                                new CompletableFuture<>()));
             }
             var out = new LinkedHashMap<String, Object>(result);
             out.put("token", token);
@@ -960,6 +1027,7 @@ final class AppLibrary implements AppGate {
                 appsOpen.remove(s.principal().appId());
             }
             close = new ArrayList<>(s.connections());
+            s.ended().complete(null);
         }
         for (var c : close) {
             bound.remove(c);
@@ -987,6 +1055,7 @@ final class AppLibrary implements AppGate {
         appsOpen.remove(appId);
         if (s != null) {
             tokens.remove(s.tokenHash());
+            s.ended().complete(null);
             for (var c : s.connections()) {
                 bound.remove(c);
                 Thread.ofVirtual().start(c::close);
@@ -1035,6 +1104,7 @@ final class AppLibrary implements AppGate {
         return switch ((int) p.level()) {
             case 1 -> LEVEL1_METHODS.contains(method);
             case 2 -> LEVEL2_METHODS.contains(method);
+            case 3 -> LEVEL3_METHODS.contains(method);
             default -> false;
         };
     }
@@ -1378,7 +1448,7 @@ final class AppLibrary implements AppGate {
         return modelProviders();
     }
 
-    private static Long optU64(Params p, String key) {
+    static Long optU64(Params p, String key) {
         Object v = p.raw().get(key);
         if (v == null) {
             return null;
