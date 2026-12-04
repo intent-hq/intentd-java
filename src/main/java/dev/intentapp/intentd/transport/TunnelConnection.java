@@ -233,6 +233,9 @@ final class TunnelConnection {
         return principalId;
     }
 
+    /** The bearer that admitted it (null without one). */
+    volatile String admittedToken;
+
     /** Sends a close frame and ends the connection. */
     void close(int code, String reason) {
         ws.close(code, reason);

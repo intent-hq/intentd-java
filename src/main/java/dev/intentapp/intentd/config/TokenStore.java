@@ -5,6 +5,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * The legacy owner bearer token (protocol §2.1, §2.3): 32 random bytes,
@@ -16,6 +18,7 @@ public final class TokenStore {
     private final SecretStore secrets;
     private final boolean pinned;
     private volatile String token;
+    private final List<Runnable> rotations = new CopyOnWriteArrayList<>();
 
     public TokenStore(SecretStore secrets) throws IOException {
         this.secrets = secrets;
@@ -55,7 +58,18 @@ public final class TokenStore {
         String next = generate();
         secrets.store(KEY, next);
         token = next;
-        return token;
+        for (var r : rotations) {
+            r.run();
+        }
+        return next;
+    }
+
+    /**
+     * Runs {@code listener} after each rotation (intentd's {@code
+     * LegacyRotation} watch: connections the old token admitted close).
+     */
+    public void onRotate(Runnable listener) {
+        rotations.add(listener);
     }
 
     private static String generate() {

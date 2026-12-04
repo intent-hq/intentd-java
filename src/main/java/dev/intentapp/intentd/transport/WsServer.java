@@ -75,6 +75,28 @@ public final class WsServer {
         this.tokens = tokens;
         this.router = router;
         this.options = options;
+        tokens.onRotate(this::closeRotatedOwners);
+    }
+
+    /**
+     * intentd's {@code LegacyRotation}: after the owner token rotates, each
+     * {@code /ws} and {@code /tunnel} connection the old owner token admitted
+     * closes with 1008 "credential revoked". Guests (their own credential)
+     * and connections without a bearer stay.
+     */
+    private void closeRotatedOwners() {
+        for (var c : List.copyOf(connections)) {
+            String t = c.bearerToken();
+            if (c.principalId() == null && t != null && !tokens.matches(t)) {
+                c.close(1008, "credential revoked");
+            }
+        }
+        for (var t : List.copyOf(tunnels)) {
+            String b = t.admittedToken;
+            if (t.principalId() == null && b != null && !tokens.matches(b)) {
+                t.close(1008, "credential revoked");
+            }
+        }
     }
 
     public synchronized boolean isRunning() {
@@ -336,6 +358,7 @@ public final class WsServer {
         if (tunnel) {
             var t = new TunnelConnection(socket, new NodeSocket(socket, in, out, false, TunnelConnection.MAX_TUNNEL_MESSAGE_BYTES), tunnelLimits, guest,
                     this::tunnelMember, options.heartbeatInterval(), options.heartbeatTimeout());
+            t.admittedToken = admitted;
             synchronized (this) {
                 if (!isRunning()) {
                     t.close(WsConnection.GOING_AWAY, "Server shutting down");
