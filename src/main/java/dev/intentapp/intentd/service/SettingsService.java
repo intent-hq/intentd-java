@@ -13,6 +13,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 import dev.intentapp.intentd.config.Config;
 import dev.intentapp.intentd.config.SecretStore;
@@ -211,6 +212,16 @@ public final class SettingsService {
             BiConsumer<List<Map<String, Object>>, Connection> apply) {
         this.serverCheck = check;
         this.serverHook = apply;
+    }
+
+    /**
+     * The provider-profile reference check ({@code validate_settings_references}),
+     * run on the raw changes before anything else.
+     */
+    private Consumer<Object> referenceCheck = changes -> {};
+
+    public void onReferenceCheck(Consumer<Object> check) {
+        this.referenceCheck = check;
     }
 
     public long revision() {
@@ -593,6 +604,9 @@ public final class SettingsService {
         if (!p.raw().containsKey("changes") || p.raw().get("changes") == null) {
             throw RpcException.invalidParams("Missing required parameter: changes");
         }
+        // settings_update_checking_profiles: a reference to a missing provider profile is refused
+        // before the batch is validated or written.
+        referenceCheck.accept(p.raw().get("changes"));
         List<Planned> planned = validateUpdate(p.raw().get("changes"));
         serverCheck.accept(planned.stream()
                 .map(pl -> {

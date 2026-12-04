@@ -21,8 +21,11 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.SecretStore;
@@ -32,6 +35,7 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ProfileActivation.Changes;
 
 /**
  * The provider registry and named provider profiles (PROTOCOL §5.54), ported
@@ -41,7 +45,9 @@ import dev.intentapp.intentd.rpc.RpcException;
  * metadata lives in {@code <data>/provider-profiles.json}, each environment in
  * the secret store ({@code providerProfiles.<id>.env}, returned masked), and
  * the remote-machine choices in {@code provider-remote-compatible.json}.
- * No agent runs yet, so {@code activation.runningProcesses} is 0.
+ * {@code activation.runningProcesses} and an agent's {@code
+ * usingEarlierProfileSettings} come from the live-process registry
+ * ({@link ProfileActivation}).
  */
 public final class ProviderService {
     private static final Logger LOG = Logger.getLogger(ProviderService.class.getName());
@@ -968,7 +974,7 @@ public final class ProviderService {
         row.put("settingsFingerprint", env.fingerprint());
         row.put("createdAt", meta.createdAt());
         row.put("updatedAt", meta.updatedAt());
-        row.put("activation", activation(0));
+        row.put("activation", activation(liveActivation.runningProcesses(meta.id())));
         annotate(row,
                 classify(profileChoice(meta.id()), env.entries(), false));
         return row;
@@ -985,11 +991,83 @@ public final class ProviderService {
                    .map(Entry::masked)
                    .toList());
         row.put("settingsFingerprint", env.fingerprint());
-        row.put("activation", activation(0));
+        row.put("activation", activation(liveActivation.runningProcesses(ProfileActivation.DEFAULT_KEY_PREFIX + base)));
         Object[] compat = classify(defaultChoice(base), env.entries(), true);
         row.put("remoteLaunch", compat == null ? "send" : "machine-sign-in");
         annotate(row, compat);
         return row;
+    }
+
+    /** The live-process activation registry (PROTOCOL §5.54 activation). */
+    final ProfileActivation liveActivation = new ProfileActivation();
+
+    /**
+     * Publishes {@code agent:updated} for an agent whose earlier-settings flag
+     * flipped.
+     */
+    volatile BiConsumer<String, Map<String, Object>> agentUpdated = (ws, data) -> {};
+
+    /**
+     * {@code register_profile_process} / {@code register_default_process}: a
+     * provider process for {@code agentId} started under {@code reference}
+     * with {@code fingerprint} ("" for a Default configuration without saved
+     * overrides). Returns the lease release (run when the process is torn
+     * down), or null when the reference is not tracked.
+     */
+    Runnable registerProcess(String workspaceId, String agentId, String reference,
+            String fingerprint) {
+        Object[] reg = liveActivation.register(workspaceId, agentId, reference, fingerprint);
+        if (reg == null) {
+            return null;
+        }
+        publishActivationChanges((Changes) reg[1]);
+        long token = (Long) reg[0];
+        var released = new AtomicBoolean();
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                publishActivationChanges(liveActivation.unregister(agentId, token));
+            }
+        };
+    }
+
+    /**
+     * {@code publish_activation_changes}: one {@code
+     * providers:profiles-changed} ({@code activation}, or {@code
+     * default-activation} for a Default configuration) per saved profile whose
+     * count moved, and one {@code agent:updated} per agent whose flag flipped.
+     */
+    void publishActivationChanges(Changes changes) {
+        if (changes == null || changes.isEmpty()) {
+            return;
+        }
+        List<Meta> saved;
+        synchronized (mutation) {
+            saved = profiles == null ? List.of() : List.copyOf(profiles);
+        }
+        for (String profileId : changes.profiles()) {
+            String base = ProfileActivation.defaultBaseOf(profileId);
+            var data = new LinkedHashMap<String, Object>();
+            if (base != null) {
+                data.put("revision", revision.incrementAndGet());
+                data.put("change", "default-activation");
+                data.put("baseProviderId", base);
+                publish(data, null, null);
+                continue;
+            }
+            if (saved.stream().noneMatch(m -> m.id().equals(profileId))) {
+                continue;
+            }
+            data.put("revision", revision.incrementAndGet());
+            data.put("change", "activation");
+            data.put("profileId", profileId);
+            publish(data, null, null);
+        }
+        for (var flip : changes.agents()) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", flip.agentId());
+            data.put("usingEarlierProfileSettings", flip.usingEarlier());
+            agentUpdated.accept(flip.workspaceId(), data);
+        }
     }
 
     private void publish(Map<String, Object> data, Map<String, Object> summary, Boolean envChanged) {
@@ -1280,7 +1358,7 @@ public final class ProviderService {
                 var out = new LinkedHashMap<String, Object>();
                 out.put("profile", profileJson(current, savedDoc));
                 out.put("revision", revision.get());
-                var act = activation(0);
+                var act = activation(liveActivation.runningProcesses(profileId));
                 act.put("envChanged", false);
                 out.put("activation", reorderActivation(act));
                 return out;
@@ -1322,18 +1400,21 @@ public final class ProviderService {
                 }
                 throw e;
             }
+            // Running processes keep the settings they started with; only the saved fingerprint moves.
+            var activationChanges = envChanged ? liveActivation.savedChanged(profileId, env.fingerprint()) : null;
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
             data.put("change", "updated");
             data.put("profileId", profileId);
             publish(data, meta.summary(), envChanged);
+            publishActivationChanges(activationChanges);
             var out = new LinkedHashMap<String, Object>();
             out.put("profile", profileJson(meta, env));
             out.put("revision", rev);
             var act = new LinkedHashMap<String, Object>();
             act.put("envChanged", envChanged);
-            act.put("runningProcesses", 0L);
+            act.put("runningProcesses", (long) liveActivation.runningProcesses(profileId));
             out.put("activation", act);
             return out;
         }
@@ -1347,11 +1428,48 @@ public final class ProviderService {
         return out;
     }
 
-    /** {@code in_use_reasons} (specialists come with their step). */
-    static List<Object> inUseReasons(String reference, String defaultProvider) {
+    /** The user-tier and built-in specialist definitions (delete blocking). */
+    private Supplier<List<?>> specialistDefinitions = List::of;
+
+    public void useSpecialists(SpecialistService specialists) {
+        this.specialistDefinitions = () -> specialists.listRaw(null).get("specialists") instanceof List<?> l ? l : List.of();
+    }
+
+    /**
+     * {@code in_use_reasons}: saved settings that explicitly select {@code
+     * reference} — the default provider, a specialist's coding agent, or one
+     * of its model options.
+     */
+    static List<Object> inUseReasons(String reference, String defaultProvider, List<?> specialists) {
         var reasons = new ArrayList<Object>();
         if (defaultProvider != null && SetContentRules.trimUnicode(defaultProvider).equals(reference)) {
             reasons.add(Map.of("kind", "defaultProvider"));
+        }
+        for (Object o : specialists) {
+            if (!(o instanceof Map<?, ?> def)) {
+                continue;
+            }
+            String id = def.get("id") instanceof String v ? v : "";
+            String source = def.get("source") instanceof String v ? v : "";
+            if (def.get("codingAgent") instanceof String agent && SetContentRules.trimUnicode(agent).equals(reference)) {
+                var r = new LinkedHashMap<String, Object>();
+                r.put("kind", "specialistProvider");
+                r.put("specialistId", id);
+                r.put("source", source);
+                reasons.add(r);
+            }
+            if (def.get("modelOptions") instanceof List<?> options) {
+                for (int i = 0; i < options.size(); i++) {
+                    if (options.get(i) instanceof Map<?, ?> option && option.get("provider") instanceof String provider && SetContentRules.trimUnicode(provider).equals(reference)) {
+                        var r = new LinkedHashMap<String, Object>();
+                        r.put("kind", "specialistModelOption");
+                        r.put("specialistId", id);
+                        r.put("source", source);
+                        r.put("index", (long) i);
+                        reasons.add(r);
+                    }
+                }
+            }
         }
         return reasons;
     }
@@ -1367,7 +1485,7 @@ public final class ProviderService {
             String defaultProvider = settings != null && settings.effective("model.defaultProvider") instanceof String s
                     ? s
                     : null;
-            List<Object> reasons = inUseReasons(reference, defaultProvider);
+            List<Object> reasons = inUseReasons(reference, defaultProvider, specialistDefinitions.get());
             if (!reasons.isEmpty()) {
                 var data = new LinkedHashMap<String, Object>();
                 data.put("code", "provider-profile-in-use");
@@ -1392,12 +1510,14 @@ public final class ProviderService {
                 LOG.warning("provider profile secret delete failed; it is removed at next start: " + profileId);
             }
             forgetChoice(profileId);
+            var activationChanges = liveActivation.savedChanged(profileId, null);
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
             data.put("change", "deleted");
             data.put("profileId", profileId);
             publish(data, null, null);
+            publishActivationChanges(activationChanges);
             if (settings != null) {
                 settings.pruneProviderReference(reference);
             }
@@ -1529,7 +1649,7 @@ public final class ProviderService {
                 out.put("revision", revision.get());
                 var act = new LinkedHashMap<String, Object>();
                 act.put("envChanged", false);
-                act.put("runningProcesses", 0L);
+                act.put("runningProcesses", (long) liveActivation.runningProcesses(ProfileActivation.DEFAULT_KEY_PREFIX + base));
                 out.put("activation", act);
                 return out;
             }
@@ -1618,18 +1738,21 @@ public final class ProviderService {
                     LOG.warning("provider default cleanup journal update failed");
                 }
             }
+            String key = ProfileActivation.DEFAULT_KEY_PREFIX + base;
+            var activationChanges = envChanged ? liveActivation.savedChanged(key, env.fingerprint()) : null;
             long rev = revision.incrementAndGet();
             var data = new LinkedHashMap<String, Object>();
             data.put("revision", rev);
             data.put("change", "default-updated");
             data.put("baseProviderId", base);
             publish(data, null, envChanged);
+            publishActivationChanges(activationChanges);
             var out = new LinkedHashMap<String, Object>();
             out.put("defaultConfig", defaultRow(base, nextName, env));
             out.put("revision", rev);
             var act = new LinkedHashMap<String, Object>();
             act.put("envChanged", envChanged);
-            act.put("runningProcesses", 0L);
+            act.put("runningProcesses", (long) liveActivation.runningProcesses(key));
             out.put("activation", act);
             return out;
         }
@@ -1828,6 +1951,67 @@ public final class ProviderService {
         data.put("reason", reason);
         data.put("keys", new ArrayList<Object>(keys));
         return new RpcException(RpcException.INVALID_PARAMS, message, data);
+    }
+
+    /** {@code reference_not_found}. */
+    static RpcException referenceNotFound(String path, String reference) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "provider-profile-not-found");
+        data.put("path", path);
+        data.put("providerRef", reference);
+        return profileError(false, "invalid params: " + path + " names no saved provider profile: " + reference, data);
+    }
+
+    /**
+     * {@code validate_settings_references}: a qualified {@code
+     * model.defaultProvider}, or a qualified key of {@code
+     * model.providerDefaults} / {@code providers.fastMode} whose value changes,
+     * must name a saved profile. {@code storedDefaults} / {@code storedFastMode}
+     * are the current maps (an unchanged entry of a deleted profile passes).
+     */
+    public void validateSettingsReferences(Object changes, Object storedDefaults, Object storedFastMode) {
+        if (!(changes instanceof List<?> entries)) {
+            return;
+        }
+        synchronized (mutation) {
+            for (Object o : entries) {
+                if (!(o instanceof Map<?, ?> entry) || !(entry.get("path") instanceof String path)) {
+                    continue;
+                }
+                Object value = entry.get("value");
+                switch (path) {
+                    case "model.defaultProvider" -> {
+                        if (value instanceof String v) {
+                            String reference = SkillService.rustTrim(v);
+                            if (reference.contains("@") && !hasReference(reference)) {
+                                throw referenceNotFound(path, reference);
+                            }
+                        }
+                    }
+                    case "model.providerDefaults", "providers.fastMode" -> {
+                        if (!(value instanceof Map<?, ?> map)) {
+                            continue;
+                        }
+                        Map<?, ?> stored = ("model.providerDefaults".equals(path) ? storedDefaults : storedFastMode) instanceof Map<?, ?> m ? m : Map.of();
+                        for (var e : map.entrySet()) {
+                            if (!(e.getKey() instanceof String key) || !key.contains("@")) {
+                                continue;
+                            }
+                            Object prior = stored.get(key);
+                            boolean unchanged = prior != null
+                                    && e.getValue() != null
+                                    && ("model.providerDefaults".equals(path)
+                                            ? e.getValue() instanceof String && prior.equals(e.getValue())
+                                            : e.getValue() instanceof Boolean && prior.equals(e.getValue()));
+                            if (!unchanged && !hasReference(key)) {
+                                throw referenceNotFound(path, key);
+                            }
+                        }
+                    }
+                    default -> {}
+                }
+            }
+        }
     }
 
     /** {@code has_reference}: a qualified reference to a saved profile. */

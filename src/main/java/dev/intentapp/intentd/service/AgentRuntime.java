@@ -101,6 +101,18 @@ final class AgentRuntime {
      */
     volatile Function<String, ProfileEnv> profileEnv = ref -> null;
 
+    /**
+     * Registers a started provider process with the profile activation
+     * registry: (workspace, agent, reference, fingerprint) → its release, or
+     * null when untracked.
+     */
+    interface ProfileProcess {
+        Runnable register(String workspaceId, String agentId, String reference,
+                          String fingerprint);
+    }
+
+    volatile ProfileProcess profileProcess = (w, a, r, f) -> null;
+
     /** The RPC router the workspace_api bindings call into. */
     volatile Router router;
 
@@ -892,10 +904,22 @@ final class AgentRuntime {
         l.session = s;
         Path rules = rulesPath;
         l.bridge = mcp.bridge();
+        // The child read the profile's saved settings now; tracked until it is torn down. A
+        // Default configuration without saved overrides is tracked too (fingerprint "").
+        Runnable activationLease;
+        try {
+            activationLease = profile != null ? profileProcess.register(s.workspaceId, s.id, profile.providerRef(), profile.fingerprint()) : profileProcess.register(s.workspaceId, s.id, s.provider, "");
+        } catch (RuntimeException e) {
+            activationLease = null;
+        }
+        Runnable lease = activationLease;
         l.cleanup = () -> {
             launch.release();
             deleteQuietly(rules);
             mcp.close();
+            if (lease != null) {
+                lease.run();
+            }
         };
         l.conn.onRequest(r -> onRequest(l, r));
         beginWorkers(s, l);

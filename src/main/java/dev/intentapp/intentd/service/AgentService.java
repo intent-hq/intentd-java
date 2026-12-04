@@ -1858,6 +1858,8 @@ public final class AgentService {
             providers.ensureSelectable(ref);
             return providers.resolveLocalProfileEnv(ref);
         };
+        runtime.profileProcess = providers::registerProcess;
+        providers.agentUpdated = (ws, data) -> events.publishAgent("agent:updated", ws, (String) data.get("agentId"), data);
     }
 
     /** The provider profiles (set by {@link #useApps}); null in tests. */
@@ -3292,8 +3294,12 @@ public final class AgentService {
                 out.put("digest", preview.digest());
             }
         }
-        // provider_replacement_required: a named profile selection whose next turn would be refused.
         var pr = providers;
+        // The live process started with a profile's earlier saved settings (§5.54 activation).
+        if (pr != null && pr.liveActivation.usesEarlierSettings(s.id)) {
+            out.put("usingEarlierProfileSettings", true);
+        }
+        // provider_replacement_required: a named profile selection whose next turn would be refused.
         String reason = pr == null ? null : pr.replacementReason(s.provider);
         if (reason != null) {
             var r = new LinkedHashMap<String, Object>();
