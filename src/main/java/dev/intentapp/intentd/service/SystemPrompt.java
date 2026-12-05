@@ -111,14 +111,14 @@ final class SystemPrompt {
                 }
             }
         }
-        if (in.workspace() != null && in.skills() != null) {
-            Path repo = GitService.worktreePath(in.workspace());
-            if (repo != null) {
-                List<Meta> skills = SkillService.discoverForPrompt(repo);
-                String catalog = Harness.usesSkillCatalog(harness.version) ? SkillCatalog.build(skills, in.skills()).text() : SkillCatalog.buildV1(skills);
-                if (!SkillService.rustTrim(catalog).isEmpty()) {
-                    parts.add(catalog);
-                }
+        if ((in.workspace() != null || assistant != null) && in.skills() != null) {
+            // A workspace without a checkout (the Assistant, which has no workspace row here) lists the
+            // user-level skills only, as skill.list does (intentd 786c172e1).
+            Path repo = in.workspace() == null ? null : GitService.worktreePath(in.workspace());
+            List<Meta> skills = SkillService.discoverForPrompt(repo);
+            String catalog = Harness.usesSkillCatalog(harness.version) ? SkillCatalog.build(skills, in.skills()).text() : SkillCatalog.buildV1(skills);
+            if (!SkillService.rustTrim(catalog).isEmpty()) {
+                parts.add(catalog);
             }
         }
         Specialist sp = in.specialist();
