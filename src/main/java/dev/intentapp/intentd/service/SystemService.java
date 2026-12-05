@@ -275,6 +275,8 @@ public final class SystemService {
         for (String k : List.of(
                 "scriptActiveLists",
                 "scriptAutoStartInPlace",
+                // Queue rows, processing rows and human messages carry submissionIds and mergeEligible.
+                "submissionCorrelation",
                 "prWorkspaceLookup",
                 "agentWorkers",
                 "noteTruncatedRead",
