@@ -6,8 +6,10 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1024,7 +1026,233 @@ public final class CompletionWatches {
         if (runtime.scriptMonitors != null && runtime.scriptMonitors.hasActive(agentId)) {
             return true;
         }
+        if (!activePrMonitors(agentId).isEmpty()) {
+            return true;
+        }
         return !waitingForParent(agentId).isEmpty();
+    }
+
+    /** The agent's active PR monitors as {@code waitingOnPrMonitors} rows. */
+    List<Map<String, Object>> activePrMonitors(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT monitor_id, repo_owner, repo_name, pr_number, last_snapshot FROM pr_monitor WHERE agent_id = ? AND state = 'active' ORDER BY created_at, monitor_id",
+                agentId));
+        var out = new ArrayList<Map<String, Object>>();
+        for (var r : rows) {
+            var e = new LinkedHashMap<String, Object>();
+            e.put("monitorId", r.get("monitor_id"));
+            e.put("repo", r.get("repo_owner") + "/" + r.get("repo_name"));
+            e.put("prNumber", r.get("pr_number"));
+            if (r.get("last_snapshot") instanceof String snap && Json.parse(snap) instanceof Map<?, ?> m && m.get("title") instanceof String title) {
+                e.put("title", title);
+            }
+            out.add(e);
+        }
+        return out;
+    }
+
+    // ---- monitoring-idle advisory (intent-hq/intent#4254) ----------------------------------------
+
+    /**
+     * (parent, child) → the PR and subscription keys advised in the current
+     * wait. In memory only.
+     */
+    private final Map<List<String>, Set<String>> advised = new ConcurrentHashMap<>();
+
+    private void clearAdvised(String child) {
+        advised.keySet().removeIf(k -> k.get(1).equals(child));
+    }
+
+    private static String prKey(Map<?, ?> m) {
+        if (!(m.get("repo") instanceof String repo) || !repo.contains("/") || !(m.get("prNumber") instanceof Number n)) {
+            return null;
+        }
+        return repo.toLowerCase(Locale.ROOT) + "#" + n.longValue();
+    }
+
+    private static String subKey(Map<?, ?> m) {
+        return m.get("subscriptionId") instanceof String id ? "event-subscription:" + id : null;
+    }
+
+    /**
+     * {@code deliver_monitoring_idle_advisory}: a live idle deferred only
+     * for PR monitors or event subscriptions (unbounded waits) tells each
+     * watcher once per wait, and again per PR or subscription added within
+     * it, that the agent is idle but not done; the watch stays armed.
+     */
+    private void advise(String child, Map<String, Object> event,
+                        Map<?, ?> data, String genuineParent) {
+        var prs = activePrMonitors(child);
+        var subs = runtime.subscriptions == null ? List.<Map<String, Object>>of() : runtime.subscriptions.waitEntries(child);
+        if (prs.isEmpty() && subs.isEmpty()) {
+            // Hook- and script-monitor-only waits are bounded and wake the agent themselves: no advisory,
+            // and the PR wait (if any) is over.
+            clearAdvised(child);
+            return;
+        }
+        boolean live = !"queue_retraction".equals(data.get("reason"));
+        if (!live || !agents.queueSnapshot(child).isEmpty() || !waitingForParent(child).isEmpty()) {
+            return;
+        }
+        var keys = new TreeSet<String>();
+        prs.forEach(m -> {
+            String k = prKey(m);
+            if (k != null) {
+                keys.add(k);
+            }
+        });
+        subs.forEach(m -> {
+            String k = subKey(m);
+            if (k != null) {
+                keys.add(k);
+            }
+        });
+        @SuppressWarnings("unchecked")
+        List<Object> hooks = data.get("waitingOnHooks") instanceof List<?> h ? (List<Object>) h : List.of();
+        @SuppressWarnings("unchecked")
+        List<Object> scripts = data.get("waitingOnScriptMonitors") instanceof List<?> sm ? (List<Object>) sm : List.of();
+        for (Watch w : forChild(child)) {
+            if (w.completionOnly()) {
+                continue;
+            }
+            var pair = List.of(w.parentAgentId(), child);
+            var seen = advised.get(pair);
+            var fresh = new TreeSet<String>(keys);
+            if (seen != null) {
+                fresh.removeAll(seen);
+                if (fresh.isEmpty()) {
+                    continue;
+                }
+            } else {
+                fresh.clear();
+            }
+            String text = advisoryText(
+                    child,
+                    data,
+                    hooks,
+                    prs,
+                    subs,
+                    fresh,
+                    w.groupId() != null,
+                    w.parentAgentId().equals(genuineParent));
+            if (!scripts.isEmpty()) {
+                var sb = new StringBuilder(text).append("\nActive script monitors:");
+                for (Object o : scripts) {
+                    if (o instanceof Map<?, ?> r) {
+                        sb.append("\n- ")
+                          .append(r.get("scriptName"))
+                          .append(" (run ")
+                          .append(r.get("runId"))
+                          .append(", expires ")
+                          .append(r.get("expiresAt"))
+                          .append(")");
+                    }
+                }
+                text = sb.toString();
+            }
+            var metadata = EventSubscriptions.notificationMetadata(List.of(event));
+            metadata.put("watchStillArmed", true);
+            metadata.put("childExternallyWaiting", true);
+            if (!scripts.isEmpty()) {
+                metadata.put("waitingOnScriptMonitors", scripts);
+            }
+            if (!hooks.isEmpty()) {
+                metadata.put("waitingOnHooks", hooks);
+            }
+            if (!prs.isEmpty()) {
+                metadata.put("waitingOnPrMonitors", prs);
+            }
+            if (!subs.isEmpty()) {
+                metadata.put("waitingOnEventSubscriptions", subs);
+            }
+            try {
+                agents.deliverWake(w.parentWorkspaceId(), w.parentAgentId(), text, metadata,
+                        "advisory-wake:" + w.id() + ":" + event.get("id"));
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "monitoring-idle advisory to " + w.parentAgentId() + " failed: " + e.getMessage());
+                continue;
+            }
+            var covered = new TreeSet<String>(seen == null ? Set.of() : seen);
+            covered.addAll(keys);
+            advised.put(pair, covered);
+        }
+    }
+
+    /** {@code format_monitoring_idle_advisory_wake}. */
+    static String advisoryText(
+            String child,
+            Map<?, ?> data,
+            List<Object> hooks,
+            List<Map<String, Object>> prs,
+            List<Map<String, Object>> subs,
+            Set<String> fresh,
+            boolean grouped,
+            boolean childOfRecipient) {
+        String label = data.get("agentName") instanceof String n && !n.isEmpty()
+                ? n + " (" + child + ")"
+                : child;
+        var msg = new StringBuilder("[WORKSPACE EVENTS] ")
+                .append(childOfRecipient ? "Child agent" : "Watched agent")
+                .append(' ')
+                .append(label)
+                .append(" is idle but still waiting on external monitoring — this is NOT its completion.");
+        if (!hooks.isEmpty()) {
+            msg.append("\nActive background hooks:");
+            for (Object o : hooks) {
+                var h = o instanceof Map<?, ?> m ? m : Map.of();
+                msg.append("\n- ").append(h.get("name") instanceof String nm ? nm : "(unnamed)");
+                if (h.get("expiresAt") instanceof String exp) {
+                    msg.append(" (expires ")
+                       .append(exp)
+                       .append(")");
+                }
+            }
+        }
+        if (!prs.isEmpty()) {
+            msg.append("\nActive PR monitors:");
+            for (var m : prs) {
+                String repo = m.get("repo") instanceof String r ? r : "?";
+                msg.append("\n- ").append(repo);
+                if (m.get("prNumber") instanceof Number n) {
+                    msg.append('#').append(n.longValue());
+                }
+                String k = prKey(m);
+                if (k != null && fresh.contains(k)) {
+                    msg.append(" (new)");
+                }
+                if (m.get("title") instanceof String t) {
+                    msg.append(" — ").append(t);
+                }
+            }
+        }
+        if (!subs.isEmpty()) {
+            msg.append("\nLive event subscriptions:");
+            for (var sub : subs) {
+                String types = sub.get("eventTypes") instanceof List<?> l ? String.join(", ",
+                        l.stream()
+                         .filter(String.class::isInstance)
+                         .map(String.class::cast)
+                         .toList())
+                        : "";
+                msg.append("\n- ")
+                   .append(types)
+                   .append(" (id ")
+                   .append(sub.get("subscriptionId") instanceof String id ? id : "?")
+                   .append(")");
+                String k = subKey(sub);
+                if (k != null && fresh.contains(k)) {
+                    msg.append(" (new)");
+                }
+            }
+            msg.append("\nEvent subscriptions never expire: the child settles when it reports with ws.agent.reportToParent or removes its last subscription.");
+        }
+        if (grouped) {
+            msg.append("\nYour grouped watch on it stays armed — its delegation group still waits for its genuine settlement; no re-arm needed.");
+        } else {
+            msg.append("\nYour watch on it stays armed and fires at its genuine settlement — no re-arm needed. If you no longer want that wake, cancel with ws.agent.unwatch(\"")
+               .append(child)
+               .append("\").");
+        }
+        return msg.toString();
     }
 
     // ---- settlement delivery ------------------------------------------------------------------
@@ -1150,9 +1378,14 @@ public final class CompletionWatches {
             } else {
                 skippedIdles.putIfAbsent(child, turn);
             }
+            var parentRow = store.tx(db -> store.rows(db, "SELECT parent_agent_id FROM agent_session WHERE id = ?", child));
+            advise(child, event, data,
+                    parentRow.isEmpty() ? null : (String) parentRow.getFirst().get("parent_agent_id"));
             return;
         }
         skippedIdles.remove(child);
+        // A genuine settlement ends the wait: the next one may advise again.
+        clearAdvised(child);
         var session = store.tx(db -> store.rows(db, "SELECT parent_agent_id, name, completion_report, completion_report_timestamp FROM agent_session WHERE id = ?", child));
         String sessionReport = session.isEmpty() ? null : (String) session.getFirst().get("completion_report");
         String sessionReportTs = session.isEmpty() ? null : (String) session.getFirst().get("completion_report_timestamp");
