@@ -47,9 +47,11 @@ import static java.nio.file.StandardWatchEventKinds.OVERFLOW;
  * (60 s backstop) so setup churn is never published; {@code workspace:deleted}
  * and an archive stop the watch; an unarchive starts it again.
  *
- * <p>Port differences: the JDK watch service reports a rename as a delete and a
- * create (so {@code action: "rename"} never appears), and watches each
- * directory on its own (new directories are added as they appear).
+ * <p>On Linux the watcher reads inotify directly ({@link InotifyWatchService}),
+ * so a move reports {@code action: "rename"} for the old and the new path, as
+ * intentd's {@code notify} backend does; elsewhere the JDK watch service
+ * reports a move as a delete and a create. Each directory is watched on its
+ * own (new and moved-in directories are added as they appear).
  */
 public final class FileWatchers {
     private static final Logger LOG = Logger.getLogger(FileWatchers.class.getName());
@@ -124,8 +126,12 @@ public final class FileWatchers {
 
     private synchronized WatchService shared() throws IOException {
         if (shared == null) {
-            shared = FileSystems.getDefault().newWatchService();
-            Thread.ofVirtual()
+            // inotify keeps moves apart (action "rename"); the JDK service is the fallback.
+            WatchService inotify = InotifyWatchService.open();
+            shared = inotify != null ? inotify : FileSystems.getDefault().newWatchService();
+            // A platform thread: the inotify poll is a native call that would pin a carrier.
+            Thread.ofPlatform()
+                    .daemon()
                     .name("file-watch")
                     .start(this::dispatch);
         }
@@ -574,7 +580,8 @@ public final class FileWatchers {
                 return;
             }
             try {
-                WatchKey key = dir.register(shared(), ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);
+                WatchService service = shared();
+                WatchKey key = service instanceof InotifyWatchService ino ? ino.register(dir) : dir.register(service, ENTRY_CREATE, ENTRY_DELETE, ENTRY_MODIFY);
                 keyDirs.put(key, dir);
                 owners.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet()).add(this);
                 keys.add(key);
@@ -648,13 +655,15 @@ public final class FileWatchers {
                     continue;
                 }
                 Path abs = dir.resolve((Path) e.context());
-                if ((!abs.startsWith(root) || abs.startsWith(root.resolve(".git"))) && gitMetadata(dir, abs, e.kind() == ENTRY_CREATE)) {
+                if ((!abs.startsWith(root) || abs.startsWith(root.resolve(".git"))) && gitMetadata(dir, abs, e.kind() == ENTRY_CREATE || e.kind() == InotifyWatchService.ENTRY_RENAME)) {
                     gitTouched = true;
                     continue;
                 }
                 String action = e.kind() == ENTRY_CREATE
                         ? "create"
-                        : e.kind() == ENTRY_DELETE ? "delete" : "modify";
+                        : e.kind() == ENTRY_DELETE
+                                ? "delete"
+                                : e.kind() == InotifyWatchService.ENTRY_RENAME ? "rename" : "modify";
                 String rel = rel(abs);
                 if (matcher.ruleFile(abs, rel)) {
                     matcher.dirty = true;
@@ -667,7 +676,7 @@ public final class FileWatchers {
                 if (Boolean.TRUE.equals(v) || v == null && prefiltered(rel)) {
                     continue;
                 }
-                if (action.equals("create") && isDir) {
+                if ((action.equals("create") || action.equals("rename")) && isDir) {
                     registerTree(abs);
                 }
                 long deadline = System.currentTimeMillis() + DEBOUNCE_MS;
