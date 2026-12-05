@@ -333,7 +333,9 @@ public final class StorageService {
             }
         } else {
             String tmpdir = System.getenv("TMPDIR");
-            candidates.add(tmpdir != null && !tmpdir.isEmpty() ? Path.of(tmpdir) : Path.of(System.getProperty("java.io.tmpdir")));
+            candidates.add(tmpdir != null && !tmpdir.isEmpty()
+                    ? Path.of(tmpdir)
+                    : Path.of(System.getProperty("java.io.tmpdir")));
             candidates.add(Path.of("/tmp"));
         }
         for (Path p : candidates) {

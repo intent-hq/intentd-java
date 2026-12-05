@@ -2441,6 +2441,21 @@
    "reason": "Transcribes audio with a model; spends tokens."
   },
   {
+   "method": "voice.whisperModels.delete",
+   "class": "mutation",
+   "reason": "Deletes a local Whisper model file."
+  },
+  {
+   "method": "voice.whisperModels.download",
+   "class": "mutation",
+   "reason": "Downloads a local Whisper model."
+  },
+  {
+   "method": "voice.whisperModels.list",
+   "class": "read",
+   "reason": "Local Whisper models and the selected one."
+  },
+  {
    "method": "workspace.archive",
    "class": "mutation",
    "reason": "Archives a workspace."

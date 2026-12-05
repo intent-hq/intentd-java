@@ -41,7 +41,7 @@ import dev.intentapp.intentd.store.Store;
 final class Voice {
     static final int MAX_AUDIO_BYTES = 25 * 1024 * 1024;
     static final String TEST_API_URL_ENV = "INTENTD_TEST_VOICE_API_URL";
-    static final List<String> PROVIDERS = List.of("elevenlabs", "openai", "fal");
+    static final List<String> PROVIDERS = List.of("elevenlabs", "openai", "fal", "whisper");
     static final String FAL_SCRIBE_V2 = "fal-ai/elevenlabs/speech-to-text/scribe-v2";
     static final String FAL_COHERE = "fal-ai/cohere-transcribe";
     static final String FAL_SCRIBE_V1 = "fal-ai/elevenlabs/speech-to-text";
@@ -66,8 +66,45 @@ final class Voice {
         this.settings = settings;
     }
 
+    /**
+     * {@code require_local_whisper}: local Whisper runs only where hello
+     * advertises {@code localWhisper}. An orchestrator refuses; this daemon
+     * matches an intentd built without the engine ({@code local-whisper}
+     * feature off), so everything else is the unsupported error.
+     */
+    static void requireLocalWhisper() {
+        if (DaemonMode.orchestrator()) {
+            throw DaemonMode.refusal("local Whisper is off: this backend does not run voice models");
+        }
+        throw RpcException.internal("voice provider unsupported: this daemon was built without local Whisper");
+    }
+
+    private static void requireModelParam(Params p) {
+        if (!(p.raw().get("model") instanceof String)) {
+            throw RpcException.invalidParams("Missing required parameter: model");
+        }
+    }
+
     void register(Router router) {
         router.register("voice.transcribe", (p, c) -> transcribe(p));
+        // voice.whisperModels.* (intentd 639bd657d) as a build without the engine answers them.
+        router.register("voice.whisperModels.list",
+                (p, c) -> {
+                    requireLocalWhisper();
+                    return null;
+                });
+        router.register("voice.whisperModels.download",
+                (p, c) -> {
+                    requireModelParam(p);
+                    requireLocalWhisper();
+                    return null;
+                });
+        router.register("voice.whisperModels.delete",
+                (p, c) -> {
+                    requireModelParam(p);
+                    requireLocalWhisper();
+                    return null;
+                });
         router.register(
                 "voice.getWorkspaceVocabulary",
                 (p, c) -> {
@@ -162,7 +199,7 @@ final class Voice {
         String provider = null;
         if (params.get("provider") instanceof String s) {
             if (!PROVIDERS.contains(s)) {
-                throw bad("provider must be one of: elevenlabs, openai, fal");
+                throw bad("provider must be one of: elevenlabs, openai, fal, whisper");
             }
             provider = s;
         }
@@ -226,6 +263,10 @@ final class Voice {
                         ? SkillService.rustTrim(s)
                         : null;
         List<String> wsTerms = parsed.workspaceId == null ? List.of() : workspaceTerms(parsed.workspaceId, maxTerms());
+        if (provider.equals("whisper")) {
+            // Local Whisper needs the in-process whisper.cpp engine, which this daemon does not have.
+            requireLocalWhisper();
+        }
         String key = apiKey(provider);
         var biased = new ArrayList<String>(vocabulary);
         biased.addAll(wsTerms);

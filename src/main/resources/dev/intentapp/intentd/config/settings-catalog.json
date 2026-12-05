@@ -576,13 +576,14 @@
  {
   "path": "voice.provider",
   "label": "Voice provider",
-  "description": "Active speech-to-text provider for voice.transcribe",
+  "description": "Active speech-to-text provider for voice.transcribe (whisper runs locally, no API key)",
   "category": "voice",
   "type": "enum",
   "enumValues": [
    "elevenlabs",
    "openai",
-   "fal"
+   "fal",
+   "whisper"
   ],
   "defaultValue": "elevenlabs",
   "proposable": true
@@ -651,6 +652,23 @@
    "fal-ai/wizper"
   ],
   "defaultValue": "fal-ai/elevenlabs/speech-to-text/scribe-v2",
+  "proposable": true
+ },
+ {
+  "path": "voice.whisper.model",
+  "label": "Whisper model",
+  "description": "Local model used by the whisper provider; download it with voice.whisperModels.download",
+  "category": "voice",
+  "type": "enum",
+  "enumValues": [
+   "tiny",
+   "base",
+   "base.en",
+   "small",
+   "small.en",
+   "large-v3-turbo-q5_0"
+  ],
+  "defaultValue": "base",
   "proposable": true
  },
  {
