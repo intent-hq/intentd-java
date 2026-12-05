@@ -1,10 +1,13 @@
 package dev.intentapp.intentd.service;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
@@ -22,11 +25,11 @@ import dev.intentapp.intentd.store.Store.WorkspaceRow;
 /**
  * {@code pr.refresh} ({@code refresh_workspace_pr}): re-read the linked PR and
  * update, unlink (its head no longer matches the workspace) or relink (it
- * closed and another open PR matches), or discover an open PR for an
- * unlinked workspace. Port difference: discovery lists the repository's own
- * open PRs on each call (the original keeps a three-minute shared index), and
- * {@code automatic: true} is the same read, gated by the global forge
- * rate-limit pause ({@link ForgeRateLimit}).
+ * closed and another open PR matches), or discover an open PR for an unlinked
+ * workspace. Discovery reads a shared open-PR index per repository (three
+ * minutes; an explicit refresh reads it fresh, an automatic one reuses it
+ * within its interval). {@code automatic: true} is the same read, gated by the
+ * global forge rate-limit pause ({@link ForgeRateLimit}).
  */
 final class PrRefresh {
     static final int MAX_PAGES = 10;
@@ -143,7 +146,7 @@ final class PrRefresh {
     Map<String, Object> refresh(String wsId) {
         String outcome;
         try {
-            outcome = refreshOutcome(wsId);
+            outcome = ScopedValue.where(FORCE, true).call(() -> refreshOutcome(wsId));
         } catch (ScError e) {
             throw GitHub.toRpc(e);
         }
@@ -535,10 +538,82 @@ final class PrRefresh {
      * whose head is the workspace branch, else one of its base-ref names;
      * then a detail read must still show it open and matching.
      */
-    static Pull discover(GitHub gh, String owner, String name,
-                         String branch, String baseRef, Long exclude) {
+    // ---- the shared discovery index (pr_discovery.rs) -------------------------------------------
+
+    /** {@code WINDOW}: how long a listing (or its failure) is reused. */
+    static final Duration WINDOW = Duration.ofSeconds(180);
+
+    /** {@code OVERSIZED_RECHECK}. */
+    static final Duration OVERSIZED_RECHECK = Duration.ofHours(1);
+
+    /**
+     * {@code AUTOMATIC_MAX_AGE}: an automatic refresh reuses listings younger
+     * than its interval.
+     */
+    static final ScopedValue<Duration> AUTOMATIC_MAX_AGE = ScopedValue.newInstance();
+
+    /** {@code FORCE_AFTER}: an explicit refresh never reuses a listing. */
+    static final ScopedValue<Boolean> FORCE = ScopedValue.newInstance();
+
+    /**
+     * One listing: open PRs by head branch, or the oversized mark, or a
+     * remembered failure.
+     */
+    private record Listing(Map<String, List<Pull>> byBranch, boolean oversized, RuntimeException failure,
+                           long at) {}
+
+    private static final Map<String, Listing> INDEX = new ConcurrentHashMap<>();
+
+    static void clearIndex() {
+        INDEX.clear();
+    }
+
+    private static Duration maxAge() {
+        return AUTOMATIC_MAX_AGE.isBound() ? AUTOMATIC_MAX_AGE.get() : WINDOW;
+    }
+
+    /**
+     * A repository-wide listing ({@code head == null}) or one head's, from the
+     * index when fresh enough; a failure is remembered (not a rate limit).
+     */
+    private static Listing listing(GitHub gh, String owner, String name,
+            String head) {
+        String key = owner.toLowerCase(Locale.ROOT)
+                + "/"
+                + name.toLowerCase(Locale.ROOT)
+                + (head == null ? "" : "#" + head);
+        long now = System.nanoTime();
+        Listing cached = INDEX.get(key);
+        boolean forced = FORCE.isBound() && FORCE.get();
+        if (cached != null && !forced) {
+            long age = now - cached.at();
+            boolean fresh = cached.oversized() ? age < OVERSIZED_RECHECK.toNanos() : age < maxAge().toNanos();
+            if (fresh) {
+                if (cached.failure() != null) {
+                    throw cached.failure();
+                }
+                return cached;
+            }
+        }
+        Listing fresh;
+        try {
+            fresh = head == null ? fetchAll(gh, owner, name, now) : fetchHead(gh, owner, name, head, now);
+        } catch (ScError e) {
+            if (e.kind != Kind.RATE_LIMITED) {
+                INDEX.put(key, new Listing(Map.of(), false, e, now));
+            }
+            throw e;
+        }
+        INDEX.put(key, fresh);
+        if (INDEX.size() > 512) {
+            INDEX.entrySet().removeIf(en -> now - en.getValue().at() > OVERSIZED_RECHECK.toNanos());
+        }
+        return fresh;
+    }
+
+    private static Listing fetchAll(GitHub gh, String owner, String name,
+            long now) {
         var byBranch = new LinkedHashMap<String, List<Pull>>();
-        boolean oversized = true;
         for (int page = 1; page <= MAX_PAGES; page++) {
             var params = new ArrayList<String[]>();
             params.add(new String[] {"state", "open"});
@@ -553,13 +628,41 @@ final class PrRefresh {
                 Pull pr = GitHub.mapPull(item);
                 byBranch.computeIfAbsent(pr.sourceBranch(), k -> new ArrayList<>()).add(pr);
             }
-            String next = GitHubMethods.linkNextCursor(resp.headers(), page, raw.size(), 100);
-            if (next == null) {
-                oversized = false;
-                break;
+            if (GitHubMethods.linkNextCursor(resp.headers(), page, raw.size(), 100) == null) {
+                return new Listing(byBranch, false, null, now);
             }
         }
-        if (oversized) {
+        return new Listing(Map.of(), true, null, now);
+    }
+
+    private static Listing fetchHead(GitHub gh, String owner, String name,
+            String head, long now) {
+        var byBranch = new LinkedHashMap<String, List<Pull>>();
+        var params = new ArrayList<String[]>();
+        params.add(new String[] {"state", "open"});
+        params.add(new String[] {"head", owner + ":" + head});
+        params.add(new String[] {"per_page", "100"});
+        params.add(new String[] {"page", "1"});
+        for (Object item : GitHub.array(gh.get(GitHub.repoPath(owner, name, "/pulls"), params))) {
+            Pull pr = GitHub.mapPull(item);
+            if (pr.state().equals("open") && pr.sourceBranch().equals(head)) {
+                byBranch.computeIfAbsent(head, k -> new ArrayList<>()).add(pr);
+            }
+        }
+        return new Listing(byBranch, false, null, now);
+    }
+
+    /**
+     * {@code discover_shared_pr}: the newest open PR of the repository owner
+     * whose head is the workspace branch, else one of its base-ref names, from
+     * the shared index (an oversized repository queries its heads); then a
+     * detail read must still show it open and matching.
+     */
+    static Pull discover(GitHub gh, String owner, String name,
+                         String branch, String baseRef, Long exclude) {
+        var all = listing(gh, owner, name, null);
+        var byBranch = new LinkedHashMap<String, List<Pull>>(all.byBranch());
+        if (all.oversized()) {
             byBranch.clear();
             var heads = baseCandidates(baseRef);
             if (!branch.isEmpty()) {
@@ -567,17 +670,9 @@ final class PrRefresh {
                 heads.addFirst(branch);
             }
             for (String head : heads) {
-                var params = new ArrayList<String[]>();
-                params.add(new String[] {"state", "open"});
-                params.add(new String[] {"head", owner + ":" + head});
-                params.add(new String[] {"per_page", "100"});
-                params.add(new String[] {"page", "1"});
-                for (Object item : GitHub.array(gh.get(GitHub.repoPath(owner, name, "/pulls"), params))) {
-                    Pull pr = GitHub.mapPull(item);
-                    if (pr.state().equals("open") && pr.sourceBranch().equals(head)) {
-                        byBranch.computeIfAbsent(head, k -> new ArrayList<>()).add(pr);
-                    }
-                }
+                listing(gh, owner, name, head)
+                        .byBranch()
+                        .forEach((b, prs) -> byBranch.computeIfAbsent(b, k -> new ArrayList<>()).addAll(prs));
                 if (best(byBranch, branch, exclude) != null) {
                     break;
                 }

@@ -4,6 +4,7 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -275,7 +276,7 @@ final class PrSweep {
             return;
         }
         try {
-            refresh.refreshAutomatically(w.id());
+            ScopedValue.where(PrRefresh.AUTOMATIC_MAX_AGE, Duration.ofSeconds(intervalSecs)).call(() -> refresh.refreshAutomatically(w.id()));
         } catch (RuntimeException e) {
             LOG.log(Level.DEBUG, "automatic PR refresh of " + w.id() + " did not complete: " + e.getMessage());
         } finally {
@@ -301,7 +302,7 @@ final class PrSweep {
                     git.unregisterRoot(w.id(), path);
                     continue;
                 }
-                refresh.refreshRoot(root);
+                ScopedValue.where(PrRefresh.AUTOMATIC_MAX_AGE, Duration.ofSeconds(intervalSecs)).call(() -> refresh.refreshRoot(root));
             } catch (ScError e) {
                 if (e.kind == Kind.RATE_LIMITED) {
                     try {

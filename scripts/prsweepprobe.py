@@ -3,7 +3,8 @@
 refresh_prs_on_agent_idle, lib.rs sweep_workspace_git_roots_tallied / refresh_git_root_pr) on a second daemon of the
 binary under test against a loopback GitHub stub, with the sweep period shortened by INTENTD_TEST_PR_REFRESH_SWEEP_MS:
 the background sweep links an unlinked workspace's open branch PR and a registered git root's PR (gitRoot:updated),
-does not read the forge again within the workspace's interval, and prunes a root whose path is gone; an agent going
+does not read the forge again within the workspace's interval, shares one open-PR listing between the
+workspaces of a repository, and prunes a root whose path is gone; an agent going
 idle refreshes its workspace at once. Args: binary, scratch dir."""
 import json
 import os
@@ -128,13 +129,16 @@ def main():
         # The background sweep: a workspace without agents is linked on a sweep tick.
         ws = call("workspace.create", title="Sweep", repositoryPath=repo, skipWorktree=True, branch="feat", repositoryOwner="o",
                   repositoryName="sweep")["workspace"]["id"]
-        linked = None
+        ws_b = call("workspace.create", title="Sweep B", repositoryPath=repo, skipWorktree=True, branch="feat", repositoryOwner="o",
+                    repositoryName="sweep")["workspace"]["id"]
+        linked = {}
         t0 = time.time()
-        while time.time() - t0 < 14 and linked is None:
+        while time.time() - t0 < 14 and len(linked) < 2:
             for e in sub_events.events(0.3):
-                if e["event"]["type"] == "pr:linked" and e["event"]["workspaceId"] == ws:
-                    linked = e["event"]["data"].get("prNumber")
-        out["swept"] = linked
+                if e["event"]["type"] == "pr:linked" and e["event"]["workspaceId"] in (ws, ws_b):
+                    linked[e["event"]["workspaceId"]] = e["event"]["data"].get("prNumber")
+        # Both workspaces of the repository share one open-PR listing (the three-minute index).
+        out["swept"] = [linked.get(ws), linked.get(ws_b), LISTS.get("sweep", 0)]
         lists = dict(LISTS)
         time.sleep(7)
         out["noRefetchWithinInterval"] = LISTS.get("sweep", 0) == lists.get("sweep", 0)
