@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -215,8 +216,10 @@ final class PrRefresh {
         boolean changed = false;
         String outcome;
         String rateLimited = null;
+        var fetched = new ArrayList<Long>();
         if (number != null) {
             Pull pr = gh.getPr(owner, name, number);
+            fetched.add(number);
             var info = AcceptChanges.prInfo(pr);
             if (mismatch(pr, branch, null)) {
                 if (pool(raw)
@@ -247,6 +250,7 @@ final class PrRefresh {
                     }
                 }
                 if (open != null) {
+                    fetched.add(open.number());
                     var openInfo = AcceptChanges.prInfo(open);
                     raw = Json.write(AcceptChanges.upsertPrInfo(raw, openInfo));
                     newNumber = open.number();
@@ -268,6 +272,7 @@ final class PrRefresh {
         } else {
             Pull found = discover(gh, owner, name, branch, null, null);
             if (found != null) {
+                fetched.add(found.number());
                 var info = AcceptChanges.prInfo(found);
                 raw = Json.write(AcceptChanges.upsertPrInfo(raw, info));
                 newNumber = found.number();
@@ -278,6 +283,15 @@ final class PrRefresh {
             } else {
                 outcome = "unchanged";
             }
+        }
+        if (rateLimited == null) {
+            // The stale-pool heal: a few older pool entries read again, so a closed PR that reopened, or one
+            // that merged since, is corrected.
+            String before = raw == null ? "[]" : raw;
+            String[] healed = {raw};
+            rateLimited = healStalePool(gh, owner, name, healed, fetched);
+            raw = healed[0];
+            changed |= !(raw == null ? "[]" : raw).equals(before);
         }
         if (changed) {
             if (outcome.equals("unchanged") || outcome.equals("skipped")) {
@@ -304,6 +318,60 @@ final class PrRefresh {
             throw new ScError(Kind.RATE_LIMITED, rateLimited);
         }
         return outcome;
+    }
+
+    /** {@code MAX_STALE_POOL_REFETCHES}. */
+    static final int MAX_STALE_POOL_REFETCHES = 5;
+
+    /** When each pool entry was last read again, by {@code owner/name#n}. */
+    private static final Map<String, Long> HEAL_ATTEMPTS = new ConcurrentHashMap<>();
+
+    /**
+     * {@code refresh_stale_pool_entries}: up to five pool entries that are not
+     * merged and were not read this pass, least recently tried (then oldest
+     * {@code updatedAt}) first, read again and upserted into {@code pool[0]}.
+     * Per entry fail-soft; a rate limit stops it and is returned.
+     */
+    @SuppressWarnings("unchecked")
+    private static String healStalePool(GitHub gh, String owner, String name,
+            String[] pool, List<Long> fetched) {
+        var candidates = new ArrayList<Object[]>();
+        for (Object o : pool(pool[0])) {
+            if (o instanceof Map<?, ?> m
+                    && !"Merged".equals(m.get("status"))
+                    && numberOf(m.get("number")) instanceof Long n
+                    && !fetched.contains(n)) {
+                String key = owner.toLowerCase(Locale.ROOT)
+                        + "/"
+                        + name.toLowerCase(Locale.ROOT)
+                        + "#"
+                        + n;
+                candidates.add(new Object[] {HEAL_ATTEMPTS.getOrDefault(key, 0L), m.get("updatedAt") instanceof String u ? u : "",
+                        n, key});
+            }
+        }
+        candidates.sort(Comparator.<Object[], Long>comparing(c -> (Long) c[0])
+                .thenComparing(c -> (String) c[1])
+                .thenComparing(c -> (Long) c[2]));
+        for (int i = 0;
+             i < candidates.size() && i < MAX_STALE_POOL_REFETCHES;
+             i++) {
+            long n = (Long) candidates.get(i)[2];
+            HEAL_ATTEMPTS.put((String) candidates.get(i)[3], System.currentTimeMillis());
+            try {
+                Pull pr = gh.getPr(owner, name, n);
+                fetched.add(n);
+                pool[0] = Json.write(AcceptChanges.upsertPrInfo(pool[0], AcceptChanges.prInfo(pr)));
+            } catch (ScError e) {
+                if (e.kind == Kind.RATE_LIMITED) {
+                    return e.detail;
+                }
+                // keep the persisted snapshot
+            } catch (RuntimeException e) {
+                // keep the persisted snapshot
+            }
+        }
+        return null;
     }
 
     private static Long numberOf(Object v) {
