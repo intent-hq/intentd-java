@@ -84,7 +84,7 @@ def main():
     out = {}
     out["errors"] = [
         tr(), tr(audio=5), tr(audio="  "), tr(audio="!!!!"), tr(audio="QQ"), tr(audio="===="),
-        tr(audio=audio, provider="whisper"), tr(audio=audio, workspaceId=7),
+        tr(audio=audio, provider="local"), tr(audio=audio, workspaceId=7),
         tr(audio=audio, context={"keyterms": "a"}), tr(audio=audio, context={"keyterms": ["a", 1]}),
         call("voice.getWorkspaceVocabulary"), call("voice.getWorkspaceVocabulary", workspaceId="no-such-ws"),
     ]
