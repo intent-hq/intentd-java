@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpClient.Redirect;
@@ -8,9 +9,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import dev.intentapp.intentd.config.SecretStore;
@@ -26,8 +33,10 @@ import dev.intentapp.intentd.service.GitHub.ScError;
  * {@code device_flow.rs}). The daemon owns one flow: connect returns the
  * user code, a background poll stores the token when the user authorizes,
  * and every terminal transition is broadcast as {@code github:auth-changed}
- * and {@code sourceControl:auth-changed}. Port differences: the {@code gh}
- * CLI token sync and the multiplayer primary-identity lock are not ported.
+ * and {@code sourceControl:auth-changed}. An authorized device flow offers
+ * the token to the {@code gh} CLI and a revoke logs {@code gh} out when it
+ * holds that token. Port difference: the multiplayer primary-identity lock is
+ * not ported.
  */
 final class GitHubAuth {
     static final String LOGIN_BASE_ENV = "INTENTD_GITHUB_LOGIN_BASE_URI";
@@ -334,6 +343,137 @@ final class GitHubAuth {
             }
         }
         publishChanged(outcome == null ? "authorized" : outcome);
+        // gh_sync: only for the production login host (a mock host's token never reaches a real gh), never on an
+        // orchestrator (the host's gh login is the operator's).
+        if (outcome == null && DEFAULT_LOGIN_BASE.equals(loginBase()) && !DaemonMode.orchestrator()) {
+            Thread.ofVirtual()
+                    .name("gh-sync")
+                    .start(this::syncTokenToGh);
+        }
+    }
+
+    // ---- the gh CLI (intent-sourcecontrol gh_sync.rs) ---------------------------------------------
+
+    static final Duration GH_SYNC_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * Runs {@code gh} with {@code stdin} (never argv) and a bounded wait; its
+     * output, or null on failure.
+     */
+    private static String gh(Path gh, String stdin, String... args) {
+        var argv = new ArrayList<String>();
+        argv.add(gh.toString());
+        argv.addAll(List.of(args));
+        try {
+            var pb = new ProcessBuilder(argv);
+            pb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            pb.environment().put("GH_PROMPT_DISABLED", "1");
+            Process p = pb.start();
+            try (var in = p.getOutputStream()) {
+                if (stdin != null) {
+                    in.write(stdin.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            var out = CompletableFuture.supplyAsync(
+                    () -> {
+                        try {
+                            return new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                        } catch (IOException e) {
+                            return "";
+                        }
+                    },
+                    Thread::startVirtualThread);
+            if (!p.waitFor(GH_SYNC_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            return p.exitValue() == 0 ? out.join() : null;
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    /**
+     * {@code sync_token_to_gh}: offers the stored token to a local {@code gh}
+     * ({@code gh auth login --with-token}, the token on stdin) unless {@code gh}
+     * already has a github.com login (never clobbered). Fail-soft.
+     */
+    void syncTokenToGh() {
+        if (!GitHub.ghAllowed()) {
+            return;
+        }
+        String token;
+        try {
+            token = secrets.load(GitHub.SECRET_ACCOUNT);
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (token == null || token.isBlank()) {
+            return;
+        }
+        Path gh = GitHub.findGh();
+        if (gh == null || gh(gh, null, "auth", "status", "--hostname", "github.com") != null) {
+            return;
+        }
+        if (gh(gh, token, "auth", "login", "--with-token", "--hostname",
+                "github.com")
+                != null) {
+            GitHub.invalidateGhCache();
+            System.getLogger("intentd.github").log(Level.INFO, "synced github token into the gh CLI");
+        } else {
+            System.getLogger("intentd.github").log(Level.WARNING, "gh CLI token sync failed (gh auth login); device flow unaffected");
+        }
+    }
+
+    /**
+     * {@code parse_active_login}: the github.com account marked active in
+     * {@code gh auth status}.
+     */
+    static String parseActiveLogin(String status) {
+        String candidate = null;
+        for (String line : status.split("\n")) {
+            int at = line.indexOf("Logged in to github.com account ");
+            if (at >= 0) {
+                String rest = line.substring(at + "Logged in to github.com account ".length()).strip();
+                candidate = rest.isEmpty() ? null : rest.split("\\s+")[0];
+            }
+            if (line.contains("Active account: true") && candidate != null) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * {@code logout_gh_after_revoke}: logs {@code gh} out of github.com only
+     * when its active token is exactly the revoked one (the login the sync
+     * made). Tokens are compared in memory only. Fail-soft.
+     */
+    static void logoutGhAfterRevoke(String revoked) {
+        if (!GitHub.ghAllowed() || revoked == null || revoked.isBlank()) {
+            return;
+        }
+        Path gh = GitHub.findGh();
+        if (gh == null) {
+            return;
+        }
+        String status = gh(gh, null, "auth", "status", "--hostname", "github.com");
+        String user = status == null ? null : parseActiveLogin(status);
+        String active = user == null ? gh(gh, null, "auth", "token", "--hostname", "github.com") : gh(gh, null, "auth", "token", "--hostname", "github.com",
+                "--user", user);
+        if (active == null || !MessageDigest.isEqual(active.strip().getBytes(StandardCharsets.UTF_8),
+                revoked.strip().getBytes(StandardCharsets.UTF_8))) {
+            return;
+        }
+        String out = user == null ? gh(gh, null, "auth", "logout", "--hostname", "github.com") : gh(gh, null, "auth", "logout", "--hostname", "github.com",
+                "--user", user);
+        if (out != null) {
+            GitHub.invalidateGhCache();
+            System.getLogger("intentd.github").log(Level.INFO, "logged the gh CLI out of github.com after token revoke");
+        }
     }
 
     /** {@code publish_auth_changed} for GitHub. */
@@ -371,6 +511,15 @@ final class GitHubAuth {
         synchronized (this) {
             slot = null;
         }
+        // The token is read before it is deleted, to log gh out only if gh holds this very token.
+        String revoked = null;
+        if (!DaemonMode.orchestrator()) {
+            try {
+                revoked = secrets.load(GitHub.SECRET_ACCOUNT);
+            } catch (RuntimeException e) {
+                revoked = null;
+            }
+        }
         try {
             secrets.delete(GitHub.SECRET_ACCOUNT);
             secrets.delete(TOKEN_METHOD_ACCOUNT);
@@ -379,6 +528,12 @@ final class GitHubAuth {
         }
         GitHub.invalidateGhCache();
         publishChanged("revoked");
+        if (revoked != null) {
+            String token = revoked;
+            Thread.ofVirtual()
+                    .name("gh-logout")
+                    .start(() -> logoutGhAfterRevoke(token));
+        }
         return Map.of("ok", true);
     }
 }
