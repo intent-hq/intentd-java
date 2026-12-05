@@ -113,7 +113,9 @@ def main():
         second.call("client.hello", {"clientId": "guest-tablet", "name": "Guest Tablet"})
         guest.drain(1.5)
         seen = [(e.get("params") or {}).get("event", {}) for e in guest.events]
-        out["guestEvents"] = sorted({(ev.get("type"), (ev.get("data") or {}).get("clientId")) for ev in seen if ev.get("type")})
+        # Connections only: an idle second socket may be closed by the heartbeat before the drain ends.
+        out["guestEvents"] = sorted({(ev.get("type"), (ev.get("data") or {}).get("clientId")) for ev in seen
+                                     if ev.get("type") == "client:connected"})
         out["hello"] = "result" in hello
     finally:
         for s in held:

@@ -61,7 +61,8 @@ def main():
         while time.time() < deadline and not idle:
             idle = any(e["event"]["data"].get("agentId") == agent for e in sub.events(0.5))
         conv = b("agent.getConversation", agentId=agent)["messages"] if agent else []
-        out["started"] = [bool(agent), idle, [m["role"] for m in conv][:2], find_checkout(da, agent) is not None if agent else None]
+        out["started"] = [bool(agent), idle, [m["role"] for m in conv][:2], find_checkout(da, agent) is not None if agent else None,
+                          find_checkout(db, agent) is not None if agent else None]
         plain = os.path.join(scratch, "plain")
         os.makedirs(plain)
         r = raw("workspace.create", title="Plain", repositoryPath=plain, plainFolder=True,
