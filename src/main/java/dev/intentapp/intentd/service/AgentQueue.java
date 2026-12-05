@@ -414,6 +414,55 @@ final class AgentQueue {
         persist(agentId);
     }
 
+    /**
+     * The queue half of {@code migrate_queue_and_gc_poisoned_session}
+     * (monorepo#847): every live entry of {@code from} moves in order onto the
+     * tail of {@code to} with {@code editing}, {@code persisted} and {@code
+     * requeuedAfterFailure} reset, and one transaction replaces both agents'
+     * stored rows ({@code move_agent_queue}). A failed write rolls the move
+     * back and rethrows. Returns the number of moved entries.
+     */
+    int moveAll(String from, String to) {
+        List<QueuedMessage> moved;
+        List<QueuedMessage> rows;
+        synchronized (lock) {
+            moved = live.remove(from);
+            if (moved == null || moved.isEmpty()) {
+                return 0;
+            }
+            for (var m : moved) {
+                m.editing = false;
+                m.persisted = false;
+                m.requeuedAfterFailure = false;
+            }
+            var target = live.computeIfAbsent(to, k -> new ArrayList<>());
+            target.addAll(moved);
+            rows = new ArrayList<>(target);
+        }
+        try {
+            store.tx(db -> {
+                store.exec(db, "DELETE FROM agent_queue WHERE agent_id = ?", from);
+                store.exec(db, "DELETE FROM agent_queue WHERE agent_id = ?", to);
+                for (int i = 0; i < rows.size(); i++) {
+                    var m = rows.get(i);
+                    store.exec(db, "INSERT INTO agent_queue (id, agent_id, position, payload, created_at, turn_id) VALUES (?,?,?,?,?,?)",
+                            m.id, to, (long) i, Json.write(m.payload()), m.queuedAt, m.turnId);
+                }
+                return null;
+            });
+        } catch (RuntimeException e) {
+            synchronized (lock) {
+                var t = live.get(to);
+                if (t != null) {
+                    t.removeAll(moved);
+                }
+                live.put(from, moved);
+            }
+            throw e;
+        }
+        return moved.size();
+    }
+
     /** {@code persist_queue_snapshot}: the live queue replaces the stored rows. */
     void persist(String agentId) {
         List<QueuedMessage> rows;

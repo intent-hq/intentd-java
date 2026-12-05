@@ -1329,6 +1329,53 @@ public final class AgentService {
     }
 
     /**
+     * {@code migrate_poisoned_queues_to} (monorepo#847): move each poisoned
+     * sibling's parked queue onto {@code target} and hard-delete it; returns
+     * the ids whose migration failed (they stay assigned for a retry).
+     */
+    private List<String> migratePoisonedQueues(List<String> poisoned, String target, String targetWs) {
+        var failed = new ArrayList<String>();
+        for (String id : poisoned) {
+            try {
+                migrateQueueAndGc(id, target, targetWs);
+            } catch (RuntimeException e) {
+                Logger.getLogger(AgentService.class.getName()).warning("wakeOrCreate: poisoned-session queue migration/GC failed; continuing with the wake (monorepo#847): poisoned="
+                        + id
+                        + " target="
+                        + target
+                        + " error="
+                        + e.getMessage());
+                failed.add(id);
+            }
+        }
+        return failed;
+    }
+
+    /**
+     * {@code migrate_queue_and_gc_poisoned_session}: both sessions must be in
+     * {@code ws} (a missing poisoned session is a no-op move); the queue moves
+     * atomically, then the poisoned session is deleted ({@code agent:deleted},
+     * failure streak cleared).
+     */
+    int migrateQueueAndGc(String poisonedId, String targetId, String ws) {
+        var target = load(targetId);
+        if (target == null || !ws.equals(target.workspaceId)) {
+            throw RpcException.notFound("not found: agent session " + targetId);
+        }
+        var poisoned = load(poisonedId);
+        if (poisoned != null && !ws.equals(poisoned.workspaceId)) {
+            throw RpcException.notFound("not found: agent session " + poisonedId);
+        }
+        int moved = queue.moveAll(poisonedId, targetId);
+        if (moved > 0) {
+            queue.publishUpdated(targetId, ws);
+        }
+        deleteNow(poisonedId, ws);
+        runtime.clearFailureStreak(poisonedId);
+        return moved;
+    }
+
+    /**
      * {@code scan_assigned_agents}: newest live assignee, inheritance source,
      * stale and poisoned ids.
      */
@@ -1525,6 +1572,10 @@ public final class AgentService {
             String agentId = (String) scan.live().get("id");
             String agentName = String.valueOf(scan.live().get("name"));
             String status = String.valueOf(scan.live().get("status"));
+            // Migrate before the wake can claim a turn; keyed on the target's home.
+            var failed = migratePoisonedQueues(scan.poisoned(), agentId,
+                    (String) scan.live().get("workspace_id"));
+            cleaned.removeAll(failed);
             var result = deliverWake(ws, agentId, contextMessage, metadata, null);
             removeAgentIdsFromTasks(ws, cleaned);
             boolean queued = Boolean.TRUE.equals(result.get("queued"));
@@ -1637,7 +1688,11 @@ public final class AgentService {
         } catch (RuntimeException e) {
             // intentd ignores the assignment result
         }
-        removeAgentIdsFromTasks(ws, scan.poisoned());
+        var failed = migratePoisonedQueues(scan.poisoned(), agentId, ws);
+        cleaned.removeAll(failed);
+        var migrated = new ArrayList<>(scan.poisoned());
+        migrated.removeAll(failed);
+        removeAgentIdsFromTasks(ws, migrated);
         var result = deliverWake(ws, agentId, contextMessage, metadata, null);
         var response = wakeResponse(agentId, agentName, true, "created_new", title, result,
                 cleaned);

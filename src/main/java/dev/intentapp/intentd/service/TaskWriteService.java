@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.ToIntFunction;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
@@ -861,8 +862,14 @@ public final class TaskWriteService {
     /**
      * intentd's {@code is_session_fatal_error}: a provider safety block or the
      * deterministic {@code invalidArgument} prompt rejection. The identical-failure
-     * streak half of {@code session_poisoned} is not ported (no streak tracking).
+     * streak half of {@code session_poisoned} is {@link #failureStreak}.
      */
+    /**
+     * The runtime's in-memory identical-failure streak per agent, set by
+     * {@link AgentRuntime}; zero until then.
+     */
+    static volatile ToIntFunction<String> failureStreak = id -> 0;
+
     static boolean sessionFatal(String stopReason) {
         String lower = stopReason.toLowerCase(Locale.ROOT);
         boolean block = lower.contains("blocked") && lower.contains("for safety reasons");
@@ -885,7 +892,8 @@ public final class TaskWriteService {
             if (row.get("retired_at") != null || "deleted".equals(row.get("status"))) {
                 continue;
             }
-            if ("error".equals(row.get("status")) && row.get("stop_reason") instanceof String reason && sessionFatal(reason)) {
+            if ("error".equals(row.get("status"))
+                    && (row.get("stop_reason") instanceof String reason && sessionFatal(reason) || failureStreak.applyAsInt(assigned.get(i)) >= AgentRuntime.POISONED_FAILURE_STREAK_THRESHOLD)) {
                 continue;
             }
             return row;

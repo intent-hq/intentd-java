@@ -1838,6 +1838,7 @@ final class AgentRuntime {
     AgentRuntime(Store store, EventBus events) {
         this.store = store;
         this.events = events;
+        TaskWriteService.failureStreak = this::failureStreak;
     }
 
     /** The pid of each live agent's provider process. */
