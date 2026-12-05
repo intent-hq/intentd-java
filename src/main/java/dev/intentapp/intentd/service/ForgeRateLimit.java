@@ -12,7 +12,8 @@ import java.util.logging.Logger;
  * rate-limited forge read pauses every monitor poll until the quota window
  * resets (plus a margin), a shared quota probe ({@code GET /rate_limit}, at
  * most once a minute) can lift the pause early once the quota recovered, and
- * the deadline is surfaced as {@code pausedUntil}. One gate per daemon.
+ * the deadline is surfaced as {@code pausedUntil}. The app's automatic {@code
+ * pr.refresh} shares it. One gate per daemon.
  */
 final class ForgeRateLimit {
     private static final Logger LOG = Logger.getLogger(ForgeRateLimit.class.getName());

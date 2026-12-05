@@ -23,7 +23,8 @@ import dev.intentapp.intentd.store.Store.WorkspaceRow;
  * closed and another open PR matches), or discover an open PR for an
  * unlinked workspace. Port difference: discovery lists the repository's own
  * open PRs on each call (the original keeps a three-minute shared index), and
- * {@code automatic: true} is the same read.
+ * {@code automatic: true} is the same read, gated by the global forge
+ * rate-limit pause ({@link ForgeRateLimit}).
  */
 final class PrRefresh {
     static final int MAX_PAGES = 10;
@@ -49,7 +50,7 @@ final class PrRefresh {
                     if (automatic != null && !(automatic instanceof Boolean)) {
                         throw RpcException.invalidParams("automatic must be a boolean");
                     }
-                    return refresh(ws);
+                    return Boolean.TRUE.equals(automatic) ? refreshAutomatically(ws) : refresh(ws);
                 });
     }
 
@@ -144,6 +145,45 @@ final class PrRefresh {
         } catch (ScError e) {
             throw GitHub.toRpc(e);
         }
+        return result(wsId, outcome);
+    }
+
+    /**
+     * {@code refresh_workspace_pr_automatically}: the app's periodic refresh
+     * shares the global forge rate-limit pause with the PR monitor sweep —
+     * {@code skipped} while it holds (unless the shared quota probe lifts it),
+     * and a rate-limited read opens it. An explicit refresh is not gated.
+     */
+    Map<String, Object> refreshAutomatically(String wsId) {
+        workspace(wsId);
+        if (ForgeRateLimit.GATE.paused()) {
+            boolean lifted;
+            try {
+                lifted = ForgeRateLimit.GATE.maybeLift(GitHub.open(secrets));
+            } catch (RuntimeException e) {
+                lifted = false;
+            }
+            if (!lifted) {
+                return result(wsId, "skipped");
+            }
+        }
+        String outcome;
+        try {
+            outcome = refreshOutcome(wsId);
+        } catch (ScError e) {
+            if (e.kind == Kind.RATE_LIMITED) {
+                try {
+                    ForgeRateLimit.GATE.pauseFor(GitHub.open(secrets), e.getMessage());
+                } catch (RuntimeException ignored) {
+                    // no token: nothing to probe or pause
+                }
+            }
+            throw GitHub.toRpc(e);
+        }
+        return result(wsId, outcome);
+    }
+
+    private Map<String, Object> result(String wsId, String outcome) {
         var w = workspace(wsId);
         var out = new LinkedHashMap<String, Object>();
         out.put("outcome", outcome);

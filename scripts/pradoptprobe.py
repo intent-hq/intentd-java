@@ -6,7 +6,8 @@ waits on a hook: the parent's ws.pr.monitor is refused naming the child to watch
 carries subAgentMonitor. Once the child settles, the parent's retry adopts the monitor (adoptedFrom) and the child gets
 a `transferred` wake. A deleted owner's monitor is adopted without a wake. Two snapshots of one PR within
 prCache.maxAgeSeconds cost one PR read. A rate-limited registration is kept without a baseline (requirements null,
-pausedUntil, the pause in lastError) and the snapshot names the pause. Args: binary, scratch dir."""
+pausedUntil, the pause in lastError), the snapshot names the pause, and the app's automatic pr.refresh is
+skipped while an explicit one still reads. Args: binary, scratch dir."""
 import json
 import os
 import re
@@ -172,6 +173,11 @@ def main():
         STATE["limited"] = True
         out["limited"] = turn(parent, "mon-24")
         out["limitedSnapshot"] = turn(parent, "snap-23")
+        # The app's automatic refresh shares the pause (skipped); an explicit refresh is not gated.
+        auto = call("pr.refresh", workspaceId=ws, automatic=True)
+        explicit = call("pr.refresh", workspaceId=ws)
+        out["refresh"] = [auto.get("outcome") if isinstance(auto, dict) else auto,
+                          explicit.get("outcome") if isinstance(explicit, dict) else explicit]
         mons = call("prMonitor.list", workspaceId=ws)["monitors"]
         out["listPaused"] = sorted([m["prNumber"], m["state"], "pausedUntil" in m] for m in mons)
     finally:
