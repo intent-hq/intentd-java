@@ -33,7 +33,10 @@ def closed(sock, timeout=10):
         except (OSError, ValueError, IndexError):
             return "eof"
         if op == 0x9:
-            send_frame(sock, 0xA, payload)
+            try:
+                send_frame(sock, 0xA, payload)
+            except OSError:
+                pass  # the server closed first: its close frame is still buffered
         elif op == 0x8:
             return [close_code(payload), payload[2:].decode()]
 
@@ -52,7 +55,7 @@ def main():
         ws, s1 = upgrade(args, path="/ws")
         tunnel, s2 = upgrade(args, path="/tunnel")
         out["admitted"] = [s1, s2]
-        out["beforeRotate"] = [closed(ws, 0.5), closed(tunnel, 0.5)]
+        out["beforeRotate"] = [closed(ws, 0.2), closed(tunnel, 0.2)]
         fresh = call("server.rotateToken")["token"]
         out["rotated"] = fresh != args.token
         out["closed"] = {"ws": closed(ws), "tunnel": closed(tunnel)}
