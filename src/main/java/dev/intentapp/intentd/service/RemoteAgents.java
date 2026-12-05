@@ -3770,6 +3770,22 @@ public final class RemoteAgents implements RemoteHost {
                         return refusal(INVALID_PARAMS, e.getMessage());
                     }
                 }
+                case RemoteRouting.ATTACHMENT_DATA_METHOD -> {
+                    // ws.file.getAttachment on the machine: the bytes of an attachment of the agent's workspace.
+                    Map<?, ?> am = args instanceof Map<?, ?> m ? m : Map.of();
+                    if (!(am.get("attachmentId") instanceof String id) || id.isBlank()) {
+                        return refusal(INVALID_PARAMS, RemoteRouting.ATTACHMENT_DATA_METHOD + " needs a string `attachmentId`");
+                    }
+                    try {
+                        return Map.of("ok", RemoteAttachments.data(store, session.workspaceId, id, RemoteAttachments.range(am)));
+                    } catch (RpcException e) {
+                        if (e.code() == RpcException.INVALID_PARAMS && !(e.data() instanceof Map<?, ?> d && "not-found".equals(d.get("code")))) {
+                            return refusal(INVALID_PARAMS, e.getMessage());
+                        }
+                        boolean notFound = e.data() instanceof Map<?, ?> d && "not-found".equals(d.get("code"));
+                        return refusal(CALL_FAILED, notFound ? "not found: " + e.getMessage() : AgentBindings.errorText(e));
+                    }
+                }
                 case RemoteRouting.ATTACHMENTS_METHOD -> {
                     // Forwarded calls register their cards here already (the bindings run on this daemon).
                     return Map.of("ok", new LinkedHashMap<String, Object>());

@@ -174,12 +174,40 @@ final class NodeWorkspaceApi implements Bindings {
                                 }
                                 case "host.exec" -> hostExec(a);
                                 case "git.commit" -> commit(a);
-                                case "file.getAttachment" -> throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": `" + method + "` is not supported on remote agents yet (the attachment frames are not ported)");
+                                case "file.getAttachment" -> getAttachment(a);
                                 case "file.pull" -> pull(a);
                                 default -> file(method.substring("file.".length()), a);
                             });
         } catch (RpcException e) {
             throw new HostError(AgentBindings.errorText(e));
+        }
+    }
+
+    /**
+     * {@code ws.file.getAttachment} on the machine: the bytes come from the
+     * backend ({@code file.attachmentData}, in pieces), the copy lands in the
+     * checkout.
+     */
+    private Object getAttachment(Map<?, ?> a) {
+        String id = AgentBindings.reqStr(a, "attachmentId", "attachmentId is required");
+        String destDir = AgentBindings.optStr(a, "destDir");
+        try {
+            return RemoteAttachments.copy(
+                    checkout,
+                    destDir,
+                    offset -> {
+                        var args = new LinkedHashMap<String, Object>();
+                        args.put("attachmentId", id);
+                        args.put("offset", offset);
+                        args.put("length", RemoteAttachments.MAX_LINK_ATTACHMENT_CHUNK_BYTES);
+                        try {
+                            return head.call(RemoteRouting.ATTACHMENT_DATA_METHOD, args);
+                        } catch (HostError e) {
+                            throw new HostError("invalid params: " + e.getMessage());
+                        }
+                    });
+        } catch (RpcException e) {
+            throw new HostError(e.code() == RpcException.INVALID_PARAMS ? "invalid params: " + e.getMessage() : AgentBindings.errorText(e));
         }
     }
 

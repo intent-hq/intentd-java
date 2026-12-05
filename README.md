@@ -46,10 +46,10 @@ differences" report.
 | Unsloth | Ported | Managed model servers per model, memory budget and eviction, idle stop, the switch confirmation, `unsloth.status` / `unsloth.stop` |
 | Scripts, terminals and processes | Ported | Saved scripts and monitors, PTY terminals, `host.exec`, workload memory containment (cgroup v2 or `oom_score_adj`) |
 | Git and source control | Ported | Git through the `git` CLI (no libgit2), roots, commits, diffs, file tracking, the ordinary `accept-changes.*` flow, GitHub (PRs, reviews, checks, monitors, overlaps) and GitLab (checkout, reads). PR monitors poll at `prMonitor.pollSeconds` with no request budget or shared cache; `ws.pr.snapshot` reports `requirements.ancestry` as `unknown`; PR discovery is not cached |
-| Remote machines and cloud | Ported | The node protocol through version 23, remote agents, workspace homes, checkout transfer, warm checkouts, E2B, Vercel, Northflank and Agent37. Probe links close when done; machine PTYs do not resend unacknowledged output; `ws.file.getAttachment` is not available to remote agents |
+| Remote machines and cloud | Ported | The node protocol through version 23, remote agents, workspace homes, checkout transfer, warm checkouts, E2B, Vercel, Northflank and Agent37. Probe links close when done; machine PTYs do not resend unacknowledged output |
 | Collaboration and clients | Ported | Principals, sharing, invitations, presence, discussions, client registry, browser tabs and desktop control, push notifications. Guest counts are read live; only GitHub identities work for invites |
 | Integrations | Ported | MCP servers and plugins, skills, specialists, rules, Linear, Sentry, voice (OpenAI and fal.ai; local Whisper is not available), Intent Apps, storage cleanup, metrics and stats |
-| Events | Ported | Durable event log, subscriptions with recovery, retention. File renames arrive as delete plus create; skill and specialist folders are checked every 2 s instead of watched |
+| Events | Ported | Durable event log, subscriptions with recovery, retention, file events from inotify (renames included; the JDK watch service is the fallback off Linux). Skill and specialist folders are checked every 2 s instead of watched |
 
 `client.hello` reports `protocolVersion` `18.1`, `server.implementation: "intentd-java"` and
 intentd's capability map for the ported features (65 flags), without `nativeReview`,
