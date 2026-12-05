@@ -33,8 +33,8 @@ import dev.intentapp.intentd.service.InstalledCli.Runtime;
  * Intent's bundled CLI when it is installed.
  *
  * <p>Named profiles and Default configurations with saved environment are
- * probed under their overlay ({@link #profileStatus}). Port differences:
- * auggie is not probed; an npm package that would run
+ * probed under their overlay ({@link #profileStatus}). Port difference: an
+ * npm package that would run
  * through npx (opencode) is not probed when not installed.
  */
 final class ProviderAuth {
@@ -256,7 +256,9 @@ final class ProviderAuth {
             return entry(reference, cached);
         }
         String base = CompleteOnce.base(reference);
-        Path program = PROVIDERS.contains(base) ? probeBinary(base, override) : null;
+        Path program = base.equals("auggie")
+                ? HostService.resolveAuggie(override)
+                : PROVIDERS.contains(base) ? probeBinary(base, override) : null;
         if (program == null) {
             return entry(reference, Verdict.UNKNOWN);
         }
@@ -485,7 +487,7 @@ final class ProviderAuth {
                 String note = Boolean.TRUE.equals(auth) ? cursorNote(program) : null;
                 return new Verdict(auth, null, note);
             }
-            case "codex", "opencode", "grok" -> {
+            case "auggie", "codex", "opencode", "grok" -> {
                 List<String> args = authArgs(id);
                 return args.isEmpty() ? Verdict.UNKNOWN : Verdict.plain(cli(id, program, args).status());
             }
@@ -777,7 +779,20 @@ final class ProviderAuth {
     /** {@code resolve_auth_status}. */
     static Verdict resolve(String id, boolean force, String override) {
         if (id.equals("auggie")) {
-            return Verdict.UNKNOWN;
+            // checkAuggie parity: a configured override (context.auggiePath, then providers.paths.auggie) that
+            // exists, else ~/.augment, the auggie-path marker and the enhanced PATH; the registry's `token print`
+            // decides by exit code alone (its output is the session secret and is never read).
+            if (!force) {
+                Verdict cached = fresh(id);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+            Path auggie = HostService.resolveAuggie(override);
+            if (auggie == null) {
+                return Verdict.UNKNOWN;
+            }
+            return resolveCached(id, () -> probe(id, auggie));
         }
         if (!force) {
             Verdict cached = fresh(id);

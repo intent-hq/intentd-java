@@ -878,6 +878,10 @@ public final class HostService {
         boolean force = Boolean.TRUE.equals(f);
         boolean includeProfiles = Boolean.TRUE.equals(inc) && providerId == null;
         var paths = ProviderAuth.paths(settings);
+        // auggie follows the host.checkAuggie precedence: context.auggiePath wins over providers.paths.auggie.
+        if (settings != null && settings.effective("context.auggiePath") instanceof String ap && !ap.isBlank()) {
+            paths.put("auggie", ap);
+        }
         if (providerId != null && providerId.contains("@")) {
             return Map.of("providers",
                     providers == null ? List.of() : providers.profileAuthStatus(providerId, force, paths));
