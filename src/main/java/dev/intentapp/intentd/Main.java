@@ -22,6 +22,7 @@ import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.AgentService;
+import dev.intentapp.intentd.service.AgentTmp;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.BrowserTabs;
@@ -243,6 +244,8 @@ public final class Main {
             terminals.register(router);
             workspaces.onRetire(terminals::killWorkspace);
             workspaces.onDelete(terminals::killWorkspace);
+            // Every local agent gets a private temp folder under a per-daemon root; swept at startup.
+            AgentTmp.init(dataDir);
             var scripts = new ScriptService(store, events, files, pty, dataDir);
             scripts.register(router);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
@@ -407,6 +410,9 @@ public final class Main {
             workspaces.onArchive(hooks::cancelWorkspaceHooks);
             workspaces.onDelete(hooks::abortWorkspaceTasks);
             workspaces.onArchive(agents::clearWorkspaceSecrets);
+            // Private agent temp folders (agent_tmp.rs): archive removes them, unarchive keeps a held one.
+            workspaces.onArchive(ws -> AgentTmp.archiveWorkspace(store, ws));
+            workspaces.onUnarchive(ws -> AgentTmp.unarchiveWorkspace(store, ws));
             workspaces.onDelete(agents::clearWorkspaceSecrets);
             workspaces.onRetire(agents::clearWorkspaceSecrets);
             Runtime.getRuntime().addShutdownHook(new Thread(hooks::close));

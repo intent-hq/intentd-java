@@ -57,6 +57,7 @@ import dev.intentapp.intentd.service.AgentRuntime.ProviderReturnHooks;
 import dev.intentapp.intentd.service.AgentRuntime.QuotaFailover;
 import dev.intentapp.intentd.service.AgentRuntime.RemoteFailoverRefused;
 import dev.intentapp.intentd.service.AgentRuntime.Transcript;
+import dev.intentapp.intentd.service.AgentTmp.Removal;
 import dev.intentapp.intentd.service.AgentWorkers.Projection;
 import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
@@ -5040,6 +5041,8 @@ public final class AgentService {
         if (changed == 0) {
             return null;
         }
+        // Its private temp folder goes now, or when a still-running process ends; restore cancels it.
+        AgentTmp.remove(s.id, Removal.RETIRED);
         if (runtime.isBusy(s.id)) {
             runtime.interrupt(s.id);
         }
@@ -5091,6 +5094,7 @@ public final class AgentService {
             out.put("restored", false);
             return out;
         }
+        AgentTmp.keep(id, Removal.RETIRED);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", id);
         data.put("agentName", s.name);
@@ -5219,6 +5223,7 @@ public final class AgentService {
                     store.exec(db, "DELETE FROM agent_session WHERE id = ? AND workspace_id = ?", id, s.workspaceId);
                     return null;
                 });
+        AgentTmp.remove(id, Removal.DELETED);
         var data = new LinkedHashMap<String, Object>();
         data.put("agentId", id);
         data.put("agentName", s.name);

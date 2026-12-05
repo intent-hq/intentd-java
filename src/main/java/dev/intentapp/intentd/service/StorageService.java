@@ -332,7 +332,8 @@ public final class StorageService {
                 }
             }
         } else {
-            candidates.add(Path.of(System.getProperty("java.io.tmpdir")));
+            String tmpdir = System.getenv("TMPDIR");
+            candidates.add(tmpdir != null && !tmpdir.isEmpty() ? Path.of(tmpdir) : Path.of(System.getProperty("java.io.tmpdir")));
             candidates.add(Path.of("/tmp"));
         }
         for (Path p : candidates) {
@@ -651,21 +652,11 @@ public final class StorageService {
 
     /** {@code agent_tmp_root}: {@code <temp>/intentd-tmp-<fnv1a64(dataDir)>}. */
     static Path agentTmpRoot(Path dataDir) {
-        long h = 0xcbf29ce484222325L;
-        for (byte b : dataDir.toString().getBytes(StandardCharsets.UTF_8)) {
-            h ^= b & 0xff;
-            h *= 0x100000001b3L;
-        }
-        return Path.of(System.getProperty("java.io.tmpdir")).resolve("intentd-tmp-" + String.format("%016x", h));
+        return AgentTmp.rootFor(dataDir);
     }
 
     static Path agentDirPath(Path root, String agentKey) {
-        long h = 0xcbf29ce484222325L;
-        for (byte b : agentKey.getBytes(StandardCharsets.UTF_8)) {
-            h ^= b & 0xff;
-            h *= 0x100000001b3L;
-        }
-        return root.resolve("a-" + String.format("%012x", h & 0xffff_ffff_ffffL));
+        return AgentTmp.dirPath(root, agentKey);
     }
 
     private List<Map<String, Object>> workspaceRows() {

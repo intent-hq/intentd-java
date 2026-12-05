@@ -60,6 +60,7 @@ import dev.intentapp.intentd.service.AcpSession.PromptOutcome;
 import dev.intentapp.intentd.service.AcpSession.Watchdog;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
+import dev.intentapp.intentd.service.AgentTmp.Held;
 import dev.intentapp.intentd.service.AgentWorkers.Frame;
 import dev.intentapp.intentd.service.AgentWorkers.RunningWorker;
 import dev.intentapp.intentd.service.AgentWorkers.Scope;
@@ -1996,11 +1997,17 @@ final class AgentRuntime {
         }
         var pb = new ProcessBuilder(mockArgv).directory(cwd.toFile());
         injectGitCredential(pb.environment(), cwd);
+        // The agent's private temp folder (agent_tmp.rs): TMPDIR, TMP and TEMP no other agent shares.
+        Held mockTmp = AgentTmp.hold(s.id);
+        AgentTmp.apply(pb.environment(), mockTmp);
         Process p;
         try {
             p = pb.start();
         } catch (IOException e) {
             mcp.close();
+            if (mockTmp != null) {
+                mockTmp.close();
+            }
             throw new Failure("failed to spawn provider: " + FileService.ioText(e));
         }
         var l = new Live();
@@ -2012,7 +2019,12 @@ final class AgentRuntime {
         l.session = s;
         l.conn.onRequest(r -> onRequest(l, r));
         l.bridge = mcp.bridge();
-        l.cleanup = mcp::close;
+        l.cleanup = () -> {
+            mcp.close();
+            if (mockTmp != null) {
+                mockTmp.close();
+            }
+        };
         beginWorkers(s, l);
         try {
             var init = initialize(l.conn);
@@ -2206,10 +2218,15 @@ final class AgentRuntime {
         pb.environment().clear();
         pb.environment().putAll(launch.env);
         injectGitCredential(pb.environment(), cwd);
+        Held tmp = AgentTmp.hold(s.id);
+        AgentTmp.apply(pb.environment(), tmp);
         Process p;
         try {
             p = pb.start();
         } catch (IOException e) {
+            if (tmp != null) {
+                tmp.close();
+            }
             launch.release();
             deleteQuietly(rulesPath);
             mcp.close();
@@ -2243,6 +2260,9 @@ final class AgentRuntime {
             launch.release();
             deleteQuietly(rules);
             mcp.close();
+            if (tmp != null) {
+                tmp.close();
+            }
             if (lease != null) {
                 lease.run();
             }
