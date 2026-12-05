@@ -6,6 +6,8 @@ import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -32,11 +34,13 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.Toml;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
+import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
@@ -474,7 +478,66 @@ public final class WorkspaceService {
     }
 
     Map<String, Object> wire(WorkspaceRow w) {
-        return toWire(w, derive(w), false);
+        var m = toWire(w, derive(w), false);
+        attachMembership(m, w.id());
+        return m;
+    }
+
+    /**
+     * {@code attach_workspace_membership} ({@code workspace_membership_summaries},
+     * multiplayer w1): the row's {@code canManage}, {@code ownerPrincipalId},
+     * {@code myRole}, {@code memberCount} and {@code openInviteCount}, relative
+     * to the bound wire caller, or the primary principal for the daemon, an
+     * agent or an unbound local request. The app gates the composer and the
+     * model picker on {@code myRole} / {@code canManage}. Best effort: a
+     * failed read leaves the row without the fields, as intentd does.
+     */
+    void attachMembership(Map<String, Object> row, String wsId) {
+        try {
+            var summary = store.tx(db -> membershipSummary(db, wsId));
+            if (summary != null) {
+                row.putAll(summary);
+            }
+        } catch (RuntimeException e) {
+            Logger.getLogger(WorkspaceService.class.getName()).fine("workspace membership summary failed: " + e.getMessage());
+        }
+    }
+
+    private Map<String, Object> membershipSummary(Connection db, String wsId) throws SQLException {
+        String viewer = Caller.principalId();
+        if (viewer == null) {
+            var primary = store.rows(db, "SELECT id FROM principal WHERE is_primary = 1 LIMIT 1");
+            viewer = primary.isEmpty() ? null : (String) primary.getFirst().get("id");
+        }
+        var rows = store.rows(db, "WITH viewer AS (SELECT p.id, p.is_primary, h.principal_id IS NOT NULL AS is_host_member "
+                + "FROM principal p LEFT JOIN host_member h ON h.principal_id = p.id WHERE p.id = ?) "
+                + "SELECT w.owner_principal_id, "
+                + "COALESCE(v.is_primary OR CASE WHEN v.is_host_member THEN w.id <> ? ELSE m.role = 'owner' END, 0) AS can_manage, "
+                + "(SELECT COUNT(*) FROM (SELECT principal_id FROM workspace_member WHERE workspace_id = w.id "
+                + "UNION SELECT principal_id FROM host_member WHERE w.id <> ?)) AS member_count, "
+                + "(SELECT COUNT(*) FROM workspace_invite i WHERE i.workspace_id = w.id AND "
+                + Sharing.INVITE_OPEN
+                + ") AS open_invite_count, "
+                + "COALESCE(m.role, CASE WHEN v.is_host_member AND w.id <> ? THEN 'collaborator' END) AS my_role "
+                + "FROM workspace w LEFT JOIN viewer v ON 1 = 1 "
+                + "LEFT JOIN workspace_member m ON m.workspace_id = w.id AND m.principal_id = v.id "
+                + "WHERE w.id = ?",
+                viewer, CHIEF_ID, CHIEF_ID, Sharing.now(), CHIEF_ID, wsId);
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var r = rows.getFirst();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("canManage", r.get("can_manage") instanceof Number n && n.longValue() != 0);
+        if (r.get("owner_principal_id") != null) {
+            out.put("ownerPrincipalId", r.get("owner_principal_id"));
+        }
+        if (r.get("my_role") != null) {
+            out.put("myRole", r.get("my_role"));
+        }
+        out.put("memberCount", ((Number) r.get("member_count")).longValue());
+        out.put("openInviteCount", ((Number) r.get("open_invite_count")).longValue());
+        return out;
     }
 
     // ---- methods -----------------------------------------------------------------------------
@@ -530,6 +593,7 @@ public final class WorkspaceService {
         var out = new ArrayList<Object>();
         for (WorkspaceRow w : rows) {
             var row = toWire(w, derive(w), true);
+            attachMembership(row, w.id());
             if (lite) {
                 row.remove("agentSummary");
             }
@@ -564,7 +628,12 @@ public final class WorkspaceService {
      */
     Map<String, Object> listRow(String id) {
         var w = store.tx(db -> store.findWorkspace(db, id));
-        return w.isEmpty() ? null : toWire(w.get(), derive(w.get()), true);
+        if (w.isEmpty()) {
+            return null;
+        }
+        var row = toWire(w.get(), derive(w.get()), true);
+        attachMembership(row, id);
+        return row;
     }
 
     /** {@code encode_keyset_token}. */
@@ -1708,6 +1777,7 @@ public final class WorkspaceService {
         }
         Map<String, Object> workspace = toWire(inserted, null, false);
         writeMetadataFile(root, id, workspace);
+        attachMembership(workspace, id);
         registerKnownRepo(inserted, root);
         var data = new LinkedHashMap<String, Object>();
         data.put("workspaceId", id);
