@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -15,11 +16,18 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import dev.intentapp.intentd.event.EventBus;
+import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.pty.PtyHost.Exit;
+import dev.intentapp.intentd.pty.PtyHost.RemoteIo;
+import dev.intentapp.intentd.pty.PtyHost.Spec;
+import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.service.HostExec.Args;
+import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
 
 /**
  * Streaming exec for {@code host.execStream} ({@code host_exec_stream.rs},
@@ -28,8 +36,9 @@ import dev.intentapp.intentd.service.HostExec.Args;
  * terminal {@code host:exec:exit}; {@code host.execStream.write} feeds stdin
  * ({@code eof} closes it) and {@code host.execStream.cancel} reaps the child.
  * The argv, cwd containment and environment are {@code host.exec}'s. Port
- * difference: a workspace whose home is on a machine is not routed there
- * ({@code host.exec} is).
+ * A workspace whose home is on a machine runs it there (an exec-mode {@code
+ * ptyOpen}); its output arrives as {@code host:exec:stdout} only (the machine
+ * runs it in a PTY) and its stdin cannot be closed.
  */
 final class HostExecStream {
     static final int READ_BUF_SIZE = 4096;
@@ -117,6 +126,13 @@ final class HostExecStream {
                 ? s
                 : null;
         byte[] seed = stdin(p.raw());
+        var homed = TerminalService.homeTerminals;
+        if (DaemonMode.orchestrator()
+                && homed != null
+                && args.workspaceId() != null
+                && homed.homed(args.workspaceId())) {
+            return startHome(homed, args, requested, seed);
+        }
         Path cwd = exec.prepare(args);
         String id = requested != null ? requested : newId();
         String ws = args.workspaceId() == null ? "" : args.workspaceId();
@@ -247,12 +263,226 @@ final class HostExecStream {
         streams.remove(id);
     }
 
+    // ---- on the workspace's home (host_exec_stream.rs start_home_stream) ---------------------------
+
+    /** {@code HOME_EXEC_EOF_UNSUPPORTED}. */
+    static final String HOME_EXEC_EOF_UNSUPPORTED = "home-exec-eof-unsupported";
+
+    /**
+     * How long a cancelled or timed-out home stream waits for the machine to
+     * report the end.
+     */
+    static final long HOME_KILL_WAIT_MS = 5000;
+
+    private final Map<String, long[]> homeStreams = new ConcurrentHashMap<>();
+
+    /**
+     * {@code shell_command}: the argv as one {@code sh} line, each word
+     * single-quoted when needed.
+     */
+    static String shellCommand(String command, List<String> args) {
+        var words = new ArrayList<String>();
+        words.add(command);
+        words.addAll(args);
+        var line = new StringBuilder();
+        for (String w : words) {
+            if (line.length() > 0) {
+                line.append(' ');
+            }
+            if (!w.isEmpty() && w.chars().allMatch(c -> Character.isLetterOrDigit(c) || "-_./=:@%+,".indexOf(c) >= 0)) {
+                line.append(w);
+            } else {
+                line.append('\'')
+                    .append(w.replace("'", "'\\''"))
+                    .append('\'');
+            }
+        }
+        return line.toString();
+    }
+
+    /**
+     * {@code start_home_stream}: an exec-mode {@code ptyOpen} on the workspace's
+     * home, registered like a local stream so writes and cancels reach it; its
+     * output is published as {@code host:exec:stdout} and its end as one
+     * {@code host:exec:exit}. A {@code cwd} is relative to the home checkout.
+     */
+    private Map<String, Object> startHome(HomeTerminals homed, Args args, String requested,
+            byte[] seed) {
+        PtyHost pty = PtyHost.shared;
+        if (pty == null) {
+            throw HostExec.error(HostExec.INTERNAL_ERROR, "the workspace's home is not on a machine");
+        }
+        String ws = args.workspaceId();
+        String id = requested != null ? requested : newId();
+        String rel = null;
+        if (args.cwd() != null && !args.cwd().isEmpty()) {
+            Path given = Path.of(args.cwd());
+            if (given.isAbsolute()) {
+                Path root = exec.worktreeOf(ws);
+                if (root == null || !given.normalize().startsWith(root.normalize())) {
+                    throw HostExec.error(HostExec.INVALID_PARAMS, "invalid params: cwd must be inside the workspace checkout");
+                }
+                rel = root.normalize()
+                          .relativize(given.normalize())
+                          .toString();
+            } else {
+                rel = args.cwd();
+            }
+        }
+        var stream = new Stream();
+        synchronized (streams) {
+            if (closed) {
+                throw HostExec.error(HostExec.INTERNAL_ERROR, "daemon is shutting down");
+            }
+            if (streams.containsKey(id)) {
+                throw HostExec.error(HostExec.INVALID_PARAMS, "host.execStream requestId is already active");
+            }
+            streams.put(id, stream);
+        }
+        String[] terminal = new String[1];
+        var spec = new Spec(ws, "home-exec");
+        long ptyId = pty.spawnRemote(spec, rel, new RemoteIo() {
+            @Override
+            public void input(byte[] data) {
+                homed.input(terminal[0], data);
+            }
+
+            @Override
+            public void resize(int r, int c) {
+                // no PTY size for an exec
+            }
+
+            @Override
+            public void kill() {
+                homed.kill(terminal[0]);
+            }
+        });
+        terminal[0] = "hexec-" + PtyHost.idString(ptyId);
+        homeStreams.put(id, new long[] {ptyId});
+        Consumer<Chunk> listener = chunk -> {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("requestId", id);
+            data.put("chunk", Base64.getEncoder().encodeToString(chunk.bytes()));
+            events.publishTransient("host:exec:stdout", ws, data);
+        };
+        pty.attach(ptyId, listener);
+        homed.openExec(
+                ws,
+                terminal[0],
+                ptyId,
+                pty,
+                rel,
+                shellCommand(args.command(), args.args()),
+                args.env());
+        if (seed != null && seed.length > 0) {
+            try {
+                homed.input(terminal[0], seed);
+            } catch (RuntimeException e) {
+                homed.kill(terminal[0]);
+                streams.remove(id);
+                homeStreams.remove(id);
+                throw e;
+            }
+        }
+        Thread.ofVirtual()
+                .name("exec-stream-home")
+                .start(() -> homeWait(ws, id, pty, ptyId, terminal[0], homed, stream, args.timeoutMs(), listener));
+        return Map.of("requestId", id);
+    }
+
+    /**
+     * {@code run_home_wait}: output until the end; a cancel or the timeout ends
+     * it on the machine.
+     */
+    private void homeWait(
+            String ws,
+            String id,
+            PtyHost pty,
+            long ptyId,
+            String terminalId,
+            HomeTerminals homed,
+            Stream s,
+            Long timeoutMs,
+            Consumer<Chunk> listener) {
+        long deadline = timeoutMs == null ? Long.MAX_VALUE : System.nanoTime() + timeoutMs * 1_000_000L;
+        boolean timedOut = false;
+        boolean cancelled = false;
+        long killedAt = 0;
+        Exit exit = null;
+        while (true) {
+            try {
+                exit = pty.tryExit(ptyId);
+            } catch (RuntimeException e) {
+                exit = null;
+                break;
+            }
+            if (exit != null) {
+                break;
+            }
+            long now = System.nanoTime();
+            if (killedAt == 0 && (s.cancel.get() || now >= deadline)) {
+                cancelled = s.cancel.get();
+                timedOut = !cancelled;
+                homed.kill(terminalId);
+                killedAt = now;
+            } else if (killedAt != 0 && now - killedAt >= HOME_KILL_WAIT_MS * 1_000_000L) {
+                break;
+            }
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        pty.detach(ptyId, listener);
+        Long code = exit != null && exit.observed() && exit.code() >= 0
+                ? (long) exit.code()
+                : null;
+        var data = new LinkedHashMap<String, Object>();
+        data.put("requestId", id);
+        data.put("ok",
+                code != null
+                        && code == 0
+                        && !cancelled
+                        && !timedOut);
+        if (code != null) {
+            data.put("exitCode", code);
+        }
+        if (timedOut) {
+            data.put("timedOut", true);
+        }
+        if (cancelled) {
+            data.put("cancelled", true);
+        }
+        if (exit != null
+                && exit.memoryLimit()
+                && (code == null || code != 0)) {
+            data.put("exitReason", "memoryLimit");
+        }
+        if (events != null) {
+            events.publish("host:exec:exit", ws, data);
+        }
+        streams.remove(id);
+        homeStreams.remove(id);
+    }
+
     private Map<String, Object> write(Params p) {
         String id = requestId(p);
         byte[] data = stdin(p.raw());
         boolean eof = Boolean.TRUE.equals(p.raw().get("eof"));
         if (closed) {
             throw HostExec.error(HostExec.INTERNAL_ERROR, "daemon is shutting down");
+        }
+        long[] home = homeStreams.get(id);
+        if (home != null) {
+            if (eof) {
+                throw HostExec.error(HostExec.INVALID_PARAMS, HOME_EXEC_EOF_UNSUPPORTED + ": the stdin of a process on the workspace's home cannot be closed; nothing was written");
+            }
+            if (data != null && data.length > 0) {
+                PtyHost.shared.write(home[0], data);
+            }
+            return Map.of("ok", true);
         }
         Stream s = streams.get(id);
         if (s == null) {

@@ -156,6 +156,14 @@ public final class HostExec {
     }
 
     /** {@code prepare}: the resolved working directory, or null for the daemon's. */
+    /** The workspace's checkout folder, or null. */
+    Path worktreeOf(String ws) {
+        String root = workspaceRoot(ws);
+        return root == null || root.isEmpty()
+                ? null
+                : Path.of(root);
+    }
+
     Path prepare(Args a) {
         if (a.workspaceId() == null) {
             return null;

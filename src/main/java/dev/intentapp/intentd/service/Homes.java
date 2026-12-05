@@ -1193,6 +1193,41 @@ final class Homes {
         }
 
         @Override
+        public void openExec(
+                String ws,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env) {
+            var h = get(ws);
+            terminals.put(
+                    terminalId,
+                    new Terminal(ws, h.homeId(), h.nodeId(), ptyId,
+                            pty));
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "ptyOpen");
+            frame.put("terminalId", terminalId);
+            frame.put("workspaceId", ws);
+            frame.put("homeId", h.homeId());
+            frame.put("mode", "exec");
+            if (cwd != null) {
+                frame.put("cwd", cwd);
+            }
+            frame.put("command", command);
+            if (env != null && !env.isEmpty()) {
+                var list = new ArrayList<Object>();
+                env.forEach((k, v) -> list.add(Map.of("key", k, "value", v)));
+                frame.put("env", list);
+            }
+            if (!remote.homeSend(h.nodeId(), frame)) {
+                terminals.remove(terminalId);
+                pty.remoteExit(ptyId, null);
+            }
+        }
+
+        @Override
         public void input(String terminalId, byte[] data) {
             send(
                     terminalId,

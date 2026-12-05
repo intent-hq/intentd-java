@@ -84,6 +84,19 @@ public final class TerminalService {
                 int cols,
                 int rows);
 
+        /**
+         * {@code open_home_exec}: an exec-mode {@code ptyOpen} (no terminal
+         * size) for {@code host.execStream} on the home.
+         */
+        void openExec(
+                String ws,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env);
+
         void input(String terminalId, byte[] data);
 
         void resize(String terminalId, int rows, int cols);
