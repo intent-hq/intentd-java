@@ -49,6 +49,7 @@ import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.mcp.McpBridge;
 import dev.intentapp.intentd.mcp.McpConfig;
+import dev.intentapp.intentd.mcp.WorkspaceApiDocs;
 import dev.intentapp.intentd.mcp.WorkspaceApiDocs.Features;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer.SerdePretty;
@@ -72,6 +73,7 @@ import dev.intentapp.intentd.service.AgentWorkers.RunningWorker;
 import dev.intentapp.intentd.service.AgentWorkers.Scope;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.MessagePayloads.Row;
+import dev.intentapp.intentd.service.PromptBreakdown.Tag;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
@@ -81,6 +83,7 @@ import dev.intentapp.intentd.service.UnslothServers.StartError;
 import dev.intentapp.intentd.service.UsageStats.Cost;
 import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
  * Live agent processes and prompt turns (first slice of intentd's {@code
@@ -1857,6 +1860,7 @@ final class AgentRuntime {
         var skills = host != null && host.placed(s.id)
                 ? null
                 : Environment.of(s.provider == null ? "" : s.provider, servers);
+        String[] docs = workspaceApiDocs(s, workspace);
         var in = new Inputs(
                 cwd,
                 "interactive",
@@ -1870,19 +1874,59 @@ final class AgentRuntime {
                 s.workspaceId,
                 s.skipAutoCommit,
                 skills,
-                ruleExecutor(s, cwd));
-        String prompt = SystemPrompt.assemble(store, in);
-        if (prompt == null) {
+                ruleExecutor(s, cwd),
+                docs[1]);
+        var assembled = SystemPrompt.assembleDetailed(store, in);
+        if (assembled == null) {
             return null;
         }
-        prompt = SystemPrompt.withProviderNote(prompt, s.provider == null ? "" : s.provider);
+        assembled.appendTo(Tag.intent("provider-note", "Provider note"), SystemPrompt.withProviderNote(assembled.prompt, s.provider == null ? "" : s.provider));
+        String prompt = assembled.prompt;
         String stored = prompt;
+        // The per-section breakdown (3.10 and 3.12 on), stored in the same write as the prompt it describes.
+        String breakdown = PromptBreakdown.records(s.harnessVersion) ? Json.write(assembled.breakdown(s.harnessVersion, Ids.now(), docs[0], docs[1] != null)) : null;
         // set_agent_session_system_prompt: the prompt lives in agent_session_prompt (0205); a write
         // without a breakdown clears the stored one.
-        store.tx(db -> store.exec(db, "INSERT INTO agent_session_prompt (agent_id, system_prompt, prompt_breakdown) VALUES (?, ?, NULL) " + "ON CONFLICT(agent_id) DO UPDATE SET system_prompt = excluded.system_prompt, prompt_breakdown = excluded.prompt_breakdown",
-                s.id, stored));
+        store.tx(db -> store.exec(db, "INSERT INTO agent_session_prompt (agent_id, system_prompt, prompt_breakdown) VALUES (?, ?, ?) " + "ON CONFLICT(agent_id) DO UPDATE SET system_prompt = excluded.system_prompt, prompt_breakdown = excluded.prompt_breakdown",
+                s.id, stored, breakdown));
         s.systemPrompt = prompt;
         return prompt;
+    }
+
+    /**
+     * The {@code workspace_api} tool description this agent's bridge serves, and
+     * for a provider that truncates tool descriptions the condensed reference as
+     * a system prompt section ({@code workspace_api_prompt_reference}); either
+     * may be null.
+     */
+    private String[] workspaceApiDocs(Session s, WorkspaceRow workspace) {
+        try {
+            String base = s.provider == null
+                    ? ""
+                    : s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+            Map<String, Object> cfg = ProviderService.provider(base);
+            boolean truncating = cfg != null && Boolean.TRUE.equals(cfg.get("truncatesToolDescriptions"));
+            boolean v310 = v310Docs(s.harnessVersion);
+            var server = new WorkspaceMcpServer(
+                    Version.DAEMON,
+                    SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId),
+                    sessionFeatures(s),
+                    s.parentAgentId != null || s.isBackground,
+                    List.of(),
+                    workspace != null && workspace.flag("plain_folder"),
+                    truncating,
+                    v310,
+                    WorkspaceMcpServer.defaultTimeout(),
+                    () -> null)
+                    .renamableSpecHelp(renamableSpecHelp(s.harnessVersion));
+            String reference = server.promptReference();
+            String section = reference == null || reference.isBlank()
+                    ? null
+                    : v310 ? WorkspaceApiDocs.v310PromptSection(reference) : WorkspaceApiDocs.v1PromptSection(reference);
+            return new String[] {server.toolDescription(), section};
+        } catch (RuntimeException e) {
+            return new String[] {null, null};
+        }
     }
 
     /**

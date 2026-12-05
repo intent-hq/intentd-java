@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -14,7 +15,10 @@ import java.util.function.Predicate;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.service.Instructions.InstructionSet;
+import dev.intentapp.intentd.service.PromptBreakdown.Assembled;
+import dev.intentapp.intentd.service.PromptBreakdown.Tag;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
+import dev.intentapp.intentd.service.SkillCatalog.HiddenSkill;
 import dev.intentapp.intentd.service.SkillService.Meta;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
@@ -59,14 +63,27 @@ final class SystemPrompt {
             String sessionWorkspaceId,
             boolean skipAutoCommit,
             Environment skills,
-            NativeRules.Executor executor) {}
+            NativeRules.Executor executor,
+            String workspaceApiSection) {}
 
     /**
      * {@code assemble_system_prompt_sections}: the prompt, or null when no
      * layer applies.
      */
     static String assemble(Store store, Inputs in) {
+        var a = assembleDetailed(store, in);
+        return a == null ? null : a.prompt;
+    }
+
+    /**
+     * {@code assemble_system_prompt_sections}: the prompt with a section tag
+     * per layer (the {@code promptBreakdown}), or null when no layer applies.
+     */
+    static Assembled assembleDetailed(Store store, Inputs in) {
         Harness harness = Harness.resolve(in.harnessVersion());
+        var tags = new ArrayList<Tag>();
+        var providerSections = new ArrayList<Map<String, Object>>();
+        var hidden = new ArrayList<HiddenSkill>();
         var set = Instructions.forHarness(harness.version);
         String chiefWorkspace = in.sessionWorkspaceId() != null
                 ? in.sessionWorkspaceId()
@@ -78,24 +95,32 @@ final class SystemPrompt {
         String base = enabledOverride(overrides, "base-system-prompt");
         if (base != null) {
             parts.add(base);
+            tags.add(Tag.user("base-override", "Base prompt override"));
         }
         if (assistant != null) {
             parts.add(assistant);
+            tags.add(Tag.intent("assistant-instructions", "Assistant instructions"));
         } else {
             String specialization = specializationRules(set, overrides, in.workspacePath(), in.agentType(),
                     in.feature(), plainFolder);
             if (!SkillService.rustTrim(specialization).isEmpty()) {
                 parts.add(specialization);
+                tags.add(specializationTag(overrides, in.workspacePath(), in.agentType()));
             }
             String wsOverride = enabledOverride(overrides, "workspace");
             if (wsOverride != null) {
                 parts.add(wsOverride);
+                tags.add(Tag.user("workspace-override", "Workspace prompt override"));
             }
             if (in.workspacePath() != null) {
                 // Harness 3.10 (and 3.12 on): a picked rule file the provider loads by itself is not injected.
                 String[] rules = Harness.usesSkillCatalog(harness.version) ? workspaceRulesNativeAware(in.workspacePath(), in.executor()) : workspaceRulesV1(in.workspacePath());
+                if (Harness.usesSkillCatalog(harness.version)) {
+                    providerSections.addAll(nativeRuleSections(in.workspacePath(), in.executor()));
+                }
                 if (rules != null && !SkillService.rustTrim(rules[0]).isEmpty()) {
                     parts.add(harness.userRulesWrapper(rules[0], rules[1]));
+                    tags.add(repoRulesTag(rules[1], in.workspacePath()));
                 }
             }
             if (in.workspace() != null) {
@@ -103,6 +128,7 @@ final class SystemPrompt {
                 if (repo != null) {
                     if (RepoConfigFile.read(repo).get("instructions") instanceof String instructions && !SkillService.rustTrim(instructions).isEmpty()) {
                         parts.add(harness.userRulesWrapper(instructions, repo + "/.intent/config.json"));
+                        tags.add(Tag.user("repo-config", "Repo config instructions").hint("edit-repo-rules", "Includes .intent/config.json"));
                     }
                 }
             }
@@ -110,6 +136,7 @@ final class SystemPrompt {
                 List<String> subcommands = rtkSubcommands();
                 if (!subcommands.isEmpty()) {
                     parts.add(harness.rtkInstructionLine(subcommands));
+                    tags.add(Tag.intent("rtk", "RTK command hint"));
                 }
             }
         }
@@ -118,10 +145,23 @@ final class SystemPrompt {
             // user-level skills only, as skill.list does (intentd 786c172e1).
             Path repo = in.workspace() == null ? null : GitService.worktreePath(in.workspace());
             List<Meta> skills = SkillService.discoverForPrompt(repo);
-            String catalog = Harness.usesSkillCatalog(harness.version) ? SkillCatalog.build(skills, in.skills()).text() : SkillCatalog.buildV1(skills);
+            String catalog;
+            if (Harness.usesSkillCatalog(harness.version)) {
+                var block = SkillCatalog.build(skills, in.skills());
+                catalog = block.text();
+                hidden.addAll(block.hidden());
+            } else {
+                catalog = SkillCatalog.buildV1(skills);
+            }
             if (!SkillService.rustTrim(catalog).isEmpty()) {
                 parts.add(catalog);
+                tags.add(Tag.user("skills", "Skills"));
             }
+        }
+        // Truncating providers: the condensed workspace_api reference the compact tool description points at.
+        if (in.workspaceApiSection() != null && !SkillService.rustTrim(in.workspaceApiSection()).isEmpty()) {
+            parts.add(in.workspaceApiSection());
+            tags.add(Tag.intent("ws-reference", "Workspace API reference"));
         }
         Specialist sp = in.specialist();
         String behavior = sp == null || sp.behaviorPrompt() == null
@@ -129,9 +169,11 @@ final class SystemPrompt {
                 : SkillService.rustTrim(sp.behaviorPrompt());
         if (behavior != null && !behavior.isEmpty()) {
             parts.add(harness.specialistRoleSection(behavior));
+            tags.add(Tag.user("specialist-prompt", "Specialist prompt"));
         }
         if (assistant == null && !plainFolder) {
             parts.add(harness.commitPolicyClause());
+            tags.add(Tag.intent("commit-policy", "Commit policy"));
         }
         String name = sp == null || sp.specialistName() == null
                 ? null
@@ -142,20 +184,84 @@ final class SystemPrompt {
                     reminder == null || reminder.isEmpty()
                             ? null
                             : reminder));
+            tags.add(Tag.intent("role-reminder", "Role reminder"));
         }
         if (!in.isSubAgent()) {
             if (in.feature().test("structuredQuestions")) {
                 parts.add(harness.askQuestionsBlock());
+                tags.add(Tag.intent("ask-questions", "Asking the user questions")
+                        .hint("agent-features", "Turn off Structured questions in Agent features"));
             }
             boolean effectiveAutoCommit = in.autoCommitEnabled() && !in.skipAutoCommit();
             if (assistant == null) {
                 parts.add(plainFolder ? set.plainFolder().suggestedNextSteps() : harness.suggestedNextStepsBlock(effectiveAutoCommit));
+                tags.add(Tag.intent("suggested-next-steps", "Suggested next steps"));
             }
         }
         if (parts.isEmpty()) {
             return null;
         }
-        return harness.joinPromptLayers(parts);
+        var assembled = Assembled.fromLayers(tags, parts, harness.joinPromptLayers(parts));
+        assembled.providerSections.addAll(providerSections);
+        assembled.hidden.addAll(hidden);
+        return assembled;
+    }
+
+    /** {@code SpecializationSource::layer_tag}. */
+    private static Tag specializationTag(Map<String, Object> overrides, Path workspacePath, String agentType) {
+        if (enabledOverride(overrides, agentType) != null) {
+            return Tag.user("agent-rules-override", "Agent instructions override");
+        }
+        if (workspacePath != null) {
+            String content = readUtf8(workspacePath.resolve(".intent")
+                    .resolve("agent-rules")
+                    .resolve(agentType + ".md"));
+            if (content != null && !SkillService.rustTrim(content).isEmpty()) {
+                return Tag.user("agent-rules-file", "Agent instructions file").hint("edit-repo-rules", "Includes .intent/agent-rules");
+            }
+        }
+        return Tag.intent("doctrine", "Intent instructions");
+    }
+
+    /**
+     * {@code repo_rules_tag}: the rule file (or folder) relative to the
+     * workspace.
+     */
+    private static Tag repoRulesTag(String source, Path workspacePath) {
+        Path p = Path.of(source);
+        String shown;
+        if (workspacePath != null && p.startsWith(workspacePath) && !p.equals(workspacePath)) {
+            shown = workspacePath.relativize(p).toString();
+        } else {
+            shown = p.getFileName() != null ? p.getFileName().toString() : source;
+        }
+        return Tag.user("repo-rules", "Repo rules").hint("edit-repo-rules", "Includes " + shown);
+    }
+
+    /**
+     * {@code native_repo_rule_sections}: one provider section per provider that
+     * loads rule files itself.
+     */
+    private static List<Map<String, Object>> nativeRuleSections(Path ws, NativeRules.Executor executor) {
+        var byProvider = new LinkedHashMap<String, List<RuleFile>>();
+        for (var f : listRuleFiles(ws)) {
+            String provider = NativeRules.nativeLoader(f.source(), ws, executor);
+            if (provider != null) {
+                byProvider.computeIfAbsent(provider, k -> new ArrayList<>()).add(f);
+            }
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        byProvider.forEach((provider, files) -> {
+            long chars = files.stream()
+                              .mapToLong(f -> PromptBreakdown.chars(f.content()))
+                              .sum();
+            var tag = Tag.user("repo-rules", "Repo rules: loaded natively by " + provider).hint("edit-repo-rules", "Includes " + String.join(", ",
+                    files.stream()
+                         .map(RuleFile::source)
+                         .toList()));
+            out.add(PromptBreakdown.providerSection(tag, chars));
+        });
+        return out;
     }
 
     /**

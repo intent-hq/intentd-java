@@ -126,6 +126,13 @@ def main():
         },
     })
     sess = call("agent.getSession", agentId=agent)["session"]
+    pb = sess.get("promptBreakdown") or {}
+    if pb.get("available"):
+        # The recorded breakdown is summarized: its sections add up to the stored prompt and the totals agree.
+        sp = sum(x["chars"] for x in pb["sections"] if x["location"] == "systemPrompt")
+        sess["promptBreakdown"] = {"available": True, "systemPromptMatches": sp == pb["systemPromptChars"] == len(sess.get("systemPrompt") or ""),
+                                   "totalsAgree": pb["totalChars"] == pb["systemPromptChars"] + pb["toolDescriptionChars"],
+                                   "doctrineFirst": pb["sections"][0]["id"] == "doctrine"}
     out["session"] = hide({k: v for k, v in sess.items() if k not in ("messages", "systemPrompt")}
                           | {"hasSystemPrompt": "<system>" not in (sess.get("systemPrompt") or "<system>"), "messages": summary({"messages": sess["messages"]})["messages"]})
     out["sessionErrors"] = hide({"unknown": call("agent.getSession", agentId="agent-nope"), "otherWsIgnored": "session" in call("agent.getSession", agentId=agent, workspaceId="nope")})
