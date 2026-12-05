@@ -10,11 +10,13 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.AbstractMap.SimpleEntry;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -100,7 +102,84 @@ final class AgentRuntime {
     private final Map<String, Live> live = new ConcurrentHashMap<>();
 
     /** The in-flight turn slots ({@code slots}): agents with a turn admitted. */
-    final Set<String> busy = ConcurrentHashMap.newKeySet();
+    final Set<String> busy = new BusySet();
+
+    /**
+     * The turn slots, keyed by agent. A claim and its release are the workspace
+     * activity edges ({@link WorkspaceStatus#begin} / {@link WorkspaceStatus#end}).
+     */
+    private final class BusySet extends AbstractSet<String> {
+        private final Map<String, String> slots = new ConcurrentHashMap<>();
+
+        @Override
+        public boolean add(String agentId) {
+            String ws = workspaceOf(agentId);
+            if (slots.putIfAbsent(agentId, ws == null ? "" : ws) != null) {
+                return false;
+            }
+            var status = WorkspaceStatus.current();
+            if (status != null && ws != null) {
+                status.begin(ws);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean remove(Object agentId) {
+            String ws = slots.remove(agentId);
+            if (ws == null) {
+                return false;
+            }
+            var status = WorkspaceStatus.current();
+            if (status != null && !ws.isEmpty()) {
+                status.end(ws);
+            }
+            return true;
+        }
+
+        @Override
+        public boolean contains(Object agentId) {
+            return slots.containsKey(agentId);
+        }
+
+        @Override
+        public Iterator<String> iterator() {
+            var it = slots.keySet().iterator();
+            return new Iterator<>() {
+                String last;
+
+                @Override
+                public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override
+                public String next() {
+                    last = it.next();
+                    return last;
+                }
+
+                @Override
+                public void remove() {
+                    BusySet.this.remove(last);
+                }
+            };
+        }
+
+        @Override
+        public int size() {
+            return slots.size();
+        }
+    }
+
+    private String workspaceOf(String agentId) {
+        Live l = live.get(agentId);
+        if (l != null && l.session != null && l.session.workspaceId != null) {
+            return l.session.workspaceId;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM agent_session WHERE id = ?", agentId));
+        return rows.isEmpty() ? null : (String) rows.getFirst().get("workspace_id");
+    }
 
     /** Agents with a live provider process. */
     int liveCount() {

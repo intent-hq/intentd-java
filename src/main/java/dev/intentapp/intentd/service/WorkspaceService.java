@@ -68,8 +68,8 @@ import dev.intentapp.intentd.store.Store.WorkspaceRow;
  * paged {@code workspace.list}, enriched like intentd's {@code
  * enrich_workspace_aggregates_with_unread}: derived {@code activity}, {@code
  * lastActivity} (row, notes), {@code taskStats} (the spec's linked children),
- * {@code agentSummary} and {@code displayStatus}. No agents are ported, so
- * {@code activity} is {@code idle} and the agent summary is empty.
+ * {@code agentSummary}, {@code displayStatus} and {@code waiting} (from
+ * {@link WorkspaceStatus}).
  * {@code workspace.create} makes a row without a repository (git worktrees
  * come with the git port).
  */
@@ -182,8 +182,14 @@ public final class WorkspaceService {
     // ---- wire --------------------------------------------------------------------------------
 
     /** Values derived on read, never stored. */
-    record Derived(String lastActivity, Map<String, Object> taskStats, Map<String, Object> agentSummary,
-                   String displayStatus, String pendingDeleteAt) {}
+    record Derived(
+            String lastActivity,
+            Map<String, Object> taskStats,
+            Map<String, Object> agentSummary,
+            String displayStatus,
+            String pendingDeleteAt,
+            String activity,
+            boolean waiting) {}
 
     private static Object json(WorkspaceRow w, String col) {
         String raw = w.str(col);
@@ -245,7 +251,10 @@ public final class WorkspaceService {
         putTrue(m, "plainFolder", w.flag("plain_folder"));
         putTrue(m, "workDone", w.flag("work_done"));
         putIf(m, "parentWorkspaceId", w.str("parent_workspace_id"));
-        m.put("activity", "idle");
+        m.put("activity",
+                d != null && d.activity() != null
+                        ? d.activity()
+                        : "idle");
         m.put("attention", w.str("attention"));
         m.put("createdAt", w.createdAt());
         m.put("updatedAt", w.updatedAt());
@@ -297,6 +306,7 @@ public final class WorkspaceService {
                 putIf(m, "agentSummary", d.agentSummary());
             }
             putIf(m, "displayStatus", d.displayStatus());
+            putTrue(m, "waiting", d.waiting());
             var running = scriptsRunning;
             putTrue(m, "scriptsRunning", running != null && running.test(w.id()));
             var background = backgroundTasksRunning;
@@ -479,8 +489,34 @@ public final class WorkspaceService {
         String last = latest(w.str("last_activity"), w.updatedAt(), w.createdAt(),
                 maxNote);
         PendingDelete pending = pendingDeletes.get(w.id());
-        return new Derived(last, stats, emptyAgentSummary(), displayStatus(w, stats),
-                pending == null ? null : pending.deleteAt());
+        var status = WorkspaceStatus.current();
+        if (status != null) {
+            var sessions = status.sessions(w.id());
+            String newest = WorkspaceStatus.newestSession(sessions);
+            if (newest != null) {
+                last = latest(last, newest);
+            }
+            String activity = status.activity(w.id());
+            String display = status.displayStatus(w, stats, sessions, activity);
+            boolean waiting = status.waiting(w.id(), sessions);
+            status.seed(w.id(), display, waiting);
+            return new Derived(
+                    last,
+                    stats,
+                    WorkspaceStatus.agentSummary(sessions),
+                    display,
+                    pending == null ? null : pending.deleteAt(),
+                    activity,
+                    waiting);
+        }
+        return new Derived(
+                last,
+                stats,
+                emptyAgentSummary(),
+                displayStatus(w, stats),
+                pending == null ? null : pending.deleteAt(),
+                "idle",
+                false);
     }
 
     Map<String, Object> wire(WorkspaceRow w) {

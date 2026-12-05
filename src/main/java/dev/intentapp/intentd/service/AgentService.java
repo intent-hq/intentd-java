@@ -1896,6 +1896,7 @@ public final class AgentService {
         this.events = events;
         this.runtime = new AgentRuntime(store, events);
         this.runtime.service = this;
+        new WorkspaceStatus(store, events).useRuntime(runtime);
         this.queue = new AgentQueue(store, events);
         this.goals = new ConversationGoals(store, events, this);
         this.pending = new PendingInput(store, events, this);

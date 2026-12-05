@@ -1034,6 +1034,17 @@ public final class CompletionWatches {
         return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
     }
 
+    /**
+     * {@code waiting_subscription_parent_ids}: the parents of the undelivered
+     * watches anchored in {@code workspaceId}.
+     */
+    List<String> waitingParents(String workspaceId) {
+        return watches.stream()
+                      .filter(w -> workspaceId.equals(w.parentWorkspaceId) && !w.reportDelivered)
+                      .map(w -> w.parentAgentId)
+                      .toList();
+    }
+
     boolean isWaiting(String agentId, boolean countBusy) {
         if (countBusy && runtime.isBusy(agentId)) {
             return true;
