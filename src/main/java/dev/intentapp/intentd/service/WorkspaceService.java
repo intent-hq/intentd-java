@@ -566,7 +566,13 @@ public final class WorkspaceService {
     private Map<String, Object> get(Params p) {
         String id = requireWorkspaceId(p);
         WorkspaceRow w = requireForWorkspaceMethod(id);
-        return Map.of("workspace", wire(w));
+        var row = wire(w);
+        // A detail read adds the home's setup output (nodes.md "Opening the home").
+        var h = homes;
+        if (h != null && row.containsKey("home")) {
+            h.attachSetupOutput(row);
+        }
+        return Map.of("workspace", row);
     }
 
     private Map<String, Object> list(Params p) {

@@ -50,8 +50,7 @@ import dev.intentapp.intentd.store.Store.VersionAuthor;
  *
  * <p>Port differences: the initial agent's machine is not preferred (the list
  * is walked); no cloud homes, moves, detach, imports, home calls, terminals or
- * home runs yet; the home checkout gets no submodules; {@code workspace.get}
- * carries no setup {@code output}.
+ * home runs yet; the home checkout gets no submodules.
  */
 final class Homes {
     static final int HOMES_PROTOCOL = 19;
@@ -78,6 +77,123 @@ final class Homes {
 
     /** {@code home.setup} by homeId, in memory (not persisted). */
     private final Map<String, Map<String, Object>> setups = new ConcurrentHashMap<>();
+
+    /**
+     * The kept setup output of a home that is still setting up ({@code
+     * HomeSetups}' entry output).
+     */
+    private static final class Output {
+        final StringBuilder text = new StringBuilder();
+        boolean truncated;
+        long publishedAt = -1;
+        boolean trailing;
+    }
+
+    static final int OUTPUT_TAIL_BYTES = 256 * 1024;
+    static final long OUTPUT_PUBLISH_EVERY_MS = 2_000;
+    private final Map<String, Output> outputs = new ConcurrentHashMap<>();
+
+    /**
+     * {@code HomeSetups::output}: keep a {@code setupOutput} chunk of the
+     * workspace's current home ({@code seq} 0 starts over, the newest 256 KiB
+     * kept) and announce it at most every 2 s, with one trailing announcement.
+     * A ready home keeps no output; a chunk for another home is dropped.
+     */
+    void setupOutput(String nodeId, String ws, String homeId,
+                     long seq, String data) {
+        var h = get(ws);
+        boolean moveTarget = homeId.equals(moveTarget(ws));
+        if (h == null
+                || !moveTarget && (!h.homeId().equals(homeId) || !nodeId.equals(h.nodeId()))) {
+            return;
+        }
+        var setup = setups.get(homeId);
+        if (setup != null && List.of("completed", "skipped").contains(setup.get("state"))) {
+            return;
+        }
+        var out = outputs.computeIfAbsent(homeId, k -> new Output());
+        long delay;
+        synchronized (out) {
+            if (seq == 0) {
+                out.text.setLength(0);
+                out.truncated = false;
+            }
+            out.text.append(data);
+            byte[] bytes = out.text.toString().getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > OUTPUT_TAIL_BYTES) {
+                int cut = bytes.length - OUTPUT_TAIL_BYTES;
+                while (cut < bytes.length && (bytes[cut] & 0xC0) == 0x80) {
+                    cut++;
+                }
+                String kept = new String(bytes, cut, bytes.length - cut, StandardCharsets.UTF_8);
+                out.text.setLength(0);
+                out.text.append(kept);
+                out.truncated = true;
+            }
+            if (out.trailing) {
+                return;
+            }
+            long now = System.nanoTime() / 1_000_000;
+            long since = out.publishedAt < 0 ? Long.MAX_VALUE : now - out.publishedAt;
+            if (since >= OUTPUT_PUBLISH_EVERY_MS) {
+                out.publishedAt = now;
+                delay = 0;
+            } else {
+                out.trailing = true;
+                delay = OUTPUT_PUBLISH_EVERY_MS - since;
+            }
+        }
+        if (delay == 0) {
+            changed(ws);
+            return;
+        }
+        Thread.ofVirtual()
+                .name("home-setup-output-" + ws)
+                .start(() -> {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    synchronized (out) {
+                        if (!out.trailing || outputs.get(homeId) != out) {
+                            return;
+                        }
+                        out.trailing = false;
+                        out.publishedAt = System.nanoTime() / 1_000_000;
+                    }
+                    changed(ws);
+                });
+    }
+
+    /**
+     * The detail-read overlay of {@code workspace.get} ({@code
+     * HomeSetups::attach(.., true)}): {@code home.setup.output} and, when
+     * earlier output was cut, {@code outputTruncated}.
+     */
+    @SuppressWarnings("unchecked")
+    void attachSetupOutput(Map<String, Object> workspaceRow) {
+        if (!(workspaceRow.get("home") instanceof Map<?, ?> home) || !(home.get("setup") instanceof Map<?, ?> setup) || !(home.get("homeId") instanceof String homeId)) {
+            return;
+        }
+        var detail = new LinkedHashMap<String, Object>((Map<String, Object>) setup);
+        var out = outputs.get(homeId);
+        String text = "";
+        boolean truncated = false;
+        if (out != null && !List.of("completed", "skipped").contains(setup.get("state"))) {
+            synchronized (out) {
+                text = out.text.toString();
+                truncated = out.truncated;
+            }
+        }
+        detail.put("output", text);
+        if (truncated) {
+            detail.put("outputTruncated", true);
+        }
+        var h = new LinkedHashMap<String, Object>((Map<String, Object>) home);
+        h.put("setup", detail);
+        workspaceRow.put("home", h);
+    }
 
     Homes(Store store, EventBus events, RemoteAgents remote,
           WorkspaceService workspaces) {
@@ -455,6 +571,7 @@ final class Homes {
         var setup = new LinkedHashMap<String, Object>();
         setup.put("state", "pending");
         setups.put(homeId, setup);
+        outputs.remove(homeId);
         Thread.ofVirtual()
                 .name("home-open-" + ws)
                 .start(() -> open(ws));
@@ -615,6 +732,7 @@ final class Homes {
                 }
             }
             setups.remove(h.homeId());
+            outputs.remove(h.homeId());
             store.tx(db -> {
                 store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = NULL, state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ?",
                         fresh, Ids.now(), ws, h.homeId());
@@ -717,6 +835,7 @@ final class Homes {
                 if (now == null || "pending".equals(now.get("state"))) {
                     // Ready with nothing reported: the machine already held the checkout.
                     setups.put(homeId, new LinkedHashMap<>(Map.of("state", "completed")));
+                    outputs.remove(homeId);
                     changed(ws);
                 }
                 rebuilt(ws, homeId);
@@ -845,6 +964,9 @@ final class Homes {
                     }
                 }
                 setups.put(homeId, s);
+                if (List.of("completed", "skipped").contains(s.get("state"))) {
+                    outputs.remove(homeId);
+                }
                 changed(ws);
                 // autoStart scripts start once a new checkout's setup completed or was skipped (once per homeId).
                 var auto = autoStart;
@@ -1375,6 +1497,7 @@ final class Homes {
         LOG.info("the workspace's home moved");
         if (old != null) {
             setups.remove(old.homeId());
+            outputs.remove(old.homeId());
             // 4. Agents that shared the old home stay put; each gets a checkout of its own at its next start.
             remote.leaveMovedHome(ws, old.homeId());
         }
@@ -1422,6 +1545,7 @@ final class Homes {
             return;
         }
         setups.remove(String.valueOf(target.get("homeId")));
+        outputs.remove(String.valueOf(target.get("homeId")));
         changed(ws);
         if (targetNode != null) {
             Thread.ofVirtual().start(() -> sendStops(targetNode));
@@ -1651,6 +1775,7 @@ final class Homes {
             return null;
         });
         setups.remove(h.homeId());
+        outputs.remove(h.homeId());
         for (var e : terminals.entrySet()) {
             if (e.getValue().ws.equals(ws)) {
                 terminals.remove(e.getKey());
@@ -1803,6 +1928,7 @@ final class Homes {
         var h = get(ws);
         if (h != null) {
             setups.remove(h.homeId());
+            outputs.remove(h.homeId());
         }
     }
 

@@ -3641,7 +3641,14 @@ public final class RemoteAgents implements RemoteHost {
                                 frame.get("seq") instanceof Number n ? n.longValue() : 0L,
                                 frame.get("data") instanceof String d ? d : "");
                     }
-                    // A home's setup output is not kept (workspace.get carries none in this port).
+                    if (!(frame.get("agentId") instanceof String) && frame.get("workspaceId") instanceof String ws && frame.get("homeId") instanceof String homeId) {
+                        homes.setupOutput(
+                                machineId,
+                                ws,
+                                homeId,
+                                frame.get("seq") instanceof Number n ? n.longValue() : 0L,
+                                frame.get("data") instanceof String d ? d : "");
+                    }
                 }
                 case "scriptStarted", "scriptOutput", "scriptExited" -> {
                     var ms = machineScripts;
