@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,18 +28,29 @@ import dev.intentapp.intentd.store.Store;
 /**
  * {@code voice.transcribe} and {@code voice.getWorkspaceVocabulary}
  * ({@code voice_ops.rs}, {@code intent-voice}): the audio goes to
- * ElevenLabs Scribe v2 or OpenAI transcription with the user's
+ * ElevenLabs Scribe v2, OpenAI transcription or a fal.ai hosted model
+ * ({@code providers/fal.rs}) with the user's
  * {@code voice.vocabulary}, the workspace's derived vocabulary and the
  * request's keyterms as biasing. Keys come from the secrets store, else
- * {@code ELEVENLABS_API_KEY} / {@code OPENAI_API_KEY}.
+ * {@code ELEVENLABS_API_KEY} / {@code OPENAI_API_KEY} / {@code FAL_KEY}.
  *
  * <p>Java-only test seam: {@code INTENTD_TEST_VOICE_API_URL} (https, or
- * http on loopback) replaces both providers' API base, so tests never reach
+ * http on loopback) replaces every provider's API base, so tests never reach
  * a real provider.
  */
 final class Voice {
     static final int MAX_AUDIO_BYTES = 25 * 1024 * 1024;
     static final String TEST_API_URL_ENV = "INTENTD_TEST_VOICE_API_URL";
+    static final List<String> PROVIDERS = List.of("elevenlabs", "openai", "fal");
+    static final String FAL_SCRIBE_V2 = "fal-ai/elevenlabs/speech-to-text/scribe-v2";
+    static final String FAL_COHERE = "fal-ai/cohere-transcribe";
+    static final String FAL_SCRIBE_V1 = "fal-ai/elevenlabs/speech-to-text";
+    static final String FAL_CANARY = "fal-ai/speech-to-text";
+    static final String FAL_CANARY_TURBO = "fal-ai/speech-to-text/turbo";
+    static final String FAL_WIZPER = "fal-ai/wizper";
+
+    /** {@code providers::fal::MODELS}: the {@code voice.fal.model} values. */
+    static final List<String> FAL_MODELS = List.of(FAL_SCRIBE_V2, FAL_COHERE, FAL_SCRIBE_V1, FAL_CANARY, FAL_CANARY_TURBO, FAL_WIZPER);
 
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30))
@@ -149,8 +161,8 @@ final class Voice {
                 : null;
         String provider = null;
         if (params.get("provider") instanceof String s) {
-            if (!s.equals("elevenlabs") && !s.equals("openai")) {
-                throw bad("provider must be one of: elevenlabs, openai");
+            if (!PROVIDERS.contains(s)) {
+                throw bad("provider must be one of: elevenlabs, openai, fal");
             }
             provider = s;
         }
@@ -189,7 +201,7 @@ final class Voice {
         Parsed parsed = parse(p.raw());
         String provider = parsed.provider != null
                 ? parsed.provider
-                : setting("voice.provider") instanceof String s && (s.equals("elevenlabs") || s.equals("openai"))
+                : setting("voice.provider") instanceof String s && PROVIDERS.contains(s)
                         ? s
                         : "elevenlabs";
         var vocabulary = new ArrayList<String>();
@@ -200,7 +212,14 @@ final class Voice {
                 }
             }
         }
-        String model = setting("voice.openai.model") instanceof String s ? s : null;
+        String modelPath = switch (provider) {
+            case "openai" -> "voice.openai.model";
+            case "fal" -> "voice.fal.model";
+            default -> null;
+        };
+        String model = modelPath != null && setting(modelPath) instanceof String s
+                ? s
+                : null;
         String language = parsed.language != null && !SkillService.rustTrim(parsed.language).isEmpty()
                 ? SkillService.rustTrim(parsed.language)
                 : setting("voice.language") instanceof String s && !SkillService.rustTrim(s).isEmpty()
@@ -215,7 +234,11 @@ final class Voice {
         var keyterms = VoiceVocabulary.sanitizeKeyterms(merged);
         Map<String, Object> transcript;
         try {
-            transcript = provider.equals("openai") ? openai(key, model, parsed, language, prompt) : elevenlabs(key, parsed, language, keyterms);
+            transcript = switch (provider) {
+                        case "openai" -> openai(key, model, parsed, language, prompt);
+                        case "fal" -> fal(key, model, parsed, language, keyterms);
+                        default -> elevenlabs(key, parsed, language, keyterms);
+                    };
         } catch (VoiceError e) {
             throw RpcException.internal(e.getMessage());
         }
@@ -228,8 +251,12 @@ final class Voice {
 
     /** {@code token::resolve}: the secrets store, then the environment. */
     private String apiKey(String provider) {
-        String account = provider.equals("openai") ? "voice.openai.apiKey" : "voice.elevenlabs.apiKey";
-        String env = provider.equals("openai") ? "OPENAI_API_KEY" : "ELEVENLABS_API_KEY";
+        String account = "voice." + provider + ".apiKey";
+        String env = switch (provider) {
+            case "openai" -> "OPENAI_API_KEY";
+            case "fal" -> "FAL_KEY";
+            default -> "ELEVENLABS_API_KEY";
+        };
         String stored = secrets.load(account);
         if (stored != null && !SkillService.rustTrim(stored).isEmpty()) {
             return SkillService.rustTrim(stored);
@@ -486,5 +513,94 @@ final class Voice {
             }
             throw e;
         }
+    }
+
+    /**
+     * {@code FalEngine::transcribe}: one JSON POST of the audio as a data
+     * URL to {@code <base>/<model>} with {@code Authorization: Key <key>}.
+     * Scribe models take {@code language_code} (and v2 the keyterms); Wizper
+     * always sends {@code language}, null keeping its auto-detection; Cohere
+     * sends it only when set; Canary answers {@code output} and refuses a
+     * partial transcript.
+     */
+    private static Map<String, Object> fal(String key, String configuredModel, Parsed p,
+            String language, List<String> keyterms) {
+        String model = configuredModel == null ? FAL_SCRIBE_V2 : configuredModel;
+        if (!FAL_MODELS.contains(model)) {
+            throw new VoiceError("voice configuration error: unsupported fal.ai dictation model", false);
+        }
+        if (!key.chars().allMatch(c -> c == '\t' || c >= 32 && c != 127)) {
+            throw new VoiceError("voice configuration error: invalid fal.ai API key", false);
+        }
+        var input = new LinkedHashMap<String, Object>();
+        input.put("audio_url", "data:" + p.mimeType + ";base64," + Base64.getEncoder().encodeToString(p.audio));
+        if (model.equals(FAL_SCRIBE_V1) || model.equals(FAL_SCRIBE_V2)) {
+            input.put("tag_audio_events", false);
+            input.put("diarize", false);
+            if (language != null) {
+                input.put("language_code", language);
+            }
+            if (model.equals(FAL_SCRIBE_V2) && !keyterms.isEmpty()) {
+                input.put("keyterms", keyterms);
+            }
+        } else if (model.equals(FAL_WIZPER)) {
+            input.put("language", language);
+        } else if (model.equals(FAL_COHERE) && language != null) {
+            input.put("language", language);
+        }
+        String url = base("https://fal.run") + "/" + model;
+        HttpResponse<byte[]> r;
+        try {
+            var req = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(60))
+                    .header("Authorization", "Key " + key)
+                    .header("Content-Type", "application/json")
+                    .POST(BodyPublishers.ofString(Json.write(input)))
+                    .build();
+            r = CLIENT.send(req, BodyHandlers.ofByteArray());
+        } catch (IllegalArgumentException e) {
+            throw new VoiceError("voice configuration error: invalid fal.ai API key", false);
+        } catch (IOException e) {
+            throw new VoiceError("voice api error: error sending request for url (" + url + ")", false);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new VoiceError("voice api error: interrupted", false);
+        }
+        int status = r.statusCode();
+        if (status < 200 || status >= 300) {
+            String msg = "fal.ai returned " + reason(status);
+            throw switch (status) {
+                case 401, 403 -> new VoiceError("voice auth error: " + msg, false);
+                case 404 -> new VoiceError("voice model unavailable: " + msg, true);
+                case 429 -> new VoiceError("voice rate limited: " + msg, false);
+                default -> new VoiceError("voice api error: " + msg, false);
+            };
+        }
+        boolean canary = model.equals(FAL_CANARY) || model.equals(FAL_CANARY_TURBO);
+        Map<?, ?> body;
+        try {
+            body = json(r);
+        } catch (VoiceError e) {
+            body = Map.of();
+        }
+        String text;
+        if (canary) {
+            if (!(body.get("output") instanceof String out) || body.containsKey("partial") && !(body.get("partial") instanceof Boolean)) {
+                throw new VoiceError("voice decode error: invalid Canary transcription response", false);
+            }
+            if (Boolean.TRUE.equals(body.get("partial"))) {
+                throw new VoiceError("voice decode error: Canary returned a partial transcript", false);
+            }
+            text = out;
+        } else {
+            if (!(body.get("text") instanceof String t)) {
+                throw new VoiceError("voice decode error: invalid fal.ai transcription response", false);
+            }
+            text = t;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("text", text);
+        out.put("durationMs", null);
+        return out;
     }
 }

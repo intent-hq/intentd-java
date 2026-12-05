@@ -105,6 +105,7 @@ public final class SettingsService {
             "voice.provider",
             "voice.language",
             "voice.openai.model",
+            "voice.fal.model",
             "voice.workspaceVocabulary.maxTerms",
             "autocomplete.enabled",
             "autocomplete.service",

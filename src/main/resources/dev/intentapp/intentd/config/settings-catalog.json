@@ -581,7 +581,8 @@
   "type": "enum",
   "enumValues": [
    "elevenlabs",
-   "openai"
+   "openai",
+   "fal"
   ],
   "defaultValue": "elevenlabs",
   "proposable": true
@@ -624,6 +625,32 @@
    "whisper-1"
   ],
   "defaultValue": "gpt-4o-transcribe",
+  "proposable": true
+ },
+ {
+  "path": "voice.fal.apiKey",
+  "label": "fal.ai API key",
+  "description": "API key used by fal.ai dictation",
+  "category": "voice",
+  "type": "string",
+  "sensitive": true,
+  "proposable": false
+ },
+ {
+  "path": "voice.fal.model",
+  "label": "fal.ai dictation model",
+  "description": "Transcription model used by fal.ai",
+  "category": "voice",
+  "type": "enum",
+  "enumValues": [
+   "fal-ai/elevenlabs/speech-to-text/scribe-v2",
+   "fal-ai/cohere-transcribe",
+   "fal-ai/elevenlabs/speech-to-text",
+   "fal-ai/speech-to-text",
+   "fal-ai/speech-to-text/turbo",
+   "fal-ai/wizper"
+  ],
+  "defaultValue": "fal-ai/elevenlabs/speech-to-text/scribe-v2",
   "proposable": true
  },
  {
