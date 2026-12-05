@@ -27,10 +27,8 @@ import dev.intentapp.intentd.store.Store;
  * {@code event_notification} metadata; the ungrouped watch is then retired.
  * Watches are persisted ({@code completion_watch}) and rehydrated at startup.
  *
- * <p>Not ported yet: delegation groups ({@code after_all}), report-time wakes
- * ({@code reportToParent}), monitoring-idle advisories (the child idles while
- * only its event subscriptions are pending: the watch waits), attention
- * fan-out, stall suspicion, leases and the deferred-completion redelivery.
+ * <p>Not ported: monitoring-idle advisories (the child idles while only its
+ * event subscriptions are pending: the watch waits).
  */
 public final class CompletionWatches {
     private static final Logger LOG = System.getLogger("intentd.completion-watches");

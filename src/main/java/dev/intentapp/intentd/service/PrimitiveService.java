@@ -17,8 +17,7 @@ import dev.intentapp.intentd.service.NoteService.Applied;
  * pretty-printed JSON block in a {@code ```ws-block:<type>} fence appended to
  * the note, stored like {@code note.add} (edges trimmed, user-authored
  * version, {@code note:updated}). Unlike intentd, the write also schedules the
- * line-attribution recompute, as every other content write does. {@code
- * primitive.addAgentAction} needs agents and is not ported yet.
+ * line-attribution recompute, as every other content write does.
  */
 public final class PrimitiveService {
     private static final String CREATED_BY = "agent";

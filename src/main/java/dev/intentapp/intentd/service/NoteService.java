@@ -560,10 +560,7 @@ public final class NoteService {
      * as-is when none survives; above the stored rev it is {@code -32005}.
      * intentd retries up to 5 times when a concurrent write moves the rev
      * between its read and its gated persist; here the read, merge and write
-     * share one store transaction, so nothing can land in between. Not ported:
-     * the {@code baseContentBytes} requirement for notes larger than the read
-     * budget (truncated reads are not ported), {@code @@@task} conversion and
-     * comment re-anchoring.
+     * share one store transaction, so nothing can land in between.
      */
     private Map<String, Object> setContent(Params p) {
         String workspaceId = requireWorkspace(p);

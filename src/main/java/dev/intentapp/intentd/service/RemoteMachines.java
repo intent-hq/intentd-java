@@ -404,7 +404,7 @@ public final class RemoteMachines {
     /**
      * The ordered list: saved keys that still name a row, in saved order, then
      * the rest ("This computer", machines by {@code addedAt}). A missing
-     * "This computer" goes first. Cloud entries are not ported, so there are none.
+     * "This computer" goes first; cloud entries follow the machines.
      */
     List<Map<String, Object>> currentOrder() {
         var pending = new ArrayList<Map<String, Object>>();

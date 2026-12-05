@@ -27,8 +27,6 @@ import dev.intentapp.intentd.store.Store;
  * (the timer starts on the first match), and wakes the subscriber agent once
  * per batch. Agent-owned subscriptions are persisted and rehydrated at
  * startup; front-door subscriptions (no agent) match but deliver nowhere.
- * Not ported: the completion-watch redelivery after the last subscription
- * goes away (no completion watches yet).
  */
 public final class EventSubscriptions {
     private static final Logger LOG = System.getLogger("intentd.event-subscriptions");

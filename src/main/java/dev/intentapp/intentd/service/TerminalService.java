@@ -34,9 +34,8 @@ import dev.intentapp.intentd.store.Store;
  * terminal_ops.rs}: interactive PTYs scoped to a workspace (the user's login
  * shell by default), base64 input / output, {@code terminal:data} /
  * {@code terminal:process} / {@code terminal:exit} events with absolute
- * stream offsets, and ANSI-stripped reads for agents. Not ported yet: the
- * GitHub credential environment (Phase 6), terminals on a remote home, and
- * cgroup workload limits.
+ * stream offsets, ANSI-stripped reads for agents, the Git credential
+ * environment, terminals on a remote home and workload containment.
  */
 public final class TerminalService {
     static final String DEFAULT_TERM = "xterm-256color";

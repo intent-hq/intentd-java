@@ -141,8 +141,7 @@ final class AgentBindings implements Bindings {
     // ---- discussion (bindings/discussion.rs) -------------------------------------------------------
 
     /**
-     * {@code bindings/pr.rs}: {@code ws.pr.snapshot} (the monitor is not ported
-     * yet).
+     * {@code bindings/pr.rs}: {@code ws.pr.snapshot}.
      */
     /**
      * {@code ws.desktop.*} ({@code bindings/desktop.rs}): agent identity comes
