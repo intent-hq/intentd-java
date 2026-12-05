@@ -196,22 +196,54 @@ public final class SkillService {
         if (FileWatchers.disabled()) {
             return;
         }
+        // OS events wake the check 500 ms after a burst (intentd's notify watcher); the fingerprint compare
+        // stays the source of truth and also runs on a slow safety timer.
+        var trigger = new DirTrigger("skills-watcher", this::watchDirs, 2);
+        long safety = DirTrigger.safetyMs(trigger.active());
         Thread.ofVirtual()
                 .name("skills-watcher")
                 .start(() -> {
+                    trigger.refresh();
                     while (true) {
                         try {
-                            Thread.sleep(2000);
+                            trigger.await(safety);
                         } catch (InterruptedException e) {
                             return;
                         }
                         try {
                             watchTick();
+                            trigger.refresh();
                         } catch (RuntimeException e) {
                             // The next tick tries again.
                         }
                     }
                 });
+    }
+
+    /**
+     * The skill roots to watch: the user's, and each live workspace's project
+     * roots.
+     */
+    private List<Path> watchDirs() {
+        var out = new ArrayList<Path>();
+        for (Target t : targets(null, null)) {
+            if (t.scope().equals("user")) {
+                out.add(t.root());
+            }
+        }
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM workspace WHERE archived = 0 AND lower(status) NOT IN ('deleted', 'archived')"))) {
+            try {
+                String path = normalize(workspacePath((String) r.get("id")));
+                for (Target t : targets(path, null)) {
+                    if (t.scope().equals("project")) {
+                        out.add(t.root());
+                    }
+                }
+            } catch (RuntimeException e) {
+                // a workspace without a folder has no project roots
+            }
+        }
+        return out;
     }
 
     void watchTick() {

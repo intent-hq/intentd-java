@@ -1013,22 +1013,52 @@ public final class SpecialistService {
         if (FileWatchers.disabled()) {
             return;
         }
+        // OS events wake the check 500 ms after a burst (intentd's notify watcher); the fingerprint compare
+        // stays the source of truth and also runs on a slow safety timer.
+        var trigger = new DirTrigger("specialists-watcher", this::watchDirs, 1);
+        long safety = DirTrigger.safetyMs(trigger.active());
         Thread.ofVirtual()
                 .name("specialists-watcher")
                 .start(() -> {
+                    trigger.refresh();
                     while (true) {
                         try {
-                            Thread.sleep(2000);
+                            trigger.await(safety);
                         } catch (InterruptedException e) {
                             return;
                         }
                         try {
                             watchTick(events);
+                            trigger.refresh();
                         } catch (RuntimeException e) {
                             // The next tick tries again.
                         }
                     }
                 });
+    }
+
+    /** The specialist folders to watch: the user's, and each live workspace's. */
+    private List<Path> watchDirs() {
+        var out = new ArrayList<Path>();
+        Tiers t = tiers();
+        if (t.userDir() != null) {
+            out.add(t.userDir());
+            out.add(homeForUserDir(t.userDir())
+                    .resolve(".claude")
+                    .resolve("agents"));
+        }
+        for (var r : store.tx(db -> store.rows(db, "SELECT id FROM workspace WHERE archived = 0 AND lower(status) NOT IN ('deleted', 'archived')"))) {
+            try {
+                Path path = workspacePathOf((String) r.get("id"));
+                if (path != null) {
+                    out.add(path.resolve(".intent").resolve("specialists"));
+                    out.add(path.resolve(".claude").resolve("agents"));
+                }
+            } catch (RuntimeException e) {
+                // a workspace without a folder has no specialist folders
+            }
+        }
+        return out;
     }
 
     void watchTick(EventBus events) {
