@@ -435,7 +435,8 @@ public final class Workloads {
      * unchanged when there is no containment.
      */
     public static List<String> wrap(Kind kind, List<String> argv) {
-        if (mode.equals("none") || argv.isEmpty()) {
+        if (mode.equals("none") || argv.isEmpty() || !resolvable(argv.getFirst())) {
+            // A program that cannot be found fails at spawn with its own error, as without the shim.
             return argv;
         }
         String leaf = "-";
@@ -458,6 +459,23 @@ public final class Workloads {
                 Integer.toString(kind.score)));
         out.addAll(argv);
         return out;
+    }
+
+    /**
+     * Whether {@code program} names an executable (a path, or a name on the
+     * daemon's PATH).
+     */
+    static boolean resolvable(String program) {
+        if (program.contains("/")) {
+            return Files.isExecutable(Path.of(program));
+        }
+        String path = System.getenv("PATH");
+        for (String dir : (path == null ? "/usr/bin:/bin" : path).split(":")) {
+            if (!dir.isEmpty() && Files.isExecutable(Path.of(dir, program))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** {@code poll_then_sweep}: log new OOM kills, then remove empty leaves. */
