@@ -45,6 +45,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -1377,6 +1378,12 @@ final class MachineRunner {
          */
         volatile List<String[]> forgeSeedModules = List.of();
 
+        /**
+         * {@code launch.warm}: the repository's warm script and refresh hours,
+         * or null.
+         */
+        volatile Warm warm;
+
         /** The agent's own forge helper socket and its path. */
         volatile Closeable forgeSocket;
 
@@ -2282,8 +2289,23 @@ final class MachineRunner {
             }
             forgeFetch = fetchUrl;
         }
+        Warm warm = null;
+        if (f.get("warm") != null) {
+            // Needs no protocol: an older machine ignores it. The body is closed.
+            if (!(f.get("warm") instanceof Map<?, ?> wm)
+                    || wm.size() != 2
+                    || !(wm.get("script") instanceof String script)
+                    || !(wm.get("refreshHours") instanceof Number hours)
+                    || hours.longValue() < 0
+                    || hours.longValue() > 0xFFFF_FFFFL
+                    || hours.doubleValue() != hours.longValue()) {
+                throw new IllegalArgumentException("node-link-protocol");
+            }
+            warm = new Warm(script, hours.longValue());
+        }
         var a = new Hosted(agentId, ws);
         a.mcpProxies = proxies;
+        a.warm = warm;
         a.agentFeatures = f.get("agentFeatures") instanceof Map<?, ?> af ? af : Map.of();
         a.isSubAgent = Boolean.TRUE.equals(f.get("isSubAgent"));
         a.compactToolDescriptions = Boolean.TRUE.equals(f.get("compactToolDescriptions"));
@@ -2507,12 +2529,18 @@ final class MachineRunner {
                                         throw new IOException(specError);
                                     }
                                     checkoutModules(a, ws, agentId, spec);
+                                    if (fresh && a.warm != null) {
+                                        copyWarm(a, repoKey, spec);
+                                    }
                                 } catch (IOException | RuntimeException e) {
                                     // A failed checkout is removed, so the next launch starts fresh; setup does not run.
                                     deleteTree(agentDir.resolve("checkout"));
                                     a.checkout = null;
                                     exited(a, null, CHECKOUT + ": " + e.getMessage());
                                     return;
+                                }
+                                if (fresh) {
+                                    buildWarm(a, base, repoKey, spec);
                                 }
                                 @SuppressWarnings("unchecked")
                                 var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
@@ -3303,6 +3331,583 @@ final class MachineRunner {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted");
         }
+    }
+
+    // ---- warm checkouts (node-link "Warm checkouts", intentd 91e4b736d) ----
+
+    /** {@code launch.warm}. */
+    record Warm(String script, long refreshHours) {}
+
+    /**
+     * {@code warm::BYTE_COPY_ENV}: test seam, copy bytes where the disk cannot
+     * copy on write.
+     */
+    static final String WARM_BYTE_COPY_ENV = "INTENTD_NODE_WARM_BYTE_COPY";
+
+    static final long WARM_TIMEOUT_SECONDS = 3600;
+    static final int WARM_TAIL_CHARS = 4 * 1024;
+
+    /**
+     * The repositories whose warm template is being built: one build per
+     * repository at a time.
+     */
+    private final Set<String> warmBuilds = ConcurrentHashMap.newKeySet();
+
+    /** A rebuild deletes an old template only while no copy reads it. */
+    private final ReentrantReadWriteLock warmLock = new ReentrantReadWriteLock();
+
+    private Path warmDir(String repoKey) {
+        return dir.resolve("cache").resolve(repoKey + ".warm");
+    }
+
+    private static boolean warmByteCopy() {
+        return "1".equals(System.getenv(WARM_BYTE_COPY_ENV));
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(text.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Map<?, ?> readJson(Path file) {
+        try {
+            return Json.parse(Files.readString(file)) instanceof Map<?, ?> m ? m : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@code warm_state}: the published template's build folder, script hash
+     * and build time, or null.
+     */
+    private Map<?, ?> warmState(String repoKey) {
+        var state = readJson(warmDir(repoKey).resolve("state.json"));
+        if (state == null
+                || !(state.get("build") instanceof String build)
+                || !build.matches("[A-Za-z0-9_.-]{1,128}")
+                || build.startsWith(".")
+                || !(state.get("scriptSha256") instanceof String)
+                || !(state.get("builtAt") instanceof Number)) {
+            return null;
+        }
+        return state;
+    }
+
+    /**
+     * {@code warm_supported}: copy on write works from the caches to {@code
+     * checkouts}.
+     */
+    private boolean warmSupported(Path checkouts) {
+        if (warmByteCopy()) {
+            return true;
+        }
+        Path root = dir.resolve("cache");
+        try {
+            Files.createDirectories(root);
+            Files.createDirectories(checkouts);
+        } catch (IOException e) {
+            return false;
+        }
+        return RepoCache.cowSupported(root, checkouts);
+    }
+
+    /** {@code warm_build_due}. */
+    private boolean warmBuildDue(String repoKey, Warm warm) {
+        long maxAge = Math.max(1, warm.refreshHours()) * 3600;
+        long now = System.currentTimeMillis() / 1000;
+        String hash = sha256Hex(warm.script());
+        var failed = readJson(warmDir(repoKey).resolve("failed.json"));
+        if (failed != null
+                && hash.equals(failed.get("scriptSha256"))
+                && failed.get("failedAt") instanceof Number at
+                && Math.max(0, now - at.longValue()) < maxAge) {
+            return false;
+        }
+        var state = warmState(repoKey);
+        if (state == null) {
+            return true;
+        }
+        return !hash.equals(state.get("scriptSha256")) || Math.max(0, now - ((Number) state.get("builtAt")).longValue()) >= maxAge;
+    }
+
+    /**
+     * The pins of a prepared checkout spec, as {@code {path, moduleKey, commit,
+     * name}}.
+     */
+    private static List<String[]> specPins(Map<String, Object> spec) {
+        var out = new ArrayList<String[]>();
+        if (spec != null && spec.get("submodules") instanceof List<?> pins) {
+            for (Object o : pins) {
+                if (o instanceof Map<?, ?> pin) {
+                    out.add(
+                            new String[] {
+                                (String) pin.get("path"),
+                                (String) pin.get("moduleKey"),
+                                (String) pin.get("commit"),
+                                (String) pin.get("name")
+                            });
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean nestedIn(String path, String root) {
+        return path.startsWith(root + "/");
+    }
+
+    /**
+     * {@code copy_warm}: give the new checkout the warm template's ignored
+     * build output. Without a template, or when the disk cannot copy on
+     * write, setup runs without it.
+     */
+    private void copyWarm(Hosted a, String repoKey, Map<String, Object> spec) {
+        Path checkouts = a.checkout.getParent();
+        if (checkouts == null || !warmSupported(checkouts)) {
+            return;
+        }
+        long started = System.nanoTime();
+        try {
+            int dirs = warmCopy(repoKey, a.checkout, specPins(spec));
+            if (dirs > 0) {
+                progress(a, "Copied the warm build output in " + (System.nanoTime() - started) / 1_000_000_000L + "s");
+            }
+        } catch (IOException | RuntimeException e) {
+            System.getLogger("intentd.node-git").log(Level.WARNING, "node: could not copy the warm build output: " + e.getMessage());
+            progress(a, "Could not copy the warm build output; setup runs without it");
+        }
+    }
+
+    /**
+     * {@code warm_copy}: the number of ignored directories copied, 0 without a
+     * template.
+     */
+    int warmCopy(String repoKey, Path worktree, List<String[]> pins) throws IOException {
+        warmLock.readLock().lock();
+        try {
+            var state = warmState(repoKey);
+            if (state == null) {
+                return 0;
+            }
+            Path template = warmDir(repoKey).resolve((String) state.get("build"));
+            if (!Files.isDirectory(template)) {
+                return 0;
+            }
+            var roots = new ArrayList<String>();
+            roots.add("");
+            for (String[] pin : pins) {
+                roots.add(pin[0]);
+            }
+            var wanted = new ArrayList<String>();
+            for (String root : roots) {
+                Path from = root.isEmpty() ? template : template.resolve(root);
+                Path to = root.isEmpty() ? worktree : worktree.resolve(root);
+                if (!Files.exists(from.resolve(".git")) || !Files.exists(to.resolve(".git"))) {
+                    continue;
+                }
+                byte[] listing = gitBytes(from, null, "ls-files", "-z", "--others", "--ignored",
+                        "--exclude-standard", "--directory");
+                if (listing == null) {
+                    throw new IOException("node-git-failed: list the warm template's ignored files in \"" + root + "\"");
+                }
+                var candidates = new ArrayList<String[]>();
+                for (String entry : new String(listing, StandardCharsets.UTF_8).split("\0")) {
+                    if (!entry.endsWith("/")) {
+                        continue;
+                    }
+                    String d = entry.substring(0, entry.length() - 1);
+                    if (d.isEmpty() || Stream.of(d.split("/", -1)).anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))) {
+                        continue;
+                    }
+                    String path = root.isEmpty() ? d : root + "/" + d;
+                    boolean deeper = false;
+                    for (String[] pin : pins) {
+                        if (!pin[0].equals(root)
+                                && (root.isEmpty() || nestedIn(pin[0], root))
+                                && (path.equals(pin[0]) || nestedIn(path, pin[0]))) {
+                            deeper = true;
+                            break;
+                        }
+                    }
+                    if (!deeper) {
+                        candidates.add(new String[] {d, path});
+                    }
+                }
+                if (candidates.isEmpty()) {
+                    continue;
+                }
+                var input = new StringBuilder();
+                for (String[] c : candidates) {
+                    input.append(c[0]).append("/\0");
+                }
+                byte[] checked = gitBytes(to, input.toString().getBytes(StandardCharsets.UTF_8),
+                        "check-ignore", "--stdin", "-z");
+                if (checked == null) {
+                    throw new IOException("node-git-failed: check the checkout's ignore rules");
+                }
+                var ignored = new HashSet<String>();
+                for (String entry : new String(checked, StandardCharsets.UTF_8).split("\0")) {
+                    if (entry.endsWith("/")) {
+                        ignored.add(entry.substring(0, entry.length() - 1));
+                    }
+                }
+                for (String[] c : candidates) {
+                    if (ignored.contains(c[0])) {
+                        wanted.add(c[1]);
+                    }
+                }
+            }
+            int dirs = 0;
+            for (String path : wanted) {
+                int slash = path.lastIndexOf('/');
+                if (slash > 0) {
+                    ensureNoSymlink(worktree, path.substring(0, slash));
+                }
+                Path target = worktree.resolve(path);
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                Files.createDirectories(target.getParent());
+                copyDir(template.resolve(path), target);
+                dirs++;
+            }
+            return dirs;
+        } finally {
+            warmLock.readLock().unlock();
+        }
+    }
+
+    /** No component of {@code rel} under {@code root} is a symlink. */
+    private static void ensureNoSymlink(Path root, String rel) throws IOException {
+        Path at = root;
+        for (String part : rel.split("/")) {
+            at = at.resolve(part);
+            if (Files.isSymbolicLink(at)) {
+                throw new IOException("node-git-failed: " + rel + " goes through a symlink");
+            }
+        }
+    }
+
+    /** {@code copy_dir}: on write, or bytes under {@link #WARM_BYTE_COPY_ENV}. */
+    private static void copyDir(Path from, Path to) throws IOException {
+        String out = runCp(List.of("cp", "-a", "--reflink=always", from.toString(),
+                to.toString()));
+        if (out == null) {
+            return;
+        }
+        deleteTree(to);
+        if (!warmByteCopy()) {
+            throw new IOException("copy on write failed: " + out);
+        }
+        String bytes = runCp(List.of("cp", "-a", from.toString(), to.toString()));
+        if (bytes != null) {
+            deleteTree(to);
+            throw new IOException("copy failed: " + bytes);
+        }
+    }
+
+    /** Null on success, else cp's output. */
+    private static String runCp(List<String> argv) throws IOException {
+        Process p = new ProcessBuilder(argv)
+                .redirectErrorStream(true)
+                .start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
+        try {
+            return p.waitFor() == 0 ? null : out;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted");
+        }
+    }
+
+    /**
+     * One git command's stdout, with {@code input} on stdin; null when it fails
+     * (check-ignore's 1 is "none").
+     */
+    private byte[] gitBytes(Path cwd, byte[] input, String... args) {
+        var argv = new ArrayList<String>(List.of("git", "-c", "core.hooksPath=/dev/null"));
+        argv.addAll(List.of(args));
+        try {
+            var pb = new ProcessBuilder(argv)
+                    .directory(cwd.toFile())
+                    .redirectError(Redirect.DISCARD);
+            pb.environment().clear();
+            pb.environment().putAll(gitEnv());
+            Process p = pb.start();
+            var writer = Thread.ofVirtual().start(() -> {
+                try (var os = p.getOutputStream()) {
+                    if (input != null) {
+                        os.write(input);
+                    }
+                } catch (IOException ignored) {
+                    // git exited
+                }
+            });
+            byte[] out = p.getInputStream().readAllBytes();
+            int code = p.waitFor();
+            writer.join(1000);
+            boolean checkIgnore = args.length > 0 && args[0].equals("check-ignore");
+            return code == 0 || checkIgnore && code == 1
+                    ? out
+                    : null;
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    /**
+     * {@code build_warm}: after a new checkout with a warm script, build the
+     * repository's warm template in the background when one is due, at the
+     * agent's base and pins. One build per repository at a time; the agent
+     * never waits for it.
+     */
+    private void buildWarm(Hosted a, String base, String repoKey,
+                           Map<String, Object> spec) {
+        Warm warm = a.warm;
+        if (warm == null || a.owner != null || a.isHome) {
+            return;
+        }
+        if (!warmBuilds.add(repoKey)) {
+            return;
+        }
+        var pins = specPins(spec);
+        Path checkouts = a.checkout.getParent();
+        Thread.ofVirtual()
+                .name("machine-warm-" + repoKey)
+                .start(() -> {
+                    try {
+                        if (!warmBuildDue(repoKey, warm) || checkouts == null || !warmSupported(checkouts)) {
+                            return;
+                        }
+                        long started = System.nanoTime();
+                        if (warmBuild(repoKey, base, pins, warm.script())) {
+                            System.getLogger("intentd.node-git").log(Level.INFO, "node: built a warm template for " + repoKey + " in " + (System.nanoTime() - started) / 1_000_000_000L + "s");
+                        }
+                    } catch (IOException | RuntimeException e) {
+                        System.getLogger("intentd.node-git").log(Level.WARNING, "node: could not build a warm template for " + repoKey + ": " + e.getMessage());
+                    } finally {
+                        warmBuilds.remove(repoKey);
+                    }
+                });
+    }
+
+    /**
+     * {@code warm_build}: add a template worktree at {@code base} with its
+     * modules, run the script there, and publish it when it succeeds; a
+     * failure keeps the previous template and records failed.json. Every
+     * other build folder is renamed aside under the write lock, then deleted.
+     */
+    boolean warmBuild(String repoKey, String base, List<String[]> pins,
+                      String script)
+            throws IOException {
+        Path cache = dir.resolve("cache").resolve(repoKey + ".git");
+        Path wdir = warmDir(repoKey);
+        Files.createDirectories(wdir);
+        String build = "b"
+                + System.currentTimeMillis()
+                + String.format("%06d", System.nanoTime() % 1_000_000L)
+                + "-"
+                + ProcessHandle.current().pid();
+        Path template = wdir.resolve(build);
+        boolean published;
+        IOException added = null;
+        try {
+            warmTemplate(cache, base, pins, template);
+        } catch (IOException e) {
+            added = e;
+        }
+        long now = System.currentTimeMillis() / 1000;
+        if (added == null && runWarm(template, script)) {
+            var state = new LinkedHashMap<String, Object>();
+            state.put("build", build);
+            state.put("scriptSha256", sha256Hex(script));
+            state.put("builtAt", now);
+            writeJson(wdir, "state.json", state);
+            Files.deleteIfExists(wdir.resolve("failed.json"));
+            published = true;
+        } else {
+            if (added != null) {
+                System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not add the warm template: " + added.getMessage());
+            }
+            var failed = new LinkedHashMap<String, Object>();
+            failed.put("scriptSha256", sha256Hex(script));
+            failed.put("failedAt", now);
+            writeJson(wdir, "failed.json", failed);
+            published = false;
+        }
+        var keepState = warmState(repoKey);
+        String keep = keepState == null ? null : (String) keepState.get("build");
+        var old = new ArrayList<Path>();
+        warmLock.writeLock().lock();
+        try (var entries = Files.list(wdir)) {
+            for (Path entry : entries.toList()) {
+                String name = entry.getFileName().toString();
+                if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) || name.equals(keep)) {
+                    continue;
+                }
+                if (name.startsWith(".old-")) {
+                    old.add(entry);
+                    continue;
+                }
+                Path aside = wdir.resolve(".old-" + name);
+                try {
+                    Files.move(entry, aside);
+                    old.add(aside);
+                } catch (IOException e) {
+                    System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not set an old warm template aside: " + e.getMessage());
+                }
+            }
+        } finally {
+            warmLock.writeLock().unlock();
+        }
+        for (Path path : old) {
+            deleteTree(path);
+        }
+        // The deleted templates' worktree records go.
+        run(cache, gitEnv(), "git", "worktree", "prune");
+        for (String[] pin : pins) {
+            Path module = dir.resolve("modules").resolve(pin[1] + ".git");
+            if (Files.isDirectory(module)) {
+                run(module, gitEnv(), "git", "worktree", "prune");
+            }
+        }
+        return published;
+    }
+
+    /**
+     * {@code warm_template}: the template's worktree at {@code base} and its
+     * modules at their pins.
+     */
+    private void warmTemplate(Path cache, String base, List<String[]> pins,
+            Path template)
+            throws IOException {
+        git(cache, "worktree", "add", "--quiet", "--detach",
+                template.toString(), base);
+        for (String[] pin : pins) {
+            String path = pin[0];
+            ensureNoSymlink(template, path);
+            String parentPath = "";
+            for (String[] other : pins) {
+                if (nestedIn(path, other[0]) && other[0].length() > parentPath.length()) {
+                    parentPath = other[0];
+                }
+            }
+            Path parent = parentPath.isEmpty() ? template : template.resolve(parentPath);
+            String rel = parentPath.isEmpty() ? path : path.substring(parentPath.length() + 1);
+            String staged = run(parent, gitEnv(), "git", "ls-files", "--stage",
+                    "--", ":(literal)" + rel);
+            if (staged == null) {
+                throw new IOException("git ls-files failed in " + parent);
+            }
+            if (!staged.startsWith("160000 ")) {
+                continue;
+            }
+            Path module = dir.resolve("modules").resolve(pin[1] + ".git");
+            Path target = template.resolve(path);
+            if (Files.exists(target)) {
+                Files.delete(target);
+            }
+            git(module, "worktree", "add", "--quiet", "--detach",
+                    target.toString(), pin[2]);
+            enableWorktreeConfig(parent);
+            git(parent, "config", "--worktree", "submodule." + pin[3] + ".active", "true");
+            git(parent, "config", "--worktree", "submodule." + pin[3] + ".fetchRecurseSubmodules", "false");
+            git(parent, "config", "--worktree", "fetch.recurseSubmodules", "false");
+        }
+    }
+
+    /** Written aside, then renamed over. */
+    private static void writeJson(Path wdir, String name, Map<String, Object> value) throws IOException {
+        Path staged = wdir.resolve("." + name + ".tmp");
+        Files.writeString(staged, Json.write(value));
+        Files.move(staged, wdir.resolve(name), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /**
+     * {@code setup::run_warm}: the warm script in the template {@code dir},
+     * with the setup script's shell and environment and
+     * {@code INTENT_REPO_CACHE_WARM=1}, in its own process group, for at most
+     * an hour. The script file is written beside {@code dir}. Returns whether
+     * it exited with 0.
+     */
+    private boolean runWarm(Path dir, String script) {
+        Path file = dir.getParent().resolve(".warm-" + UUID.randomUUID() + ".sh");
+        try {
+            Files.writeString(file, script);
+            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rwx------"));
+        } catch (IOException e) {
+            System.getLogger("intentd.node-git").log(Level.WARNING, "node: could not write the warm script: " + e.getMessage());
+            return false;
+        }
+        var tail = new StringBuilder();
+        boolean ok = false;
+        boolean timedOut = false;
+        try {
+            var vars = new LinkedHashMap<String, String>();
+            vars.put("WORKTREE_PATH", dir.toString());
+            vars.put("INTENT_REPO_CACHE_WARM", "1");
+            vars.put("INTENT_REMOTE_MACHINE", "1");
+            var overlay = ScriptRuns.envOverlay(dir, vars);
+            var pb = new ProcessBuilder("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())
+                    .directory(dir.toFile())
+                    .redirectErrorStream(true);
+            ScriptRuns.scrubbedExcept(overlay).forEach(pb.environment()::remove);
+            for (var e : overlay) {
+                pb.environment().put(e.getKey(), e.getValue());
+            }
+            pb.environment().remove(NodeGit.SOCKET_ENV);
+            Process p = pb.start();
+            p.getOutputStream().close();
+            var reader = Thread.ofVirtual().start(() -> {
+                char[] buf = new char[4096];
+                try (var in = new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        synchronized (tail) {
+                            tail.append(buf, 0, n);
+                            if (tail.length() > WARM_TAIL_CHARS) {
+                                tail.delete(0, tail.length() - WARM_TAIL_CHARS);
+                            }
+                        }
+                    }
+                } catch (IOException e) {
+                    // the process went away
+                }
+            });
+            if (!p.waitFor(WARM_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                timedOut = true;
+            } else {
+                ok = p.exitValue() == 0;
+            }
+            killScript(p);
+            reader.join(2_000);
+        } catch (IOException e) {
+            System.getLogger("intentd.node-git").log(Level.WARNING, "node: could not start the warm script: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+        if (!ok) {
+            String output;
+            synchronized (tail) {
+                output = tail.toString().strip();
+            }
+            System.getLogger("intentd.node-git").log(Level.WARNING, "node: the warm script failed (timedOut=" + timedOut + "): " + output + "; the machine keeps its previous warm template");
+        }
+        return ok;
     }
 
     /**

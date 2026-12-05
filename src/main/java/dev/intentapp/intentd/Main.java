@@ -386,6 +386,7 @@ public final class Main {
             executor.useTraffic(linkTraffic);
             remoteAgents.useScripts(scripts);
             remoteAgents.useSetup(setup::remoteSetup);
+            remoteAgents.useWarm(ws -> RemoteAgents.warmCommand(store, settings, ws));
             remoteAgents.useTraffic(linkTraffic);
             RemoteAgents.configureGitHooks(dataDir);
             WorkspaceMcpServer.remoteMachinesCapability = true;

@@ -286,6 +286,47 @@ public final class RemoteAgents implements RemoteHost {
         this.setupSource = source;
     }
 
+    /**
+     * The workspace's warm command for a new remote checkout ({@code script,
+     * refreshHours}), or null.
+     */
+    volatile Function<String, Map<String, Object>> warmSource;
+
+    public void useWarm(Function<String, Map<String, Object>> source) {
+        this.warmSource = source;
+    }
+
+    /**
+     * {@code remote_warm_command} (intentd 91e4b736d): the non-blank
+     * {@code cacheWarmScript} of the workspace worktree's
+     * {@code .intent/config.json}, with {@code workspace.repoCacheRefreshHours};
+     * null when the setting is 0 (off) or the workspace has no worktree.
+     */
+    public static Map<String, Object> warmCommand(Store store, SettingsService settings, String ws) {
+        long hours = settings != null && settings.effective("workspace.repoCacheRefreshHours") instanceof Number n
+                ? n.longValue()
+                : 24;
+        if (hours <= 0) {
+            return null;
+        }
+        var w = store.tx(db -> store.findWorkspace(db, ws)).orElse(null);
+        if (w == null || w.flag("skip_worktree") || w.flag("plain_folder")) {
+            return null;
+        }
+        Path worktree = GitService.worktreePath(w);
+        if (worktree == null || !(RepoConfigFile.read(worktree).get("cacheWarmScript") instanceof String raw)) {
+            return null;
+        }
+        String script = SkillService.rustTrim(raw);
+        if (script.isEmpty()) {
+            return null;
+        }
+        var warm = new LinkedHashMap<String, Object>();
+        warm.put("script", script);
+        warm.put("refreshHours", hours);
+        return warm;
+    }
+
     private void setSetup(String ws, String agentId, Map<String, Object> setup) {
         store.tx(db -> store.exec(db, "UPDATE remote_agent SET setup_json = ? WHERE agent_id = ?",
                 Json.write(setup), agentId));
@@ -1314,6 +1355,12 @@ public final class RemoteAgents implements RemoteHost {
                 checkout.put("setup", setup);
             }
             launch.put("checkout", checkout);
+            // Only with a checkout of the agent's own: a home or a shared checkout is never new.
+            var warmFn = warmSource;
+            var warm = warmFn == null ? null : warmFn.apply(s.workspaceId);
+            if (warm != null) {
+                launch.put("warm", warm);
+            }
             if (r.get("setup_json") == null) {
                 setSetup(s.workspaceId, s.id, Map.of("state", "pending"));
             }
