@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -9,6 +10,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1934,7 +1936,49 @@ final class AgentRuntime {
 
     // ---- spawn ----------------------------------------------------------------------------------
 
+    /**
+     * {@code chief_cwd_root}: the Assistant's provider children spawn in this
+     * dedicated, daemon-owned folder ({@code <data-dir>/chief-cwd}, also the
+     * Assistant workspace's file root), never the shared temp dir, which
+     * indexing providers could ingest whole. Null until configured.
+     */
+    private static volatile Path chiefCwd;
+
+    /**
+     * Configure the chief spawn folder and empty it (startup, before any chief
+     * child is live).
+     */
+    public static void useChiefCwd(Path dir) {
+        chiefCwd = dir;
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        try (var entries = Files.list(dir)) {
+            for (Path e : entries.toList()) {
+                try (var walk = Files.walk(e)) {
+                    for (Path q : walk.sorted(Comparator.reverseOrder()).toList()) {
+                        Files.deleteIfExists(q);
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            System.getLogger("intentd.chief-cwd").log(Level.WARNING, "chief cwd sweep failed: " + e.getMessage());
+        }
+    }
+
     private Path cwd(String workspaceId) {
+        Path chief = chiefCwd;
+        if (chief != null && WorkspaceService.CHIEF_ID.equals(workspaceId)) {
+            try {
+                if (!Files.isDirectory(chief)) {
+                    Files.createDirectories(chief.getParent());
+                    Files.createDirectory(chief, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+                }
+                return chief;
+            } catch (IOException e) {
+                // falls back below
+            }
+        }
         var rows = store.tx(db -> store.rows(db, "SELECT path, worktree_path, repository_path FROM workspace WHERE id = ?", workspaceId));
         if (!rows.isEmpty()) {
             for (String col : List.of("path", "worktree_path", "repository_path")) {

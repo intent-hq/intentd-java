@@ -75,6 +75,14 @@ import dev.intentapp.intentd.store.Store.NoteRow;
  * sessions (spawn, turns) come in the next slices.
  */
 public final class AgentService {
+    /**
+     * {@code with_chief_cwd_root}: the Assistant's provider spawn folder,
+     * emptied now.
+     */
+    public static void useChiefCwd(Path dir) {
+        AgentRuntime.useChiefCwd(dir);
+    }
+
     static final String HARNESS_VERSION = "3.21";
     static final List<String> FEATURE_KEYS = List.of(
             "backgroundHooks",

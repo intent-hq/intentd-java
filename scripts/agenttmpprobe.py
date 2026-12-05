@@ -30,6 +30,10 @@ def agent_envs(base):
             continue
         env = dict(x.decode(errors="replace").split("=", 1) for x in raw if b"=" in x)
         if env.get("INTENTD_TEST_AGENT_TMP_BASE") == base and argv and os.path.basename(argv[0].decode()) == "node":
+            try:
+                env["@cwd"] = os.path.realpath(os.readlink("/proc/%s/cwd" % pid))
+            except OSError:
+                env["@cwd"] = None
             out.append(env)
     return out
 
@@ -49,6 +53,10 @@ def main():
     log = open(os.path.join(scratch, "daemon.log"), "w")
     out = {}
     ids = {}
+    # The Assistant's spawn folder (<data-dir>/chief-cwd) is emptied at startup.
+    chief_dir = os.path.join(d, "chief-cwd")
+    os.makedirs(os.path.join(chief_dir, "leftover-dir"), exist_ok=True)
+    open(os.path.join(chief_dir, "leftover.txt"), "w").write("x")
     proc, sock = start(binary, d, env, log)
     try:
         call = lambda m, **p: res(Conn(sock).call(m, p))
@@ -65,6 +73,17 @@ def main():
                     return True
             return False
 
+        out["chiefSwept"] = sorted(os.listdir(chief_dir)) if os.path.isdir(chief_dir) else None
+        chief = ids["CHIEF"] = call("agent.create", workspaceId="__chief__", provider="mock", name="Chief")["agent"]["id"]
+        call("agent.sendMessage", agentId=chief, workspaceId="__chief__", content="hello there")
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if any(e["event"]["data"].get("agentId") == chief for e in sub.events(0.3)):
+                break
+        chief_envs = agent_envs(base)
+        out["chiefCwd"] = [[e["@cwd"] == os.path.realpath(chief_dir), e["TMPDIR"].startswith(base)] for e in chief_envs]
+        call("agent.delete", agentId=chief, workspaceId="__chief__")
+        time.sleep(1.0)
         a = ids["A"] = call("agent.create", workspaceId=ws, provider="mock", name="Ann")["agent"]["id"]
         b = ids["B"] = call("agent.create", workspaceId=ws, provider="mock", name="Ben")["agent"]["id"]
         out["turns"] = [turn(a), turn(b)]

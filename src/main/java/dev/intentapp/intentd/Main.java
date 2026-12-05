@@ -246,6 +246,8 @@ public final class Main {
             workspaces.onDelete(terminals::killWorkspace);
             // Every local agent gets a private temp folder under a per-daemon root; swept at startup.
             AgentTmp.init(dataDir);
+            // The Assistant's provider children spawn in <data-dir>/chief-cwd, emptied at startup.
+            AgentService.useChiefCwd(dataDir.resolve("chief-cwd"));
             var scripts = new ScriptService(store, events, files, pty, dataDir);
             scripts.register(router);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
