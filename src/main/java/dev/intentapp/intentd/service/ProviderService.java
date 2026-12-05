@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
@@ -1958,6 +1959,90 @@ public final class ProviderService {
         data.put("reason", reason);
         data.put("keys", new ArrayList<Object>(keys));
         return new RpcException(RpcException.INVALID_PARAMS, message, data);
+    }
+
+    /**
+     * {@code provider_profiles_auth_status_impl}: one reference, or every saved
+     * profile when {@code reference} is null, each probed under its overlay in
+     * parallel; rows in saved order. An unknown single reference is refused.
+     */
+    List<Object> profileAuthStatus(String reference, boolean force, Map<String, String> paths) {
+        boolean single = reference != null;
+        List<String> refs = single ? List.of(reference) : savedRefs();
+        var rows = new ArrayList<Object>();
+        var futures = new ArrayList<CompletableFuture<Map<String, Object>>>();
+        for (String ref : refs) {
+            var unknown = new LinkedHashMap<String, Object>();
+            unknown.put("id", ref);
+            unknown.put("authenticated", null);
+            rows.add(unknown);
+            ProfileEnv env;
+            try {
+                env = resolveLocalProfileEnv(ref);
+            } catch (RpcException e) {
+                if (single) {
+                    throw e;
+                }
+                LOG.warning("provider profile auth check skipped for " + ref + ": " + e.getMessage());
+                futures.add(null);
+                continue;
+            }
+            if (env == null) {
+                throw RpcException.invalidParams("invalid params: not a provider profile reference: " + ref);
+            }
+            if (!DaemonMode.maySpawnProviderLocally()) {
+                futures.add(null);
+                continue;
+            }
+            String override = paths.get(CompleteOnce.base(ref));
+            futures.add(CompletableFuture.supplyAsync(() -> ProviderAuth.profileStatus(env, force, override), Thread::startVirtualThread));
+        }
+        for (int i = 0; i < futures.size(); i++) {
+            if (futures.get(i) != null) {
+                try {
+                    rows.set(i, futures.get(i).join());
+                } catch (RuntimeException e) {
+                    // A failed probe stays unknown.
+                }
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * {@code provider_default_auth_status_impl}: the Default configurations with
+     * saved overrides, each probed under its overlay ({@code authenticated:
+     * null} when unresolvable).
+     */
+    List<Map<String, Object>> defaultAuthStatus(String providerId, boolean force, Map<String, String> paths) {
+        var rows = new ArrayList<Map<String, Object>>();
+        for (String base : PROFILE_BASES) {
+            if (providerId != null && !providerId.equals(base)) {
+                continue;
+            }
+            synchronized (mutation) {
+                var d = defaults.get(base);
+                if (d == null || d.envId() == null) {
+                    continue;
+                }
+            }
+            ProfileEnv env;
+            try {
+                env = resolveLocalProfileEnv(base);
+            } catch (RuntimeException e) {
+                LOG.warning("Default configuration auth check skipped for " + base + ": " + e.getMessage());
+                env = null;
+            }
+            if (env == null) {
+                var row = new LinkedHashMap<String, Object>();
+                row.put("id", base);
+                row.put("authenticated", null);
+                rows.add(row);
+            } else {
+                rows.add(ProviderAuth.profileStatus(env, force, paths.get(base)));
+            }
+        }
+        return rows;
     }
 
     /** Every saved profile reference. */

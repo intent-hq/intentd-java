@@ -864,7 +864,17 @@ final class AdapterProbe {
     static CliOutput runCli(List<String> argv, Map<String, String> env, Path cwd,
                             Duration timeout)
             throws IOException {
+        return runCli(argv, env, cwd, timeout, false);
+    }
+
+    /** {@link #runCli}; {@code exact}: {@code env} is the whole environment. */
+    static CliOutput runCli(List<String> argv, Map<String, String> env, Path cwd,
+                            Duration timeout, boolean exact)
+            throws IOException {
         var pb = new ProcessBuilder(argv).redirectInput(Redirect.from(new File("/dev/null")));
+        if (exact) {
+            pb.environment().clear();
+        }
         if (env != null) {
             pb.environment().putAll(env);
         }

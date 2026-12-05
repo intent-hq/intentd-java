@@ -306,23 +306,41 @@ final class CompleteOnce {
      * {@code host.providerTestPrompt} ({@code provider_test_prompt.rs}): one
      * live ACP turn; {@code { ok: true }} for any completed turn (no text
      * included), else {@code { ok: false, reason, message }}. A pass promotes
-     * the cached sign-in verdict, an auth error demotes it. Port differences:
-     * auggie is not ported (not-installed); a named profile or a Default with
-     * saved environment runs as the bare provider.
+     * the cached sign-in verdict, an auth error demotes it. A named profile
+     * ({@code id@name}) or a Default with saved environment overrides runs
+     * under that environment and touches only its own verdict ({@code
+     * provider_profiles_test_prompt_impl}). Port difference: auggie is not
+     * ported (not-installed).
      */
     Map<String, Object> testPrompt(String providerId, String model) {
-        Map<String, Object> provider = ProviderService.provider(providerId);
+        ProfileEnv profile = null;
+        if (providerId.contains("@") || ProviderService.PROFILE_BASES.contains(providerId)) {
+            profile = agents.runtime.profileEnv.apply(providerId);
+            if (profile == null && providerId.contains("@")) {
+                throw RpcException.invalidParams("invalid params: not a provider profile reference: " + providerId);
+            }
+        }
+        String verdictKey = profile == null ? base(providerId) : ProviderAuth.profileKey(profile);
+        Map<String, Object> provider = ProviderService.provider(base(providerId));
         if (provider == null) {
             throw new RpcException(-32602, "Unknown providerId: " + providerId, Map.of("code", "invalid-params"));
         }
         if (!Boolean.TRUE.equals(provider.get("supportsTestPrompt"))) {
-            return testFailure("unsupported", "provider \"" + providerId + "\" does not support the live test prompt");
+            return testFailure("unsupported", "provider \"" + base(providerId) + "\" does not support the live test prompt");
         }
-        if (providerId.equals("auggie")) {
+        if (base(providerId).equals("auggie")) {
             return testFailure("not-installed", "auggie: not supported by this daemon");
         }
         try {
-            run(providerId, model, null, TEST_PROMPT, null, TEST_PROMPT_TIMEOUT);
+            run(
+                    providerId,
+                    model,
+                    null,
+                    TEST_PROMPT,
+                    null,
+                    TEST_PROMPT_TIMEOUT,
+                    p -> {},
+                    profile == null ? null : profile.withApiKeyHome(PathUtils.homeDir()));
         } catch (Unavailable u) {
             return testFailure("not-installed", u.getMessage());
         } catch (OneShotFailure f) {
@@ -336,12 +354,12 @@ final class CompleteOnce {
                     default -> "error";
                 };
                 if (reason.equals("auth-required")) {
-                    ProviderAuth.demote(providerId);
+                    ProviderAuth.demote(verdictKey);
                 }
                 return testFailure(reason, f.getMessage());
             }
         }
-        ProviderAuth.promote(providerId);
+        ProviderAuth.promote(verdictKey);
         return Map.of("ok", true);
     }
 

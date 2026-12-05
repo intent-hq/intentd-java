@@ -30,12 +30,14 @@ import dev.intentapp.intentd.transport.HostAddresses;
  */
 public final class HostService {
     private final SettingsService settings;
+    private final ProviderService providers;
 
     /** Detected once at startup ({@code detect_host_environment}). */
     private final Map<String, Object> environment = detectEnvironment();
 
-    public HostService(SettingsService settings) {
+    public HostService(SettingsService settings, ProviderService providers) {
         this.settings = settings;
+        this.providers = providers;
     }
 
     public void register(Router router) {
@@ -852,10 +854,10 @@ public final class HostService {
     }
 
     /**
-     * {@code host.providerAuthStatus}: the Default sign-in verdicts. Port
-     * difference: a named profile ({@code id@name}) and a Default with saved
-     * environment are not probed ({@code authenticated: null}), and
-     * {@code includeProfiles} adds no rows.
+     * {@code host.providerAuthStatus}: the Default sign-in verdicts; a Default
+     * with saved environment overrides reports the verdict of those settings,
+     * a named profile ({@code id@name}) is probed under its own environment,
+     * and {@code includeProfiles} adds a row per saved profile.
      */
     private Map<String, Object> providerAuthStatus(Map<String, Object> p) {
         Object pid = p.get("providerId");
@@ -873,16 +875,42 @@ public final class HostService {
         if (inc != null && !(inc instanceof Boolean)) {
             throw new RpcException(-32602, "Invalid parameter: includeProfiles must be a boolean", Map.of("code", "invalid-params"));
         }
+        boolean force = Boolean.TRUE.equals(f);
+        boolean includeProfiles = Boolean.TRUE.equals(inc) && providerId == null;
+        var paths = ProviderAuth.paths(settings);
         if (providerId != null && providerId.contains("@")) {
-            var row = new LinkedHashMap<String, Object>();
-            row.put("id", providerId);
-            row.put("authenticated", null);
-            return Map.of("providers", List.of(row));
+            return Map.of("providers",
+                    providers == null ? List.of() : providers.profileAuthStatus(providerId, force, paths));
         }
+        Map<String, Object> result;
         try {
-            return ProviderAuth.status(providerId, Boolean.TRUE.equals(f), ProviderAuth.paths(settings));
+            result = ProviderAuth.status(providerId, force, paths);
         } catch (IllegalArgumentException e) {
             throw new RpcException(-32602, e.getMessage(), Map.of("code", "invalid-params"));
         }
+        if (providers == null) {
+            return result;
+        }
+        @SuppressWarnings("unchecked")
+        var rows = (List<Object>) result.get("providers");
+        try {
+            for (var entry : providers.defaultAuthStatus(providerId, force, paths)) {
+                for (int i = 0; i < rows.size(); i++) {
+                    if (rows.get(i) instanceof Map<?, ?> row && entry.get("id").equals(row.get("id"))) {
+                        rows.set(i, entry);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // A failed Default sweep keeps the base rows.
+        }
+        if (includeProfiles) {
+            try {
+                rows.addAll(providers.profileAuthStatus(null, force, paths));
+            } catch (RuntimeException e) {
+                // A failed profile sweep adds no rows.
+            }
+        }
+        return result;
     }
 }

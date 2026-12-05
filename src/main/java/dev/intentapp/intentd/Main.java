@@ -329,7 +329,7 @@ public final class Main {
             agents.useComments(comments);
             agents.useGit(git);
             agents.useSpecialists(specialists);
-            new HostService(settings).register(router);
+            new HostService(settings, providers).register(router);
             var models = new ModelCatalog(dataDir.resolve(ModelCatalog.CACHE_FILE), settings);
             models.register(router);
             agents.useModels(models);

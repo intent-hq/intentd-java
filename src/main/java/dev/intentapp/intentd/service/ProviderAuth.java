@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
@@ -185,7 +186,109 @@ final class ProviderAuth {
         var argv = new ArrayList<String>();
         argv.add(program.toString());
         argv.addAll(args);
+        if (PROFILE.isBound()) {
+            var full = new TreeMap<String, String>(System.getenv());
+            full.putAll(env);
+            PROFILE.get().applyTo(full);
+            return AdapterProbe.runCli(argv, full, cwd, timeout, true);
+        }
         return AdapterProbe.runCli(argv, env, cwd, timeout);
+    }
+
+    /**
+     * The profile a sign-in probe runs under ({@code probe_provider}'s
+     * {@code profile}): its overlay applies above the probe's environment.
+     */
+    static final ScopedValue<ProfileEnv> PROFILE = ScopedValue.newInstance();
+
+    /** The profile's set values, for an ACP probe's overlay. */
+    private static Command underProfile(Command cmd) {
+        if (PROFILE.isBound()) {
+            var overlay = new LinkedHashMap<String, String>();
+            for (var e : PROFILE.get().entries()) {
+                if (e.value() != null) {
+                    overlay.put(e.key(), e.value());
+                }
+            }
+            cmd.overlay = overlay;
+        }
+        return cmd;
+    }
+
+    /**
+     * A variable as the probe sees it: the profile's value when it controls
+     * the key (null when it unsets it), else the daemon's, else the login
+     * shell's.
+     */
+    private static String probeVar(String key, Map<String, String> creds) {
+        if (PROFILE.isBound() && PROFILE.get().controls(key)) {
+            for (var e : PROFILE.get().entries()) {
+                if (e.key().equals(key)) {
+                    return e.value();
+                }
+            }
+        }
+        String v = System.getenv(key);
+        return v != null ? v : creds.get(key);
+    }
+
+    /** {@code CURSOR_CREDENTIAL_STORE_ENV}. */
+    static final String CURSOR_CREDENTIAL_STORE_ENV = "AGENT_CLI_CREDENTIAL_STORE";
+
+    /**
+     * {@code profile_auth_cache_key}: the reference plus the settings
+     * fingerprint.
+     */
+    static String profileKey(ProfileEnv profile) {
+        return profile.providerRef() + "#" + profile.fingerprint();
+    }
+
+    /**
+     * {@code profile_auth_status}: one named profile (or a Default with saved
+     * overrides) probed under its overlay and cached under {@link #profileKey},
+     * never the base verdict. A missing installation is unknown.
+     */
+    static Map<String, Object> profileStatus(ProfileEnv profile, boolean force, String override) {
+        String reference = profile.providerRef();
+        String key = profileKey(profile);
+        Verdict cached = force ? null : fresh(key);
+        if (cached != null) {
+            return entry(reference, cached);
+        }
+        String base = CompleteOnce.base(reference);
+        Path program = PROVIDERS.contains(base) ? probeBinary(base, override) : null;
+        if (program == null) {
+            return entry(reference, Verdict.UNKNOWN);
+        }
+        ProfileEnv launch = profile.withApiKeyHome(PathUtils.homeDir());
+        Verdict v = resolveCached(key,
+                () -> ScopedValue.where(PROFILE, launch).call(() -> profileProbe(base, program)));
+        return entry(reference, v);
+    }
+
+    private static Verdict profileProbe(String base, Path program) {
+        ProfileEnv profile = PROFILE.get();
+        boolean apiKey = profile.entries()
+                                .stream()
+                                .anyMatch(e -> e.key().equals("DEFAULT_AUTH_REQUEST") && "{\"methodId\":\"api-key\"}".equals(e.value()));
+        if (base.equals("codex") && apiKey) {
+            return Verdict.plain(true);
+        }
+        if (base.equals("cursor")) {
+            Boolean auth = cli(base, program, authArgs(base)).status();
+            boolean memory = profile.entries()
+                                    .stream()
+                                    .anyMatch(e -> e.key().equals(CURSOR_CREDENTIAL_STORE_ENV) && "memory".equals(e.value()));
+            String note = Boolean.TRUE.equals(auth) && !memory
+                    ? cursorNote(program)
+                    : null;
+            return new Verdict(auth, null, note);
+        }
+        if (base.equals("auggie")) {
+            List<String> args = authArgs(base);
+            return args.isEmpty() ? Verdict.UNKNOWN : Verdict.plain(cli(base, program, args).status());
+        }
+        return probe(base, program);
     }
 
     /** {@code could_not_run}. */
@@ -400,7 +503,8 @@ final class ProviderAuth {
                 return new Verdict(auth, s.identity, null);
             }
             case "droid" -> {
-                return Verdict.plain(acpAuth(Command.binary(program, List.of("exec", "--output-format", "acp")), "droid", false));
+                return Verdict.plain(acpAuth(underProfile(Command.binary(program, List.of("exec", "--output-format", "acp"))),
+                        "droid", false));
             }
             case "pi" -> {
                 Path npx = ProviderDiscovery.findNpx();
@@ -443,7 +547,7 @@ final class ProviderAuth {
     /** {@code probe_claude_code_auth}: only an auth-required error is conclusive. */
     static Boolean claudeAcpFallback() {
         try {
-            Command cmd = ModelCatalog.installedModelCommand("claude-code");
+            Command cmd = underProfile(ModelCatalog.installedModelCommand("claude-code"));
             AdapterProbe.runAcpProbe(cmd, v -> ProviderModelParse.parseAcpModels(v, "claude-code"));
             return null;
         } catch (ProbeError e) {
@@ -511,24 +615,15 @@ final class ProviderAuth {
     /** {@code api_key_known_in} for the Default launch environment. */
     static boolean dshKeyKnown() {
         var creds = PathUtils.loginShellCredentials().env();
-        String key = System.getenv("DEEPSEEK_API_KEY");
-        if (key == null) {
-            key = creds.get("DEEPSEEK_API_KEY");
-        }
+        String key = probeVar("DEEPSEEK_API_KEY", creds);
         if (key != null && !key.trim().isEmpty()) {
             return true;
         }
-        String home = System.getenv("HOME");
-        if (home == null) {
-            home = creds.get("HOME");
-        }
+        String home = probeVar("HOME", creds);
         if (home == null) {
             return false;
         }
-        String dshHome = System.getenv("DSH_HOME");
-        if (dshHome == null) {
-            dshHome = creds.get("DSH_HOME");
-        }
+        String dshHome = probeVar("DSH_HOME", creds);
         Path dir = dshHome != null && !dshHome.trim().isEmpty() && Path.of(dshHome.trim()).isAbsolute()
                 ? Path.of(dshHome.trim())
                 : Path.of(home).resolve(".dsh");
