@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -21,6 +22,7 @@ import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.Pull;
 import dev.intentapp.intentd.service.GitHub.ScError;
+import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 import dev.intentapp.intentd.service.PrOverlap.Listing;
 import dev.intentapp.intentd.store.Store;
 
@@ -30,10 +32,10 @@ import dev.intentapp.intentd.store.Store;
  * merge-requirement probe with every check page and the base branch rules,
  * the reviews, the review decision, the review threads and the conversation
  * comments) and the merge-requirements checklist of {@code pr_ops.rs}.
- * Port differences: no folded one-request observation (so {@code
- * requirements.ancestry} stays {@code unknown}), no PR cache, and the
- * presence-only {@code localAhead}, {@code subAgentMonitor} and {@code
- * pausedUntil} keys are never set.
+ * Port differences: no folded one-request observation (the live base tip for
+ * {@code requirements.ancestry} comes from the merge-requirements read), no PR
+ * cache, and the presence-only {@code pausedUntil} key is never set (no global
+ * forge rate-limit pause).
  */
 final class PrSnapshot {
     static final Duration CHECKS_NOT_STARTED_AFTER = Duration.ofMinutes(15);
@@ -45,6 +47,9 @@ final class PrSnapshot {
               repository(owner: $owner, name: $repo) {
                 pullRequest(number: $prNumber) {
                   headRefOid
+                  baseRefName
+                  baseRef { target { oid } }
+                  headRepository { id }
                   mergeStateStatus
                   isInMergeQueue
                   mergeQueueEntry {
@@ -149,6 +154,55 @@ final class PrSnapshot {
         Boolean isInMergeQueue;
         Map<String, Object> removal;
         Map<String, Object> queueEntry;
+
+        /**
+         * {@code PrAncestryIdentity}: live base tip, head and target branch
+         * (null: unknown).
+         */
+        String[] ancestry;
+    }
+
+    /**
+     * {@code parse_ancestry_identity}: base tip, head SHA and target branch,
+     * when all are valid.
+     */
+    static String[] ancestryIdentity(Object pr) {
+        String base = str(GitHub.at(pr, "baseRef", "target", "oid"));
+        String head = str(GitHub.at(pr, "headRefOid"));
+        String target = str(GitHub.at(pr, "baseRefName"));
+        String headRepo = str(GitHub.at(pr, "headRepository", "id"));
+        if (!fullSha(base)
+                || !fullSha(head)
+                || target == null
+                || target.isEmpty()) {
+            return null;
+        }
+        return new String[] {base, head, target, headRepo};
+    }
+
+    private static boolean fullSha(String s) {
+        return s != null && s.length() == 40 && s.chars().allMatch(c -> Character.digit(c, 16) >= 0 && c < 0x80);
+    }
+
+    /**
+     * {@code pr_ancestry}: GitHub's compare of the live base tip with the
+     * head ({@code behind_by}); unknown when the answer has no count.
+     */
+    static Map<String, Object> ancestry(GitHub gh, String owner, String repo,
+            String[] identity) {
+        var params = new ArrayList<String[]>();
+        params.add(new String[] {"per_page", "1"});
+        params.add(new String[] {"page", "1"});
+        Object v = gh.get(GitHub.repoPath(owner, repo, "/compare/" + identity[0] + "..." + identity[1]), params);
+        if (GitHub.at(v, "behind_by") instanceof Long behind && behind >= 0) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("status", "known");
+            m.put("baseSha", identity[0]);
+            m.put("headSha", identity[1]);
+            m.put("behindBy", behind);
+            return m;
+        }
+        return Map.of("status", "unknown");
     }
 
     static String str(Object v) {
@@ -243,6 +297,7 @@ final class PrSnapshot {
             throw new ScError(Kind.DECODE, "incomplete PR check observation: missing head");
         }
         Object page = data;
+        String[] firstIdentity = ancestryIdentity(GitHub.at(data, "repository", "pullRequest"));
         var contexts = new ArrayList<Object>();
         var cursors = new HashSet<String>();
         Long expected = null;
@@ -250,6 +305,10 @@ final class PrSnapshot {
             Object pcommit = GitHub.at(page, "repository", "pullRequest", "commits", "nodes") instanceof List<?> pl && !pl.isEmpty()
                     ? GitHub.at(pl.getFirst(), "commit")
                     : null;
+            if (!Arrays.equals(ancestryIdentity(GitHub.at(page, "repository", "pullRequest")), firstIdentity) && GitHub.at(data, "repository", "pullRequest") instanceof Map<?, ?> prNode) {
+                // A moving base, retarget or changed fork must not attach a comparison to mixed observations.
+                ((Map<String, Object>) prNode).remove("baseRef");
+            }
             if (!head.equals(str(GitHub.at(page, "repository", "pullRequest", "headRefOid"))) || !head.equals(str(GitHub.at(pcommit, "oid")))) {
                 throw new ScError(Kind.DECODE, "incomplete PR check observation: head changed during collection");
             }
@@ -313,6 +372,7 @@ final class PrSnapshot {
         var s = new Signals();
         s.mergeStateStatus = str(GitHub.at(pr, "mergeStateStatus"));
         s.reviewDecision = reviewDecision(data);
+        s.ancestry = ancestryIdentity(pr);
         Object commit = GitHub.at(pr, "commits", "nodes") instanceof List<?> l && !l.isEmpty()
                 ? GitHub.at(l.getFirst(), "commit")
                 : null;
@@ -1002,6 +1062,17 @@ final class PrSnapshot {
         Object[] tally = threadTally(gh, owner, repo, number);
         var requirements = requirements(pr, signals, fallback, agg,
                 (Long) tally[1]);
+        String[] identity = signals == null ? null : signals.ancestry;
+        if (identity != null
+                && pr.state().equals("open")
+                && identity[1].equals(pr.headSha())
+                && identity[2].equals(pr.targetBranch())) {
+            // An ordinary comparison failure is a bounded unknown, not an incomplete checklist.
+            Map<String, Object> measured = degrade(() -> ancestry(gh, owner, repo, identity));
+            if (measured != null) {
+                requirements.put("ancestry", measured);
+            }
+        }
         if (reviews != null) {
             ((Map<String, Object>) requirements.get("approvals")).put("latestReviews",
                     latestReviews(reviews, pr.headSha(), pr.author()));
@@ -1246,6 +1317,23 @@ final class PrSnapshot {
         }
         out.put("comments", cm);
         out.put("requirements", req);
+        // Presence-detected: the PR head branch in a workspace checkout of this repository holds commits the PR
+        // head lacks (a fix committed but not pushed; localDiverged after a local rebase). Local refs only.
+        if ((state.equals("open") || state.equals("draft")) && pr.headSha() != null) {
+            try {
+                var roots = store.tx(db -> store.listGitRoots(db, workspaceId));
+                var lead = PrLocalLead.lead(w, roots, new RepoRef(owner, repo), pr.sourceBranch(),
+                        pr.headSha());
+                if (lead != null) {
+                    out.put("localAhead", lead.ahead());
+                    if (lead.diverged()) {
+                        out.put("localDiverged", true);
+                    }
+                }
+            } catch (RuntimeException e) {
+                // unknown reads as absent
+            }
+        }
         // Presence-detected: other open PRs into the same base that edit this PR's files; absent when the
         // listing is unknown.
         if (state.equals("open") || state.equals("draft")) {
