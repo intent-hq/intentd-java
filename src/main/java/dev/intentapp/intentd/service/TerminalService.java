@@ -26,6 +26,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalText.Tail;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -243,6 +244,7 @@ public final class TerminalService {
         }
         ensureTerm(spawnEnv, System.getenv("TERM"));
         var spec = new Spec(ws, command);
+        spec.workload = Kind.TERMINAL;
         if (defaultShell) {
             spec.args = loginArgs(command);
         }

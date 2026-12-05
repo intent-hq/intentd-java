@@ -350,6 +350,7 @@ public final class SystemService {
         m.put("pid", ProcessHandle.current().pid());
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
         m.put("nativeImage", System.getProperty("org.graalvm.nativeimage.imagecode") != null);
+        m.put("workloadContainment", Workloads.status());
         var extra = statusExtras;
         if (extra != null) {
             extra.accept(m);

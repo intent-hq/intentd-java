@@ -26,6 +26,7 @@ import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
@@ -375,6 +376,7 @@ public final class SetupService {
         }
         try {
             var spec = new Spec(ws, "/bin/sh");
+            spec.workload = Kind.SCRIPT;
             spec.args = List.of("-c", SETUP_SCRIPT_WRAPPER, "sh", file.toString());
             spec.rows = 24;
             spec.cols = 80;

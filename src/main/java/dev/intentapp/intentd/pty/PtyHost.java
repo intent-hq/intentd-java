@@ -23,6 +23,8 @@ import dev.intentapp.intentd.config.Toml;
 import dev.intentapp.intentd.pty.Native.NativeException;
 import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.pty.Scrollback.LineSnapshot;
+import dev.intentapp.intentd.service.Workloads;
+import dev.intentapp.intentd.service.Workloads.Kind;
 
 /**
  * The PTY host for terminals and scripts (intentd's {@code
@@ -56,6 +58,9 @@ public final class PtyHost {
         public int scrollbackBytes = Scrollback.DEFAULT_BYTES;
         public String name;
         public boolean listed = true;
+
+        /** The workload kind this PTY runs as (memory containment), or null for none. */
+        public Kind workload;
 
         /** Called with every output chunk, in order, before listeners. */
         public Consumer<byte[]> sink;
@@ -272,6 +277,15 @@ public final class PtyHost {
         int pid;
         try {
             String program = searchPath(spec.command, dir, env.get("PATH"));
+            if (spec.workload != null) {
+                var real = new ArrayList<String>(argv);
+                real.set(0, program);
+                var wrapped = Workloads.wrap(spec.workload, real);
+                if (wrapped != real) {
+                    argv = new ArrayList<>(wrapped);
+                    program = "/bin/sh";
+                }
+            }
             String slavePath = Native.ttyname(slave);
             pid = Native.spawn(program, argv, env, dir, slavePath, master,
                     slave);

@@ -17,6 +17,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -492,7 +493,7 @@ final class CompleteOnce {
             argv.add("/usr/bin/setsid");
         }
         argv.addAll(launch.argv);
-        var pb = new ProcessBuilder(argv).directory(launch.processCwd.toFile());
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.ADAPTER, argv)).directory(launch.processCwd.toFile());
         pb.environment().clear();
         pb.environment().putAll(launch.env);
         Process proc;

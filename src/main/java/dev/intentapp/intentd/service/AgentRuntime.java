@@ -73,6 +73,7 @@ import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
 import dev.intentapp.intentd.service.UsageStats.Cost;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -2039,7 +2040,7 @@ final class AgentRuntime {
             mockArgv.add("--mcp-config");
             mockArgv.add(mcp.configFile().toString());
         }
-        var pb = new ProcessBuilder(mockArgv).directory(cwd.toFile());
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.AGENT, mockArgv)).directory(cwd.toFile());
         injectGitCredential(pb.environment(), cwd);
         // The agent's private temp folder (agent_tmp.rs): TMPDIR, TMP and TEMP no other agent shares.
         Held mockTmp = AgentTmp.hold(s.id);
@@ -2258,7 +2259,7 @@ final class AgentRuntime {
             argv.add("/usr/bin/setsid");
         }
         argv.addAll(launch.argv);
-        var pb = new ProcessBuilder(argv).directory(launch.processCwd.toFile());
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.AGENT, argv)).directory(launch.processCwd.toFile());
         pb.environment().clear();
         pb.environment().putAll(launch.env);
         injectGitCredential(pb.environment(), cwd);

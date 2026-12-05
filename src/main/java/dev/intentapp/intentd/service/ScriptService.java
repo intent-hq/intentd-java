@@ -40,6 +40,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ScriptOutputStore.SweepReport;
 import dev.intentapp.intentd.service.ScriptOutputStore.Writer;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.ScriptDef;
 
@@ -2016,6 +2017,7 @@ public final class ScriptService {
     private Spec buildSpec(String ws, ScriptDef def, Path cwd) {
         String shell = ScriptRuns.defaultShell();
         var spec = new Spec(ws, shell);
+        spec.workload = Kind.SCRIPT;
         spec.args = ScriptRuns.shellArgs(shell, def.command());
         spec.cwd = cwd == null ? null : cwd.toString();
         var env = ScriptRuns.envOverlay(cwd, def.env());

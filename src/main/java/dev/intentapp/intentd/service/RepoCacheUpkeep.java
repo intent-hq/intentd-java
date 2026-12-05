@@ -26,6 +26,7 @@ import dev.intentapp.intentd.json.Json.ParseException;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 import dev.intentapp.intentd.service.RepoConfigFile.SchemaException;
+import dev.intentapp.intentd.service.Workloads.Kind;
 
 /**
  * Repository cache upkeep, ported from intentd's {@code repo_cache_upkeep.rs}
@@ -500,7 +501,7 @@ final class RepoCacheUpkeep {
         try {
             Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
             Files.writeString(file, script);
-            var pb = new ProcessBuilder("setsid", "/bin/sh", file.toString());
+            var pb = new ProcessBuilder(Workloads.wrap(Kind.CACHE_WARM, List.of("setsid", "/bin/sh", file.toString())));
             pb.directory(dir.toFile());
             pb.environment().put(WARM_ENV, "1");
             String path = ScriptRuns.enhancedShellPath();

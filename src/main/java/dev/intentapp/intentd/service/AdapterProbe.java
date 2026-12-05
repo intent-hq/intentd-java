@@ -32,6 +32,7 @@ import dev.intentapp.intentd.service.InstalledCli.Context;
 import dev.intentapp.intentd.service.InstalledCli.Context.Observed;
 import dev.intentapp.intentd.service.InstalledCli.DiscoveryError;
 import dev.intentapp.intentd.service.InstalledCli.Identity;
+import dev.intentapp.intentd.service.Workloads.Kind;
 
 /**
  * intentd's ephemeral ACP adapter launch ({@code acp_adapter}) and one-shot
@@ -508,7 +509,7 @@ final class AdapterProbe {
             }
             argv.add(cmd.program.toString());
             argv.addAll(cmd.args);
-            var pb = new ProcessBuilder(argv).directory(processCwd.toFile());
+            var pb = new ProcessBuilder(Workloads.wrap(Kind.ADAPTER, argv)).directory(processCwd.toFile());
             if (prep != null) {
                 pb.environment().clear();
                 pb.environment().putAll(prep.env());

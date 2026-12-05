@@ -76,6 +76,7 @@ import dev.intentapp.intentd.service.TaskPush;
 import dev.intentapp.intentd.service.TaskService;
 import dev.intentapp.intentd.service.TaskWriteService;
 import dev.intentapp.intentd.service.TerminalService;
+import dev.intentapp.intentd.service.Workloads;
 import dev.intentapp.intentd.service.WorkspaceService;
 import dev.intentapp.intentd.service.WorkspaceStats;
 import dev.intentapp.intentd.service.WorkspaceTransfer;
@@ -298,6 +299,8 @@ public final class Main {
             }
             var settings = new SettingsService(config, secrets, store, events, pins);
             DaemonMode.init(settings.effective("daemon.mode"));
+            // Workload memory containment (intent-hq/intent#9809): before the first workload spawns.
+            Workloads.init(settings.effective("agents.workloadMemoryMaxMb") instanceof Number wmm ? wmm.longValue() : null, dataDir);
             settings.onServerChanges(server::check, server::apply);
             settings.register(router);
             workspaces.useSettings(settings);

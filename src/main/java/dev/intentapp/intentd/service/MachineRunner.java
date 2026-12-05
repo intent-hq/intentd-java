@@ -77,6 +77,7 @@ import dev.intentapp.intentd.service.ProfileEnv.AccountDirMissing;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillService.Meta;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
@@ -739,6 +740,8 @@ final class MachineRunner {
         var spec = exec || command != null
                 ? new Spec(h.workspaceId, "/bin/sh")
                 : new Spec(h.workspaceId, shell);
+        // A home's exec run is a host.exec, anything else a terminal (workload containment).
+        spec.workload = exec ? Kind.HOST_EXEC : Kind.TERMINAL;
         if (exec || command != null) {
             spec.args = List.of("-c", exec ? "exec " + command : command);
         } else {
@@ -3183,7 +3186,7 @@ final class MachineRunner {
         }
         Process p;
         try {
-            var pb = new ProcessBuilder("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())
+            var pb = new ProcessBuilder(Workloads.wrap(Kind.SCRIPT, List.of("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())))
                     .directory(a.checkout.toFile())
                     .redirectErrorStream(true);
             for (var e : ScriptRuns.envOverlay(a.checkout, Map.of())) {
@@ -3856,7 +3859,7 @@ final class MachineRunner {
             vars.put("INTENT_REPO_CACHE_WARM", "1");
             vars.put("INTENT_REMOTE_MACHINE", "1");
             var overlay = ScriptRuns.envOverlay(dir, vars);
-            var pb = new ProcessBuilder("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())
+            var pb = new ProcessBuilder(Workloads.wrap(Kind.CACHE_WARM, List.of("/bin/sh", "-c", SetupService.SETUP_SCRIPT_WRAPPER, "sh", file.toString())))
                     .directory(dir.toFile())
                     .redirectErrorStream(true);
             ScriptRuns.scrubbedExcept(overlay).forEach(pb.environment()::remove);
@@ -4214,7 +4217,7 @@ final class MachineRunner {
             env.put("GIT_AUTHOR_EMAIL", identity[1]);
             env.put("GIT_COMMITTER_EMAIL", identity[1]);
         }
-        var pb = new ProcessBuilder(argv).directory(a.checkout.toFile());
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.AGENT, argv)).directory(a.checkout.toFile());
         pb.environment().clear();
         pb.environment().putAll(env);
         try {
@@ -4883,7 +4886,7 @@ final class MachineRunner {
             scriptEnv.put(e[0], e[1]);
         }
         var overlay = ScriptRuns.envOverlay(cwd, scriptEnv);
-        var pb = new ProcessBuilder(argv)
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.SCRIPT, argv))
                 .directory(cwd.toFile())
                 .redirectErrorStream(true);
         ScriptRuns.scrubbedExcept(overlay).forEach(pb.environment()::remove);

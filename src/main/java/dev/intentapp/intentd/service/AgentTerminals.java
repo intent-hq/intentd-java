@@ -16,6 +16,7 @@ import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.service.AcpConnection.Failure;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AgentRuntime.Live;
+import dev.intentapp.intentd.service.Workloads.Kind;
 
 /**
  * An agent's client-served {@code terminal/*} requests on the shared PTY host
@@ -114,6 +115,7 @@ final class AgentTerminals {
                 : null;
         TerminalService.ensureTerm(env, System.getenv("TERM"));
         var spec = new Spec(sessionId, command);
+        spec.workload = Kind.TERMINAL;
         spec.args = args;
         spec.env = env;
         spec.envRemove = TerminalService.SCRUBBED_ENV_VARS

@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
@@ -218,7 +219,7 @@ public final class HostExec {
         var argv = new ArrayList<String>();
         argv.add(a.command());
         argv.addAll(a.args());
-        var pb = new ProcessBuilder(argv);
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.HOST_EXEC, argv));
         if (cwd != null) {
             pb.directory(cwd.toFile());
         }

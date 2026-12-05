@@ -1298,7 +1298,7 @@ public final class McpService {
                 }
             }
         }
-        var pb = new ProcessBuilder(cmd);
+        var pb = new ProcessBuilder(Workloads.wrap(Workloads.Kind.MCP, cmd));
         if (config.get("env") instanceof Map<?, ?> env) {
             for (var e : ((Map<String, Object>) env).entrySet()) {
                 pb.environment().put(e.getKey(),

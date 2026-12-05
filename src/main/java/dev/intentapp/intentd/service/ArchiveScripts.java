@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -18,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.logging.Logger;
 
+import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
@@ -181,7 +183,7 @@ final class ArchiveScripts {
             LOG.warning("failed to write archive script to private file: " + e);
             return new Outcome(false, "Archive script could not start.");
         }
-        var pb = new ProcessBuilder("/bin/sh", script.toString());
+        var pb = new ProcessBuilder(Workloads.wrap(Kind.ARCHIVE, List.of("/bin/sh", script.toString())));
         pb.directory(c.worktree().toFile());
         var env = pb.environment();
         env.put("MAIN_CHECKOUT", c.repoPath());
