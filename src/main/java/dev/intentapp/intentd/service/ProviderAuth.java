@@ -32,9 +32,9 @@ import dev.intentapp.intentd.service.InstalledCli.Runtime;
  * probed ({@code authenticated: null}); Codex and Claude Code fall back to
  * Intent's bundled CLI when it is installed.
  *
- * <p>Port differences: auggie is not probed (auggie is not ported); named
- * profiles and Default configurations with saved environment are not probed
- * here (see {@code host.providerAuthStatus}); an npm package that would run
+ * <p>Named profiles and Default configurations with saved environment are
+ * probed under their overlay ({@link #profileStatus}). Port differences:
+ * auggie is not probed; an npm package that would run
  * through npx (opencode) is not probed when not installed.
  */
 final class ProviderAuth {

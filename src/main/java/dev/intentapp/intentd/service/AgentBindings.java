@@ -3890,9 +3890,9 @@ final class AgentBindings implements Bindings {
     // ---- ws.git.* (bindings/git.rs) --------------------------------------------------------------
 
     /**
-     * {@code ws.git.commit} and {@code listRoots}. Not ported: committing the
-     * agent's own attributed paths without a {@code files} list (intentd's
-     * auto-commit attribution).
+     * {@code ws.git.commit} and {@code listRoots}. Without a {@code files}
+     * list the commit takes the paths attributed to the agent (intentd's
+     * auto-commit attribution, in {@code GitService}).
      */
     @SuppressWarnings("unchecked")
     private Object git(String method, Map<?, ?> a) {
@@ -3951,8 +3951,8 @@ final class AgentBindings implements Bindings {
 
     /**
      * {@code ws.file.*} over the file RPCs (whole-file reads, like the
-     * binding). Not ported: {@code getAttachment} (copying an attachment into
-     * the agent's working directory) and {@code pull} (remote agents).
+     * binding), {@code getAttachment} (a copy into the agent's checkout, from
+     * the backend for a remote agent) and {@code pull}.
      */
     private Object file(String method, Map<?, ?> a) {
         var p = wsParams();

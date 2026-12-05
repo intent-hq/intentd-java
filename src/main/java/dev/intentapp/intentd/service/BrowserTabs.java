@@ -37,9 +37,9 @@ import dev.intentapp.intentd.store.Store.Work;
  * listTabs}) or asks the tab's host to act ({@code navigateTab} / {@code
  * closeTab}). {@code displayed} is a process-local overlay, as in intentd.
  *
- * <p>Port differences: the driving client of a workspace is the pin, else
- * the host of its oldest claimed tab, else the first-connected eligible
- * client (desktop sessions and workspace focus are not ported).
+ * <p>The driving client of a workspace follows intentd's REV-2 order: the
+ * pin, the active desktop session, the claimed-tab host, the most recent
+ * focus, then the first-connected eligible client.
  */
 public final class BrowserTabs {
     static final int INVALID_PARAMS = -32602;

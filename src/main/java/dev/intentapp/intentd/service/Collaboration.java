@@ -47,8 +47,8 @@ import dev.intentapp.intentd.store.Store;
  *
  * <p>Port differences: the owner tasks that keep a write's outcome through
  * daemon shutdown are not ported (writes are synchronous under the
- * credential's gate); presence is not ported, so a selection publishes no
- * presence update.
+ * credential's gate). A selection publishes the presence update
+ * ({@code presence_profile_changed}).
  */
 final class Collaboration {
     static final String ACCOUNT = "identity.account";
@@ -1249,6 +1249,10 @@ final class Collaboration {
                             primary);
                     return !Objects.equals(before, a.identity);
                 });
+        Presence presence = Presence.current();
+        if (presence != null) {
+            presence.profileChanged(primary);
+        }
         if (changed && events != null) {
             var d = new LinkedHashMap<String, Object>();
             d.put("principalId", primary);

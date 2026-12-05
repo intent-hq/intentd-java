@@ -28,9 +28,8 @@ import dev.intentapp.intentd.store.Store;
  * agent:retired}), with the harness {@code completion_wake} text and the
  * {@code event_notification} metadata; the ungrouped watch is then retired.
  * Watches are persisted ({@code completion_watch}) and rehydrated at startup.
- *
- * <p>Not ported: monitoring-idle advisories (the child idles while only its
- * event subscriptions are pending: the watch waits).
+ * A child that idles while only its PR monitors or event subscriptions are
+ * pending gets the monitoring-idle advisory (intent-hq/intent#4254).
  */
 public final class CompletionWatches {
     private static final Logger LOG = System.getLogger("intentd.completion-watches");
@@ -897,8 +896,8 @@ public final class CompletionWatches {
     }
 
     /**
-     * {@code agent_cancel_subscriptions_op}: everything, or one watch (groups
-     * are not ported yet).
+     * {@code agent_cancel_subscriptions_op}: everything, one watch, or one
+     * watch group.
      */
     Map<String, Object> cancelSubscriptions(String agentId, String subscriptionId, String groupId) {
         if (subscriptionId == null && groupId == null) {

@@ -160,9 +160,49 @@ public final class Presence {
     private long focusClock;
     private final List<Runnable> focusListeners = new CopyOnWriteArrayList<>();
 
+    /**
+     * The daemon's presence table, for services wired before it (identity
+     * writes).
+     */
+    private static volatile Presence current;
+
     public Presence(Store store, EventBus events) {
         this.store = store;
         this.events = events;
+        current = this;
+    }
+
+    static Presence current() {
+        return current;
+    }
+
+    /**
+     * {@code presence_profile_changed}: a principal's profile (identity, name,
+     * avatar) changed. Every note it views gets an {@code updated} presence
+     * event, and an online principal's workspace rosters are re-published.
+     */
+    @SuppressWarnings("unchecked")
+    void profileChanged(String principal) {
+        var viewed = new ArrayList<Object[]>();
+        boolean isOnline;
+        synchronized (conns) {
+            for (var e : viewers.entrySet()) {
+                Viewer v = e.getValue().get(principal);
+                if (v != null) {
+                    String[] key = e.getKey().split("\u0000", 2);
+                    viewed.add(new Object[] {key[0], key[1], v.cursor});
+                }
+            }
+            isOnline = online(principal);
+        }
+        viewed.sort((a, b) -> a[0].equals(b[0]) ? ((String) a[1]).compareTo((String) b[1]) : ((String) a[0]).compareTo((String) b[0]));
+        for (Object[] key : viewed) {
+            publishNote((String) key[0], (String) key[1],
+                    principal, "updated", (Map<String, Object>) key[2]);
+        }
+        if (isOnline) {
+            emitForMemberships(principal);
+        }
     }
 
     public void register(Router router) {

@@ -29,7 +29,7 @@ import dev.intentapp.intentd.service.HostExec.Args;
  * ({@code eof} closes it) and {@code host.execStream.cancel} reaps the child.
  * The argv, cwd containment and environment are {@code host.exec}'s. Port
  * difference: a workspace whose home is on a machine is not routed there
- * (remote machines are not ported).
+ * ({@code host.exec} is).
  */
 final class HostExecStream {
     static final int READ_BUF_SIZE = 4096;

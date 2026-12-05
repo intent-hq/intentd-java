@@ -44,8 +44,8 @@ import dev.intentapp.intentd.store.Store;
  *
  * <p>Port differences: a connection joins the registry at its first hello,
  * not at accept, so un-hello'd connections are never listed (as in intentd)
- * and arrival order is the connection's accept time; desktop sessions,
- * workspace focus and review-monitor attachments are not ported.
+ * and arrival order is the connection's accept time; review-monitor
+ * attachments are not ported.
  */
 public final class Clients {
     private static final Logger LOG = System.getLogger("intentd.clients");
