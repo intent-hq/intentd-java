@@ -1649,6 +1649,114 @@ public final class Store implements AutoCloseable {
         WHERE payload LIKE '%senderVerified%' AND CASE WHEN json_valid(payload)
           THEN json_type(payload, '$.messageMetadata.senderVerified') IS NOT NULL ELSE 0 END;
 """,
+        // intentd 0211_agent_message_search_id (3b568adbf, intent-hq/intent#10613): message search keyed
+        // on an explicit search id mapped to the message's TEXT id, so a dump/restore or a table copy that
+        // renumbers agent_message rowids can no longer leave a stale ctx row that blocks the next message.
+        // The contentless FTS rowid is the search id; a message keeps it across content edits.
+        """
+        DROP TRIGGER agent_message_fts_after_insert;
+        DROP TRIGGER agent_message_fts_after_delete;
+        DROP TRIGGER agent_message_fts_after_update;
+        DROP TRIGGER agent_message_search_ctx_after_insert;
+        DROP TRIGGER agent_message_search_ctx_after_delete;
+        DROP TRIGGER agent_message_search_ctx_after_update;
+        DROP TABLE agent_message_search_ctx;
+        DROP TABLE agent_message_fts;
+        CREATE TABLE agent_message_search_ctx (
+          search_id    INTEGER PRIMARY KEY,
+          message_id   TEXT NOT NULL UNIQUE,
+          agent_id     TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          role         TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE agent_message_fts USING fts5(
+          text,
+          content='',
+          contentless_delete=1,
+          tokenize='porter unicode61'
+        );
+        CREATE TRIGGER agent_message_search_after_insert AFTER INSERT ON agent_message
+        BEGIN
+          DELETE FROM agent_message_fts WHERE rowid =
+            (SELECT search_id FROM agent_message_search_ctx WHERE message_id = new.id);
+          DELETE FROM agent_message_search_ctx WHERE message_id = new.id;
+          INSERT INTO agent_message_search_ctx(message_id, agent_id, workspace_id, role)
+          SELECT new.id, new.agent_id, s.workspace_id, new.role
+          FROM agent_session s
+          WHERE s.id = new.agent_id AND new.role IN ('user', 'assistant');
+          DELETE FROM agent_message_fts WHERE rowid =
+            (SELECT search_id FROM agent_message_search_ctx WHERE message_id = new.id);
+          INSERT INTO agent_message_fts(rowid, text)
+          SELECT c.search_id, CASE
+              WHEN json_valid(new.content) = 0 THEN new.content
+              WHEN json_type(new.content) = 'text' THEN json_extract(new.content, '$')
+              WHEN json_type(new.content) = 'array' THEN COALESCE(
+                (SELECT group_concat(t, ' ') FROM (SELECT json_extract(new.content, je.fullkey || '.text') AS t
+                   FROM json_each(new.content) AS je
+                   WHERE json_type(new.content, je.fullkey || '.text') = 'text'
+                   ORDER BY je.key)),
+                '')
+              ELSE json(new.content)
+            END
+          FROM agent_message_search_ctx c WHERE c.message_id = new.id;
+        END;
+        CREATE TRIGGER agent_message_search_after_delete AFTER DELETE ON agent_message
+        WHEN old.role IN ('user', 'assistant')
+        BEGIN
+          DELETE FROM agent_message_fts WHERE rowid =
+            (SELECT search_id FROM agent_message_search_ctx WHERE message_id = old.id);
+          DELETE FROM agent_message_search_ctx WHERE message_id = old.id;
+        END;
+        CREATE TRIGGER agent_message_search_after_update
+        AFTER UPDATE OF id, agent_id, role, content ON agent_message
+        BEGIN
+          DELETE FROM agent_message_fts WHERE rowid =
+            (SELECT search_id FROM agent_message_search_ctx WHERE message_id = old.id);
+          DELETE FROM agent_message_search_ctx
+          WHERE message_id = old.id
+            AND (old.id IS NOT new.id OR old.agent_id IS NOT new.agent_id OR old.role IS NOT new.role);
+          INSERT INTO agent_message_search_ctx(message_id, agent_id, workspace_id, role)
+          SELECT new.id, new.agent_id, s.workspace_id, new.role
+          FROM agent_session s
+          WHERE s.id = new.agent_id AND new.role IN ('user', 'assistant')
+            AND NOT EXISTS (SELECT 1 FROM agent_message_search_ctx WHERE message_id = new.id);
+          DELETE FROM agent_message_fts WHERE rowid =
+            (SELECT search_id FROM agent_message_search_ctx WHERE message_id = new.id);
+          INSERT INTO agent_message_fts(rowid, text)
+          SELECT c.search_id, CASE
+              WHEN json_valid(new.content) = 0 THEN new.content
+              WHEN json_type(new.content) = 'text' THEN json_extract(new.content, '$')
+              WHEN json_type(new.content) = 'array' THEN COALESCE(
+                (SELECT group_concat(t, ' ') FROM (SELECT json_extract(new.content, je.fullkey || '.text') AS t
+                   FROM json_each(new.content) AS je
+                   WHERE json_type(new.content, je.fullkey || '.text') = 'text'
+                   ORDER BY je.key)),
+                '')
+              ELSE json(new.content)
+            END
+          FROM agent_message_search_ctx c WHERE c.message_id = new.id;
+        END;
+        INSERT INTO agent_message_search_ctx(message_id, agent_id, workspace_id, role)
+        SELECT m.id, m.agent_id, s.workspace_id, m.role
+        FROM agent_message m
+        JOIN agent_session s ON s.id = m.agent_id
+        WHERE m.role IN ('user', 'assistant')
+        ORDER BY m.rowid;
+        INSERT INTO agent_message_fts(rowid, text)
+        SELECT c.search_id, CASE
+              WHEN json_valid(m.content) = 0 THEN m.content
+              WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$')
+              WHEN json_type(m.content) = 'array' THEN COALESCE(
+                (SELECT group_concat(t, ' ') FROM (SELECT json_extract(m.content, je.fullkey || '.text') AS t
+                   FROM json_each(m.content) AS je
+                   WHERE json_type(m.content, je.fullkey || '.text') = 'text'
+                   ORDER BY je.key)),
+                '')
+              ELSE json(m.content)
+            END
+        FROM agent_message_search_ctx c
+        JOIN agent_message m ON m.id = c.message_id;
+""",
     };
 
     /**
@@ -3810,39 +3918,8 @@ public final class Store implements AutoCloseable {
                 st.execute("PRAGMA auto_vacuum=INCREMENTAL");
                 st.execute("VACUUM");
             }
-            db.setAutoCommit(false);
-            try (var st = db.createStatement()) {
-                st.execute("INSERT INTO agent_message_fts(agent_message_fts) VALUES('delete-all')");
-                st
-                        .execute("""
-                        INSERT INTO agent_message_fts(rowid, text)
-                        SELECT m.rowid, CASE
-                            WHEN json_valid(m.content) = 0 THEN m.content
-                            WHEN json_type(m.content) = 'text' THEN json_extract(m.content, '$')
-                            WHEN json_type(m.content) = 'array' THEN COALESCE(
-                              (SELECT group_concat(t, ' ') FROM (SELECT json_extract(m.content, je.fullkey || '.text') AS t
-                                 FROM json_each(m.content) AS je
-                                 WHERE json_type(m.content, je.fullkey || '.text') = 'text'
-                                 ORDER BY je.key)),
-                              '')
-                            ELSE json(m.content)
-                          END
-                        FROM agent_message m
-                        WHERE m.role IN ('user', 'assistant')""");
-                st.execute("DELETE FROM agent_message_search_ctx");
-                st
-                        .execute("""
-                        INSERT INTO agent_message_search_ctx(message_rowid, agent_id, workspace_id, role)
-                        SELECT m.rowid, m.agent_id, s.workspace_id, m.role
-                        FROM agent_message m JOIN agent_session s ON s.id = m.agent_id
-                        WHERE m.role IN ('user', 'assistant')""");
-                db.commit();
-            } catch (SQLException e) {
-                db.rollback();
-                throw e;
-            } finally {
-                db.setAutoCommit(true);
-            }
+            // The message search index is keyed on an explicit search id (0211), which VACUUM keeps:
+            // no rebuild is needed after the rowids renumber.
             return new long[] {before, pragmaLong("page_count"), (System.nanoTime() - started) / 1_000_000};
         } catch (SQLException e) {
             throw new StoreException(e);
