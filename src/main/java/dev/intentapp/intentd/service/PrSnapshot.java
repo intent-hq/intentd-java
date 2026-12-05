@@ -12,6 +12,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.config.SecretStore;
@@ -19,6 +21,7 @@ import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.Pull;
 import dev.intentapp.intentd.service.GitHub.ScError;
+import dev.intentapp.intentd.service.PrOverlap.Listing;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -1171,8 +1174,19 @@ final class PrSnapshot {
             }
         }
         Read read;
+        GitHub gh = GitHub.open(secrets);
+        // The repository's open-PR files listing (shared per repository, see PrOverlap) is read beside
+        // the PR, never after it.
+        var listingRead = new CompletableFuture<Listing>();
+        Thread.ofVirtual().start(() -> {
+            try {
+                listingRead.complete(PrOverlap.listing(gh, owner, repo));
+            } catch (RuntimeException e) {
+                listingRead.complete(null);
+            }
+        });
         try {
-            read = fullRead(GitHub.open(secrets), owner, repo, prNumber);
+            read = fullRead(gh, owner, repo, prNumber);
         } catch (ScError e) {
             throw GitHub.toRpc(e);
         }
@@ -1232,6 +1246,20 @@ final class PrSnapshot {
         }
         out.put("comments", cm);
         out.put("requirements", req);
+        // Presence-detected: other open PRs into the same base that edit this PR's files; absent when the
+        // listing is unknown.
+        if (state.equals("open") || state.equals("draft")) {
+            Listing listing;
+            try {
+                listing = listingRead.get(20, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                listing = null;
+            }
+            var overlaps = listing == null ? null : PrOverlap.compute(listing, prNumber, pr.targetBranch());
+            if (overlaps != null) {
+                out.put("overlappingPrs", overlaps.wire());
+            }
+        }
         return out;
     }
 }

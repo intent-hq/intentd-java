@@ -95,6 +95,16 @@ final class GitHub {
     private final String base;
     private final String token;
 
+    /**
+     * {@code CacheScope}: the authorization context a cached read belongs to
+     * (API base and a token fingerprint, never the token).
+     */
+    String cacheScope() {
+        return base
+                + "|"
+                + (token == null ? "-" : Integer.toHexString(token.hashCode()));
+    }
+
     private GitHub(String base, String token) {
         this.base = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
         this.token = token;

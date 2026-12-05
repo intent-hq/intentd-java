@@ -12,6 +12,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +23,8 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.GitHub.ScError;
+import dev.intentapp.intentd.service.PrOverlap.Listing;
+import dev.intentapp.intentd.service.PrOverlap.Mark;
 import dev.intentapp.intentd.service.PrSnapshot.Read;
 import dev.intentapp.intentd.store.Store;
 
@@ -985,6 +988,7 @@ final class PrMonitors {
         if (!Objects.equals(blockedReasonKnown(old), blocked) && (blocked != null || !recomputing)) {
             changes.add(blocked != null ? "merge blocked: " + blocked : "merge is no longer blocked");
         }
+        changes.addAll(diffOverlappingPrs(o, n));
         return changes;
     }
 
@@ -1177,6 +1181,24 @@ final class PrMonitors {
                 lines.add("in merge queue");
             }
         }
+        if (r.get("overlappingPrs") instanceof List<?> overlaps && !overlaps.isEmpty()) {
+            var shown = new ArrayList<String>();
+            for (Object o : overlaps.subList(0, Math.min(PrOverlap.OVERLAPS_SHOWN, overlaps.size()))) {
+                var m = (Map<?, ?>) o;
+                long files = m.get("sharedFiles") instanceof Number x ? x.longValue() : 0;
+                shown.add("#"
+                        + m.get("number")
+                        + " ("
+                        + files
+                        + " file"
+                        + (files == 1 ? "" : "s")
+                        + ")");
+            }
+            if (overlaps.size() > PrOverlap.OVERLAPS_SHOWN) {
+                shown.add("+" + (overlaps.size() - PrOverlap.OVERLAPS_SHOWN) + " more");
+            }
+            lines.add("overlapping open PRs: " + String.join(", ", shown));
+        }
         if (r.get("mergeBlockedReason") instanceof String reason) {
             lines.add("blocked: " + reason);
         }
@@ -1253,15 +1275,84 @@ final class PrMonitors {
         return r.isEmpty() ? null : (String) r.getFirst().get("name");
     }
 
+    /** {@code OVERLAP_LISTING_TIMEOUT}. */
+    static final long OVERLAP_LISTING_TIMEOUT_SECONDS = 15;
+
+    @SuppressWarnings("unchecked")
     private Map<String, Object> read(String owner, String name, long number,
             Map<String, Object> previous) {
         Read read;
+        GitHub gh = GitHub.open(secrets);
+        var listingRead = new CompletableFuture<Listing>();
+        Thread.ofVirtual().start(() -> {
+            try {
+                listingRead.complete(PrOverlap.listing(gh, owner, name));
+            } catch (RuntimeException e) {
+                listingRead.complete(null);
+            }
+        });
         try {
-            read = PrSnapshot.fullRead(GitHub.open(secrets), owner, name, number);
+            read = PrSnapshot.fullRead(gh, owner, name, number);
         } catch (ScError e) {
             throw GitHub.toRpc(e);
         }
-        return materialize(read, previous, Instant.now());
+        var snap = materialize(read, previous, Instant.now());
+        // Overlapping open PRs (intentd 91c77f0fa): the marks are baseline evidence, read at registration
+        // and on each poll of an open PR. An unknown listing keeps the previous set; a poll keeps every
+        // previous overlap the read cannot rule out (carry).
+        var req = (Map<String, Object>) snap.get("requirements");
+        List<Mark> prevMarks = previous == null || !(previous.get("requirements") instanceof Map<?, ?> pr)
+                ? null
+                : PrOverlap.marksOf(pr.get("overlappingPrs"));
+        List<Mark> marks = prevMarks;
+        String state = String.valueOf(req.get("state"));
+        if (!state.equals("merged") && !state.equals("closed")) {
+            Listing listing;
+            try {
+                listing = listingRead.get(OVERLAP_LISTING_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                listing = null;
+            }
+            var overlaps = listing == null ? null : PrOverlap.compute(listing, number,
+                    read.pr().targetBranch());
+            if (overlaps != null) {
+                marks = previous == null ? overlaps.marks() : PrOverlap.carry(prevMarks, overlaps);
+            }
+        }
+        if (marks != null) {
+            req.put("overlappingPrs", PrOverlap.wireMarks(marks));
+        }
+        return snap;
+    }
+
+    /**
+     * {@code diff_overlapping_prs}: one line per open PR that newly edits this
+     * PR's files (most shared files first, at most three, then a count). Only
+     * PRs new against a known set report: an ending overlap is quiet.
+     */
+    static List<String> diffOverlappingPrs(Map<String, Object> o, Map<String, Object> n) {
+        var before = PrOverlap.marksOf(o.get("overlappingPrs"));
+        var after = PrOverlap.marksOf(n.get("overlappingPrs"));
+        var lines = new ArrayList<String>();
+        if (before == null || after == null) {
+            return lines;
+        }
+        var added = after.stream()
+                         .filter(a -> before.stream().noneMatch(b -> b.number() == a.number()))
+                         .toList();
+        for (var a : added.subList(0, Math.min(PrOverlap.OVERLAPS_SHOWN, added.size()))) {
+            lines.add("new overlapping open PR #"
+                    + a.number()
+                    + " also edits "
+                    + a.sharedFiles()
+                    + " file"
+                    + (a.sharedFiles() == 1 ? "" : "s")
+                    + " this PR edits — rebase onto it, coordinate, or wait before enqueueing");
+        }
+        if (added.size() > PrOverlap.OVERLAPS_SHOWN) {
+            lines.add("+" + (added.size() - PrOverlap.OVERLAPS_SHOWN) + " more new overlapping open PRs");
+        }
+        return lines;
     }
 
     /** {@code pr_monitor_start_op}: register, or re-arm the caller's own monitor. */
