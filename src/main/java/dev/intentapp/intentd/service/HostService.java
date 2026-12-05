@@ -43,6 +43,7 @@ public final class HostService {
         router.register("host.checkGit", (p, c) -> check("git"));
         router.register("host.checkNode", (p, c) -> check("node"));
         router.register("host.checkGh", (p, c) -> check("gh"));
+        router.register("host.checkAuggie", (p, c) -> checkAuggie());
         router.register("host.findBinary", (p, c) -> findBinary(p.raw()));
         router.register("host.toolAvailability", (p, c) -> toolAvailability(p.raw()));
         router.register("host.env", (p, c) -> env());
@@ -712,6 +713,64 @@ public final class HostService {
             out.put("relativePathFromGitRoot", relative);
         }
         return out;
+    }
+
+    // ---- host.checkAuggie -----------------------------------------------------------------------
+
+    /**
+     * {@code host.checkAuggie} ({@code host_ops::check_auggie}): resolution
+     * only, {@code {available, path?}} and never an RPC error. A configured
+     * {@code providers.paths.auggie} that exists wins; then {@code
+     * ~/.augment/bin/auggie}, the {@code ~/.augment/auggie-path} marker (first
+     * non-blank line, absolute, executable) and the enhanced PATH.
+     */
+    Map<String, Object> checkAuggie() {
+        Path found = null;
+        try {
+            found = resolveAuggie(providerPaths().get("auggie"));
+        } catch (RuntimeException e) {
+            // unavailable
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("available", found != null);
+        if (found != null) {
+            out.put("path", found.toString());
+        }
+        return out;
+    }
+
+    static Path resolveAuggie(String configured) {
+        if (configured != null && !configured.strip().isEmpty()) {
+            Path p = Path.of(configured.strip());
+            if (Files.isRegularFile(p) || Files.isSymbolicLink(p)) {
+                return p;
+            }
+        }
+        Path home = ProviderDiscovery.home();
+        if (home != null) {
+            Path managed = home.resolve(".augment")
+                               .resolve("bin")
+                               .resolve("auggie");
+            if (PathUtils.isExecutableFile(managed)) {
+                return managed;
+            }
+            try {
+                for (String line : Files.readAllLines(home.resolve(".augment").resolve("auggie-path"))) {
+                    String t = line.strip();
+                    if (t.isEmpty()) {
+                        continue;
+                    }
+                    Path recorded = Path.of(t);
+                    if (recorded.isAbsolute() && PathUtils.isExecutableFile(recorded)) {
+                        return recorded;
+                    }
+                    break;
+                }
+            } catch (IOException | RuntimeException e) {
+                // no marker
+            }
+        }
+        return ProviderDiscovery.findInDirs(PathUtils.enhancedPathDirs(), "auggie");
     }
 
     // ---- provider discovery ---------------------------------------------------------------------
