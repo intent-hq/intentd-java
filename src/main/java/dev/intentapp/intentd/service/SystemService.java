@@ -259,6 +259,7 @@ public final class SystemService {
                 "workspaceGuestRoles",
                 "invitationAccountSearch",
                 "personalPairing",
+                "authenticatedDevices",
                 "gitlabCheckout",
                 "gitlabCheckoutRepoConfig",
                 "gitlabCheckoutOwnerAvatar",

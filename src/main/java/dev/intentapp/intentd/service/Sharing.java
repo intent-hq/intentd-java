@@ -382,6 +382,13 @@ public final class Sharing {
         if (!access.collaboratorEvents().contains(type) && !(role.equals("member") && access.memberEvents().contains(type))) {
             return false;
         }
+        // authenticatedDevices: a guest sees only its own principal's logical devices.
+        if (role.equals("guest")
+                && type instanceof String t
+                && t.startsWith("client:")
+                && !(event.get("data") instanceof Map<?, ?> d && principal.equals(d.get("principalId")))) {
+            return false;
+        }
         String ws = event.get("workspaceId") instanceof String w ? w : "";
         return ws.isEmpty() || visible(principal, role, ws);
     }

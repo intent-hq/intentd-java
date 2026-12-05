@@ -340,7 +340,9 @@ public final class Clients {
             Channel ch = channels.get(c);
             return ch != null && ch.route(envelope);
         });
-        router.register("client.list", (p, c) -> Map.of("clients", list()));
+        router.register("client.list",
+                (p, c) ->
+                        Map.of("clients", list(c == null ? null : c.principalId())));
         router.register("backends.report",
                 (p, c) -> {
                     // Owner only; the report is keyed by the connection's hello identity.
@@ -504,7 +506,9 @@ public final class Clients {
             if (at == null) {
                 var row = new LinkedHashMap<String, Object>();
                 row.put("clientId", id);
-                row.put("principalId", principal);
+                // The admitted credential's principal (authenticatedDevices); the owner's connections carry none.
+                String admitted = e.connection.principalId();
+                row.put("principalId", admitted != null ? admitted : principal);
                 row.put("login", null);
                 row.put("displayName", null);
                 row.put("avatarUrl", null);
@@ -603,16 +607,18 @@ public final class Clients {
     }
 
     /**
-     * The principal projection of a roster row: the primary principal, role
-     * {@code owner}.
+     * The principal projection of a roster row (authenticatedDevices): its
+     * principal's host role ({@code owner}, {@code member} or {@code guest})
+     * and profile, from the admitted credential, never from hello.
      */
     private void project(Map<String, Object> data) {
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE is_primary = 1"));
+        Object pid = data.get("principalId");
+        var rows = pid instanceof String id ? store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE id = ?", id)) : store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE is_primary = 1"));
         if (rows.isEmpty()) {
             return;
         }
         var r = rows.getFirst();
-        data.put("hostRole", "owner");
+        data.put("hostRole", hostRole(r));
         data.put("login", r.get("login"));
         data.put("displayName", r.get("display_name"));
         data.put("avatarUrl", r.get("avatar_url"));
@@ -620,6 +626,34 @@ public final class Clients {
         if (identity != null) {
             data.put("identity", identity);
         }
+    }
+
+    /** owner (the primary principal), member (a host member) or guest. */
+    private String hostRole(Map<String, Object> principalRow) {
+        if (principalRow.get("is_primary") instanceof Long l && l == 1) {
+            return "owner";
+        }
+        Object id = principalRow.get("id");
+        return store.tx(db -> store.rows(db, "SELECT 1 FROM host_member WHERE principal_id = ?", id)).isEmpty() ? "guest" : "member";
+    }
+
+    /**
+     * {@code client.list}: the roster rows with the principal projection. A
+     * workspace guest ({@code caller} a guest principal) sees only its own
+     * principal's devices; the owner and members see the host roster.
+     */
+    List<Map<String, Object>> list(String caller) {
+        var all = list();
+        if (caller == null) {
+            return all;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM principal WHERE id = ?", caller));
+        if (!rows.isEmpty() && !hostRole(rows.getFirst()).equals("guest")) {
+            return all;
+        }
+        return all.stream()
+                  .filter(r -> caller.equals(r.get("principalId")))
+                  .toList();
     }
 
     /** {@code client.list}: the roster rows with the principal projection. */
