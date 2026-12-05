@@ -462,6 +462,35 @@ public final class Workloads {
     }
 
     /**
+     * The leaf cgroup a {@link #wrap}ped argv runs in, or null (no leaf, or not
+     * wrapped).
+     */
+    public static Path leafOf(List<String> wrapped) {
+        if (wrapped.size() > 5
+                && "/bin/sh".equals(wrapped.get(0))
+                && "intentd-workload".equals(wrapped.get(3))
+                && !"-".equals(wrapped.get(4))) {
+            return Path.of(wrapped.get(4));
+        }
+        return null;
+    }
+
+    /**
+     * {@code memory_limit_reason}: a run that did not succeed and whose leaf saw
+     * an OOM kill ended on the workload memory limit.
+     */
+    public static boolean memoryLimited(boolean success, Path leaf) {
+        if (success || leaf == null) {
+            return false;
+        }
+        Long kills = oomKills(leaf);
+        return kills != null && kills > 0;
+    }
+
+    /** {@code ExitReason::MemoryLimit}'s {@code error} text. */
+    public static final String MEMORY_LIMIT_MESSAGE = "killed: workload memory limit";
+
+    /**
      * Whether {@code program} names an executable (a path, or a name on the
      * daemon's PATH).
      */

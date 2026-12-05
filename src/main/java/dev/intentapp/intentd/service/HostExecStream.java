@@ -129,8 +129,10 @@ final class HostExecStream {
                 throw HostExec.error(HostExec.INVALID_PARAMS, "host.execStream requestId is already active");
             }
             Process proc;
+            var pb = HostExec.command(args, cwd);
+            Path leaf = Workloads.leafOf(pb.command());
             try {
-                proc = HostExec.command(args, cwd).start();
+                proc = pb.start();
             } catch (IOException e) {
                 throw HostExec.error(HostExec.INTERNAL_ERROR, "spawn failed: " + args.command() + ": " + FileService.ioText(e));
             }
@@ -149,7 +151,7 @@ final class HostExecStream {
                     .start(() -> read(ws, id, proc.getErrorStream(), "host:exec:stderr"));
             Thread.ofVirtual()
                     .name("exec-stream-wait")
-                    .start(() -> waitLoop(ws, id, proc, stream, args.timeoutMs(), List.of(readOut, readErr)));
+                    .start(() -> waitLoop(ws, id, proc, stream, args.timeoutMs(), List.of(readOut, readErr), leaf));
         }
         return Map.of("requestId", id);
     }
@@ -187,8 +189,14 @@ final class HostExecStream {
         }
     }
 
-    private void waitLoop(String ws, String id, Process proc,
-                          Stream s, Long timeoutMs, List<Thread> readers) {
+    private void waitLoop(
+            String ws,
+            String id,
+            Process proc,
+            Stream s,
+            Long timeoutMs,
+            List<Thread> readers,
+            Path leaf) {
         long deadline = timeoutMs == null ? Long.MAX_VALUE : System.nanoTime() + timeoutMs * 1_000_000L;
         boolean timedOut = false;
         boolean cancelled = false;
@@ -229,6 +237,9 @@ final class HostExecStream {
         }
         if (cancelled) {
             data.put("cancelled", true);
+        }
+        if (Workloads.memoryLimited(!killed && code == 0, leaf)) {
+            data.put("exitReason", "memoryLimit");
         }
         if (events != null) {
             events.publish("host:exec:exit", ws, data);

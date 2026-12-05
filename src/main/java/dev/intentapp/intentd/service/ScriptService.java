@@ -2173,7 +2173,12 @@ public final class ScriptService {
             m.state.status = "exited";
             long code = terminalExitCode(exit);
             m.state.exitCode = code;
-            m.state.exitReason = null;
+            m.state.exitReason = exit != null && exit.memoryLimit()
+                    ? "memoryLimit"
+                    : null;
+            if (m.state.exitReason != null) {
+                m.state.error = Workloads.MEMORY_LIMIT_MESSAGE;
+            }
             if (code == EXIT_CODE_UNOBSERVABLE) {
                 m.state.error = m.stoppedByUser ? null : EXIT_UNOBSERVABLE_ERROR;
             }

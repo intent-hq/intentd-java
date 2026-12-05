@@ -72,8 +72,13 @@ public final class PtyHost {
     }
 
     /** {@code PtyExit}: an unobservable exit reads as code 1, not observed. */
-    public record Exit(int code, boolean success, boolean observed) {
+    public record Exit(int code, boolean success, boolean observed,
+                       boolean memoryLimit) {
         static final Exit UNOBSERVABLE = new Exit(1, false, false);
+
+        Exit(int code, boolean success, boolean observed) {
+            this(code, success, observed, false);
+        }
     }
 
     /** {@code PtyProcess}: the foreground program and the one before it. */
@@ -123,6 +128,10 @@ public final class PtyHost {
         final Object writeLock = new Object();
         boolean eof;
         Exit exit;
+
+        /** The workload leaf cgroup the process runs in, or null. */
+        Path leaf;
+
         Process process = new Process(null, null);
         Thread reader;
         final AtomicBoolean closed = new AtomicBoolean();
@@ -152,10 +161,10 @@ public final class PtyHost {
                 exit = Exit.UNOBSERVABLE;
             } else if ((status & 0x7f) == 0) {
                 int code = (status >> 8) & 0xff;
-                exit = new Exit(code, code == 0, true);
+                exit = new Exit(code, code == 0, true, Workloads.memoryLimited(code == 0, leaf));
             } else {
                 // Killed by a signal: portable-pty reports code 1.
-                exit = new Exit(1, false, true);
+                exit = new Exit(1, false, true, Workloads.memoryLimited(false, leaf));
             }
             return exit;
         }
@@ -275,6 +284,7 @@ public final class PtyHost {
         argv.add(spec.command);
         argv.addAll(spec.args);
         int pid;
+        Path leafPath = null;
         try {
             String program = searchPath(spec.command, dir, env.get("PATH"));
             if (spec.workload != null) {
@@ -284,6 +294,7 @@ public final class PtyHost {
                 if (wrapped != real) {
                     argv = new ArrayList<>(wrapped);
                     program = "/bin/sh";
+                    leafPath = Workloads.leafOf(wrapped);
                 }
             }
             String slavePath = Native.ttyname(slave);
@@ -301,6 +312,7 @@ public final class PtyHost {
         Native.close(slave);
         String cwd = spec.cwd != null ? spec.cwd : System.getProperty("user.dir");
         var session = new Session(spec, cwd, pid, master);
+        session.leaf = leafPath;
         session.reader = Thread.ofPlatform()
                 .daemon()
                 .name("pty-reader-" + pid)

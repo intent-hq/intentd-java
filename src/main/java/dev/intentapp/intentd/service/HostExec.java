@@ -238,6 +238,7 @@ public final class HostExec {
     Map<String, Object> run(Args a) {
         Path cwd = prepare(a);
         var pb = command(a, cwd);
+        Path leaf = Workloads.leafOf(pb.command());
         pb.redirectInput(Redirect.from(new File("/dev/null")));
         Process proc;
         try {
@@ -279,6 +280,9 @@ public final class HostExec {
         result.put("exitCode", code);
         if (timedOut) {
             result.put("timedOut", true);
+        }
+        if (Workloads.memoryLimited(!timedOut && code == 0, leaf)) {
+            result.put("exitReason", "memoryLimit");
         }
         return result;
     }

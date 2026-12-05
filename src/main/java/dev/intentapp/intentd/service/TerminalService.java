@@ -370,6 +370,9 @@ public final class TerminalService {
                         ? (Object) (long) exit.code()
                         : null);
         data.put("signal", null);
+        if (exit != null && exit.memoryLimit()) {
+            data.put("exitReason", "memoryLimit");
+        }
         events.publish("terminal:exit", ws, data);
     }
 
