@@ -17,8 +17,9 @@ from workersrestartprobe import start, stop  # noqa: E402
 
 
 def texts(conv):
-    return [[m["role"], "".join(b.get("text") or "" for b in m["contentBlocks"] if b.get("type") == "text")[:60]]
-            for m in conv]
+    # A message that waited long in the queue gets a "[SYSTEM NOTE] ... queued at" suffix; it is not compared.
+    return [[m["role"], "".join(b.get("text") or "" for b in m["contentBlocks"] if b.get("type") == "text")
+             .split("\n\n[SYSTEM NOTE]")[0][:60]] for m in conv]
 
 
 def main():
