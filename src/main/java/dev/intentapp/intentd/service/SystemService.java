@@ -354,7 +354,52 @@ public final class SystemService {
         if (extra != null) {
             extra.accept(m);
         }
+        long[] disk = workspacesDisk;
+        if (disk != null) {
+            // Presence-detected: absent until the first sample, never null or 0.
+            m.put("workspacesDiskAvailableBytes", disk[0]);
+            m.put("workspacesDiskTotalBytes", disk[1]);
+        }
         return m;
+    }
+
+    /**
+     * The latest {@code (available, total)} sample of the workspaces-root
+     * volume, or null.
+     */
+    private volatile long[] workspacesDisk;
+
+    /**
+     * {@code spawn_workspaces_disk_sampler} (intentd 1f181fe82): one sample
+     * now, then every 30 s, of the volume holding the workspaces root that
+     * {@code workspace.create} provisions under (resolved once at boot), so
+     * {@code system.status} never touches the file system.
+     */
+    public void useWorkspacesRoot(Path root) {
+        if (root == null) {
+            return;
+        }
+        Runnable sample = () -> {
+            var v = StorageService.sampleVolume(root);
+            workspacesDisk = v == null ? null : new long[] {v.available(), v.total()};
+        };
+        sample.run();
+        Thread.ofVirtual()
+                .name("workspaces-disk-sampler")
+                .start(() -> {
+                    while (true) {
+                        try {
+                            Thread.sleep(30_000);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                        try {
+                            sample.run();
+                        } catch (RuntimeException e) {
+                            // keep the last sample
+                        }
+                    }
+                });
     }
 
     private static String osArch() {

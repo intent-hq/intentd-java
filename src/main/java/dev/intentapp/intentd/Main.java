@@ -383,6 +383,8 @@ public final class Main {
             }
             agents.startIdleReaper();
             system.useStatusExtras(agents::memoryStatus);
+            // Workspaces-root disk fields of system.status, from a 30 s sampler (root resolved at boot).
+            system.useWorkspacesRoot(workspaces.provisioningParent());
             var executor = new Executor(store, agents, settings, cert, wss);
             executor.useDataDir(dataDir.toAbsolutePath());
             executor.register(router);

@@ -916,6 +916,18 @@ public final class WorkspaceService {
         return bootRoot;
     }
 
+    /**
+     * {@code try_workspaces_provisioning_parent}: the root {@code
+     * workspace.create} provisions under, or null.
+     */
+    public Path provisioningParent() {
+        try {
+            return workspacesParent();
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     Path workspacesParent() {
         String location = setting("workspace.worktreesLocation") instanceof String s ? s.strip() : "";
         if (rootPinned || location.isEmpty()) {
