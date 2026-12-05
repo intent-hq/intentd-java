@@ -353,6 +353,7 @@ public final class RemoteAgents implements RemoteHost {
      * acknowledged). A machine below protocol 9 gets a plain stop.
      */
     public void finalStop(String agentId, String reason) {
+        setupTails.remove(agentId);
         var rows = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", agentId));
         if (rows.isEmpty()) {
             return;
@@ -1221,6 +1222,85 @@ public final class RemoteAgents implements RemoteHost {
             out.put("cloudStart", Map.of("step", step));
         }
         return out;
+    }
+
+    /**
+     * The output a remote agent's setup is kept with ({@code
+     * SETUP_OUTPUT_TAIL_BYTES}).
+     */
+    static final int SETUP_OUTPUT_TAIL_CHARS = 256 * 1024;
+
+    /** While output arrives, {@code agent:updated} goes out at most this often. */
+    static final long SETUP_OUTPUT_PUBLISH_EVERY_MS = 2_000;
+
+    /** One agent's kept setup output ({@code SetupTail}). */
+    private static final class SetupTail {
+        final StringBuilder text = new StringBuilder();
+        boolean truncated;
+        long publishedAt = -1;
+    }
+
+    private final Map<String, SetupTail> setupTails = new ConcurrentHashMap<>();
+
+    /**
+     * {@code Shared::setup_output}: keep a {@code setupOutput} of an agent
+     * placed on {@code machineId} (seq 0 starts the output over), cut to the
+     * newest 256 KiB, and announce it with {@code agent:updated} at most every
+     * 2 s. Output for an agent not placed there is dropped.
+     */
+    void setupOutput(String machineId, String agentId, long seq,
+                     String data) {
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ? AND node_id = ?",
+                agentId, machineId));
+        if (rows.isEmpty()) {
+            return;
+        }
+        boolean publish;
+        var tail = setupTails.computeIfAbsent(agentId, k -> new SetupTail());
+        synchronized (tail) {
+            if (seq == 0) {
+                tail.text.setLength(0);
+                tail.truncated = false;
+            }
+            tail.text.append(data);
+            byte[] bytes = tail.text.toString().getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > SETUP_OUTPUT_TAIL_CHARS) {
+                int cut = bytes.length - SETUP_OUTPUT_TAIL_CHARS;
+                while (cut < bytes.length && (bytes[cut] & 0xC0) == 0x80) {
+                    cut++;
+                }
+                String kept = new String(bytes, cut, bytes.length - cut, StandardCharsets.UTF_8);
+                tail.text.setLength(0);
+                tail.text.append(kept);
+                tail.truncated = true;
+            }
+            long now = System.nanoTime() / 1_000_000;
+            publish = tail.publishedAt < 0 || now - tail.publishedAt >= SETUP_OUTPUT_PUBLISH_EVERY_MS;
+            if (publish) {
+                tail.publishedAt = now;
+            }
+        }
+        if (publish) {
+            agentUpdated((String) rows.getFirst().get("workspace_id"), agentId);
+        }
+    }
+
+    /**
+     * The detail-read overlay of {@code agent.get}: the kept setup output on
+     * {@code setup} ({@code output}, {@code outputTruncated}).
+     */
+    @SuppressWarnings("unchecked")
+    void overlaySetupOutput(Map<String, Object> lite, String agentId) {
+        var tail = setupTails.get(agentId);
+        if (tail == null || !(lite.get("setup") instanceof Map<?, ?> setup)) {
+            return;
+        }
+        var copy = new LinkedHashMap<>((Map<String, Object>) setup);
+        synchronized (tail) {
+            copy.put("output", tail.text.toString());
+            copy.put("outputTruncated", tail.truncated);
+        }
+        lite.put("setup", copy);
     }
 
     private void agentUpdated(String ws, String agentId) {
@@ -3554,7 +3634,14 @@ public final class RemoteAgents implements RemoteHost {
                     if (l.protocol < PREPARED_CHECKOUT_PROTOCOL) {
                         l.close(1008, "node-link-protocol");
                     }
-                    // The output tail is not kept in this port (agent detail reads have no setup output).
+                    if (frame.get("agentId") instanceof String agentId) {
+                        setupOutput(
+                                machineId,
+                                agentId,
+                                frame.get("seq") instanceof Number n ? n.longValue() : 0L,
+                                frame.get("data") instanceof String d ? d : "");
+                    }
+                    // A home's setup output is not kept (workspace.get carries none in this port).
                 }
                 case "scriptStarted", "scriptOutput", "scriptExited" -> {
                     var ms = machineScripts;

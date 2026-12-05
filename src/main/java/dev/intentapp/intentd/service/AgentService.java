@@ -6555,7 +6555,11 @@ public final class AgentService {
             throw RpcException.notFound("Agent not found");
         }
         var out = new LinkedHashMap<String, Object>();
-        out.put("agent", liteOf(rows.getFirst()));
+        var lite = liteOf(rows.getFirst());
+        if (remoteAgents != null) {
+            remoteAgents.overlaySetupOutput(lite, id);
+        }
+        out.put("agent", lite);
         return out;
     }
 
