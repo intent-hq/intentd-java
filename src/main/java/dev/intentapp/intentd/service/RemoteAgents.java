@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -12,9 +13,11 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -3707,9 +3710,8 @@ public final class RemoteAgents implements RemoteHost {
             var bindings = new AgentBindings(agents.runtime, session).features(agents.runtime.sessionFeatures(session));
             try {
                 Object value = CallerAgent.runAs(session.id, () -> bindings.dispatch(method, args));
-                if (method.equals(RemoteRouting.GIT_ROOTS_METHOD) && value instanceof List<?>) {
-                    // Only submodules carried in the agent's pins exist on its machine; pins are not ported, so none.
-                    value = new ArrayList<>();
+                if (method.equals(RemoteRouting.GIT_ROOTS_METHOD) && value instanceof List<?> rootRows) {
+                    value = machineRoots(session.id, session.workspaceId, rootRows);
                 }
                 var ok = new LinkedHashMap<String, Object>();
                 ok.put("ok", value);
@@ -3719,6 +3721,63 @@ public final class RemoteAgents implements RemoteHost {
             } catch (RpcException e) {
                 return refusal(CALL_FAILED, AgentBindings.errorText(e));
             }
+        }
+
+        /**
+         * {@code machine_roots}: head's {@code git.listRoots} rows as the
+         * agent's machine has them: only the submodules carried in the agent's
+         * pins, each with its path relative to the checkout and without head's
+         * branch (the machine resolves both). Every other root is on the
+         * backend only (intent-hq/intent#8692).
+         */
+        private List<Object> machineRoots(String agentId, String workspaceId, List<?> rows) {
+            var pins = new HashSet<String>();
+            var rec = store.tx(db -> store.rows(db, "SELECT pins_json FROM remote_agent WHERE agent_id = ?", agentId));
+            if (!rec.isEmpty() && rec.getFirst().get("pins_json") instanceof String pj && Json.parse(pj) instanceof List<?> list) {
+                for (Object o : list) {
+                    if (o instanceof Map<?, ?> pin && pin.get("path") instanceof String path) {
+                        pins.add(path);
+                    }
+                }
+            }
+            var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElse(null);
+            Path checkout = w == null ? null : GitService.worktreePath(w);
+            var out = new ArrayList<Object>();
+            if (checkout == null) {
+                return out;
+            }
+            Path canonical;
+            try {
+                canonical = checkout.toRealPath();
+            } catch (IOException e) {
+                canonical = null;
+            }
+            for (Object row : rows) {
+                if (!(row instanceof Map<?, ?> r) || !(r.get("path") instanceof String raw)) {
+                    continue;
+                }
+                Path path = Path.of(raw);
+                Path rel = null;
+                for (Path base : Arrays.asList(checkout, canonical)) {
+                    if (base != null && path.startsWith(base)) {
+                        rel = base.relativize(path);
+                        break;
+                    }
+                }
+                if (rel == null) {
+                    continue;
+                }
+                String relText = rel.toString().replace(File.separatorChar, '/');
+                if (!pins.contains(relText)) {
+                    continue;
+                }
+                var fields = new LinkedHashMap<String, Object>();
+                r.forEach((k, v) -> fields.put(String.valueOf(k), v));
+                fields.put("path", relText);
+                fields.remove("branch");
+                out.add(fields);
+            }
+            return out;
         }
 
         private synchronized void ingest(NodeLink l, Map<String, Object> record) {
