@@ -1331,6 +1331,73 @@ public final class ScriptService {
 
     private final Map<String, ReentrantLock> definitionLocks = new ConcurrentHashMap<>();
     private final Set<String> closing = ConcurrentHashMap.newKeySet();
+
+    /**
+     * Released closing holds ({@code ScriptLocks.closing} counts): a storage
+     * deletion refuses launches in the workspace while it removes a folder.
+     */
+    private final ConcurrentHashMap<String, Integer> closingHolds = new ConcurrentHashMap<>();
+
+    /**
+     * Whether launches in {@code ws} are refused: deleted, retired, or held by
+     * a storage deletion.
+     */
+    boolean isClosing(String ws) {
+        return closing.contains(ws) || closingHolds.getOrDefault(ws, 0) > 0;
+    }
+
+    /**
+     * {@code workspace_has_live_scripts}: a live or admitted script, local or
+     * on a machine.
+     */
+    public boolean workspaceHasLiveScripts(String ws) {
+        for (var e : List.copyOf(scripts.entrySet())) {
+            if (e.getKey()
+                 .getFirst()
+                 .equals(ws)) {
+                if (live(e.getValue())) {
+                    return true;
+                }
+                var hook = machineRuns;
+                if (hook != null && !hook.apply(ws, e.getKey().get(1)).isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code try_guard_no_running_scripts}: refuse launches in {@code ws} and
+     * confirm none is live; null (hold released) when one is. Closing the
+     * returned guard releases the hold.
+     */
+    public AutoCloseable tryGuardNoRunningScripts(String ws) {
+        closingHolds.merge(ws, 1, Integer::sum);
+        AutoCloseable release = () -> closingHolds.computeIfPresent(ws, (k, v) -> v <= 1 ? null : v - 1);
+        for (var e : List.copyOf(scripts.entrySet())) {
+            if (!e.getKey()
+                  .getFirst()
+                  .equals(ws)) {
+                continue;
+            }
+            ReentrantLock lock = definitionLock(e.getKey().get(1));
+            lock.lock();
+            boolean isLive;
+            try {
+                isLive = live(e.getValue());
+            } finally {
+                lock.unlock();
+            }
+            var hook = machineRuns;
+            if (isLive || hook != null && !hook.apply(ws, e.getKey().get(1)).isEmpty()) {
+                closingHolds.computeIfPresent(ws, (k, v) -> v <= 1 ? null : v - 1);
+                return null;
+            }
+        }
+        return release;
+    }
+
     private final Map<Long, Writer> sinks = new ConcurrentHashMap<>();
 
     private ReentrantLock definitionLock(String id) {
@@ -1552,7 +1619,7 @@ public final class ScriptService {
 
     /** {@code require_launch_open_locked}. */
     private void requireLaunchOpen(String ws) {
-        if (closing.contains(ws)) {
+        if (isClosing(ws)) {
             throw RpcException.notFound("not found: workspace " + ws);
         }
         files.refuseIfRetired(ws);
@@ -1677,7 +1744,7 @@ public final class ScriptService {
     /** {@code prepare_admission}: caller holds the definition lock. */
     private void prepareAdmission(String ws, String id, boolean restart,
             Map<String, Object> startedBy) {
-        if (closing.contains(ws)) {
+        if (isClosing(ws)) {
             throw RpcException.notFound("not found: workspace " + ws);
         }
         files.refuseIfRetired(ws);
@@ -1980,7 +2047,7 @@ public final class ScriptService {
         var spec = buildSpec(ws, def, cwd);
         Writer writer = null;
         long base = 0;
-        if (run != null && !closing.contains(ws)) {
+        if (run != null && !isClosing(ws)) {
             writer = output.openWriter(ws, id, run, outputCap());
             base = writer.end();
             Writer w = writer;
@@ -2310,7 +2377,7 @@ public final class ScriptService {
                 releasePty(ptyId);
                 return;
             }
-            if (flags.stoppedByUser() || !def.mode().equals("service") || closing.contains(ws)) {
+            if (flags.stoppedByUser() || !def.mode().equals("service") || isClosing(ws)) {
                 queueSettlement(ws, id, generation);
                 break;
             }
@@ -2345,7 +2412,7 @@ public final class ScriptService {
                 if (scripts.get(key(ws, id)) != m || m.generation != generation) {
                     return;
                 }
-                if (m.stoppedByUser || closing.contains(ws)) {
+                if (m.stoppedByUser || isClosing(ws)) {
                     break;
                 }
             }
@@ -2734,7 +2801,7 @@ public final class ScriptService {
                            || m.runId != null
                            || m.pendingResult != null;
             }
-            if (mayWrite || closing.contains(ws)) {
+            if (mayWrite || isClosing(ws)) {
                 requireLaunchOpen(ws);
             }
             finishPreviousLocked(ws, id);

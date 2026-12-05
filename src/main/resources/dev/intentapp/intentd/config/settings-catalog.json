@@ -835,6 +835,68 @@
   "proposable": false
  },
  {
+  "path": "storage.autoCleanupEnabled",
+  "label": "Proactive disk cleanup",
+  "description": "Automatically delete prioritized temporary artifacts when disk space is low or predicted to run out",
+  "category": "storage",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": true
+ },
+ {
+  "path": "storage.lowSpaceThresholdGb",
+  "label": "Low-space threshold (GiB)",
+  "description": "Trigger proactive cleanup when available disk space falls below this limit",
+  "category": "storage",
+  "type": "number",
+  "min": 1.0,
+  "max": 500.0,
+  "defaultValue": 10.0,
+  "proposable": true
+ },
+ {
+  "path": "storage.targetFreeSpaceGb",
+  "label": "Target free space (GiB)",
+  "description": "Stop proactive cleanup once available disk space reaches this target",
+  "category": "storage",
+  "type": "number",
+  "min": 2.0,
+  "max": 1000.0,
+  "defaultValue": 20.0,
+  "proposable": true
+ },
+ {
+  "path": "storage.predictHorizonHours",
+  "label": "Predictive horizon (hours)",
+  "description": "Trigger proactive cleanup when the current consumption rate predicts running out of disk within this window",
+  "category": "storage",
+  "type": "number",
+  "min": 1.0,
+  "max": 168.0,
+  "defaultValue": 4.0,
+  "proposable": true
+ },
+ {
+  "path": "storage.idleArtifactAgeHours",
+  "label": "Idle build artifact age (hours)",
+  "description": "Minimum idle time before untracked build artifacts in non-archived workspaces become eligible for cleanup",
+  "category": "storage",
+  "type": "number",
+  "min": 1.0,
+  "max": 720.0,
+  "defaultValue": 24.0,
+  "proposable": true
+ },
+ {
+  "path": "storage.autoCleanupIncludeArchivedWorkspaces",
+  "label": "Auto-retire clean archived workspaces",
+  "description": "Allow proactive cleanup to also retire clean archived workspaces when caches and build artifacts are not enough",
+  "category": "storage",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": true
+ },
+ {
   "path": "workspaces.root",
   "label": "Workspaces root",
   "description": "Root directory for workspaces",

@@ -68,6 +68,7 @@ import dev.intentapp.intentd.service.SetupService;
 import dev.intentapp.intentd.service.Sharing;
 import dev.intentapp.intentd.service.SkillService;
 import dev.intentapp.intentd.service.SpecialistService;
+import dev.intentapp.intentd.service.StorageService;
 import dev.intentapp.intentd.service.SuspendTracker;
 import dev.intentapp.intentd.service.SystemService;
 import dev.intentapp.intentd.service.TaskPush;
@@ -296,6 +297,10 @@ public final class Main {
             settings.register(router);
             workspaces.useSettings(settings);
             new RulesService(store, settings).register(router);
+            // Disk monitoring and prioritized cleanup (storage.*, intentd fe875285d).
+            var storage = new StorageService(store, events, settings, workspaces, scripts, dataDir);
+            storage.register(router);
+            storage.startMonitor();
             var providers = new ProviderService(dataDir, secrets, events);
             settings.onReferenceCheck(changes -> providers.validateSettingsReferences(changes, settings.effective("model.providerDefaults"), settings.effective("providers.fastMode")));
             providers.useSettings(settings);

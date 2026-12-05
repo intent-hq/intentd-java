@@ -2261,6 +2261,26 @@
    "reason": "Usage counters."
   },
   {
+   "method": "storage.delete",
+   "class": "mutation",
+   "reason": "Deletes Intent-managed folders from the disk."
+  },
+  {
+   "method": "storage.runCleanup",
+   "class": "mutation",
+   "reason": "Runs a disk cleanup pass that deletes folders."
+  },
+  {
+   "method": "storage.scan",
+   "class": "mutation",
+   "reason": "Starts a background disk scan."
+  },
+  {
+   "method": "storage.status",
+   "class": "read",
+   "reason": "Disk usage, rate and reclaimable folders."
+  },
+  {
    "method": "system.capabilities",
    "class": "read",
    "reason": "Daemon capability flags."
