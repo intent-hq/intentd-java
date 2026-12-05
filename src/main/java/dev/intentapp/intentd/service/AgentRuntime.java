@@ -4865,6 +4865,40 @@ final class AgentRuntime {
         }
     }
 
+    /**
+     * {@code IdleTurnFields}: the fields only a turn end knows, kept with a
+     * skipped idle so the queue-retraction rebuild can stamp them back.
+     */
+    static final List<String> IDLE_TURN_FIELDS = List.of("finishReason", "lastResponseSummary", "silentTailMs", "suspectedTruncated", "emptyWakeResponse");
+
+    /**
+     * {@code idle_payload} for {@code reason: "queue_retraction"} (intentd
+     * bb43d11ce): the rebuilt idle carries the skipped idle's turn fields,
+     * the session's name, flags and report, and the same wait stamps as a
+     * live idle.
+     */
+    Map<String, Object> rebuiltIdle(String agentId, String workspaceId, Map<String, Object> turn) {
+        var idle = new LinkedHashMap<String, Object>();
+        idle.put("agentId", agentId);
+        idle.put("reason", "queue_retraction");
+        idle.put("status", "idle");
+        for (String k : IDLE_TURN_FIELDS) {
+            if (turn != null && turn.get(k) != null && !Boolean.FALSE.equals(turn.get(k))) {
+                idle.put(k, turn.get(k));
+            }
+        }
+        stampSessionSummary(agentId, idle);
+        idle.put("isWaitingForOtherAgents", watches != null && !watches.waitingForParent(agentId).isEmpty());
+        if (hooks != null) {
+            var waitingOnHooks = hooks.waitingOnHooks(agentId);
+            if (!waitingOnHooks.isEmpty()) {
+                idle.put("waitingOnHooks", waitingOnHooks);
+            }
+        }
+        stampIdleWaits(agentId, workspaceId, idle);
+        return idle;
+    }
+
     private void stampSessionSummary(String agentId, Map<String, Object> idle) {
         var fresh = store.tx(db -> store.rows(db, "SELECT name, is_background, notifications_muted, completion_report FROM agent_session WHERE id = ?", agentId));
         if (fresh.isEmpty()) {

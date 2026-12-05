@@ -7,6 +7,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -1001,8 +1002,73 @@ public final class CompletionWatches {
 
     // ---- settlement delivery ------------------------------------------------------------------
 
+    /** {@code interim_skipped_idles}: child → the skipped idle's turn fields. */
+    private final Map<String, Map<String, Object>> skippedIdles = new ConcurrentHashMap<>();
+
+    /**
+     * Events after which a skipped idle may be redelivered: a queue change or
+     * the end of a wait.
+     */
+    private static final Set<String> REDELIVERY_TRIGGERS = Set.of(
+            "agent:queue:updated",
+            "hook:cancelled",
+            "hook:expired",
+            "hook:evicted",
+            "prMonitor:cancelled",
+            "prMonitor:completed",
+            "agent:subscriptions-changed");
+
+    /**
+     * {@code redeliver_completion_after_queue_mutation} (monorepo#1280,
+     * #1281): when an interim-skipped idle is recorded and the agent is no
+     * longer busy or waiting (no ready-to-send queue entry, hook, monitor,
+     * event subscription or outgoing watch), synthesize the real completion:
+     * an {@code agent:idle} with {@code reason: "queue_retraction"}, whose
+     * delivery also seals the agent's open after_all group. A retired agent's
+     * marker is dropped (its own retired event settles the watches).
+     */
+    void redeliverAfterQueueMutation(String child) {
+        if (!skippedIdles.containsKey(child)) {
+            return;
+        }
+        if (runtime.isBusy(child) || runtime.queue.hasReadyToSend(child)) {
+            return;
+        }
+        if (runtime.subscriptions != null && !runtime.subscriptions.waitEntries(child).isEmpty()) {
+            return;
+        }
+        if ((runtime.hooks != null && runtime.hooks.hasActive(child))
+                || (runtime.scriptMonitors != null && runtime.scriptMonitors.hasActive(child))
+                || !waitingForParent(child).isEmpty()) {
+            return;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id, retired_at FROM agent_session WHERE id = ?", child));
+        if (rows.isEmpty() || rows.getFirst().get("retired_at") != null) {
+            skippedIdles.remove(child);
+            return;
+        }
+        var turn = skippedIdles.remove(child);
+        if (turn == null) {
+            return;
+        }
+        String ws = (String) rows.getFirst().get("workspace_id");
+        events.publishAgent("agent:idle", ws, child, runtime.rebuiltIdle(child, ws, turn));
+    }
+
     private void onEvent(Map<String, Object> event) {
         String type = (String) event.get("type");
+        if (REDELIVERY_TRIGGERS.contains(type)) {
+            if (event.get("data") instanceof Map<?, ?> d && d.get("agentId") instanceof String owner && skippedIdles.containsKey(owner)) {
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        redeliverAfterQueueMutation(owner);
+                    } catch (RuntimeException e) {
+                        LOG.log(Level.WARNING, "queue-retraction redelivery for " + owner + " failed: " + e.getMessage());
+                    }
+                });
+            }
+            return;
+        }
         if (!(type.equals("agent:idle")
                 || type.equals("agent:failed")
                 || type.equals("agent:deleted")
@@ -1042,8 +1108,24 @@ public final class CompletionWatches {
         String type = (String) event.get("type");
         var data = (Map<?, ?>) event.get("data");
         if (type.equals("agent:idle") && isWaiting(child, false)) {
+            // monorepo#1280: an interim-skipped idle. A later queue mutation or the end of the last
+            // wait synthesizes the real completion (redeliverAfterQueueMutation); the marker keeps this
+            // idle's turn fields (intentd bb43d11ce). An idle without a reason knows no turn: a stored
+            // copy survives it.
+            var turn = new LinkedHashMap<String, Object>();
+            for (String k : AgentRuntime.IDLE_TURN_FIELDS) {
+                if (data.get(k) != null) {
+                    turn.put(k, data.get(k));
+                }
+            }
+            if (data.get("reason") instanceof String) {
+                skippedIdles.put(child, turn);
+            } else {
+                skippedIdles.putIfAbsent(child, turn);
+            }
             return;
         }
+        skippedIdles.remove(child);
         var session = store.tx(db -> store.rows(db, "SELECT parent_agent_id, name, completion_report, completion_report_timestamp FROM agent_session WHERE id = ?", child));
         String sessionReport = session.isEmpty() ? null : (String) session.getFirst().get("completion_report");
         String sessionReportTs = session.isEmpty() ? null : (String) session.getFirst().get("completion_report_timestamp");
