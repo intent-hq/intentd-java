@@ -1,11 +1,35 @@
 # intentd-java
 
 An experimental Java 25 port of [intentd](https://github.com/intent-hq/intentd), built as a
-GraalVM native image. This is a **thin vertical slice**, not a drop-in replacement: it proves
-that the daemon's transport, envelope and store layers port cleanly and compile to a small,
-fast-starting native binary.
+GraalVM native image. It ports intentd at `038f9949d` (0.11.344) and serves the desktop app
+over the same JSON-RPC protocol; see "Not ported" for the gaps.
+
+## Not ported
+
+The port covers the request methods of intentd at `038f9949d` (0.11.344) except these:
+
+- **Native review** (PROTOCOL change-tracking, "Native review preparation and receipts" and
+  "Commit companion preparation"): the qualified branch of `accept-changes.prepare` /
+  `accept-changes.execute` (requests that carry `review`), `accept-changes.reconcile`,
+  `accept-changes.release`, the private `accept-changes.retired` feed, and the
+  `nativeReview` / `nativeReviewCompanion` capabilities, which are not advertised. GitLab
+  merge requests through native review are therefore unavailable. The app's native review
+  is an opt-in preference (off by default); without it the app uses the ordinary
+  `accept-changes.*` commit, push and pull request flow, which is ported.
+- **Local Whisper**: the daemon behaves as a build without the engine (the `whisper`
+  provider and `voice.whisperModels.*` answer "built without local Whisper"; `localWhisper`
+  is not advertised).
+- **Not in scope**: the Postgres store and orchestrator replicas, node mode, the
+  `intentd-sitter` supervisor, and Windows.
+
+The data directory is not compatible with intentd's: intentd refuses a Java database (it
+has no `_sqlx_migrations` record), and Java transfers name version `0.1.0`, which intentd
+refuses on import.
 
 ## What is ported
+
+The table below records the early slices and is out of date; most areas it lists as
+partial or not ported are now ported.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -34,14 +58,9 @@ fast-starting native binary.
 | Events (§6.1–6.5) | Partial | `events.subscribe` / `events.unsubscribe` with exact and `prefix:*` filters, `workspaceId` scope, `replaceGroup`, `ws-sub-<n>` ids, per-connection lifetime, reply before the first event. Emits `workspace:created` and `note:created/updated/deleted` with intentd's payloads, UUIDv7 ids and the system actor, on both transports. Live delivery is in memory: no replay, no `lossRecovery` (ignored, as on a server without `eventStreamRecovery`); a subscriber more than 4096 events behind loses events |
 | SQLite store | Partial | Same table/column names as `intent-store/migrations/0001_init.sql` for the ported subset |
 
-Not ported (the other ~95%): `/tunnel`, `/invite` and `/node/*` endpoints, principals and multiplayer credentials, the Tailcat tunnel, event persistence and the other event types,
-agents and providers (ACP), PTY/terminals, git and source control, scripts and hooks,
-the rest of tasks,
-MCP, voice, nodes and remote execution, the embedded JS runtime, and the sitter.
-
-`protocolVersion` reports `18.1` (the envelope version this follows) with an empty
-capability map and `server.implementation: "intentd-java"`. Clients that gate on methods
-outside the table above will get `-32601`.
+`client.hello` reports `protocolVersion` `18.1`, `server.implementation: "intentd-java"` and
+intentd's capability map for the ported features (65 flags), without `nativeReview`,
+`nativeReviewCompanion` and `localWhisper`.
 
 ## Build
 
