@@ -3,6 +3,8 @@ package dev.intentapp.intentd.service;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.lang.ProcessBuilder.Redirect;
 import java.lang.System.Logger.Level;
 import java.nio.ByteBuffer;
@@ -39,11 +41,14 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -1273,6 +1278,13 @@ final class MachineRunner {
         volatile List<Object> pins = List.of();
 
         volatile long setupSeq;
+
+        /**
+         * Whether this launch made the checkout (only then does it report fetch
+         * progress).
+         */
+        volatile boolean checkoutFresh = true;
+
         volatile Process setupProcess;
 
         /** The launch's {@code mcpProxies} (nodeProtocol 11) and their listeners. */
@@ -1357,6 +1369,13 @@ final class MachineRunner {
 
         /** {@code launch.forgeFetch.remoteUrl} (nodeProtocol 17), or null. */
         volatile String forgeFetch;
+
+        /**
+         * {@code launch.forgeModules} / {@code forgeFetchModules}: the
+         * {@code (moduleKey, remoteUrl)} of each submodule on GitHub, for
+         * {@link #seedFromForge}.
+         */
+        volatile List<String[]> forgeSeedModules = List.of();
 
         /** The agent's own forge helper socket and its path. */
         volatile Closeable forgeSocket;
@@ -2310,6 +2329,7 @@ final class MachineRunner {
             }
             a.forgeFetch = forgeFetch;
         }
+        a.forgeSeedModules = forgeModules(f.get(a.forge != null ? "forgeModules" : "forgeFetchModules"));
         String model = f.get("model") instanceof String m ? m : null;
         String effort = f.get("reasoningEffort") instanceof String e ? e : null;
         boolean known = "mock".equals(provider) || ProviderService.provider(provider) != null;
@@ -2455,7 +2475,28 @@ final class MachineRunner {
                                     Files.createDirectories(agentDir);
                                     writeState(setupState, "pending");
                                 }
+                                a.setupSeq = 0;
+                                boolean report = spec != null;
+                                Path cache = dir.resolve("cache").resolve(repoKey + ".git");
+                                long before = 0;
+                                long fetchStarted = System.nanoTime();
+                                if (fresh) {
+                                    seedFromForge(a, repoKey, base, spec, report);
+                                    if (report) {
+                                        progress(a, "Fetching the checkout\u2026");
+                                    }
+                                    before = objectBytes(cache);
+                                    fetchStarted = System.nanoTime();
+                                }
                                 a.checkout = checkout(ws, agentId, base, repoKey);
+                                if (fresh && report) {
+                                    progress(a, "Fetched "
+                                            + size(Math.max(0, objectBytes(cache) - before))
+                                            + " from the backend in "
+                                            + (System.nanoTime() - fetchStarted) / 1_000_000_000L
+                                            + "s");
+                                }
+                                a.checkoutFresh = fresh;
                             } catch (IOException | RuntimeException e) {
                                 exited(a, null, CHECKOUT + ": " + e.getMessage());
                                 return;
@@ -2946,14 +2987,17 @@ final class MachineRunner {
             Map<String, Object> spec)
             throws IOException {
         var pins = (List<?>) spec.get("submodules");
-        long seq = 0;
+        long seq = a.setupSeq;
         var done = new ArrayList<String>();
         for (Object o : pins) {
             var pin = (Map<?, ?>) o;
             String path = (String) pin.get("path");
             String key = (String) pin.get("moduleKey");
             String commit = (String) pin.get("commit");
-            setupOutput(a, seq++, "Fetching " + path + "\u2026\n");
+            if (a.checkoutFresh) {
+                // A kept checkout's output is its setup's: only a fresh one reports progress.
+                setupOutput(a, seq++, "Fetching " + path + "\u2026\n");
+            }
             Path cache = dir.resolve("modules").resolve(key + ".git");
             ensureBare(cache);
             var remote = new Remote(ws, agentId, key);
@@ -3259,6 +3303,229 @@ final class MachineRunner {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted");
         }
+    }
+
+    /**
+     * {@code forge::SEED_REF}: GitHub's default branch in a machine cache,
+     * outside every agent's prefix.
+     */
+    static final String SEED_REF = "refs/intent/forge-seed/HEAD";
+
+    /** {@code forge::SEED_TIMEOUT}. */
+    static final long SEED_TIMEOUT_SECONDS = 300;
+
+    /**
+     * {@code forge::GIT_BASE_ENV}: another host than {@code
+     * https://github.com/}; the token is then not offered.
+     */
+    static final String GIT_BASE_ENV = "INTENTD_GITHUB_GIT_BASE_URL";
+
+    /** One setup-output progress line (a launch with a prepared checkout). */
+    private void progress(Hosted a, String line) {
+        setupOutput(a, a.setupSeq++, line + "\n");
+    }
+
+    /**
+     * {@code launch.forgeModules} / {@code forgeFetchModules}: each
+     * {@code {path, moduleKey, remoteUrl}} on GitHub; anything else is
+     * ignored (a machine from before ignores the member).
+     */
+    static List<String[]> forgeModules(Object raw) {
+        var out = new ArrayList<String[]>();
+        if (raw instanceof List<?> list) {
+            for (Object o : list) {
+                if (o instanceof Map<?, ?> m
+                        && m.get("moduleKey") instanceof String key
+                        && m.get("remoteUrl") instanceof String url
+                        && FORGE_REMOTE.matcher(url).matches()) {
+                    out.add(new String[] {key, url});
+                }
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * {@code CheckoutCache::seed} (intentd fec8cc1f1): before a new checkout
+     * fetches from head, fetch GitHub's default branch into each cache (the
+     * superproject's and each pinned submodule's with a GitHub URL) that
+     * lacks the commit it is about to check out, all at once, so head then
+     * sends only what that branch lacks. A failure only means head sends
+     * that repository whole.
+     */
+    private void seedFromForge(Hosted a, String repoKey, String base,
+            Map<String, Object> spec, boolean report) {
+        String url = a.forge != null ? a.forge.get("remoteUrl") : a.forgeFetch;
+        if (url == null) {
+            return;
+        }
+        var wanted = new ArrayList<String[]>();
+        wanted.add(new String[] {dir.resolve("cache")
+                .resolve(repoKey + ".git")
+                .toString(),
+                url, base
+            });
+        if (spec != null && spec.get("submodules") instanceof List<?> pins) {
+            for (Object o : pins) {
+                if (o instanceof Map<?, ?> pin && pin.get("moduleKey") instanceof String key && pin.get("commit") instanceof String commit) {
+                    for (String[] m : a.forgeSeedModules) {
+                        if (m[0].equals(key)) {
+                            wanted.add(new String[] {dir.resolve("modules")
+                                    .resolve(key + ".git")
+                                    .toString(),
+                                    m[1], commit
+                                });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        String token = usableForgeToken(forgeToken) ? forgeToken : null;
+        long started = System.nanoTime();
+        int failed = 0;
+        var fetches = new ArrayList<Future<Boolean>>();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (String[] w : wanted) {
+                Path cache = Path.of(w[0]);
+                if (Files.isDirectory(cache)) {
+                    if (run(cache, gitEnv(), "git", "cat-file", "-e",
+                            w[2] + "^{commit}")
+                            != null) {
+                        continue;
+                    }
+                } else {
+                    try {
+                        ensureBare(cache);
+                    } catch (IOException e) {
+                        System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not create a cache to seed: " + e.getMessage());
+                        failed++;
+                        continue;
+                    }
+                }
+                if (fetches.isEmpty() && report) {
+                    progress(a, "Fetching from GitHub\u2026");
+                }
+                fetches.add(pool.submit(() -> seedFetch(cache, w[1], token)));
+            }
+            int fetched = 0;
+            for (var f : fetches) {
+                try {
+                    if (f.get()) {
+                        fetched++;
+                    } else {
+                        failed++;
+                    }
+                } catch (ExecutionException e) {
+                    failed++;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    failed++;
+                }
+            }
+            if (report && fetched > 0) {
+                progress(a, "Fetched from GitHub in " + (System.nanoTime() - started) / 1_000_000_000L + "s");
+            }
+        }
+        if (report && failed > 0) {
+            progress(a, "Could not fetch from GitHub; fetching it from the backend");
+        }
+    }
+
+    /**
+     * {@code forge::seed}: one bounded fetch of GitHub's default branch into
+     * {@link #SEED_REF}.
+     */
+    private boolean seedFetch(Path cache, String url, String token) {
+        String gitBase = System.getenv(GIT_BASE_ENV);
+        if (gitBase != null && !gitBase.isEmpty()) {
+            url = url.replaceFirst(Pattern.quote("https://github.com/"), Matcher.quoteReplacement(gitBase));
+            token = null;
+        }
+        var argv = new ArrayList<String>(List.of("git", "-C", cache.toString(), "-c", "core.hooksPath=/dev/null"));
+        if (token != null) {
+            argv.addAll(List.of("-c", "credential.https://github.com.helper=", "-c", GitHub.TOKEN_HELPER_CONFIG));
+        }
+        argv.addAll(
+                List.of(
+                        "-c",
+                        "http.lowSpeedLimit=1024",
+                        "-c",
+                        "http.lowSpeedTime=30",
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-recurse-submodules",
+                        "--no-auto-gc",
+                        url,
+                        "+HEAD:" + SEED_REF));
+        try {
+            var pb = new ProcessBuilder(argv)
+                    .directory(cache.toFile())
+                    .redirectErrorStream(true);
+            pb.environment().clear();
+            pb.environment().putAll(gitEnv());
+            if (token != null) {
+                pb.environment().put(GitHub.TOKEN_ENV, token);
+            }
+            Process p = pb.start();
+            var drain = Thread.ofVirtual().start(() -> {
+                try {
+                    p.getInputStream().transferTo(OutputStream.nullOutputStream());
+                } catch (IOException ignored) {
+                    // the process is gone
+                }
+            });
+            if (!p.waitFor(SEED_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not seed a cache from GitHub: the GitHub fetch timed out");
+                return false;
+            }
+            drain.join(1000);
+            if (p.exitValue() != 0) {
+                System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not seed a cache from GitHub: git fetch exited " + p.exitValue());
+                return false;
+            }
+            return true;
+        } catch (IOException e) {
+            System.getLogger("intentd.node-git").log(Level.WARNING, "node git: could not seed a cache from GitHub: " + e.getMessage());
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** The size of {@code cache}'s object store, in bytes. */
+    static long objectBytes(Path cache) {
+        Path objects = cache.resolve("objects");
+        if (!Files.isDirectory(objects)) {
+            return 0;
+        }
+        try (var walk = Files.walk(objects)) {
+            return walk.filter(Files::isRegularFile)
+                       .mapToLong(x -> {
+                           try {
+                               return Files.size(x);
+                           } catch (IOException e) {
+                               return 0;
+                           }
+                       })
+                       .sum();
+        } catch (IOException | UncheckedIOException e) {
+            return 0;
+        }
+    }
+
+    /** {@code checkout::size}: bytes for a progress line. */
+    static String size(long bytes) {
+        long mib = 1L << 20;
+        if (bytes < mib) {
+            return (bytes + 1023) / 1024 + " KiB";
+        }
+        long tenths = bytes * 10 / mib;
+        return tenths / 10 + "." + tenths % 10 + " MiB";
     }
 
     /**
