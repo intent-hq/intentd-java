@@ -884,6 +884,29 @@ final class Homes {
     /** {@code after_bind}: a 19+ bind opens each of the machine's homes again. */
     void afterBind(String nodeId) {
         sendStops(nodeId);
+        // Each terminal it still holds: an ack of its highest received seq (a resize to its size before any
+        // output), so the machine resends the rest, or ends a terminal it lost with node-pty-unknown.
+        for (var e : terminals.entrySet()) {
+            Terminal t = e.getValue();
+            if (!t.nodeId.equals(nodeId)) {
+                continue;
+            }
+            long next;
+            synchronized (t) {
+                next = t.next;
+            }
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("terminalId", e.getKey());
+            if (next > 0) {
+                frame.put("type", "ptyAck");
+                frame.put("seq", next - 1);
+            } else {
+                frame.put("type", "ptyResize");
+                frame.put("cols", (long) t.cols);
+                frame.put("rows", (long) t.rows);
+            }
+            remote.homeSend(nodeId, frame);
+        }
         for (var h : onMachine(nodeId)) {
             // attach_homes: a detached home is attached again; its failing streak goes on until a backup.
             int attached = store.tx(db -> store.exec(db, "UPDATE workspace_home SET state = 'attached', since = ? WHERE workspace_id = ? AND home_id = ? AND state = 'detached'",
@@ -1098,6 +1121,8 @@ final class Homes {
         final long ptyId;
         final PtyHost pty;
         long next;
+        volatile int rows = 24;
+        volatile int cols = 80;
 
         Terminal(String ws, String homeId, String nodeId,
                  long ptyId, PtyHost pty) {
@@ -1137,10 +1162,11 @@ final class Homes {
                 int cols,
                 int rows) {
             var h = get(ws);
-            terminals.put(
-                    terminalId,
-                    new Terminal(ws, h.homeId(), h.nodeId(), ptyId,
-                            pty));
+            var opened = new Terminal(ws, h.homeId(), h.nodeId(), ptyId,
+                    pty);
+            opened.rows = rows;
+            opened.cols = cols;
+            terminals.put(terminalId, opened);
             var frame = new LinkedHashMap<String, Object>();
             frame.put("type", "ptyOpen");
             frame.put("terminalId", terminalId);
@@ -1176,6 +1202,11 @@ final class Homes {
 
         @Override
         public void resize(String terminalId, int rows, int cols) {
+            var t = terminals.get(terminalId);
+            if (t != null) {
+                t.rows = rows;
+                t.cols = cols;
+            }
             quiet(
                     terminalId,
                     Map.of("type", "ptyResize", "terminalId", terminalId, "cols",

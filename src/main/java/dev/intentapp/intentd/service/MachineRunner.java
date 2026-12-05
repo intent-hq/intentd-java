@@ -576,10 +576,46 @@ final class MachineRunner {
     private volatile PtyHost ptys;
 
     /**
-     * Home terminals by the orchestrator's terminalId: the local PTY id and the
-     * next output seq.
+     * Unacknowledged home terminal output kept per terminal (node-link.md
+     * "Terminals on the home").
      */
-    private final Map<String, long[]> homePtys = new ConcurrentHashMap<>();
+    static final long PTY_UNACKED_MAX_BYTES = 4L * 1024 * 1024;
+
+    /**
+     * A home terminal: the local PTY id, the next output seq and the output the
+     * backend has not acknowledged, kept for a resend after a bind (at most
+     * 4 MiB: past that the PTY's reader waits for acks, so the program blocks
+     * instead of losing output).
+     */
+    static final class HomePty {
+        final long ptyId;
+        long nextSeq;
+        final ArrayDeque<Map<String, Object>> unacked = new ArrayDeque<>();
+        final ArrayDeque<Integer> sizes = new ArrayDeque<>();
+        long unackedBytes;
+        boolean closed;
+
+        HomePty(long ptyId) {
+            this.ptyId = ptyId;
+        }
+
+        /** {@code ptyAck}: drop every frame up to {@code seq}. */
+        synchronized void ack(long seq) {
+            while (!unacked.isEmpty() && unacked.peekFirst().get("seq") instanceof Long s && s <= seq) {
+                unacked.pollFirst();
+                unackedBytes -= sizes.pollFirst();
+            }
+            notifyAll();
+        }
+
+        synchronized void close() {
+            closed = true;
+            notifyAll();
+        }
+    }
+
+    /** Home terminals by the orchestrator's terminalId. */
+    private final Map<String, HomePty> homePtys = new ConcurrentHashMap<>();
 
     /** The home of each home terminal. */
     private final Map<String, String> ptyHomes = new ConcurrentHashMap<>();
@@ -603,7 +639,7 @@ final class MachineRunner {
                     var state = homePtys.get(e.getKey());
                     if (state != null) {
                         try {
-                            ptys().signal(state[0], "kill");
+                            ptys().signal(state.ptyId, "kill");
                         } catch (RuntimeException ignored) {
                             // already ending
                         }
@@ -714,8 +750,8 @@ final class MachineRunner {
     /**
      * {@code ptyOpen}: the user's shell (or {@code command}) in the home
      * checkout under this machine's user; each output chunk as a numbered
-     * {@code ptyOutput}, the end as {@code ptyExited}. Port differences: no
-     * resend of unacknowledged output after a bind, no 4 MiB flow control.
+     * {@code ptyOutput} kept until acknowledged (resent after a bind, at most
+     * 4 MiB before the reader waits), the end as {@code ptyExited}.
      */
     @SuppressWarnings("unchecked")
     private void ptyOpen(NodeLink l, Map<String, Object> f) {
@@ -768,17 +804,32 @@ final class MachineRunner {
             l.send(ptyExited(terminalId, null, "node-pty-start-failed: " + e.getMessage()));
             return;
         }
-        long[] state = {id, 0};
+        var state = new HomePty(id);
         homePtys.put(terminalId, state);
         ptyHomes.put(terminalId, h.agentId);
+        // Runs on this PTY's reader: waiting here stops reading the PTY until acks arrive.
         Consumer<Chunk> listener = chunk -> {
             var out = new LinkedHashMap<String, Object>();
             out.put("type", "ptyOutput");
             out.put("terminalId", terminalId);
+            int size = chunk.bytes().length;
             synchronized (state) {
-                out.put("seq", state[1]++);
+                while (!state.closed && !state.unacked.isEmpty() && state.unackedBytes + size > PTY_UNACKED_MAX_BYTES) {
+                    try {
+                        state.wait(1000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                out.put("seq", state.nextSeq++);
+                out.put("data", Base64.getEncoder().encodeToString(chunk.bytes()));
+                if (!state.closed) {
+                    state.unacked.addLast(out);
+                    state.sizes.addLast(size);
+                    state.unackedBytes += size;
+                }
             }
-            out.put("data", Base64.getEncoder().encodeToString(chunk.bytes()));
             var now = link;
             if (now != null) {
                 now.send(out);
@@ -793,9 +844,8 @@ final class MachineRunner {
                 .start(
                         () -> {
                             var exit = pty.waitExit(id, PtyHost.OUTPUT_EOF_WAIT, false);
-                            homePtys.remove(terminalId);
-                            ptyHomes.remove(terminalId);
-                            pty.kill(id);
+                            // The exit goes out before the terminal is forgotten, so a late ptyAck is not
+                            // answered with node-pty-unknown ahead of it.
                             var now = link;
                             if (now != null) {
                                 now.send(
@@ -806,6 +856,10 @@ final class MachineRunner {
                                                         : null,
                                                 null));
                             }
+                            homePtys.remove(terminalId);
+                            ptyHomes.remove(terminalId);
+                            state.close();
+                            pty.kill(id);
                         });
     }
 
@@ -823,12 +877,14 @@ final class MachineRunner {
         var pty = ptys();
         try {
             switch ((String) f.get("type")) {
-                case "ptyInput" -> pty.write(state[0], Base64.getDecoder().decode(String.valueOf(f.get("data"))));
-                case "ptyResize" -> pty.resize(state[0], (int) (long) (Long) f.get("rows"),
+                case "ptyInput" -> pty.write(state.ptyId, Base64.getDecoder().decode(String.valueOf(f.get("data"))));
+                case "ptyResize" -> pty.resize(state.ptyId, (int) (long) (Long) f.get("rows"),
                         (int) (long) (Long) f.get("cols"));
-                case "ptyKill" -> pty.signal(state[0], "kill");
+                case "ptyKill" -> pty.signal(state.ptyId, "kill");
                 default -> {
-                    // ptyAck: output is not kept for a resend in this port.
+                    if (f.get("seq") instanceof Long seq) {
+                        state.ack(seq);
+                    }
                 }
             }
         } catch (RuntimeException e) {
@@ -1900,6 +1956,14 @@ final class MachineRunner {
         ack(ackedSeq);
         for (var r : pending) {
             l.send(r);
+        }
+        // Home terminal output the backend has not acknowledged, in order (it drops a seq it already has).
+        for (var t : homePtys.values()) {
+            synchronized (t) {
+                for (var frame : t.unacked) {
+                    l.send(frame);
+                }
+            }
         }
         var done = new LinkedHashMap<String, Object>();
         done.put("type", "replayComplete");
