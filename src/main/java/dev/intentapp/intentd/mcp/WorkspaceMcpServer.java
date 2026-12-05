@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.js.JsEngine;
 import dev.intentapp.intentd.js.JsEngine.HostError;
@@ -94,6 +95,22 @@ public final class WorkspaceMcpServer {
      * Sets whether this bridge installs {@code ws.agent.machineModels},
      * whatever the daemon serves.
      */
+    /** The frozen {@code ws.note.updateMetadata} sentence harness 3.21 replaces. */
+    static final String FIXED_SPEC_TITLE = " The spec note title is always `Spec` and cannot be changed.";
+
+    static final String RENAMABLE_SPEC_TITLE = " Renaming the spec (id `spec`) changes only its title; it stays the root note.";
+
+    private boolean renamableSpecHelp;
+
+    /**
+     * Harness 3.21's {@code ws.help} (intentd WORKSPACE_API_DOCS_V3_21): the
+     * spec can be renamed.
+     */
+    public WorkspaceMcpServer renamableSpecHelp(boolean on) {
+        this.renamableSpecHelp = on;
+        return this;
+    }
+
     public WorkspaceMcpServer machineModels(boolean on) {
         this.machineModels = on;
         return this;
@@ -553,7 +570,8 @@ public final class WorkspaceMcpServer {
                 if (ns != null && normalizeTopic(ns).equals("workspace") && b.offersSetupRetry()) {
                     text += "\n" + WorkspaceApiDocs.s("bindings/workspace.RETRY_SETUP_HELP");
                 }
-                return v310Docs ? WorkspaceApiDocs.v310Help(text) : text;
+                String help = v310Docs ? WorkspaceApiDocs.v310Help(text) : text;
+                return renamableSpecHelp ? help.replaceFirst(Pattern.quote(FIXED_SPEC_TITLE), RENAMABLE_SPEC_TITLE) : help;
             }
             case "suggest" -> throw new HostError(Suggest.unknownMethodMessage(isChief, f, isSubAgent, args));
             default -> throw new HostError("host: unknown method `help." + rest + "`");

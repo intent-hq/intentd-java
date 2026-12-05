@@ -867,11 +867,9 @@ public final class NoteService {
         NoteRow written = store.tx(
                 db -> {
                     NoteRow cur = store.findNote(db, workspaceId, noteId).orElseThrow(() -> SetContentRules.internal("Note not found: " + noteId));
-                    // intentd's spec has the literal id "spec"; here the spec is the default note.
-                    String newTitle = title != null && !cur.isDefault()
-                            ? title
-                            : cur.title();
-                    boolean changed = (title != null && !cur.isDefault()) || tags != null;
+                    // The spec may be renamed (intentd a96ae9186): callers find it by its fixed id.
+                    String newTitle = title != null ? title : cur.title();
+                    boolean changed = title != null || tags != null;
                     if (!changed) {
                         return null;
                     }

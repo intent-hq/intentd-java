@@ -3434,7 +3434,8 @@ final class MachineRunner {
                 AgentRuntime.v310Docs(a.harnessVersion),
                 WorkspaceMcpServer.defaultTimeout(),
                 () -> bindings)
-                .machineModels(false);
+                .machineModels(false)
+                .renamableSpecHelp(AgentRuntime.renamableSpecHelp(a.harnessVersion));
         McpBridge bridge;
         try {
             bridge = McpBridge.serve(server::handle, McpBridge.effectiveDispatchTimeout(server.timeout()));

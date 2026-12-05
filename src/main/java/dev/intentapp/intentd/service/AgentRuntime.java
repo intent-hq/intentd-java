@@ -2346,8 +2346,16 @@ final class AgentRuntime {
      */
     static boolean v310Docs(String harnessVersion) {
         return List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
-                "3.17", "3.18", "3.19", "3.20")
+                "3.17", "3.18", "3.19", "3.20", "3.21")
                 .contains(harnessVersion);
+    }
+
+    /**
+     * Harness 3.21: {@code ws.help("note")} no longer says the spec title
+     * cannot change (sessions stamped 3.20 and older keep the old text).
+     */
+    static boolean renamableSpecHelp(String harnessVersion) {
+        return "3.21".equals(harnessVersion);
     }
 
     static String bridgeExe() {
@@ -2385,7 +2393,8 @@ final class AgentRuntime {
                 Boolean.TRUE.equals(cfg.get("truncatesToolDescriptions")),
                 v310,
                 WorkspaceMcpServer.defaultTimeout(),
-                () -> bindings);
+                () -> bindings)
+                .renamableSpecHelp(renamableSpecHelp(s.harnessVersion));
         McpBridge bridge;
         try {
             bridge = McpBridge.serve(server::handle, McpBridge.effectiveDispatchTimeout(server.timeout()));
