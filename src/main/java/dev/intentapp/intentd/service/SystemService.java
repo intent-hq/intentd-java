@@ -299,14 +299,20 @@ public final class SystemService {
         // Only daemon-composed sends carry a cross-workspace sender (intentd b4f475614, §5.17).
         capabilities.put("lineageSenderVerified", 1L);
         capabilities.put("startupStatus", 1L);
-        // Daemon-to-daemon remote agents (nodeProtocol 7) and node invite claims. remoteInitialAgent stays off:
-        // workspace.create does not start an initial agent in this port.
+        // Daemon-to-daemon remote agents (nodeProtocol 7) and node invite claims; workspace.create accepts
+        // initialAgent.placement (remoteInitialAgent).
         capabilities.put("remoteMachines", 1L);
+        capabilities.put("remoteInitialAgent", 1L);
         capabilities.put("remoteMachineClaim", 1L);
         capabilities.put("machineOrder", 1L);
         capabilities.put("machineStrategy", 1L);
         capabilities.put("remoteMachineModels", 1L);
         capabilities.put("remoteLinkTraffic", 1L);
+        // Cloud machines (E2B, Northflank and the other providers): several named entries, and the
+        // provider-neutral placement target "cloud".
+        capabilities.put("cloudMachines", 1L);
+        capabilities.put("cloudMachineEntries", 1L);
+        capabilities.put("cloudMachineProviders", 1L);
         capabilities.put("remoteScripts", 1L);
         capabilities.put("remoteAgentSkills", 1L);
         capabilities.put("remoteSetupRetry", 1L);
