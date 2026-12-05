@@ -2810,11 +2810,15 @@ public final class AgentService {
         resourceRead.useContext(repositoryContext);
         resourceRead.register(router);
         new Voice(store, secrets, settings).register(router);
-        new PrRefresh(store, events, secrets).register(router);
+        var prRefresh = new PrRefresh(store, events, secrets);
+        prRefresh.register(router);
         prSnapshot = new PrSnapshot(store, secrets, settings);
         prMonitors = new PrMonitors(store, events, secrets, settings, this);
         prMonitors.register(router);
         prMonitors.start();
+        if (git != null) {
+            new PrSweep(store, events, secrets, prRefresh, prMonitors, git);
+        }
     }
 
     /** accept-changes.* (§5.18). */

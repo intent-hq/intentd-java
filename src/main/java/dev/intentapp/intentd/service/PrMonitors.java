@@ -1999,6 +1999,41 @@ final class PrMonitors {
         }
     }
 
+    /**
+     * {@code nudge_workspace_pr_monitors}: after an agent of the workspace went
+     * idle, poll its active monitors not polled within {@code minAgeSecs}
+     * (never while the forge rate-limit pause holds).
+     */
+    void nudge(String workspaceId, long minAgeSecs) {
+        if (ForgeRateLimit.GATE.paused()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        Instant sweepStart = Instant.now();
+        for (var m : rows("SELECT * FROM pr_monitor WHERE workspace_id = ? AND state = 'active' ORDER BY created_at, monitor_id", workspaceId)) {
+            Long last;
+            synchronized (pollLock) {
+                last = lastPoll.get(m.monitorId());
+            }
+            if (last == null) {
+                Instant polled = m.lastPolledAt() == null ? null : PrSnapshot.parseIso(m.lastPolledAt());
+                last = polled == null ? 0L : polled.toEpochMilli();
+            }
+            if (now - last < minAgeSecs * 1000L) {
+                continue;
+            }
+            synchronized (pollLock) {
+                lastPoll.put(m.monitorId(), now);
+            }
+            synchronized (this) {
+                var fresh = get(m.monitorId());
+                if (fresh != null && fresh.state().equals("active")) {
+                    pollOne(fresh, false, sweepStart);
+                }
+            }
+        }
+    }
+
     boolean debounceElapsed(Row m) {
         Duration window = Duration.ofSeconds(debounceSeconds());
         Instant now = Instant.now();

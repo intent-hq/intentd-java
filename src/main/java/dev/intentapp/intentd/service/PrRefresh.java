@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -15,6 +16,7 @@ import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.Pull;
 import dev.intentapp.intentd.service.GitHub.ScError;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.GitRootRow;
 import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
@@ -181,6 +183,128 @@ final class PrRefresh {
             throw GitHub.toRpc(e);
         }
         return result(wsId, outcome);
+    }
+
+    /**
+     * {@code refresh_git_root_pr_accounted} (without the stale-pool heal): a
+     * registered root's PR linkage by the root's current branch against its
+     * detected repository. A linked PR on another branch unlinks (an unreadable
+     * HEAD never does), a merged or closed one relinks to the open PR of the
+     * branch when there is one, and an unlinked root discovers one. A change
+     * publishes {@code gitRoot:updated}. A rate limit propagates as {@code
+     * ScError}.
+     */
+    String refreshRoot(GitRootRow root) {
+        String owner = root.str("repo_owner");
+        String name = root.str("repo_name");
+        String path = root.str("path");
+        if (owner == null || name == null || path == null) {
+            return "skipped";
+        }
+        var head = GitCli.run(Path.of(path), "symbolic-ref", "--quiet", "--short", "HEAD");
+        String branch = head.ok() ? head.out().strip() : "";
+        GitHub gh = GitHub.open(secrets);
+        String raw = root.str("pull_requests");
+        Long number = root.cols().get("pr_number") instanceof Number n ? n.longValue() : null;
+        Long newNumber = number;
+        String newUrl = root.str("pr_url");
+        String newStatus = root.str("pr_status");
+        boolean changed = false;
+        String outcome;
+        String rateLimited = null;
+        if (number != null) {
+            Pull pr = gh.getPr(owner, name, number);
+            var info = AcceptChanges.prInfo(pr);
+            if (mismatch(pr, branch, null)) {
+                if (pool(raw)
+                        .stream()
+                        .anyMatch(p ->
+                                p instanceof Map<?, ?> m && Long.valueOf(number).equals(numberOf(m.get("number"))))) {
+                    raw = Json.write(AcceptChanges.upsertPrInfo(raw, info));
+                }
+                newNumber = null;
+                newUrl = null;
+                newStatus = null;
+                changed = true;
+                outcome = "unlinked";
+            } else {
+                String before = raw == null ? "[]" : raw;
+                raw = Json.write(AcceptChanges.upsertPrInfo(raw, info));
+                changed |= !raw.equals(before);
+                Pull open = null;
+                String status = (String) info.get("status");
+                if ((status.equals("Merged") || status.equals("Closed")) && !branch.isEmpty()) {
+                    try {
+                        open = discover(gh, owner, name, branch, null,
+                                pr.state().equals("merged") ? number : null);
+                    } catch (ScError e) {
+                        if (e.kind == Kind.RATE_LIMITED) {
+                            rateLimited = e.detail;
+                        }
+                    }
+                }
+                if (open != null) {
+                    var openInfo = AcceptChanges.prInfo(open);
+                    raw = Json.write(AcceptChanges.upsertPrInfo(raw, openInfo));
+                    newNumber = open.number();
+                    newUrl = open.url();
+                    newStatus = (String) openInfo.get("status");
+                    changed = true;
+                    outcome = "linked";
+                } else {
+                    if (!status.equals(newStatus) || !pr.url().equals(newUrl)) {
+                        newStatus = status;
+                        newUrl = pr.url();
+                        changed = true;
+                    }
+                    outcome = "unchanged";
+                }
+            }
+        } else if (branch.isEmpty()) {
+            outcome = "skipped";
+        } else {
+            Pull found = discover(gh, owner, name, branch, null, null);
+            if (found != null) {
+                var info = AcceptChanges.prInfo(found);
+                raw = Json.write(AcceptChanges.upsertPrInfo(raw, info));
+                newNumber = found.number();
+                newUrl = found.url();
+                newStatus = (String) info.get("status");
+                changed = true;
+                outcome = "linked";
+            } else {
+                outcome = "unchanged";
+            }
+        }
+        if (changed) {
+            if (outcome.equals("unchanged") || outcome.equals("skipped")) {
+                outcome = "updated";
+            }
+            String id = root.str("id");
+            Long n = newNumber;
+            String u = newUrl;
+            String st = newStatus;
+            String pool = raw;
+            store.tx(db -> store.exec(db, "UPDATE workspace_git_root SET pr_number = ?, pr_url = ?, pr_status = ?, pull_requests = ?, updated_at = ? WHERE id = ?",
+                    n, u, st, pool, Ids.now(), id));
+            var stored = store.tx(db -> store.findGitRoot(db, id)).orElse(null);
+            if (stored != null) {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("workspaceId", stored.str("workspace_id"));
+                var wire = GitService.gitRootWire(stored);
+                wire.remove("branch");
+                data.put("gitRoot", wire);
+                events.publish("gitRoot:updated", stored.str("workspace_id"), data);
+            }
+        }
+        if (rateLimited != null) {
+            throw new ScError(Kind.RATE_LIMITED, rateLimited);
+        }
+        return outcome;
+    }
+
+    private static Long numberOf(Object v) {
+        return v instanceof Number n ? n.longValue() : null;
     }
 
     private Map<String, Object> result(String wsId, String outcome) {
