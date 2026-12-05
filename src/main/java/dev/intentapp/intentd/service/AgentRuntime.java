@@ -9,9 +9,11 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -72,6 +74,8 @@ import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
+import dev.intentapp.intentd.service.UnslothServers.Endpoint;
+import dev.intentapp.intentd.service.UnslothServers.StartError;
 import dev.intentapp.intentd.service.UsageStats.Cost;
 import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
@@ -1835,9 +1839,66 @@ final class AgentRuntime {
      */
     volatile PtyHost pty;
 
+    /** The daemon-managed Unsloth servers, one per model (PROTOCOL §5.37). */
+    final UnslothServers unsloth = new UnslothServers();
+
+    /**
+     * {@code agents_with_provider}: live local agents whose selection's base
+     * provider is {@code providerId}, with the model each started on.
+     */
+    List<Entry<String, String>> agentsWithProvider(String providerId) {
+        var out = new ArrayList<Entry<String, String>>();
+        live.forEach((id, l) -> {
+            String selection = l.provider;
+            if (selection != null && l.remoteSelection == null) {
+                String base = selection.contains("@") ? selection.substring(0, selection.indexOf('@')) : selection;
+                if (base.equals(providerId)) {
+                    out.add(new SimpleEntry<>(id, l.model));
+                }
+            }
+        });
+        return out;
+    }
+
+    /**
+     * {@code unsloth_agents_by_model}: live unsloth agents per model, leaving
+     * out {@code except}.
+     */
+    Map<String, Integer> unslothAgentsByModel(String except) {
+        var counts = new HashMap<String, Integer>();
+        for (var e : agentsWithProvider("unsloth")) {
+            if (!e.getKey().equals(except) && e.getValue() != null) {
+                counts.merge(e.getValue(), 1, Integer::sum);
+            }
+        }
+        return counts;
+    }
+
+    /**
+     * {@code start_unsloth_idle_reaper}: stop servers no live agent used for 15
+     * minutes.
+     */
+    private void startUnslothIdleReaper() {
+        Thread.ofVirtual()
+                .name("unsloth-idle-reaper")
+                .start(() -> {
+                    while (!shuttingDown) {
+                        try {
+                            Thread.sleep(UnslothServers.IDLE_CHECK_EVERY.toMillis());
+                            unsloth.reapIdle(unslothAgentsByModel(null), System.nanoTime(), UnslothServers.IDLE_STOP_AFTER);
+                        } catch (InterruptedException e) {
+                            return;
+                        } catch (RuntimeException e) {
+                            LOG.warning("unsloth idle check failed: " + e.getMessage());
+                        }
+                    }
+                });
+    }
+
     AgentRuntime(Store store, EventBus events) {
         this.store = store;
         this.events = events;
+        startUnslothIdleReaper();
         TaskWriteService.failureStreak = this::failureStreak;
     }
 
@@ -1928,6 +1989,9 @@ final class AgentRuntime {
 
         /** The adapter advertised {@code _session/steering} at initialize. */
         volatile boolean steerable;
+
+        /** The model the process started with ({@code spawned_model}; null: none). */
+        String model;
     }
 
     static final class Failure extends RuntimeException {
@@ -2236,20 +2300,44 @@ final class AgentRuntime {
         if (profile != null) {
             profile = profile.withApiKeyHome(PathUtils.homeDir());
         }
+        // The unsloth spawn gate: the managed server for the session's model is running and ready
+        // before the child spawns; its endpoint goes into OPENCODE_CONFIG_CONTENT.
+        Endpoint unslothEndpoint = null;
+        String spawnedModel = ProviderLaunch.bareModel(s.model);
+        if ("unsloth".equals(cfg.get("id"))) {
+            if (spawnedModel == null) {
+                deleteQuietly(rulesPath);
+                throw new Failure("invalid params: unsloth provider requires a model (pick one from the unsloth catalog)");
+            }
+            Map<String, Integer> attached = unslothAgentsByModel(s.id);
+            String cliOverride = setting.apply("providers.paths") instanceof Map<?, ?> pm && pm.get("unsloth") instanceof String o && !SkillService.rustTrim(o).isEmpty()
+                    ? o
+                    : null;
+            try {
+                unslothEndpoint = unsloth.ensureEndpoint(spawnedModel, cliOverride, attached,
+                        (level, message) -> publishStatus(s, "launch", message, level.wire, null));
+            } catch (StartError e) {
+                deleteQuietly(rulesPath);
+                throw new Failure(e.display());
+            }
+        }
         AgentMcp mcp = startMcp(s, cfg, Boolean.TRUE.equals(cfg.get("supportsMcpConfig")), Boolean.TRUE.equals(cfg.get("supportsSessionMcpServers")));
         Launch launch;
         try {
-            launch = ProviderLaunch.build(
-                    s.provider,
-                    s.model,
-                    s.reasoningEffort,
-                    cwd,
-                    policy,
-                    setting,
-                    rulesPath == null ? null : rulesPath.toString(),
-                    mcp.configFile() == null ? null : mcp.configFile().toString(),
-                    mcp.envConfig(),
-                    profile);
+            Path rulesForLaunch = rulesPath;
+            ProfileEnv profileForLaunch = profile;
+            launch = ScopedValue.where(ProviderArgs.UNSLOTH_ENDPOINT, unslothEndpoint).call(
+                    () -> ProviderLaunch.build(
+                            s.provider,
+                            s.model,
+                            s.reasoningEffort,
+                            cwd,
+                            policy,
+                            setting,
+                            rulesForLaunch == null ? null : rulesForLaunch.toString(),
+                            mcp.configFile() == null ? null : mcp.configFile().toString(),
+                            mcp.envConfig(),
+                            profileForLaunch));
         } catch (ProviderLaunch.Failure f) {
             deleteQuietly(rulesPath);
             mcp.close();
@@ -2286,6 +2374,7 @@ final class AgentRuntime {
         }
         var l = new Live();
         l.process = p;
+        l.model = spawnedModel;
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 patterns);
         l.conn.onNotification(n -> onNotification(s, l, n));
@@ -5416,6 +5505,11 @@ final class AgentRuntime {
      */
     void shutdown() {
         shuttingDown = true;
+        try {
+            unsloth.shutdown();
+        } catch (RuntimeException e) {
+            LOG.warning("unsloth server shutdown failed: " + e.getMessage());
+        }
         String now = Ids.now();
         // §5.5b: the teardown kills each provider and its workers, so their
         // completion reports never arrive; the restart resume tells the agent.

@@ -121,6 +121,21 @@ final class ProviderLaunch {
     }
 
     /**
+     * The stored model without a {@code provider:} prefix (null when blank or
+     * whitespace).
+     */
+    static String bareModel(String storedModel) {
+        if (storedModel == null) {
+            return null;
+        }
+        int colon = storedModel.indexOf(':');
+        String model = colon >= 0 ? storedModel.substring(colon + 1) : storedModel;
+        return model.isEmpty() || model.chars().anyMatch(Character::isWhitespace)
+                ? null
+                : model;
+    }
+
+    /**
      * Build the launch for a session's provider. {@code rulesFile} is the
      * system prompt file for rules-file / env-config providers.
      */

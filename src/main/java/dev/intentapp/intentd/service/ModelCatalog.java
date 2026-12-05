@@ -599,6 +599,7 @@ public final class ModelCatalog {
                     yield new Fetch(null, provider + ": " + u.getMessage(), u.kind);
                 }
             }
+            case "unsloth" -> UnslothCatalog.fetch();
             case "auggie" -> new Fetch(null, "auggie CLI unavailable or returned no models", null);
             case "dsh" -> ProviderDiscovery.findProviderBinary("dsh", "dsh", pathOverride("dsh")) == null ? Fetch.unavailable("dsh", "dsh binary not found") : Fetch.unavailable("dsh", "model discovery is not available in this daemon yet");
             default -> Fetch.unavailable(provider, "no dynamic model source");

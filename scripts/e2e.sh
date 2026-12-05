@@ -40,6 +40,7 @@ export INTENTD_TEST_LINEAR_API_URL="http://127.0.0.1:$ghport/graphql" LINEAR_API
 export INTENTD_TEST_SENTRY_API_URL="http://127.0.0.1:$ghport/api/0" SENTRY_ORG=acme SENTRY_API_TOKEN=sntrys_e2e
 # voice.transcribe reaches a loopback stub (voiceprobe.py) through the Java-only seam; no real keys.
 export INTENTD_TEST_VOICE_API_URL="http://127.0.0.1:$ghport/voice"
+export INTENTD_TEST_HF_API_BASE="http://127.0.0.1:9"  # Unsloth catalog and quant lookups never reach Hugging Face
 # A machine seeds new checkouts from GitHub: point it at local (here missing) repositories, never github.com.
 export INTENTD_GITHUB_GIT_BASE_URL="$data/forge-git/"
 # storage.* lists and deletes only Intent folders in this scratch temp root, never the host /tmp (Java-only seam).

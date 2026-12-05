@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.logging.Logger;
 
+import dev.intentapp.intentd.service.UnslothServers.Endpoint;
+
 /**
  * intent-providers' {@code args.rs}: a provider's launch arguments (base args,
  * model, quiet, rules file, MCP config, removed tools) and spawn environment
@@ -151,7 +153,59 @@ final class ProviderArgs {
         return out.toString();
     }
 
-    /** {@code build_provider_env_for_spawn} (no Unsloth endpoint). */
+    /**
+     * The managed Unsloth server's endpoint for the spawn being built (unbound:
+     * none).
+     */
+    static final ScopedValue<Endpoint> UNSLOTH_ENDPOINT = ScopedValue.newInstance();
+
+    static final String UNSLOTH_OPENCODE_PROVIDER_ID = "unsloth-studio";
+    static final String UNSLOTH_NPM_PACKAGE = "@ai-sdk/openai-compatible";
+    static final String UNSLOTH_PROVIDER_NAME = "Unsloth (local)";
+
+    /** {@code unsloth_provider_part}: the {@code provider.unsloth-studio} block. */
+    static String unslothProviderPart(Endpoint ep, String effectiveModel) {
+        String display = ep.displayName() != null ? ep.displayName() : ep.modelId();
+        String limit = ep.limitContext() != null && ep.limitOutput() != null
+                ? ",\"limit\":{\"context\":"
+                        + ep.limitContext()
+                        + ",\"output\":"
+                        + ep.limitOutput()
+                        + "}"
+                : "";
+        var models = new StringBuilder("\""
+                + jsonEscape(ep.modelId())
+                + "\":{\"name\":\""
+                + jsonEscape(display)
+                + "\""
+                + limit
+                + "}");
+        if (!effectiveModel.equals(ep.modelId())) {
+            models.append(",\"")
+                  .append(jsonEscape(effectiveModel))
+                  .append("\":{\"name\":\"")
+                  .append(jsonEscape(effectiveModel))
+                  .append("\"}");
+        }
+        return "\"provider\":{\""
+                + UNSLOTH_OPENCODE_PROVIDER_ID
+                + "\":{\"npm\":\""
+                + UNSLOTH_NPM_PACKAGE
+                + "\",\"name\":\""
+                + UNSLOTH_PROVIDER_NAME
+                + "\",\"options\":{\"baseURL\":\""
+                + jsonEscape(ep.baseUrl())
+                + "\",\"apiKey\":\""
+                + jsonEscape(ep.apiKey())
+                + "\"},\"models\":{"
+                + models
+                + "}}}";
+    }
+
+    /**
+     * {@code build_provider_env_for_spawn}; the Unsloth endpoint rides {@link
+     * #UNSLOTH_ENDPOINT}.
+     */
     static TreeMap<String, String> buildEnvForSpawn(Map<String, Object> config, String model, String rulesFile,
             String mcpConfigJson, boolean viaNpx, Long heapCapMb) {
         var env = new TreeMap<String, String>();
@@ -177,7 +231,21 @@ final class ProviderArgs {
                 String sessionModel = model != null && !model.isEmpty() && !model.equals(MODEL_SENTINEL_DEFAULT)
                         ? model
                         : null;
-                if (!"unsloth".equals(id) && sessionModel != null) {
+                if ("unsloth".equals(id)) {
+                    // The managed server's endpoint (build_provider_env_with_unsloth): the
+                    // provider.unsloth-studio block, model / small_model and compaction.
+                    if (UNSLOTH_ENDPOINT.isBound()) {
+                        var ep = UNSLOTH_ENDPOINT.get();
+                        String modelId = sessionModel != null ? sessionModel : ep.modelId();
+                        parts.add(unslothProviderPart(ep, modelId));
+                        String ref = "\"" + UNSLOTH_OPENCODE_PROVIDER_ID + "/" + jsonEscape(modelId) + "\"";
+                        parts.add("\"model\":" + ref);
+                        parts.add("\"small_model\":" + ref);
+                        if (ep.compactionReserved() != null) {
+                            parts.add("\"compaction\":{\"auto\":true,\"reserved\":" + ep.compactionReserved() + "}");
+                        }
+                    }
+                } else if (sessionModel != null) {
                     parts.add("\"model\":\"" + jsonEscape(sessionModel) + "\"");
                 }
                 if (rulesFile != null) {

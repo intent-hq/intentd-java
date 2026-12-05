@@ -63,9 +63,11 @@ import dev.intentapp.intentd.service.CloudStarts.Admitted;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.Pagination.Newest;
 import dev.intentapp.intentd.service.ProviderReturn.State;
+import dev.intentapp.intentd.service.UnslothServers.ServerStatus;
 import dev.intentapp.intentd.service.WorkspaceService.InitialAgents;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
+import dev.intentapp.intentd.store.Store.WorkspaceRow;
 
 /**
  * Agent sessions (intentd {@code agent_ops.rs} / {@code agent_manager.rs}),
@@ -2857,6 +2859,8 @@ public final class AgentService {
         router.register("agent.create", (p, c) -> create(p.raw()));
         router.register("agent.get", (p, c) -> get(p.raw()));
         router.register("agent.list", (p, c) -> list(p.raw()));
+        router.register("unsloth.status", (p, c) -> unslothStatus());
+        router.register("unsloth.stop", (p, c) -> unslothStop(p.raw()));
         router.register("agent.sendMessage",
                 (p, c) -> {
                     refuseLocalAgent(p.raw().get("agentId"), "agent.sendMessage");
@@ -5895,6 +5899,140 @@ public final class AgentService {
     /** The newest interrupt messageId per agent (interrupt_ids). */
     private final Map<String, String> interruptIds = new ConcurrentHashMap<>();
 
+    // ---- Unsloth (PROTOCOL §5.37, §5.5 switch confirmation) -----------------------------------
+
+    static final String CONFIRM_UNSLOTH_SWITCH = "confirmUnslothModelSwitch";
+
+    /** {@code unsloth.status}. */
+    Map<String, Object> unslothStatus() {
+        int attachedCount = runtime.agentsWithProvider("unsloth").size();
+        var byModel = runtime.unslothAgentsByModel(null);
+        var statuses = runtime.unsloth.statuses();
+        var servers = new ArrayList<Object>();
+        for (var st : statuses) {
+            var row = unslothRow(st);
+            row.put("attachedAgentCount", byModel.getOrDefault(st.repoId(), 0));
+            servers.add(row);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        if (statuses.isEmpty()) {
+            out.put("running", false);
+            out.put("attachedAgentCount", attachedCount);
+            out.put("servers", servers);
+            out.put("stopByModel", true);
+            return out;
+        }
+        out.put("running", true);
+        out.putAll(unslothRow(statuses.getFirst()));
+        out.put("attachedAgentCount", attachedCount);
+        out.put("servers", servers);
+        out.put("stopByModel", true);
+        return out;
+    }
+
+    private static LinkedHashMap<String, Object> unslothRow(ServerStatus st) {
+        var row = new LinkedHashMap<String, Object>();
+        row.put("repoId", st.repoId());
+        row.put("port", (long) st.port());
+        row.put("pid", st.pid());
+        row.put("uptimeSecs", st.uptimeSecs());
+        row.put("phase", st.phase());
+        row.put("cpuPercent", st.cpuPercent());
+        row.put("memoryBytes", st.memoryBytes());
+        return row;
+    }
+
+    /**
+     * {@code unsloth.stop}: one model's server, or every server when {@code
+     * repoId} is absent.
+     */
+    Map<String, Object> unslothStop(Map<String, Object> p) {
+        Object repo = p.get("repoId");
+        if (repo != null && !(repo instanceof String)) {
+            throw RpcException.invalidParams("repoId must be a string");
+        }
+        boolean stopped = repo instanceof String r ? runtime.unsloth.stopModel(r) : runtime.unsloth.stopAll();
+        return Map.of("stopped", stopped);
+    }
+
+    /**
+     * {@code admit_unsloth_model_switch}: the metadata to persist without the
+     * confirmation flag, or a -32602 {@code unsloth-model-switch-confirmation-required}
+     * refusal when this user send's turn would stop a server other agents use.
+     */
+    @SuppressWarnings("unchecked")
+    Object admitUnslothModelSwitch(Session s, Object metadata) {
+        boolean confirmed = false;
+        if (metadata instanceof Map<?, ?> m && m.containsKey(CONFIRM_UNSLOTH_SWITCH)) {
+            var rest = new LinkedHashMap<>((Map<String, Object>) m);
+            confirmed = Boolean.TRUE.equals(rest.remove(CONFIRM_UNSLOTH_SWITCH));
+            metadata = rest.isEmpty() ? null : rest;
+        }
+        boolean userOrigin = CallerAgent.id() == null && !(metadata instanceof Map<?, ?> md && md.get("fromAgentId") != null);
+        if (confirmed || !userOrigin) {
+            return metadata;
+        }
+        if (remoteAgents != null && remoteAgents.placed(s.id)) {
+            return metadata;
+        }
+        String selection = s.provider != null && !s.provider.isEmpty()
+                ? s.provider
+                : setting("model.defaultProvider") instanceof String d ? SkillService.rustTrim(d) : null;
+        String base = selection == null
+                ? null
+                : selection.contains("@") ? selection.substring(0, selection.indexOf('@')) : selection;
+        String requested = s.model;
+        if (requested == null || !"unsloth".equals(base)) {
+            return metadata;
+        }
+        var unloaded = runtime.unsloth.planFor(requested, runtime.unslothAgentsByModel(s.id));
+        if (unloaded.isEmpty()) {
+            return metadata;
+        }
+        var agents = new ArrayList<Map<String, Object>>();
+        for (var e : runtime.agentsWithProvider("unsloth")) {
+            if (e.getKey().equals(s.id) || e.getValue() == null || !unloaded.contains(e.getValue())) {
+                continue;
+            }
+            var other = load(e.getKey());
+            if (other == null) {
+                continue;
+            }
+            String title = store.tx(db -> store.findWorkspace(db, other.workspaceId))
+                                .map(WorkspaceRow::title)
+                                .orElse(null);
+            var row = new LinkedHashMap<String, Object>();
+            row.put("agentId", e.getKey());
+            row.put("agentName", other.name);
+            row.put("workspaceId", other.workspaceId);
+            row.put("workspaceTitle", title);
+            agents.add(row);
+        }
+        if (agents.isEmpty()) {
+            return metadata;
+        }
+        agents.sort(Comparator.comparing(a -> (String) a.get("agentId")));
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "unsloth-model-switch-confirmation-required");
+        data.put("currentModel", unloaded.getFirst());
+        data.put("requestedModel", requested);
+        data.put("unloadedModels", unloaded);
+        data.put("agents", agents);
+        int count = agents.size();
+        throw new RpcException(RpcException.INVALID_PARAMS, "starting Unsloth model "
+                + requested
+                + " stops the server for "
+                + String.join(", ", unloaded)
+                + " to free memory, unloading the model for "
+                + count
+                + " other agent"
+                + (count == 1 ? "" : "s")
+                + "; resend with messageMetadata."
+                + CONFIRM_UNSLOTH_SWITCH
+                + " to continue",
+                data);
+    }
+
     Map<String, Object> sendMessage(Map<String, Object> p) {
         String id = requireAgentId(p);
         if (!(p.get("content") instanceof String content)) {
@@ -5918,8 +6056,11 @@ public final class AgentService {
                     : setting("model.defaultProvider") instanceof String d ? SkillService.rustTrim(d) : null;
             providers.ensureSelectable(selection);
         }
+        // A user send that would make a managed Unsloth server unload another agent's model needs
+        // the user's confirmation first (admit_unsloth_model_switch).
+        Object admittedMetadata = admitUnslothModelSwitch(s, p.get("messageMetadata"));
         String messageId = p.get("messageId") instanceof String m ? m : "user-msg-" + UUID.randomUUID();
-        Map<String, Object> metadata = stampPrincipalAttribution(p.get("messageMetadata"));
+        Map<String, Object> metadata = stampPrincipalAttribution(admittedMetadata);
         metadata = stampDirectCorrelation(metadata, messageId);
         Object imageBlocks = p.get("imageBlocks");
         Object fileBlocks = p.get("fileBlocks");
