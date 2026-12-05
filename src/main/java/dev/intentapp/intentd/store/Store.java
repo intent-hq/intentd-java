@@ -1710,6 +1710,22 @@ public final class Store implements AutoCloseable {
             st.execute("PRAGMA journal_mode=WAL");
             st.execute("PRAGMA foreign_keys=ON");
             st.execute("PRAGMA busy_timeout=5000");
+            // intent-hq/intent#10613: SQLite keeps at most 64 MiB of WAL file after it rewinds the log, and a
+            // WAL a previous run left behind is replayed and TRUNCATE-checkpointed once at open (intentd
+            // 16e6647f9, 7dbc36e40). This store has one connection, so no reader starves the automatic
+            // checkpoint.
+            st.execute("PRAGMA journal_size_limit=67108864");
+            Path wal = Path.of(file.toAbsolutePath() + "-wal");
+            try {
+                if (Files.exists(wal) && Files.size(wal) > 0) {
+                    long started = System.nanoTime();
+                    long bytes = Files.size(wal);
+                    st.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                    System.err.println("store: replayed and checkpointed a leftover WAL of " + bytes + " bytes in " + (System.nanoTime() - started) / 1_000_000 + " ms");
+                }
+            } catch (IOException e) {
+                // The automatic checkpoint covers it.
+            }
         }
         migrate();
     }
