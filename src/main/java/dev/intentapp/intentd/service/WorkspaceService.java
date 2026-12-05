@@ -12,6 +12,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -46,6 +48,8 @@ import dev.intentapp.intentd.service.GitClone.Sink;
 import dev.intentapp.intentd.service.GitRemoteUrl.RepoRef;
 import dev.intentapp.intentd.service.PlainFolder.Guard;
 import dev.intentapp.intentd.service.PlainFolder.Target;
+import dev.intentapp.intentd.service.RemoteAgents.Drain;
+import dev.intentapp.intentd.service.RemoteAgents.DrainHold;
 import dev.intentapp.intentd.service.StandaloneWork.RemoteLookup;
 import dev.intentapp.intentd.service.StandaloneWork.RemoteRefCache;
 import dev.intentapp.intentd.store.Store;
@@ -1966,9 +1970,10 @@ public final class WorkspaceService {
             return;
         }
         String reason;
+        String work = "unknown";
         String checkout = nonEmpty(w.str("worktree_path")) != null ? w.str("worktree_path") : w.str("repository_path");
         if (checkout == null) {
-            reason = "local changes could not be evaluated";
+            reason = "work that could not be evaluated";
         } else {
             Path co = Path.of(checkout);
             Path parent = co.getParent();
@@ -1978,16 +1983,114 @@ public final class WorkspaceService {
                     ? parent
                     : co;
             try {
-                var work = StandaloneWork.scan(scanRoot, mergedPrHeads(w), new RemoteLookup(RemoteRefCache.SHARED, purgeGithubToken));
-                reason = work == null ? null : work.kind().text;
+                var found = StandaloneWork.scan(scanRoot, mergedPrHeads(w), new RemoteLookup(RemoteRefCache.SHARED, purgeGithubToken));
+                reason = found == null ? null : found.kind().text;
+                if (found != null) {
+                    work = found.kind()
+                                .name()
+                                .toLowerCase(Locale.ROOT)
+                                .replace('_', '-');
+                }
             } catch (RpcException e) {
                 System.err.println("purge: workspace folder could not be evaluated; kept: " + w.id() + ": " + e.detail());
-                reason = "local changes could not be evaluated";
+                reason = "work that could not be evaluated";
             }
         }
         if (reason != null) {
-            throw RpcException.invalidParams("invalid input: workspace " + w.id() + " cannot be retired: its folder is its own repository and still holds work no remote has (" + reason + "); push or discard it first");
+            // RetireRefused (intentd ce1cb65cd): the refusal sentence with no "invalid input" prefix,
+            // and error.data = {code: "retire-refused", reason: "local-work", work}.
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "retire-refused");
+            data.put("reason", "local-work");
+            data.put("work", work);
+            throw new RpcException(RpcException.INVALID_PARAMS, "workspace " + w.id() + " cannot be retired: its folder is its own repository and still holds work no remote has (" + reason + "); push or discard it first",
+                    data);
         }
+    }
+
+    /**
+     * {@code drain_for_purge}: the remote-agent holds left after the drain
+     * (agent, machine id, machine name, online), empty when every machine
+     * confirmed.
+     */
+    private volatile BiFunction<String, String, List<DrainHold>> purgeDrain;
+
+    void usePurgeDrain(BiFunction<String, String, Drain> drain) {
+        this.purgeDrain = (ws, caller) -> drain.apply(ws, caller).holds();
+    }
+
+    /**
+     * {@code refuse_remote_caller_purge}: a remote agent of a standalone
+     * checkout cannot purge its own workspace (its machine pushes into the
+     * folder and it cannot be stopped mid-call).
+     */
+    private void refuseRemoteCallerPurge(WorkspaceRow ws, String caller) {
+        if (caller == null || !isStandalone(ws)) {
+            return;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ?", caller));
+        if (!rows.isEmpty() && ws.id().equals(rows.getFirst().get("workspace_id"))) {
+            throw RpcException.invalidParams("invalid input: workspace " + ws.id() + " cannot be retired by its own remote agent " + caller + ": its machine pushes into the folder; retire it from the app or another agent");
+        }
+    }
+
+    /**
+     * {@code remote_holds_refusal}: the {@code remote-agents} refusal naming
+     * how many agents on which machines have not confirmed.
+     */
+    static RpcException remoteHoldsRefusal(String id, List<DrainHold> holds) {
+        var machines = new ArrayList<LinkedHashMap<String, Object>>();
+        for (var h : holds) {
+            LinkedHashMap<String, Object> m = null;
+            for (var x : machines) {
+                if (h.machineId().equals(x.get("machineId"))) {
+                    m = x;
+                }
+            }
+            if (m == null) {
+                m = new LinkedHashMap<>();
+                m.put("machineId", h.machineId());
+                m.put("name", h.machineName());
+                m.put("online", h.online());
+                m.put("agents", 0L);
+                machines.add(m);
+            }
+            m.put("agents", (Long) m.get("agents") + 1);
+            m.put("online", (Boolean) m.get("online") && h.online());
+        }
+        long total = 0;
+        boolean anyOffline = false;
+        var on = new ArrayList<String>();
+        for (var m : machines) {
+            long n = (Long) m.get("agents");
+            total += n;
+            boolean isOnline = (Boolean) m.get("online");
+            anyOffline |= !isOnline;
+            on.add(n
+                    + " remote "
+                    + (n == 1 ? "agent" : "agents")
+                    + " on "
+                    + m.get("name")
+                    + (isOnline ? "" : " (offline)"));
+        }
+        String verb = total == 1 ? "has" : "have";
+        String its = total == 1 ? "its" : "their";
+        String advice = anyOffline ? "Retry once the machine is online, or remove the machine." : "Retry in a minute.";
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "retire-refused");
+        data.put("reason", "remote-agents");
+        data.put("machines", machines);
+        return new RpcException(RpcException.INVALID_PARAMS, "workspace "
+                + id
+                + " cannot be retired yet: "
+                + String.join(", ", on)
+                + " "
+                + verb
+                + " not confirmed saving "
+                + its
+                + " work into this folder. "
+                + advice,
+                data);
     }
 
     /**
@@ -2148,7 +2251,8 @@ public final class WorkspaceService {
         if (pendingDeletes.containsKey(id)) {
             throw RpcException.invalidParams("invalid params: workspace " + id + " has a pending delete; cancel it before retiring");
         }
-        refuseStandaloneWork(current);
+        String caller = CallerAgent.id();
+        refuseRemoteCallerPurge(current, caller);
         if (!current.archived()) {
             archive(id);
         }
@@ -2156,6 +2260,19 @@ public final class WorkspaceService {
         if (!fresh.archived()) {
             throw RpcException.invalidParams("invalid input: workspace " + id + " was unarchived while it was being retired");
         }
+        // A standalone checkout IS the workspace's repository: its remote agents' machines push their work
+        // refs into it, so they are drained first (final stops, a bounded wait for the acknowledgements),
+        // then the folder scan sees the refs that push saved. A refusal leaves the workspace archived.
+        if (isStandalone(fresh)) {
+            var drain = purgeDrain;
+            if (drain != null) {
+                var holds = drain.apply(id, caller);
+                if (!holds.isEmpty()) {
+                    throw remoteHoldsRefusal(id, holds);
+                }
+            }
+        }
+        refuseStandaloneWork(fresh);
         String retiredAt = Ids.now();
         var cols = new LinkedHashMap<String, Object>();
         cols.put("status", "Retired");

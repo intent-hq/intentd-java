@@ -14,10 +14,12 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -174,6 +176,7 @@ public final class RemoteAgents implements RemoteHost {
         };
         agents.runtime.remoteHost = this;
         workspaces.onRetire(ws -> finalStopWorkspace(ws, "workspace-retired"));
+        workspaces.usePurgeDrain(this::drainForPurge);
         SkillService.remoteSkills = this::skillsFor;
         workspaces.onDelete(ws -> finalStopWorkspace(ws, "workspace-deleted"));
         agents.remoteAgents = this;
@@ -337,11 +340,163 @@ public final class RemoteAgents implements RemoteHost {
                 .start(() -> sendFinal(row));
     }
 
+    /**
+     * Agents a purge drain already stopped: the retire hook that follows does
+     * not stop them again.
+     */
+    private final Set<String> drainedForRetire = ConcurrentHashMap.newKeySet();
+
     /** A retired or deleted workspace ends every remote agent in it for good. */
     void finalStopWorkspace(String ws, String reason) {
         for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ?", ws))) {
-            finalStop((String) r.get("agent_id"), reason);
+            String id = (String) r.get("agent_id");
+            if ("workspace-retired".equals(reason) && drainedForRetire.remove(id)) {
+                continue;
+            }
+            finalStop(id, reason);
         }
+    }
+
+    /**
+     * {@code RemoteDrainHold}: an agent whose machine has not confirmed its
+     * final stop.
+     */
+    record DrainHold(String agentId, String machineId, String machineName,
+                     boolean online) {}
+
+    /** {@code RemoteDrain}. */
+    record Drain(List<String> stopped, List<DrainHold> holds) {}
+
+    /**
+     * {@code purge_drain::drain}: before a standalone ({@code cow} / {@code
+     * direct}) folder is purged, every remote agent of the workspace (except
+     * {@code caller}) gets a {@code workspace-retired} final stop, and the
+     * purge waits, within the machine removal budget, for the machines'
+     * acknowledgements (sent after the last push into the folder). Only agents
+     * and final stops on a machine's current lease count: a removed machine
+     * or an ended lease can no longer push. What is still pending is a hold.
+     */
+    Drain drainForPurge(String ws, String caller) {
+        var stopped = new ArrayList<String>();
+        var waits = new LinkedHashMap<String, List<String>>();
+        var machines = new HashMap<String, Map<String, Object>>();
+        Function<String, Map<String, Object>> machine = id -> machines.computeIfAbsent(id,
+                k -> {
+                    var rows = store.tx(db -> store.rows(db, "SELECT id, name, lease_id FROM exposed_machine WHERE id = ?", k));
+                    return rows.isEmpty() ? Map.of() : rows.getFirst();
+                });
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, node_id, lease_id FROM remote_agent WHERE workspace_id = ?", ws))) {
+            String agent = (String) r.get("agent_id");
+            if (agent.equals(caller)) {
+                continue;
+            }
+            String machineId = (String) r.get("node_id");
+            var m = machine.apply(machineId);
+            if (m.isEmpty() || !Objects.equals(m.get("lease_id"), r.get("lease_id"))) {
+                continue;
+            }
+            finalStop(agent, "workspace-retired");
+            stopped.add(agent);
+            waits.computeIfAbsent(machineId, k -> new ArrayList<>()).add(agent);
+        }
+        for (var f : store.tx(db -> store.rows(db, "SELECT agent_id, machine_id, lease_id FROM remote_final_stop WHERE workspace_id = ?", ws))) {
+            String machineId = (String) f.get("machine_id");
+            var m = machine.apply(machineId);
+            if (m.isEmpty() || !Objects.equals(m.get("lease_id"), f.get("lease_id"))) {
+                continue;
+            }
+            var agents = waits.computeIfAbsent(machineId, k -> new ArrayList<>());
+            if (!agents.contains((String) f.get("agent_id"))) {
+                agents.add((String) f.get("agent_id"));
+            }
+        }
+        long cap = purgeDrainCapMs();
+        long connectBudget = Math.min(30_000, cap);
+        var unconfirmed = new ConcurrentHashMap<String, String>();
+        var online = new ConcurrentHashMap<String, Boolean>();
+        var threads = new ArrayList<Thread>();
+        for (var e : waits.entrySet()) {
+            String machineId = e.getKey();
+            var agents = e.getValue();
+            threads.add(Thread.ofVirtual()
+                    .name("purge-drain-" + machineId)
+                    .start(
+                            () -> {
+                                long started = System.nanoTime();
+                                var c = connectors.computeIfAbsent(machineId, Connector::new);
+                                boolean connected;
+                                try {
+                                    connected = c.linkWithin(connectBudget);
+                                } catch (RuntimeException ex) {
+                                    connected = false;
+                                }
+                                var pending = new ArrayList<>(agents);
+                                if (connected) {
+                                    var l = c.link;
+                                    long budget = Math.min(cap, l != null && l.protocol >= MachineRunner.FINAL_STOP_PROTOCOL
+                                            ? 90_000
+                                            : 30_000);
+                                    long deadline = started + budget * 1_000_000L;
+                                    while (!pending.isEmpty() && System.nanoTime() < deadline) {
+                                        pending.removeIf(a -> !finalPending(a));
+                                        if (!pending.isEmpty()) {
+                                            try {
+                                                Thread.sleep(100);
+                                            } catch (InterruptedException ex) {
+                                                Thread.currentThread().interrupt();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                var link = c.link;
+                                online.put(machineId, link != null && !link.isClosed());
+                                for (String a : pending) {
+                                    unconfirmed.put(a, machineId);
+                                }
+                            }));
+        }
+        for (var t : threads) {
+            try {
+                t.join();
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        var holds = new ArrayList<DrainHold>();
+        for (var e : waits.entrySet()) {
+            for (String a : e.getValue()) {
+                String machineId = unconfirmed.get(a);
+                if (machineId != null) {
+                    String name = machine.apply(machineId).get("name") instanceof String n && !n.isEmpty()
+                            ? n
+                            : machineId;
+                    holds.add(new DrainHold(a, machineId, name, online.getOrDefault(machineId, false)));
+                }
+            }
+        }
+        for (String a : stopped) {
+            if (holds.stream().noneMatch(h -> h.agentId().equals(a))) {
+                drainedForRetire.add(a);
+            }
+        }
+        return new Drain(stopped, holds);
+    }
+
+    /**
+     * {@code INTENTD_TEST_PURGE_DRAIN_MS}: a Java test seam capping the purge
+     * drain's connect and acknowledgement budgets (30 s and 90 s).
+     */
+    private static long purgeDrainCapMs() {
+        String v = System.getenv("INTENTD_TEST_PURGE_DRAIN_MS");
+        if (v != null) {
+            try {
+                return Math.max(100, Long.parseLong(v.strip()));
+            } catch (NumberFormatException ignored) {
+                // The default.
+            }
+        }
+        return Long.MAX_VALUE;
     }
 
     /**

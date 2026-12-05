@@ -3698,13 +3698,21 @@ final class MachineRunner {
         if (tree == null) {
             return null;
         }
-        var cenv = new LinkedHashMap<String, String>(env);
-        cenv.put("GIT_AUTHOR_NAME", "Intent");
-        cenv.put("GIT_AUTHOR_EMAIL", "noreply@intent.invalid");
-        cenv.put("GIT_COMMITTER_NAME", "Intent");
-        cenv.put("GIT_COMMITTER_EMAIL", "noreply@intent.invalid");
-        String commit = run(workdir, cenv, "git", "commit-tree", tree.strip(),
-                "-p", "HEAD", "-m", "wip");
+        // A clean tree's wip is HEAD itself (intentd node_git push_repository): no new commit, so an idle
+        // agent leaves nothing the remotes do not hold.
+        String headTree = run(workdir, env, "git", "rev-parse", "--verify", "HEAD^{tree}");
+        String commit;
+        if (headTree != null && headTree.strip().equals(tree.strip())) {
+            commit = run(workdir, env, "git", "rev-parse", "--verify", "HEAD^{commit}");
+        } else {
+            var cenv = new LinkedHashMap<String, String>(env);
+            cenv.put("GIT_AUTHOR_NAME", "Intent");
+            cenv.put("GIT_AUTHOR_EMAIL", "noreply@intent.invalid");
+            cenv.put("GIT_COMMITTER_NAME", "Intent");
+            cenv.put("GIT_COMMITTER_EMAIL", "noreply@intent.invalid");
+            commit = run(workdir, cenv, "git", "commit-tree", tree.strip(),
+                    "-p", "HEAD", "-m", "wip");
+        }
         if (commit == null) {
             return null;
         }
