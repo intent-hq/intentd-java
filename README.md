@@ -28,35 +28,28 @@ refuses on import.
 
 ## What is ported
 
-The table below records the early slices and is out of date; most areas it lists as
-partial or not ported are now ported.
+Every request method of the baseline is served except native review (see "Not ported").
+"Ported" means the methods, events and stored data follow intentd; the notes list known
+behavior differences. The full comparison is kept in the workspace's "Rust vs Java intentd:
+differences" report.
 
 | Area | Status | Notes |
 |---|---|---|
-| UDS transport (§1.1) | Ported | Newline-delimited JSON-RPC, 40 MiB inbound cap → `-32600` + close, socket mode `0600`, stale-socket recovery, pipelined requests on virtual threads |
-| Envelope (§3) | Ported | `jsonrpc`/`method`/`id` validation, notifications vs `id: null`, positional params → `{}`, no batch arrays, `-32010` on oversized responses |
-| WSS listener (§1.1–1.3, §2.1–2.3, §4) | Ported | TLS with a self-signed EC P-256 cert (`ws-cert.pem`/`ws-key.pem`, 10 years, SANs for loopback + LAN IPv4, SHA-256 fingerprint), bearer token (header or `?token=`, constant-time, `INTENTD_AUTH_TOKEN` pin), origin allow-list, `/health`, port selection from 5181 with persistence, `INTENTD_TCP_PORT`, loopback always bound, 40 MiB cap → 1009, 30 s ping / 60 s pong reaping, 1001 on shutdown, `--insecure` plain `ws://` |
-| Pairing and settings (§5.12) | Ported | `pairing.getInfo`, `server.pairingInfo`, `server.rotateToken` (UDS-only). `settings.list/get/update/reset` over intentd's 133-entry catalog (verified verbatim against the pinned source; memory bounds computed from this host): the 116 TOML-backed keys in `config.toml` (edited in place like toml_edit, comments kept; pins such as `INTENTD_TCP_PORT` report `origin: "flag"`), secrets in `.secrets.json` (redacted), the rest in SQLite; type / enum / range / whole-day / bare-model validation with intentd's messages; retired paths ignored; one revision bump and `settings:changed` per effective update. Older `config.json` / `secrets.json` are migrated. Listener keys apply live. Not ported: typed-schema checks beyond the definition, forge-token sibling secrets, provider-profile checks |
-| Errors (§9) | Partial | `-32600/-32601/-32602/-32603/-32700/-32001/-32005`; `-32602` always carries `data.code` (`not-found` / `invalid-params`) |
-| `client.hello` (§5.17) | Partial | Mints/persists `clientId`, returns the `server` block. Advertises no capabilities |
-| `system.status`, `system.shutdown` | Partial | Core fields plus `nativeImage`; shutdown is UDS-only |
-| Workspaces (§5.1) | Partial | intentd's full workspace row (schema 10) and `Workspace` wire shape. `workspace.get` (derived `activity`, `lastActivity`, `taskStats`, `agentSummary`, `displayStatus`, `pendingDeleteAt`; the virtual Chief workspace), paged `workspace.list` (keyset `nextToken`, `includeArchived` / `includeRetired`, slim rows), `workspace.update` (intentd's normalisation, double-option clears, label rules, lifecycle delegation, `workspace:updated { changes }`), `archive` / `unarchive`, `markSeen` / `dismissAttention` (`workspace:attention-changed`), `delete` (with `undoDelayMs` up to 60 s) and `cancelDelete`. `workspace.create` makes a row without a repository. Not ported yet: git worktrees and plain folders on create, retire / restore, agents and scripts in the lifecycle, multiplayer membership |
-| `note.list/get/create/update/delete` (§5.2) | Partial | Wire shape of `intent_core::model::Note`; UUIDv4 note ids, unique per workspace, and the spec note's literal id `spec` (schema 3 renames older specs); `rev` + `expectedVersion` → `-32005`; slim projection; line-numbered-content guard; `note.create` `idempotencyKey` replays (workspace-scoped); an unknown `parentId` is accepted and deleting a parent clears its children's `parentId`, as in intentd |
-| `note.updateMetadata`, `note.listTasks` (§5.2) | Partial | `updateMetadata`: title / tags (`opt_tags`: array or comma string), no version, `rev` bump, the spec title is `skipped`. `listTasks`: checkbox rows (`- [ ]`, `* [x]`, `[/]`), task links and agent comments as intentd parses them, paged by line (1,000 / max 2,000) with a row too big for the budget split by `textOffset`. A linked row mirrors its task note's `dependsOn` / `conflictsWith` / `unmetDependsOn` |
-| Note assets (§5.2) | Ported | `note.saveAsset` (supported MIME types, `data:` URL prefix, the `base64` crate's strict decoding and messages, `<base36 millis>-<hash8><ext>` ids with intentd's `DefaultHasher`, `<id>.meta.json` sidecar), `note.readAsset` (`maxBytes` → `truncated` / `totalBytes`), `note.readAssetChunk` (16 MiB window). Unlike intentd, an asset id cannot leave its workspace's assets folder |
-| Line attribution (§5.2.1) | Ported | `note.lineAttribution.load` (bounded by `startLine` / `maxLines` and the read budget, `null` before the first run) and `computeNow`; every content write schedules a 5 s debounced recompute (`INTENTD_LINE_ATTRIBUTION_DEBOUNCE_MS` overrides it) that stores `note_line_attribution` and emits `line-attribution:updated`. intentd's `attribute_lines` over the proven Myers port; a temporary oracle matched Rust on 4,000 random histories |
-| `note.subscribe` / `note.unsubscribe` (§6.9) | Ported | Snapshot+delta channel: ack, seq-0 snapshot = the first `note.list` page (`limit`, `projection`, `maxContentBytes`, `nextToken`), then `subscription.push` deltas per note event with a fresh read (`added` / `updated` / `removedIds`). Shares the `ws-sub-<n>` ids and registry with `events.subscribe`, so `events.unsubscribe` removes it too |
-| Tasks: model, reads, status and relations (§5.4) | Partial | `metadata.task` in intentd's `TaskMetadata` form, with the computed `unmetDependsOn` on note reads; `task.list` (stats over the spec's linked children, `specLinked`, paged with `limit` / `nextToken`), `task.get`, `task.getMyTask`, `task.markAsTask`, `task.setRelations` (self / non-task / cycle / tree checks), `task.updateNoteStatus`, `task.createPrerequisite`; `task:created`, `task:status-changed`, `task:ready-tasks-changed` (intentd's ready set), dependent re-announcements and linked-checkbox materialization. The spec seed is pinned and announced, and `note.list` re-seeds a missing spec. Checkbox writes `task.updateStatus` / `task.update` (a linked line redirects to its task, edge whitespace kept). `@@@task` blocks (`key=` / `dependsOn=` / `conflictsWith=` / `effort=` headers, warnings, title reuse, relation seeding) are converted by `task.convertBlocks` and after every content write (`note.create/update/setContent/add/edit/editLines`). Fixed intentd bugs: fixed-width timestamps, so text order is time order (schema 5 rewrites stored ones); `task.updateNoteStatus` returns the new `rev`; tasks under a plain note (such as the spec) can be ready; a same-status `task.markAsTask` keeps the metadata; a created note's `note:created` comes before its conversion events. `task.subscribe` / `unsubscribe`: note-shaped task rows with `specLinked`, the first 200 in the snapshot, and intentd's stateful delta mapper (spec edits re-send exactly the flipped tasks). Not ported yet: agent-tied task methods, the workspace `displayStatus` recompute |
-| `note.add/edit/editLines` (§5.2) | Partial | intentd's `apply_add` (`end`, `start`, `after:HEADING`, optional heading), `apply_edit` (first exact match) and `apply_edit_lines` (1-based inclusive, loose integers), with their results and messages; edge-trimmed, user-authored version, `note:updated`. `note.edit` falls back to matching `old` in the text without comment-anchor markers and carries the markers into the replacement |
-| Note version history (§5.2) | Ported | `note.listVersions` (bare array) / `getVersion` / `restoreVersion`: one full snapshot per content write (create, content update, restore, the spec at workspace creation) in `note_version` with the note's `rev`, newest 50 kept, system author, cascade on delete. Notes from before this schema start their history at the next content write |
-| Truncated and bounded note reads (§5.2) | Partial | `noteTruncatedRead: 1` and `boundedReads: 1` in `client.hello`. `note.get` takes `maxContentBytes` (the protocol cut rule) and is cut to the 480,000-byte read budget, with `contentTruncated` / `contentBytes` / `contentOffset` / `nextContentOffset`; `contentOffset` reads on. `note.list` is paged (`limit` 200 / max 500, `nextToken` keyset cursor, byte budget, a cut first row). `baseContentBytes` on `note.setContent` and `note.update`, and `content-base-required` for whole-content writes to a note whose default read is cut. `boundedReads` covers the ported reads only; `note.subscribe` is not ported |
-| `note.setContent` (§5.2) | Partial | A stale `expectedVersion` three-way-merges the write onto the current text from the snapshot at that rev (conflicts keep current then incoming text; broken checkbox markers are repaired); no snapshot → the write lands as sent; a future rev → `-32005`. Reduction guard with `confirmReplacement`, quote and `"key": value` unwrapping, truncated/blank refusal, `baseContentBytes` check. The `merge` package ports intentd's `note_merge.rs` and the Myers diff of `similar` 3.2.1 (preflight, heuristics, compaction); a one-time differential test proved them identical to Rust on 60,000 random cases, with mutations to show every part was reached (evidence in the commit message that added it). Comment anchors are re-anchored on every content write (recovered from stored context, else the comment is orphaned). Not ported: the `baseContentBytes` requirement for notes over the read budget |
-| Note primitives (§5.2) | Partial | `primitive.addReference` / `addCli` / `addPatch`: intentd's block JSON, pretty-printed in a `ws-block:<type>` fence and appended like `note.add`. Not ported: `primitive.addAgentAction` (needs agents) |
-| Comments (§5.3, §6.9) | Ported | `comment.add` (exact search, then intentd's plaintext projection and stale-context rescue; `<!--anchor:<id>:start/end-->` markers in the note; phantom-marker scrub; `commentId`; `idempotencyKey`), `comment.list` (filters, `includeComments`, paged in activity rounds), `comment.getThread`, `comment.respond`, `comment.resolveThread`, `comment.delete`, `comment.subscribe` / `unsubscribe`; `comment:added/deleted/resolved`. A one-time differential test proved the anchor code identical to Rust on 123,000 random cases, with 19 of 19 mutations caught. Unlike intentd, `getThread` / `resolveThread` read only the caller's workspace, and the channel re-reads a thread on `comment:resolved` |
-| Search (§5.15) | Partial | `search.notes`: intentd's `note_fts` index (FTS5 porter unicode61, trigger-maintained), bm25 ranking (title 5, content 1, tags 2; preferred workspace −1, archived workspace +1), the last token also as a prefix, previews, keyset `nextToken` that re-anchors on its last hits, 480,000-byte page budget. `search.events` (inline up to 25, else streamed `search:result` / `search:done`) and `search.cancel`. A one-time differential test proved the query and preview helpers identical to Rust on 150,000 cases, with 9 of 9 mutations caught. Unlike intentd, streamed search events are not stored. Not ported: `search.codebase` / `fileNames` / `inFiles` (need worktrees), `search.messages` (needs agents) |
-| Durable event log (§5.10) | Partial | Every event except `line-attribution:updated` is stored in `event` (intentd's table) before delivery. `event.query` (`eventType` exact / `prefix:*` / `*`, `actorType`, `actorId`, `path`, `minutesAgo`, `limit` 50 / max 500; `paginate` / `nextToken` offset pages of 50 / max 200), `event.workspaceSummary`, `event.agentActivity`. Unlike intentd, `lastActive` is an agent's newest event. Not ported: the 480,000-byte row trimming, retention sweeps, collaborator narrowing |
-| Events (§6.1–6.5) | Partial | `events.subscribe` / `events.unsubscribe` with exact and `prefix:*` filters, `workspaceId` scope, `replaceGroup`, `ws-sub-<n>` ids, per-connection lifetime, reply before the first event. Emits `workspace:created` and `note:created/updated/deleted` with intentd's payloads, UUIDv7 ids and the system actor, on both transports. Live delivery is in memory: no replay, no `lossRecovery` (ignored, as on a server without `eventStreamRecovery`); a subscriber more than 4096 events behind loses events |
-| SQLite store | Partial | Same table/column names as `intent-store/migrations/0001_init.sql` for the ported subset |
+| Transports | Ported | Unix socket and WSS (`/ws`) with TLS, bearer tokens, origin checks, heartbeats and size caps; `/health`, `/tunnel` port forwarding, `/invite` and `/node/*`; the Tailcat sidecar for relayed access; guest connection caps; token rotation closes old connections |
+| Envelope, errors and `client.hello` | Ported | JSON-RPC 2.0 envelope, intentd's error codes and `data.code` values, method access by role (owner, member, guest, agent); 65 capability flags (not `nativeReview`, `nativeReviewCompanion`, `localWhisper`) |
+| Store | Ported | SQLite with intentd's table and column names, WAL bounds and checkpoints, message and note full-text search. The schema is created in code, so intentd cannot open a Java database (see "Not ported") |
+| Settings, secrets and pairing | Ported | intentd's settings catalog in `config.toml`, secrets in `.secrets.json`, live listener changes, pairing and invitations. TOML values are checked for type, enum and range only, not by the full typed schema |
+| Workspaces | Ported | Create (git worktrees, plain folders, remote homes), the lifecycle (archive, retire, restore, delete with undo), membership summaries, setup and archive scripts, disk usage, local changes, repository context and selection, transfer (`workspace.export.*` / `workspace.import.*`). Repository context and selection settle at once (never pending) |
+| Notes, tasks and comments | Ported | Versions, three-way merge, bounded reads, primitives, `@@@task` conversion, relations, readiness, comment threads and re-anchoring, subscriptions |
+| Agents | Ported | ACP sessions for every provider, queues, steering, goals, delegation and completion watches (with the monitoring-idle advisory), hooks, restart and wake recovery, quota failover, process slots and the memory budget, change attribution, per-agent temp folders, poisoned-session handling. `agent.wakeOrCreate` moves a poisoned assignee's queue to the new agent |
+| Providers and models | Ported | Provider catalog, discovery, sign-in checks, profiles, model catalogs (including the Hugging Face Unsloth catalog), npx adapter preparation. Auggie is not probed for sign-in; one-shot completions have no quota failover or web tools |
+| Unsloth | Ported | Managed model servers per model, memory budget and eviction, idle stop, the switch confirmation, `unsloth.status` / `unsloth.stop` |
+| Scripts, terminals and processes | Ported | Saved scripts and monitors, PTY terminals, `host.exec`, workload memory containment (cgroup v2 or `oom_score_adj`) |
+| Git and source control | Ported | Git through the `git` CLI (no libgit2), roots, commits, diffs, file tracking, the ordinary `accept-changes.*` flow, GitHub (PRs, reviews, checks, monitors, overlaps) and GitLab (checkout, reads). PR monitors poll at `prMonitor.pollSeconds` with no request budget or shared cache; `ws.pr.snapshot` reports `requirements.ancestry` as `unknown`; PR discovery is not cached |
+| Remote machines and cloud | Ported | The node protocol through version 23, remote agents, workspace homes, checkout transfer, warm checkouts, E2B, Vercel, Northflank and Agent37. Probe links close when done; machine PTYs do not resend unacknowledged output; `ws.file.getAttachment` is not available to remote agents |
+| Collaboration and clients | Ported | Principals, sharing, invitations, presence, discussions, client registry, browser tabs and desktop control, push notifications. Guest counts are read live; only GitHub identities work for invites |
+| Integrations | Ported | MCP servers and plugins, skills, specialists, rules, Linear, Sentry, voice (OpenAI and fal.ai; local Whisper is not available), Intent Apps, storage cleanup, metrics and stats |
+| Events | Ported | Durable event log, subscriptions with recovery, retention. File renames arrive as delete plus create; skill and specialist folders are checked every 2 s instead of watched |
 
 `client.hello` reports `protocolVersion` `18.1`, `server.implementation: "intentd-java"` and
 intentd's capability map for the ported features (65 flags), without `nativeReview`,
@@ -92,8 +85,9 @@ target/intentd-java call server.pairingInfo                 # token, certFingerp
 target/intentd-java stop
 ```
 
-Config lives in `<data-dir>/config.json` (intentd uses `config.toml`; key paths match) and the
-token in `<data-dir>/secrets.json` (mode `0600`).
+Config lives in `<data-dir>/config.toml` (intentd's file and key paths) and secrets, including
+the owner token, in `<data-dir>/.secrets.json` (mode `0600`). Older `config.json` /
+`secrets.json` files are migrated.
 
 Use `--data-dir <dir>` or `INTENTD_JAVA_DATA_DIR` to isolate state. It never uses the real
 intentd data directory or socket.
@@ -101,8 +95,15 @@ intentd data directory or socket.
 ## Test
 
 ```sh
-scripts/e2e.sh    # drives the native binary over UDS and WSS (eventprobe.py, wsprobe.py); writes target/e2e-report.md
+scripts/e2e.sh    # builds nothing; drives target/intentd-java and writes target/e2e-report.md
+E2E_KEEP_GOING=1 scripts/e2e.sh   # run every check, report all failures
 ```
+
+The suite runs about 1,700 checks through about 250 Python probes in `scripts/`. Probes
+talk JSON-RPC over the Unix socket or WSS, use `scripts/mock-acp-agent.mjs` instead of real
+provider CLIs, loopback stubs instead of GitHub, GitLab, Linear, Sentry, Hugging Face and
+the cloud providers, and pairs of daemons for remote machines. It does not drive the
+desktop app.
 
 ## Layout
 
@@ -113,4 +114,10 @@ scripts/e2e.sh    # drives the native binary over UDS and WSS (eventprobe.py, ws
 | `json` | `serde_json` (reflection-free, so native-image needs no config) |
 | `event` | `intent-services` event bus + `intent-transport` `events.*` fast path |
 | `store` | `intent-store` |
-| `service` | `intent-services` |
+| `service` | `intent-services` and the feature crates (`intent-svc-*`, `intent-acp`, `intent-providers`, `intent-git`, `intent-node-link`, …) |
+| `config` | `intent-core` config and settings file |
+| `tls` | `intent-transport` certificate and fingerprint |
+| `pty` | `intent-pty` |
+| `mcp` | `intent-acp` workspace MCP server and `mcp-bridge` |
+| `js` | `intent-js` (agent `workspace_api` code) |
+| `merge` | `note_merge.rs` and the `similar` diff |
