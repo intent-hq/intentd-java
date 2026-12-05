@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.AgentWorkers.RunningWorker;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -981,6 +982,34 @@ public final class CompletionWatches {
         return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
     }
 
+    /**
+     * {@code WaitPolicy::BackgroundJobReminder}: any wait that already wakes
+     * the agent (a ready-to-send entry, hooks, script or PR monitors, event
+     * subscriptions, outgoing watches) or parks it on the user (an attention
+     * request, pending questions, an interrupted turn). Its own busy worker is
+     * still ending the turn, so busy does not count.
+     */
+    boolean waitingForBackgroundJobReminder(String agentId) {
+        if (runtime.queue.hasReadyToSend(agentId)) {
+            return true;
+        }
+        if (runtime.subscriptions != null && !runtime.subscriptions.waitEntries(agentId).isEmpty()) {
+            return true;
+        }
+        if ((runtime.hooks != null && runtime.hooks.hasActive(agentId))
+                || (runtime.scriptMonitors != null && runtime.scriptMonitors.hasActive(agentId))
+                || !waitingForParent(agentId).isEmpty()) {
+            return true;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT attention_request_kind, " + "(SELECT 1 FROM interrupted_agent WHERE agent_id = s.id AND resolution = 'pending') AS interrupted, " + "(SELECT 1 FROM pr_monitor WHERE agent_id = s.id AND state = 'active' LIMIT 1) AS pr FROM agent_session s WHERE id = ?",
+                agentId));
+        if (!rows.isEmpty()
+                && (rows.getFirst().get("attention_request_kind") != null || rows.getFirst().get("interrupted") != null || rows.getFirst().get("pr") != null)) {
+            return true;
+        }
+        return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
+    }
+
     boolean isWaiting(String agentId, boolean countBusy) {
         if (countBusy && runtime.isBusy(agentId)) {
             return true;
@@ -1142,12 +1171,22 @@ public final class CompletionWatches {
                 : data.get("report") instanceof String r2 ? r2 : null;
         String summary = data.get("lastResponseSummary") instanceof String s ? s : null;
         String error = data.get("error") instanceof String e ? e : null;
+        // Background jobs the child left running with nothing set to wake it, even after a reminder.
+        var unwatched = new ArrayList<RunningWorker>();
+        if (data.get("unwatchedBackgroundJobs") instanceof List<?> jobs) {
+            for (Object j : jobs) {
+                if (j instanceof Map<?, ?> jm && jm.get("asyncTaskId") instanceof String id) {
+                    unwatched.add(new RunningWorker(id, jm.get("name") instanceof String n ? n : null));
+                }
+            }
+        }
+        String stallNote = Harness.unwatchedJobsNote(unwatched);
         for (Watch w : forChild(child)) {
             if (w.groupId != null) {
                 if (!remove(w.id)) {
                     continue;
                 }
-                String line = groupChildLine(child, name, type, report, summary, error);
+                String line = groupChildLine(child, name, type, report, summary, error) + stallNote;
                 if (recordGroupChildCompletion(w.groupId, child, type.equals("agent:deleted"), line, event)) {
                     tryFireGroup(w.groupId);
                 }
@@ -1172,7 +1211,8 @@ public final class CompletionWatches {
             String delivered = deliveredReportTs.remove(w.parentAgentId + "|" + child);
             boolean alreadyDelivered = retracted.isEmpty() && identity != null && identity.equals(delivered);
             String text = completionWake(child, w.parentAgentId.equals(genuineParent), name, type, report,
-                    summary, error, true, alreadyDelivered);
+                    summary, error, true, alreadyDelivered)
+                    + stallNote;
             publishSubscriptionsChanged(w.parentWorkspaceId, w.parentAgentId);
             try {
                 agents.deliverWake(w.parentWorkspaceId, w.parentAgentId, text, metadata, null);

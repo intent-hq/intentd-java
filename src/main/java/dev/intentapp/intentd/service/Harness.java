@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import dev.intentapp.intentd.service.AgentWorkers.RunningWorker;
+
 /**
  * The agent harness text surfaces (intentd {@code intent_services::harness}):
  * every system-generated string that reaches an agent conversation, by
@@ -161,6 +163,52 @@ final class Harness {
      * {@code truncation_redrive_nudge}: the auto-redrive turn after a suspected
      * truncation.
      */
+    /**
+     * {@code background_jobs_phrase}: {@code background job "npm test" (bg-1)
+     * is} / {@code background jobs … are}.
+     */
+    static String backgroundJobsPhrase(List<RunningWorker> jobs) {
+        var labels = new ArrayList<String>();
+        for (var j : jobs) {
+            String name = singleLineName(j.name());
+            labels.add(name != null ? "\""
+                    + name.replace('"', '\'')
+                    + "\" ("
+                    + j.asyncTaskId()
+                    + ")"
+                    : j.asyncTaskId());
+        }
+        return jobs.size() == 1 ? "background job " + String.join(", ", labels) + " is" : "background jobs " + String.join(", ", labels) + " are";
+    }
+
+    /**
+     * Harness 3.17+ {@code background_job_reminder} (intentd ae404826d): the
+     * reminder turn for a delegated agent that ended its turn while
+     * background jobs still run and nothing is set to wake it.
+     */
+    String backgroundJobReminder(List<RunningWorker> jobs) {
+        if (jobs.isEmpty()) {
+            return null;
+        }
+        return "[System: background job check] You ended your turn while "
+                + backgroundJobsPhrase(jobs)
+                + " still running in the background, and nothing is set to wake you: no script monitor, hook or watch. "
+                + "A shell background job does not wake you when it finishes. Check it now and continue your work, or run it as an "
+                + "Intent script (ws.script.create, then ws.script.start) and register ws.script.monitor before you end your turn. "
+                + "If you cannot continue, say so with ws.agent.reportToParent.";
+    }
+
+    /**
+     * {@code push_unwatched_jobs_note}: the parent-facing tail for a child
+     * that idled with unwatched background jobs after its reminder.
+     */
+    static String unwatchedJobsNote(List<RunningWorker> jobs) {
+        if (jobs == null || jobs.isEmpty()) {
+            return "";
+        }
+        return " It ended its turn while " + backgroundJobsPhrase(jobs) + " still running with nothing set to wake it, even after a reminder, so it may be stalled. Check on it with ws.agent.send.";
+    }
+
     String truncationRedriveNudge() {
         return "[SYSTEM NOTE] Automatic redrive (monorepo#2863): your last turn appears truncated — it ended after a sustained period of silence without completing your assigned task. Assess where you left off and continue the work.";
     }

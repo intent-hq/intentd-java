@@ -594,6 +594,26 @@ final class AgentWorkers {
         return e == null ? null : e.projection.snapshot(nowMs());
     }
 
+    /** {@code RunningWorker}: a worker the provider still reports running. */
+    record RunningWorker(String asyncTaskId, String name) {}
+
+    /**
+     * {@code running_workers}: the agent's current generation and the running
+     * workers it vouches for, with their names; null without a generation.
+     */
+    synchronized Map.Entry<String, List<RunningWorker>> runningWorkers(String agentId) {
+        Entry e = entries.get(agentId);
+        if (e == null || e.projection.generation() == null) {
+            return null;
+        }
+        var p = e.projection;
+        List<RunningWorker> jobs = !(p.supported() && p.continuity.equals("continuous")) ? List.of() : p.rows.stream()
+                .filter(r -> r.providerState.equals("running"))
+                .map(r -> new RunningWorker(r.asyncTaskId, r.name))
+                .toList();
+        return Map.entry(p.generation(), jobs);
+    }
+
     synchronized boolean hasRunningWorkers(String agentId) {
         Entry e = entries.get(agentId);
         return e != null && e.projection.hasRunningWorkers();

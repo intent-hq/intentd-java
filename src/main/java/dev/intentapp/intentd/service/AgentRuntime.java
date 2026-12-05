@@ -61,6 +61,7 @@ import dev.intentapp.intentd.service.AcpSession.Watchdog;
 import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentTerminals.Reply;
 import dev.intentapp.intentd.service.AgentWorkers.Frame;
+import dev.intentapp.intentd.service.AgentWorkers.RunningWorker;
 import dev.intentapp.intentd.service.AgentWorkers.Scope;
 import dev.intentapp.intentd.service.Harness.TurnEnvelope;
 import dev.intentapp.intentd.service.MessagePayloads.Row;
@@ -3527,6 +3528,9 @@ final class AgentRuntime {
                     idle.put("waitingOnHooks", waitingOnHooks);
                 }
             }
+            // A monitor-wake turn has no worker to inject a reminder: it only stamps.
+            takeBackgroundJobReminderTurn(s.id);
+            annotateUnwatchedBackgroundJobs(s.id, idle);
             stampIdleWaits(s.id, s.workspaceId, idle);
             events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
         } else {
@@ -4498,6 +4502,36 @@ final class AgentRuntime {
             } else {
                 truncationStreak.remove(s.id);
             }
+            // Unwatched background jobs (intentd ae404826d): a delegated agent that ends its turn while a
+            // provider background job runs, with nothing set to wake it, sits idle until someone notices.
+            // The first time for each job the idle is held back and a reminder turn is injected; once
+            // every job was reminded, the idle carries unwatchedBackgroundJobs so the parent's wake flags
+            // the stall. The reminder-turn marker is consumed on every turn end.
+            boolean reminderTurn = takeBackgroundJobReminderTurn(s.id);
+            if (!stop.equals("cancelled") && !queue.hasReadyToSend(s.id)) {
+                var unwatched = unwatchedBackgroundJobs(s.id);
+                if (unwatched != null) {
+                    String reminder = armBackgroundJobReminder(s.id, unwatched.getKey(), unwatched.getValue(), reminderTurn);
+                    if (reminder != null) {
+                        LOG.info("agent:idle suppressed — reminding the agent of its unwatched background jobs: " + s.id);
+                        String reminderTurnId = "user-msg-" + UUID.randomUUID();
+                        var reminderBlock = new LinkedHashMap<String, Object>();
+                        reminderBlock.put("type", "text");
+                        reminderBlock.put("text", reminder);
+                        var reminderBlocks = new ArrayList<Map<String, Object>>();
+                        reminderBlocks.add(reminderBlock);
+                        var reminderMeta = new LinkedHashMap<String, Object>();
+                        reminderMeta.put("type", "background_job_reminder");
+                        var reminderRow = appendMessage(s.id, reminderTurnId, "user", reminderBlocks, reminderMeta,
+                                Ids.now());
+                        publishMessageEvents(s.workspaceId, s.id, reminderRow, reminderTurnId);
+                        idleWarnings.put(s.id, new String[] {reminder, reminderTurnId});
+                        markBackgroundJobReminderTurn(s.id);
+                        return "trunc-redrive";
+                    }
+                    idle.put("unwatchedBackgroundJobs", unwatchedJobsWire(unwatched.getValue()));
+                }
+            }
             if (!queue.hasReadyToSend(s.id)) {
                 stampIdleWaits(s.id, s.workspaceId, idle);
                 events.publishAgent("agent:idle", s.workspaceId, s.id, idle);
@@ -4866,6 +4900,116 @@ final class AgentRuntime {
     }
 
     /**
+     * {@code BackgroundJobReminderState}: the jobs ({@code
+     * generation/asyncTaskId}) already reminded, and whether the turn now
+     * ending is a reminder turn (it never arms another, so reminders cannot
+     * loop). In memory only: after a restart the provider and its jobs are
+     * gone.
+     */
+    private static final class ReminderState {
+        final Set<String> reminded = new HashSet<>();
+        boolean reminderTurn;
+    }
+
+    private final Map<String, ReminderState> backgroundJobReminders = new ConcurrentHashMap<>();
+
+    /**
+     * {@code unwatched_background_jobs}: the provider background jobs the
+     * agent leaves running at turn end with nothing set to wake it, with
+     * their worker generation; null unless the agent is delegated, has not
+     * reported, its task is still open and no wait wakes it.
+     */
+    Entry<String, List<RunningWorker>> unwatchedBackgroundJobs(String agentId) {
+        var running = workers == null ? null : workers.runningWorkers(agentId);
+        if (running == null || running.getValue().isEmpty()) {
+            return null;
+        }
+        var svc = service;
+        if (svc == null || !svc.backgroundJobReminderEligible(agentId)) {
+            return null;
+        }
+        if (watches != null && watches.waitingForBackgroundJobReminder(agentId)) {
+            return null;
+        }
+        return running;
+    }
+
+    /**
+     * {@code arm_background_job_reminder}: the reminder turn's text when a job
+     * was not reminded before; null when every job already was, or the turn
+     * ending is itself a reminder turn. Jobs that stopped are forgotten.
+     */
+    private String armBackgroundJobReminder(String agentId, String generation, List<RunningWorker> jobs,
+            boolean reminderTurn) {
+        var keys = new HashSet<String>();
+        for (var j : jobs) {
+            keys.add(generation + "/" + j.asyncTaskId());
+        }
+        var state = backgroundJobReminders.computeIfAbsent(agentId, k -> new ReminderState());
+        synchronized (state) {
+            state.reminded.retainAll(keys);
+            if (reminderTurn || state.reminded.containsAll(keys)) {
+                state.reminded.addAll(keys);
+                return null;
+            }
+            String reminder = Harness.latest().backgroundJobReminder(jobs);
+            if (reminder == null) {
+                return null;
+            }
+            state.reminded.addAll(keys);
+            return reminder;
+        }
+    }
+
+    private boolean takeBackgroundJobReminderTurn(String agentId) {
+        var state = backgroundJobReminders.get(agentId);
+        if (state == null) {
+            return false;
+        }
+        synchronized (state) {
+            boolean was = state.reminderTurn;
+            state.reminderTurn = false;
+            return was;
+        }
+    }
+
+    private void markBackgroundJobReminderTurn(String agentId) {
+        var state = backgroundJobReminders.computeIfAbsent(agentId, k -> new ReminderState());
+        synchronized (state) {
+            state.reminderTurn = true;
+        }
+    }
+
+    /**
+     * The {@code agent:idle} {@code unwatchedBackgroundJobs} stamp: {@code
+     * [{asyncTaskId, name?}]}.
+     */
+    static List<Object> unwatchedJobsWire(List<RunningWorker> jobs) {
+        var out = new ArrayList<Object>();
+        for (var j : jobs) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("asyncTaskId", j.asyncTaskId());
+            if (j.name() != null) {
+                m.put("name", j.name());
+            }
+            out.add(m);
+        }
+        return out;
+    }
+
+    /**
+     * {@code annotate_unwatched_background_jobs}: a monitor-wake or
+     * queue-retraction idle cannot inject a reminder turn, so it stamps every
+     * unwatched job (omitted when none).
+     */
+    void annotateUnwatchedBackgroundJobs(String agentId, Map<String, Object> idle) {
+        var unwatched = unwatchedBackgroundJobs(agentId);
+        if (unwatched != null) {
+            idle.put("unwatchedBackgroundJobs", unwatchedJobsWire(unwatched.getValue()));
+        }
+    }
+
+    /**
      * {@code IdleTurnFields}: the fields only a turn end knows, kept with a
      * skipped idle so the queue-retraction rebuild can stamp them back.
      */
@@ -4895,6 +5039,7 @@ final class AgentRuntime {
                 idle.put("waitingOnHooks", waitingOnHooks);
             }
         }
+        annotateUnwatchedBackgroundJobs(agentId, idle);
         stampIdleWaits(agentId, workspaceId, idle);
         return idle;
     }

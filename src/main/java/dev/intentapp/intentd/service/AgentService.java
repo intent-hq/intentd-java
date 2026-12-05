@@ -886,6 +886,33 @@ public final class AgentService {
         }
     }
 
+    /**
+     * {@code unwatched_background_jobs}'s session half: only a delegated agent
+     * that has not reported, whose task (if any) is still open. Store failures
+     * fail closed (a reminder is a turn the agent did not ask for).
+     */
+    boolean backgroundJobReminderEligible(String agentId) {
+        try {
+            var s = load(agentId);
+            if (s == null
+                    || s.parentAgentId == null
+                    || (s.completionReport != null && !s.completionReport.isEmpty())) {
+                return false;
+            }
+            if (s.taskNoteId != null) {
+                String noteId = s.taskNoteId;
+                var note = store.tx(db -> store.findNote(db, s.workspaceId, noteId));
+                TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+                if (task != null && List.of("complete", "cancelled", "review_required").contains(task.status())) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     record DeferredAttention(String workspaceId, String metaKind, String reason,
             String savedAt, Map<String, Object> data, boolean muted) {}
 
