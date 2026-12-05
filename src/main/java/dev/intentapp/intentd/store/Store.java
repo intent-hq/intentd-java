@@ -1778,6 +1778,27 @@ public final class Store implements AutoCloseable {
         CREATE INDEX IF NOT EXISTS idx_storage_cleanup_log_deleted_at
             ON storage_cleanup_log (deleted_at DESC);
 """,
+        // intentd 0212_job (5a9d6dcbc): background jobs, one row per (kind, job_key) with its schedule; times
+        // are this process's wall clock in Unix ms; the lease is the in-process lease ('job.<kind>', job_key).
+        """
+        CREATE TABLE IF NOT EXISTS job (
+            kind TEXT NOT NULL,
+            job_key TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'scheduled' CHECK (state IN ('scheduled', 'dead')),
+            period_ms INTEGER,
+            due_at INTEGER NOT NULL,
+            attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+            last_error TEXT,
+            last_token INTEGER,
+            last_lease_id TEXT,
+            last_started_at INTEGER,
+            last_finished_at INTEGER,
+            payload TEXT,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (kind, job_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_job_due ON job (due_at) WHERE state = 'scheduled';
+""",
     };
 
     /**
