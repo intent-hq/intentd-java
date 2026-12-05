@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,11 +13,13 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ProfileActivation.SettingsRead;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
@@ -27,10 +31,12 @@ import dev.intentapp.intentd.store.Store;
  * every agent→client request is answered at once (permissions cancelled,
  * anything else method-not-found), and the child is reaped on every path.
  * Providers other than claude-code / codex / pi answer {@code {available:
- * false, reason}}. Not ported: the auggie print path, quota failover across
- * profiles, the adapter slot semaphore and web tools.
+ * false, reason}}. A quota rejection fails over to the backup profiles. Not
+ * ported: the auggie print path, the adapter slot semaphore and web tools.
  */
 final class CompleteOnce {
+    private static final Logger LOG = Logger.getLogger(CompleteOnce.class.getName());
+
     static final long DEFAULT_TIMEOUT_MS = 30_000;
     static final long MAX_TIMEOUT_MS = 120_000;
     static final List<String> ACP_ONE_SHOT_PROVIDERS = List.of("claude-code", "codex", "pi");
@@ -249,16 +255,123 @@ final class CompleteOnce {
         } else {
             turnPrompt = trimmedSystem == null ? prompt : "System: " + trimmedSystem + "\n\n" + prompt;
         }
-        try {
-            String text = run(runProvider, runModel, cwd, turnPrompt, meta,
-                    Duration.ofMillis(timeout));
-            var out = new LinkedHashMap<String, Object>();
-            out.put("text", cleanAgentMessage(text));
-            return out;
-        } catch (Unavailable u) {
-            return unavailable(u.getMessage());
-        } catch (OneShotFailure f) {
-            throw RpcException.internal(providerId + ": " + f.getMessage());
+        return failingOver(runProvider, runModel, cwd, turnPrompt, meta, timeout);
+    }
+
+    /**
+     * {@code MIN_BACKUP_BUDGET}: with less time left a quota error is returned
+     * instead of a backup attempt.
+     */
+    static final Duration MIN_BACKUP_BUDGET = Duration.ofSeconds(5);
+
+    /**
+     * {@code is_quota_rejection}: an adapter error or exit whose text reads as
+     * a quota rejection.
+     */
+    static boolean quotaRejection(OneShotFailure f) {
+        return ("rpc".equals(f.kind) || "error".equals(f.kind)) && QuotaErrors.messageIsQuotaExceeded(f.getMessage());
+    }
+
+    /**
+     * {@code complete_once_failing_over} (PROTOCOL §5.54 Backup failover): the
+     * configured selection is home; a selection the shared quota cache marks
+     * exhausted starts on the first unmarked backup; a quota rejection marks the
+     * configuration exhausted and retries on the next {@code backup: true}
+     * profile of the same base (saved order, each once, home again once on a
+     * backup), within the one time budget. Any other failure returns at once;
+     * the last quota error is returned when no candidate or not enough time is
+     * left, or a backup times out.
+     */
+    private Map<String, Object> failingOver(String home, String model, Path cwd,
+            String turnPrompt, Map<String, Object> meta, long timeoutMs) {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        var pr = agents.providers;
+        String current = home;
+        if (pr != null && pr.quotaCache.isExhausted(current, Instant.now())) {
+            var walk = AgentService.candidateWalk(current, List.of(current), pr.backupRefs(base(current)), home,
+                    pr.savedRefs());
+            var exhausted = pr.quotaCache.exhausted(Instant.now());
+            String start = walk.stream()
+                               .filter(c -> !exhausted.contains(c))
+                               .findFirst()
+                               .orElse(null);
+            if (start != null) {
+                LOG.info("quick action starts on a backup: " + current + " is marked out of quota; using " + start);
+                current = start;
+            }
+        }
+        var tried = new ArrayList<String>();
+        RpcException lastQuota = null;
+        while (true) {
+            tried.add(current);
+            long remaining = Math.max(1, (deadline - System.nanoTime()) / 1_000_000L);
+            if (lastQuota != null && remaining <= 1) {
+                throw lastQuota;
+            }
+            ProfileEnv profile;
+            try {
+                profile = agents.runtime.profileEnv.apply(current);
+            } catch (RpcException e) {
+                if (lastQuota != null) {
+                    throw lastQuota;
+                }
+                throw e;
+            }
+            var read = new SettingsRead(
+                    current,
+                    profile == null || !current.contains("@")
+                            ? SettingsRead.NO_SETTINGS
+                            : SettingsRead.FINGERPRINT,
+                    profile == null ? null : profile.fingerprint());
+            Instant started = Instant.now();
+            String providerId = base(current);
+            try {
+                String text = run(
+                        current,
+                        model,
+                        cwd,
+                        turnPrompt,
+                        meta,
+                        Duration.ofMillis(remaining),
+                        p -> {},
+                        profile == null ? null : profile.withApiKeyHome(PathUtils.homeDir()));
+                if (pr != null) {
+                    pr.quotaCache.markWorking(read, started, Instant.now());
+                }
+                var out = new LinkedHashMap<String, Object>();
+                out.put("text", cleanAgentMessage(text));
+                return out;
+            } catch (Unavailable u) {
+                if (lastQuota != null) {
+                    throw lastQuota;
+                }
+                return unavailable(u.getMessage());
+            } catch (OneShotFailure f) {
+                RpcException error = RpcException.internal(providerId + ": " + f.getMessage());
+                if ("timeout".equals(f.kind)) {
+                    throw lastQuota != null ? lastQuota : error;
+                }
+                if (!quotaRejection(f) || pr == null) {
+                    throw error;
+                }
+                Instant now = Instant.now();
+                pr.quotaCache.markExhausted(
+                        read,
+                        ProviderReturn.parseResetTime(f.getMessage(), now, ZoneId.systemDefault()),
+                        now);
+                if (deadline - System.nanoTime() < MIN_BACKUP_BUDGET.toNanos()) {
+                    throw error;
+                }
+                var walk = AgentService.candidateWalk(current, tried, pr.backupRefs(base(current)), home,
+                        pr.savedRefs());
+                String next = AgentService.nextCandidateAvoiding(walk, pr.quotaCache.exhausted(now));
+                if (next == null) {
+                    throw error;
+                }
+                LOG.info("provider quota exhausted; quick action retries on backup " + next + " (was " + current + ")");
+                lastQuota = error;
+                current = next;
+            }
         }
     }
 
