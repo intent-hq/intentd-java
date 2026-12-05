@@ -260,7 +260,8 @@ public final class ChatChannel {
                 () -> initial(id[0], agent, sinceId, lim, prog, state,
                         seq),
                 event -> frames(id[0], agent, event, lim, prog, state,
-                        seq));
+                        seq),
+                () -> recovery(id[0], agent, lim, prog, state, seq));
         id[0] = subscription.id();
         Router.afterReply(subscription::start);
         return Map.of("subscriptionId", id[0]);
@@ -424,24 +425,7 @@ public final class ChatChannel {
             if (!data.containsKey("truncatedCount") && !data.containsKey("replacedCount")) {
                 return null;
             }
-            Map<String, Object> snap;
-            try {
-                snap = new LinkedHashMap<>(page(agent, limit));
-            } catch (RuntimeException e) {
-                return null;
-            }
-            overlayLive(agent, snap, limit);
-            if (progressive) {
-                stampComplete(snap, limit);
-            }
-            if (state.incremental) {
-                snap.put("deltaEncoding", "incremental");
-            }
-            snap.put("resumed", false);
-            state.reset();
-            state.seedFromSnapshot(snap);
-            return NoteService.subscriptionPush(sid, "snapshot", seq.getAndIncrement(), "snapshot", snap,
-                    false, null);
+            return recovery(sid, agent, limit, progressive, state, seq);
         }
         Map<String, Object> delta = state.delta(event, data);
         if (delta == null) {
@@ -453,6 +437,41 @@ public final class ChatChannel {
                     false, null));
         }
         return join(out);
+    }
+
+    /**
+     * A fresh snapshot at the next seq ({@code resumed: false}) that reseeds the
+     * delta mapper: after a transcript edit, and the lag self-heal when the
+     * connection dropped frames of this channel (intentd {@code
+     * attempt_chat_recovery}; one retry, never an empty page).
+     */
+    private String recovery(String sid, String agent, int limit,
+                            boolean progressive, State state, AtomicLong seq) {
+        Map<String, Object> snap = null;
+        for (int attempt = 0;
+             attempt < 2 && snap == null;
+             attempt++) {
+            try {
+                snap = new LinkedHashMap<>(page(agent, limit));
+            } catch (RuntimeException e) {
+                snap = null;
+            }
+        }
+        if (snap == null) {
+            return null;
+        }
+        overlayLive(agent, snap, limit);
+        if (progressive) {
+            stampComplete(snap, limit);
+        }
+        if (state.incremental) {
+            snap.put("deltaEncoding", "incremental");
+        }
+        snap.put("resumed", false);
+        state.reset();
+        state.seedFromSnapshot(snap);
+        return NoteService.subscriptionPush(sid, "snapshot", seq.getAndIncrement(), "snapshot", snap,
+                false, null);
     }
 
     /**

@@ -4,11 +4,15 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -316,6 +320,25 @@ public final class EventBus {
         return subscribe(connection, eventTypes, workspaceId, replaceGroup, initial, frameFor);
     }
 
+    /**
+     * {@link #subscribeChannel} with lag recovery: when one of its frames is
+     * dropped for a full queue, the subscription stops queueing deltas and,
+     * once there is room, queues {@code recover} (a fresh snapshot at the next
+     * seq) instead (intentd's chat-channel lag self-heal).
+     */
+    public Subscription subscribeChannel(
+            Connection connection,
+            List<String> eventTypes,
+            String workspaceId,
+            String replaceGroup,
+            Supplier<String> initial,
+            Function<Map<String, Object>, String> frameFor,
+            Supplier<String> recover) {
+        var s = subscribe(connection, eventTypes, workspaceId, replaceGroup, initial, frameFor);
+        s.recover = recover;
+        return s;
+    }
+
     private Subscription subscribe(Connection connection, List<String> eventTypes, String workspaceId,
             String replaceGroup, Supplier<String> initial, Function<Map<String, Object>, String> frameFor) {
         Subscriber subscriber = subscribers.get(connection);
@@ -476,6 +499,21 @@ public final class EventBus {
         /** {@code lossRecovery: 1}: this lease receives {@code events.lost} barriers. */
         boolean lossRecovery;
 
+        /** A channel's lag recovery (a fresh snapshot frame), or null. */
+        Supplier<String> recover;
+
+        /**
+         * A frame of this channel was dropped: the recovery snapshot is still
+         * to be queued.
+         */
+        volatile boolean recoverPending;
+
+        /**
+         * Conflatable frames still waiting in the queue, by key (intentd {@code
+         * conflate.rs}).
+         */
+        private final Map<String, Pending> pending = new HashMap<>();
+
         long generation;
         boolean lossPending;
 
@@ -562,17 +600,150 @@ public final class EventBus {
         }
 
         synchronized void deliver(Map<String, Object> event) {
+            if (recoverPending) {
+                // The coming snapshot supersedes every event until it is queued.
+                tryRecover();
+                return;
+            }
             Supplier<String> frame;
             if (frameFor == null) {
+                String key = conflationKey(event);
+                if (key == null) {
+                    // A barrier: later same-key frames start new entries, so nothing moves past it.
+                    pending.clear();
+                } else if (started) {
+                    Pending p = pending.get(key);
+                    if (p != null && p.merge(event)) {
+                        return;
+                    }
+                    var fresh = new Pending(key, event);
+                    pending.put(key, fresh);
+                    if (!subscriber.enqueue(live(fresh))) {
+                        pending.remove(key, fresh);
+                    }
+                    return;
+                }
                 String text = eventFrame(event);
                 frame = live(() -> text);
             } else {
                 frame = live(() -> frameFor.apply(event));
             }
             if (started) {
-                subscriber.enqueue(frame);
+                if (!subscriber.enqueue(frame) && recover != null) {
+                    recoverPending = true;
+                    subscriber.recoveryPending = true;
+                }
             } else if (held.size() < QUEUE_LIMIT) {
                 held.add(frame);
+            }
+        }
+
+        /** Queues the recovery snapshot when there is room; true once queued. */
+        synchronized boolean tryRecover() {
+            if (!recoverPending) {
+                return true;
+            }
+            if (subscriber.enqueue(live(recover))) {
+                recoverPending = false;
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * {@code conflate::event_key}: {@code agent:stream:activity} per agent,
+         * {@code terminal:data} per terminal, {@code file:*} per path; null for
+         * every other type (a barrier).
+         */
+        static String conflationKey(Map<String, Object> event) {
+            Object type = event.get("type");
+            Object data = event.get("data");
+            if (!(type instanceof String t) || !(data instanceof Map<?, ?> d)) {
+                return null;
+            }
+            if (t.equals("agent:stream:activity")) {
+                Object agent = event.get("sessionId") != null ? event.get("sessionId") : d.get("agentId");
+                return agent instanceof String a ? "a\u0000" + a : null;
+            }
+            if (t.equals("terminal:data")) {
+                return d.get("terminalId") instanceof String term ? "t\u0000" + event.get("workspaceId") + "\u0000" + term : null;
+            }
+            if (t.startsWith("file:")) {
+                return d.get("path") instanceof String path ? "f\u0000"
+                        + event.get("workspaceId")
+                        + "\u0000"
+                        + t
+                        + "\u0000"
+                        + path
+                        : null;
+            }
+            return null;
+        }
+
+        /**
+         * One conflatable frame waiting in the queue. Same-key arrivals merge into
+         * it until the writer takes it: latest wins, except {@code terminal:data},
+         * whose adjacent chunks of the same boot are concatenated (up to 256
+         * KiB); a non-adjacent chunk starts a new entry. Nothing is dropped.
+         */
+        private final class Pending implements Supplier<String> {
+            static final int TERMINAL_CAP = 256 * 1024;
+            private final String key;
+            private Map<String, Object> event;
+            private boolean taken;
+
+            Pending(String key, Map<String, Object> event) {
+                this.key = key;
+                this.event = event;
+            }
+
+            synchronized boolean merge(Map<String, Object> newer) {
+                if (taken) {
+                    return false;
+                }
+                if ("terminal:data".equals(newer.get("type"))) {
+                    var a = (Map<?, ?>) event.get("data");
+                    var b = (Map<?, ?>) newer.get("data");
+                    if (!(a.get("chunk") instanceof String ca) || !(b.get("chunk") instanceof String cb)) {
+                        return false;
+                    }
+                    boolean positioned = a.get("endOffset") != null || b.get("startOffset") != null;
+                    if (positioned && (!Objects.equals(a.get("daemonBootId"), b.get("daemonBootId")) || !Objects.equals(a.get("endOffset"), b.get("startOffset")))) {
+                        return false;
+                    }
+                    byte[] x = Base64.getDecoder().decode(ca);
+                    byte[] y = Base64.getDecoder().decode(cb);
+                    if (x.length + y.length > TERMINAL_CAP) {
+                        return false;
+                    }
+                    byte[] joined = Arrays.copyOf(x, x.length + y.length);
+                    System.arraycopy(y, 0, joined, x.length, y.length);
+                    var data = new LinkedHashMap<String, Object>();
+                    ((Map<?, ?>) newer.get("data")).forEach((k, v) -> data.put((String) k, v));
+                    data.put("chunk", Base64.getEncoder().encodeToString(joined));
+                    if (a.get("startOffset") != null) {
+                        data.put("startOffset", a.get("startOffset"));
+                    }
+                    var merged = new LinkedHashMap<String, Object>(event);
+                    merged.put("data", data);
+                    event = merged;
+                    return true;
+                }
+                event = newer;
+                return true;
+            }
+
+            @Override
+            public String get() {
+                Map<String, Object> e;
+                synchronized (this) {
+                    taken = true;
+                    e = event;
+                }
+                synchronized (Subscription.this) {
+                    pending.remove(key, this);
+                }
+                return eventFrame(e);
             }
         }
     }
@@ -614,6 +785,9 @@ public final class EventBus {
                                         flushLosses();
                                     }
                                 }
+                                if (recoveryPending && queue.remainingCapacity() > QUEUE_LIMIT / 4) {
+                                    retryRecoveries();
+                                }
                             }
                         } catch (InterruptedException e) {
                             // Connection closed.
@@ -634,10 +808,10 @@ public final class EventBus {
          * {@code lossRecovery} subscription of the connection; the {@code
          * events.lost} barriers go out, in order, before the next frame.
          */
-        synchronized void enqueue(Supplier<String> frame) {
+        synchronized boolean enqueue(Supplier<String> frame) {
             if (lossPending && !flushLosses()) {
                 markLoss();
-                return;
+                return false;
             }
             if (!queue.offer(frame)) {
                 if (!warned) {
@@ -645,6 +819,24 @@ public final class EventBus {
                     LOG.log(Level.WARNING, "event backlog over " + QUEUE_LIMIT + "; dropping events for a slow subscriber");
                 }
                 markLoss();
+                return false;
+            }
+            return true;
+        }
+
+        /** A channel subscription still owes its lag-recovery snapshot. */
+        volatile boolean recoveryPending;
+
+        /** The writer retries pending recoveries as the queue drains. */
+        private void retryRecoveries() {
+            boolean all = true;
+            for (Subscription s : subscriptions) {
+                if (s.recoverPending && !s.tryRecover()) {
+                    all = false;
+                }
+            }
+            if (all) {
+                recoveryPending = false;
             }
         }
 
