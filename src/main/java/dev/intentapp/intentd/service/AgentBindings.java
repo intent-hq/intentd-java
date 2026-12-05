@@ -266,7 +266,15 @@ final class AgentBindings implements Bindings {
             return switch (method) {
                 case "monitor" -> monitors.start(session.workspaceId, session.id, number, (String) repo);
                 case "unmonitor" -> monitors.stop(session.workspaceId, session.id, number, (String) repo);
-                default -> reader.snapshot(session.workspaceId, number, (String) repo);
+                default -> {
+                    var snap = reader.snapshot(session.workspaceId, number, (String) repo);
+                    // A sub-agent of the caller monitors the PR: steer the caller to its report.
+                    var hint = monitors.subAgentHint(session.workspaceId, session.id, number, (String) repo);
+                    if (hint != null) {
+                        snap.put("subAgentMonitor", hint);
+                    }
+                    yield snap;
+                }
             };
         } catch (RpcException e) {
             throw new HostError(errorText(e));

@@ -2810,7 +2810,7 @@ public final class AgentService {
         resourceRead.register(router);
         new Voice(store, secrets, settings).register(router);
         new PrRefresh(store, events, secrets).register(router);
-        prSnapshot = new PrSnapshot(store, secrets);
+        prSnapshot = new PrSnapshot(store, secrets, settings);
         prMonitors = new PrMonitors(store, events, secrets, settings, this);
         prMonitors.register(router);
         prMonitors.start();

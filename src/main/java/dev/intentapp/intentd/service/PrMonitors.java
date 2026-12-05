@@ -7,7 +7,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
@@ -16,12 +18,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.logging.Logger;
 
 import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.ForgeRateLimit.Status;
+import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.ScError;
 import dev.intentapp.intentd.service.PrOverlap.Listing;
 import dev.intentapp.intentd.service.PrOverlap.Mark;
@@ -51,6 +56,7 @@ final class PrMonitors {
     private final SecretStore secrets;
     private final SettingsService settings;
     private final AgentService agents;
+    private static final Logger LOG = Logger.getLogger(PrMonitors.class.getName());
     private final ScheduledExecutorService ticker = Executors.newSingleThreadScheduledExecutor(r -> {
         var t = new Thread(r, "pr-monitor");
         t.setDaemon(true);
@@ -127,6 +133,91 @@ final class PrMonitors {
 
     long debounceSeconds() {
         return setting("prMonitor.debounceSeconds", 60, 10, "INTENTD_TEST_PR_MONITOR_DEBOUNCE_SECONDS");
+    }
+
+    /** {@code MIN_PR_MONITOR_HOURLY_REQUEST_BUDGET} / {@code MAX_...}. */
+    static final long MIN_HOURLY_BUDGET = 60;
+
+    static final long MAX_HOURLY_BUDGET = 5000;
+
+    /** {@code PR_MONITOR_REQUESTS_PER_POLL}: the REST calls one poll is costed at. */
+    static final long REQUESTS_PER_POLL = 3;
+
+    /**
+     * {@code prMonitor.hourlyRequestBudget}, clamped (the test seam is not
+     * clamped).
+     */
+    long hourlyBudget() {
+        String env = System.getenv("INTENTD_TEST_PR_MONITOR_HOURLY_BUDGET");
+        if (env != null) {
+            try {
+                return Math.max(1, Long.parseLong(env.trim()));
+            } catch (NumberFormatException e) {
+                // fall through to the setting
+            }
+        }
+        Object v = settings == null ? null : settings.effective("prMonitor.hourlyRequestBudget");
+        return Math.clamp(v instanceof Long l ? l : 1500, MIN_HOURLY_BUDGET, MAX_HOURLY_BUDGET);
+    }
+
+    /** {@code prMonitor.quotaSharePercent}, clamped to 1–100. */
+    long quotaShare() {
+        Object v = settings == null ? null : settings.effective("prMonitor.quotaSharePercent");
+        return Math.clamp(v instanceof Long l ? l : 50, 1, 100);
+    }
+
+    /**
+     * {@code effective_pr_monitor_interval_secs}: the poll interval stretched so
+     * revisiting every monitored PR is modelled to spend at most the hourly
+     * budget.
+     */
+    static long effectiveInterval(long distinctPrs, long pollSecs, long hourlyBudget) {
+        long budget = Math.max(1, hourlyBudget);
+        long needed = Math.ceilDiv(distinctPrs * REQUESTS_PER_POLL * 3600, budget);
+        return Math.max(pollSecs, needed);
+    }
+
+    /**
+     * {@code plan_quota_cadence}: the per-PR interval that keeps the projected
+     * spend until the window resets within the share of the remaining quota
+     * (rounded up to whole poll ticks); -1 when the share cannot pay for one
+     * fetch (defer until the reset); 0 when there is no window.
+     */
+    static long quotaCadence(long distinctPrs, long pollSecs, Status st,
+            long sharePercent, long nowUnix) {
+        if (st == null
+                || st.remaining() == null
+                || st.resetUnix() == null
+                || distinctPrs == 0) {
+            return 0;
+        }
+        long resetIn = st.resetUnix() - nowUnix;
+        if (resetIn <= 0) {
+            return 0;
+        }
+        resetIn = Math.min(resetIn, ForgeRateLimit.MAX_PAUSE.toSeconds());
+        long allowed = st.remaining() * Math.clamp(sharePercent, 1, 100) / 100;
+        if (allowed < REQUESTS_PER_POLL) {
+            return -1;
+        }
+        long needed = Math.ceilDiv(distinctPrs * REQUESTS_PER_POLL * resetIn, allowed);
+        return Math.ceilDiv(needed, pollSecs) * pollSecs;
+    }
+
+    /**
+     * {@code pr_monitor_fetches_per_tick}: how many distinct PRs one tick may
+     * fetch so each is revisited about once per {@code effectiveSecs}; nothing
+     * while the newest poll is younger than the spacing of a stretched
+     * interval (a stale backlog drains within the budget).
+     */
+    static long fetchesPerTick(long distinctPrs, long pollSecs, long effectiveSecs,
+            Long newestAgeSecs) {
+        long eff = Math.max(1, effectiveSecs);
+        long spacing = Math.ceilDiv(eff, Math.max(1, distinctPrs));
+        if (spacing > pollSecs && newestAgeSecs != null && newestAgeSecs < spacing) {
+            return 0;
+        }
+        return Math.max(1, Math.ceilDiv(distinctPrs * pollSecs, eff));
     }
 
     long maxPerAgent() {
@@ -246,6 +337,10 @@ final class PrMonitors {
         }
         if (m.lastError() != null) {
             out.put("lastError", m.lastError());
+        }
+        String paused = ForgeRateLimit.GATE.pausedUntil();
+        if (paused != null && m.state().equals("active")) {
+            out.put("pausedUntil", paused);
         }
         Map<String, Object> s = parse(m.lastSnapshot());
         if (s != null) {
@@ -1270,17 +1365,24 @@ final class PrMonitors {
         return new String[] {w.str("repository_owner"), w.str("repository_name")};
     }
 
-    private String agentName(String agentId) {
-        var r = store.tx(db -> store.rows(db, "SELECT name FROM agent_session WHERE id = ?", agentId));
-        return r.isEmpty() ? null : (String) r.getFirst().get("name");
-    }
-
     /** {@code OVERLAP_LISTING_TIMEOUT}. */
     static final long OVERLAP_LISTING_TIMEOUT_SECONDS = 15;
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> read(String owner, String name, long number,
             Map<String, Object> previous) {
+        return read(owner, name, number, previous, null);
+    }
+
+    /**
+     * A monitor read through the shared PR cache: a full read stored for the
+     * on-demand readers, or (in a sweep) the read a sibling monitor of the same
+     * PR already made since {@code sweepStart}. A rate-limited read opens the
+     * global pause.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> read(String owner, String name, long number,
+            Map<String, Object> previous, Instant sweepStart) {
         Read read;
         GitHub gh = GitHub.open(secrets);
         var listingRead = new CompletableFuture<Listing>();
@@ -1292,8 +1394,13 @@ final class PrMonitors {
             }
         });
         try {
-            read = PrSnapshot.fullRead(gh, owner, name, number);
+            Read shared = sweepStart == null ? null : PrSnapshot.cachedWithin(owner, name, number,
+                    Duration.between(sweepStart, Instant.now()).plusMillis(1));
+            read = shared != null ? shared : PrSnapshot.refresh(gh, owner, name, number);
         } catch (ScError e) {
+            if (e.kind == Kind.RATE_LIMITED) {
+                ForgeRateLimit.GATE.pauseFor(gh, e.getMessage());
+            }
             throw GitHub.toRpc(e);
         }
         var snap = materialize(read, previous, Instant.now());
@@ -1355,7 +1462,110 @@ final class PrMonitors {
         return lines;
     }
 
-    /** {@code pr_monitor_start_op}: register, or re-arm the caller's own monitor. */
+    /**
+     * Who holds the workspace's active monitor on a PR when it is not the caller
+     * ({@code PrMonitorHolder}): a live agent (refused), an agent that can no
+     * longer receive wakes (orphaned: adoptable), or the caller's direct
+     * sub-agent that has settled (parent takeover).
+     */
+    private record Holder(String kind, Row owner, Map<String, Object> refusal) {}
+
+    private static boolean terminalStatus(Object status) {
+        return List.of("Completed", "error", "deleted").contains(status);
+    }
+
+    private Map<String, Object> session(String agentId) {
+        var r = store.tx(db -> store.rows(db, "SELECT id, name, status, parent_agent_id, retired_at, task_note_id, workspace_id FROM agent_session WHERE id = ?", agentId));
+        return r.isEmpty() ? null : r.getFirst();
+    }
+
+    /** {@code pr_monitor_holder} / {@code classify_pr_monitor_holder}. */
+    private Holder holder(String workspaceId, String agentId, String owner,
+                          String name, long number) {
+        var held = rows("SELECT * FROM pr_monitor WHERE workspace_id = ? AND repo_owner = ? COLLATE NOCASE AND repo_name = ? " + "COLLATE NOCASE AND pr_number = ? AND state = 'active'",
+                workspaceId, owner, name, number);
+        if (held.isEmpty() || held.getFirst()
+                .agentId()
+                .equals(agentId)) {
+            return null;
+        }
+        Row o = held.getFirst();
+        var sess = session(o.agentId());
+        if (sess == null || sess.get("retired_at") != null || terminalStatus(sess.get("status"))) {
+            return new Holder("orphaned", o, null);
+        }
+        boolean child = agentId.equals(sess.get("parent_agent_id"));
+        if (child && childSettled(sess)) {
+            return new Holder("settled", o, null);
+        }
+        String ownerName = sess.get("name") instanceof String n && !n.isBlank()
+                ? n
+                : null;
+        return new Holder("live", o, refusal(o, ownerName, child, subAgentBranch(sess, agentId)));
+    }
+
+    /**
+     * {@code pr_monitor_child_settled}: its task is complete or cancelled, or it
+     * sits idle with nothing pending but PR monitors.
+     */
+    private boolean childSettled(Map<String, Object> child) {
+        if (child.get("task_note_id") instanceof String taskId) {
+            var note = store.tx(db -> store.findNote(db, (String) child.get("workspace_id"), taskId));
+            TaskMeta task = note.map(n -> TaskMeta.parse(n.taskJson())).orElse(null);
+            if (task != null && List.of("complete", "cancelled").contains(task.status())) {
+                return true;
+            }
+        }
+        String id = (String) child.get("id");
+        if (!"idle".equals(child.get("status")) || agents.runtime.isBusy(id)) {
+            return false;
+        }
+        return agents.runtime.watches == null || !agents.runtime.watches.waitingBesidesPrMonitors(id);
+    }
+
+    /**
+     * {@code sub_agent_branch}: when {@code owner} is the caller's sub-agent at
+     * any depth, the agent to watch — the caller's direct child on the owner's
+     * parent chain, or the highest live agent below a finished hop. Null
+     * otherwise.
+     */
+    private String subAgentBranch(Map<String, Object> owner, String caller) {
+        String watch = (String) owner.get("id");
+        boolean chainLive = true;
+        Object parent = owner.get("parent_agent_id");
+        for (int i = 0; i < 16; i++) {
+            if (!(parent instanceof String next)) {
+                return null;
+            }
+            if (next.equals(caller)) {
+                return watch;
+            }
+            var sess = session(next);
+            if (sess == null) {
+                return null;
+            }
+            chainLive &= sess.get("retired_at") == null && !terminalStatus(sess.get("status"));
+            parent = sess.get("parent_agent_id");
+            if (chainLive) {
+                watch = next;
+            }
+        }
+        return null;
+    }
+
+    /** {@code sub_agent_report_instruction}. */
+    static String subAgentReportInstruction(String label, String ownerDisplay, String watchAgent) {
+        return label + " is monitored by your sub-agent " + ownerDisplay + ". Do not monitor or poll this PR yourself (no ws.pr.monitor, no hook polling ws.pr.snapshot): ask the sub-agent to report when the PR is approved and green (ws.agent.send, or say so when delegating) and ws.agent.watch(\"" + watchAgent + "\"); its report wakes you.";
+    }
+
+    private static String ownerDisplay(Row owner, String name) {
+        return name == null ? owner.agentId() : name + " (" + owner.agentId() + ")";
+    }
+
+    /**
+     * {@code pr_monitor_start_op}: register, re-arm the caller's own monitor,
+     * or adopt an orphaned one.
+     */
     synchronized Map<String, Object> start(String workspaceId, String agentId, long prNumber,
             String repo) {
         var w = store.tx(db -> store.findWorkspace(db, workspaceId)).orElseThrow(() -> RpcException.internal("No active PR"));
@@ -1366,11 +1576,11 @@ final class PrMonitors {
         String[] slug = resolveRepo(workspaceId, repo);
         var existing = rows("SELECT * FROM pr_monitor WHERE agent_id = ? AND repo_owner = ? COLLATE NOCASE AND repo_name = ? COLLATE NOCASE " + "AND pr_number = ? AND state = 'active'",
                 agentId, slug[0], slug[1], prNumber);
+        Holder holder = null;
         if (existing.isEmpty()) {
-            var holder = rows("SELECT * FROM pr_monitor WHERE workspace_id = ? AND repo_owner = ? COLLATE NOCASE AND repo_name = ? " + "COLLATE NOCASE AND pr_number = ? AND state = 'active'",
-                    workspaceId, slug[0], slug[1], prNumber);
-            if (!holder.isEmpty()) {
-                return refusal(holder.getFirst());
+            holder = holder(workspaceId, agentId, slug[0], slug[1], prNumber);
+            if (holder != null && holder.kind().equals("live")) {
+                return holder.refusal();
             }
             long active = rows("SELECT * FROM pr_monitor WHERE agent_id = ? AND state = 'active'", agentId).size();
             long cap = maxPerAgent();
@@ -1379,51 +1589,136 @@ final class PrMonitors {
                         null);
             }
         }
-        var baseline = read(slug[0], slug[1], prNumber, null);
+        // The registration read; a forge rate limit defers it (the row is kept without a baseline and the first
+        // post-pause poll adopts the PR's state then) instead of failing the registration.
+        Map<String, Object> baseline = null;
+        boolean gateOpen = true;
+        if (ForgeRateLimit.GATE.paused()) {
+            try {
+                gateOpen = ForgeRateLimit.GATE.maybeLift(GitHub.open(secrets));
+            } catch (RuntimeException e) {
+                gateOpen = false;
+            }
+        }
+        if (gateOpen) {
+            try {
+                baseline = read(slug[0], slug[1], prNumber, null);
+            } catch (RpcException e) {
+                if (!(e.data() instanceof Map<?, ?> d && "rate-limited".equals(d.get("code")))) {
+                    throw e;
+                }
+            }
+        }
+        boolean deferred = baseline == null;
         String now = Ids.now();
-        baseline.put("observedAt", now);
-        String json = Json.write(baseline);
+        String json = null;
+        if (!deferred) {
+            baseline.put("observedAt", now);
+            json = Json.write(baseline);
+        }
+        String snap = json;
+        String polledAt = deferred ? null : now;
+        String error = deferred ? ForgeRateLimit.GATE.pauseError() : null;
         String id;
+        String adoptedFrom = null;
+        Row transferred = null;
         if (!existing.isEmpty()) {
             id = existing.getFirst().monitorId();
-            store.tx(db -> store.exec(db, "UPDATE pr_monitor SET last_snapshot = ?, baseline_snapshot = ?, pending_changes = '[]', " + "pending_since = NULL, last_change_at = NULL, last_polled_at = ?, last_error = NULL, updated_at = ? WHERE monitor_id = ?",
-                    json, json, now, now, id));
+            store.tx(db -> store.exec(db, "UPDATE pr_monitor SET last_snapshot = ?, baseline_snapshot = ?, pending_changes = '[]', " + "pending_since = NULL, last_change_at = NULL, last_polled_at = ?, last_error = ?, updated_at = ? WHERE monitor_id = ?",
+                    snap, snap, polledAt, error, now, id));
+        } else if (holder != null) {
+            // Adoption (intent-hq/intent#5079) or parent takeover: the same row re-parented and re-armed.
+            Row o = holder.owner();
+            int n = store.tx(
+                    db -> store.exec(
+                            db,
+                            "UPDATE pr_monitor SET agent_id = ?, last_snapshot = ?, baseline_snapshot = ?, pending_changes = '[]', " + "pending_since = NULL, last_change_at = NULL, last_polled_at = ?, last_error = ?, updated_at = ? " + "WHERE monitor_id = ? AND agent_id = ? AND state = 'active'",
+                            agentId,
+                            snap,
+                            snap,
+                            polledAt,
+                            error,
+                            now,
+                            o.monitorId(),
+                            o.agentId()));
+            if (n == 0) {
+                throw RpcException.internal("pr.monitor: registration raced a concurrent monitor mutation; retry");
+            }
+            id = o.monitorId();
+            adoptedFrom = o.agentId();
+            if (holder.kind().equals("settled")) {
+                transferred = o;
+            }
         } else {
             id = UUID.randomUUID().toString();
             store.tx(
                     db -> store.exec(
                             db,
-                            "INSERT INTO pr_monitor (monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, " + "state, last_snapshot, baseline_snapshot, pending_changes, last_polled_at, created_at, updated_at) VALUES " + "(?, ?, ?, ?, ?, ?, 'active', ?, ?, '[]', ?, ?, ?)",
+                            "INSERT INTO pr_monitor (monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, " + "state, last_snapshot, baseline_snapshot, pending_changes, last_polled_at, last_error, created_at, updated_at) VALUES " + "(?, ?, ?, ?, ?, ?, 'active', ?, ?, '[]', ?, ?, ?, ?)",
                             id,
                             workspaceId,
                             agentId,
                             slug[0],
                             slug[1],
                             prNumber,
-                            json,
-                            json,
-                            now,
+                            snap,
+                            snap,
+                            polledAt,
+                            error,
                             now,
                             now));
+        }
+        if (!deferred) {
             synchronized (pollLock) {
                 lastPoll.put(id, System.currentTimeMillis());
+            }
+        } else {
+            synchronized (pollLock) {
+                lastPoll.remove(id);
             }
         }
         var m = get(id);
         if (existing.isEmpty()) {
-            event("prMonitor:registered", m, null);
+            event("prMonitor:registered", m,
+                    adoptedFrom == null ? null : Map.of("adoptedFrom", adoptedFrom));
+        }
+        if (transferred != null) {
+            wake(transferred, "[PR monitor " + transferred.label() + "] Your parent agent (" + agentId + ") took over this monitor because your work had settled — it now receives the PR's wakes and this monitor will not report to you again. Do not re-register a monitor on this PR (ws.pr.monitor would be refused while your parent holds it); no other action is needed.",
+                    "transferred", agentId);
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", true);
         out.put("monitor", wire(m));
-        out.put("requirements", req(baseline));
+        out.put("requirements", deferred ? null : req(baseline));
+        String paused = ForgeRateLimit.GATE.pausedUntil();
+        if (paused != null) {
+            out.put("pausedUntil", paused);
+        }
+        if (adoptedFrom != null) {
+            out.put("adoptedFrom", adoptedFrom);
+        }
         return out;
     }
 
-    /** {@code PrMonitorRefusal::to_wire} for a live owner (no sub-agent hand-off). */
-    private Map<String, Object> refusal(Row owner) {
-        String name = agentName(owner.agentId());
-        String display = name == null ? owner.agentId() : name + " (" + owner.agentId() + ")";
+    /** {@code PrMonitorRefusal::to_wire}. */
+    private Map<String, Object> refusal(Row owner, String name, boolean childOfCaller,
+            String watchAgent) {
+        String display = ownerDisplay(owner, name);
+        String report = watchAgent == null ? null : subAgentReportInstruction(owner.label(), display, watchAgent);
+        String instruction;
+        if (childOfCaller && report != null) {
+            instruction = report + " The sub-agent is still working and keeps the monitor (one monitor per PR per workspace). To take the monitor over later, retry ws.pr.monitor once the sub-agent settles — its task is complete or cancelled, or it is idle with nothing pending but this monitor (the ws.agent.watch delivers that as its monitoring-idle advisory): the retry adopts the monitor and the sub-agent is notified of the transfer. For a one-shot read of the PR's current state use ws.pr.snapshot. Only if you need the monitor now, ask the sub-agent to relinquish it via ws.pr.unmonitor.";
+        } else if (report != null) {
+            instruction = report + " One monitor per PR per workspace; for a one-shot read of the PR's current state use ws.pr.snapshot.";
+        } else {
+            instruction = owner.label()
+                          + " is already monitored in this workspace by agent "
+                          + display
+                          + "; one monitor per PR per workspace. That agent receives the PR's wakes. Instead of registering a second monitor, use "
+                          + "ws.agent.send to ask the owner either to relay the events you care about to you, or to relinquish the monitor via "
+                          + "ws.pr.unmonitor so you can register your own; for a one-shot read of the PR's current state use ws.pr.snapshot. "
+                          + "Retry ws.pr.monitor only after the owner cancels its monitor or finishes.";
+        }
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", false);
         out.put("refused", true);
@@ -1432,17 +1727,60 @@ final class PrMonitors {
         out.put("prNumber", owner.prNumber());
         out.put("ownerAgentId", owner.agentId());
         out.put("monitorId", owner.monitorId());
-        out.put("instruction", owner.label()
-                + " is already monitored in this workspace by agent "
-                + display
-                + "; one monitor per PR per workspace. That agent receives the PR's wakes. Instead of registering a second monitor, use "
-                + "ws.agent.send to ask the owner either to relay the events you care about to you, or to relinquish the monitor via "
-                + "ws.pr.unmonitor so you can register your own; for a one-shot read of the PR's current state use ws.pr.snapshot. "
-                + "Retry ws.pr.monitor only after the owner cancels its monitor or finishes.");
+        out.put("instruction", instruction);
         if (name != null) {
             out.put("ownerAgentName", name);
         }
+        if (watchAgent != null) {
+            out.put("watchAgentId", watchAgent);
+        }
         return out;
+    }
+
+    /**
+     * {@code pr_monitor_sub_agent_hint_op}: when a live sub-agent of {@code
+     * caller} (any depth) holds the workspace's active monitor on the PR, the
+     * owner and an instruction to watch the sub-agent instead of polling. Null
+     * otherwise and on any lookup failure.
+     */
+    Map<String, Object> subAgentHint(String workspaceId, String caller, long prNumber,
+            String repo) {
+        try {
+            String[] slug = resolveRepo(workspaceId, repo);
+            var held = rows("SELECT * FROM pr_monitor WHERE workspace_id = ? AND repo_owner = ? COLLATE NOCASE AND repo_name = ? " + "COLLATE NOCASE AND pr_number = ? AND state = 'active'",
+                    workspaceId, slug[0], slug[1], prNumber);
+            if (held.isEmpty() || held.getFirst()
+                    .agentId()
+                    .equals(caller)) {
+                return null;
+            }
+            Row o = held.getFirst();
+            var sess = session(o.agentId());
+            if (sess == null || sess.get("retired_at") != null || terminalStatus(sess.get("status"))) {
+                return null;
+            }
+            String watch = subAgentBranch(sess, caller);
+            if (watch == null) {
+                return null;
+            }
+            String name = sess.get("name") instanceof String n && !n.isBlank()
+                    ? n
+                    : null;
+            var hint = new LinkedHashMap<String, Object>();
+            hint.put("repo", slug[0] + "/" + slug[1]);
+            hint.put("prNumber", prNumber);
+            hint.put("ownerAgentId", o.agentId());
+            hint.put("monitorId", o.monitorId());
+            hint.put("watchAgentId", watch);
+            hint.put("instruction",
+                    subAgentReportInstruction(o.label(), ownerDisplay(o, name), watch));
+            if (name != null) {
+                hint.put("ownerAgentName", name);
+            }
+            return hint;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** {@code pr_monitor_stop_op}. */
@@ -1532,10 +1870,28 @@ final class PrMonitors {
 
     // ---- polling ---------------------------------------------------------------------------
 
+    /** The cadence last logged, so a change is logged once (never per tick). */
+    private volatile long loggedCadence;
+
+    /**
+     * The due sweep ({@code sweep_pr_monitors} under {@code SweepScope::Due}):
+     * while the global forge rate-limit pause holds (and the shared quota probe
+     * does not lift it) nothing is polled; otherwise each distinct PR is
+     * revisited on the effective interval — the poll cadence stretched by the
+     * hourly request budget and by the share of the remaining forge quota —
+     * at most {@link #fetchesPerTick} distinct PRs per tick, oldest first, and
+     * sibling monitors of one PR share its read. Unpolled monitors still emit
+     * their debounced changes.
+     */
     void pollDue() {
-        long interval = pollSeconds() * 1000L;
+        var active = rows("SELECT * FROM pr_monitor WHERE state = 'active' ORDER BY created_at, monitor_id");
+        if (active.isEmpty()) {
+            return;
+        }
+        long poll = pollSeconds();
         long now = System.currentTimeMillis();
-        for (var m : rows("SELECT * FROM pr_monitor WHERE state = 'active' ORDER BY created_at, monitor_id")) {
+        var lastOf = new HashMap<String, Long>();
+        for (var m : active) {
             Long last;
             synchronized (pollLock) {
                 last = lastPoll.get(m.monitorId());
@@ -1544,22 +1900,100 @@ final class PrMonitors {
                 Instant polled = m.lastPolledAt() == null ? null : PrSnapshot.parseIso(m.lastPolledAt());
                 last = polled == null ? 0L : polled.toEpochMilli();
             }
-            if (now - last >= interval) {
-                synchronized (pollLock) {
-                    lastPoll.put(m.monitorId(), now);
+            lastOf.put(m.monitorId(), last);
+        }
+        var byKey = new LinkedHashMap<String, List<Row>>();
+        for (var m : active) {
+            String key = m.owner().toLowerCase(Locale.ROOT)
+                    + "/"
+                    + m.name().toLowerCase(Locale.ROOT)
+                    + "#"
+                    + m.prNumber();
+            byKey.computeIfAbsent(key, k -> new ArrayList<>()).add(m);
+        }
+        GitHub gh = null;
+        boolean deferred = false;
+        if (ForgeRateLimit.GATE.paused()) {
+            try {
+                gh = GitHub.open(secrets);
+                deferred = !ForgeRateLimit.GATE.maybeLift(gh);
+            } catch (RuntimeException e) {
+                deferred = true;
+            }
+        }
+        long effective = poll;
+        if (!deferred) {
+            effective = effectiveInterval(byKey.size(), poll, hourlyBudget());
+            Status st = null;
+            try {
+                if (gh == null) {
+                    gh = GitHub.open(secrets);
                 }
-                synchronized (this) {
-                    var fresh = get(m.monitorId());
-                    if (fresh != null && fresh.state().equals("active")) {
-                        pollOne(fresh, false);
+                st = ForgeRateLimit.GATE.probe(gh);
+            } catch (RuntimeException e) {
+                st = null;
+            }
+            long q = quotaCadence(byKey.size(), poll, st, quotaShare(),
+                    Instant.now().getEpochSecond());
+            if (q < 0) {
+                deferred = true;
+            } else {
+                effective = Math.max(effective, q);
+            }
+        }
+        long cadence = deferred ? -1 : effective;
+        if (cadence != loggedCadence) {
+            loggedCadence = cadence;
+            if (cadence != poll) {
+                LOG.info(deferred ? "pr monitor: " + byKey.size() + " distinct PRs monitored, polling deferred until the forge quota recovers" : "pr monitor: " + byKey.size() + " distinct PRs monitored, effective poll interval " + effective + "s");
+            }
+        }
+        var polled = new HashSet<String>();
+        if (!deferred) {
+            Long newestAge = null;
+            var due = new ArrayList<Entry<String, Long>>();
+            for (var e : byKey.entrySet()) {
+                long newest = e.getValue()
+                               .stream()
+                               .mapToLong(m -> lastOf.get(m.monitorId()))
+                               .max()
+                               .orElse(0);
+                if (newest > 0) {
+                    long age = Math.max(0, (now - newest) / 1000);
+                    newestAge = newestAge == null ? age : Math.min(newestAge, age);
+                }
+                if (now - newest >= effective * 1000L) {
+                    due.add(Map.entry(e.getKey(), newest));
+                }
+            }
+            due.sort(Entry.comparingByValue());
+            long cap = effective == poll ? byKey.size() : fetchesPerTick(byKey.size(), poll, effective, newestAge);
+            Instant sweepStart = Instant.now();
+            for (int i = 0;
+                 i < due.size() && i < cap;
+                 i++) {
+                for (var m : byKey.get(due.get(i).getKey())) {
+                    polled.add(m.monitorId());
+                    synchronized (pollLock) {
+                        lastPoll.put(m.monitorId(), now);
+                    }
+                    synchronized (this) {
+                        var fresh = get(m.monitorId());
+                        if (fresh != null && fresh.state().equals("active")) {
+                            pollOne(fresh, false, sweepStart);
+                        }
                     }
                 }
-            } else if (!m.pending().isEmpty() && debounceElapsed(m)) {
-                synchronized (this) {
-                    var fresh = get(m.monitorId());
-                    if (fresh != null && fresh.state().equals("active")) {
-                        emit(fresh);
-                    }
+            }
+        }
+        for (var m : active) {
+            if (polled.contains(m.monitorId()) || m.pending().isEmpty() || !debounceElapsed(m)) {
+                continue;
+            }
+            synchronized (this) {
+                var fresh = get(m.monitorId());
+                if (fresh != null && fresh.state().equals("active")) {
+                    emit(fresh);
                 }
             }
         }
@@ -1579,15 +2013,19 @@ final class PrMonitors {
 
     /** {@code poll_one_pr_monitor}. */
     void pollOne(Row m, boolean force) {
+        pollOne(m, force, null);
+    }
+
+    void pollOne(Row m, boolean force, Instant sweepStart) {
         lastFlushEmitted = false;
         Map<String, Object> previous = parse(m.lastSnapshot());
         Map<String, Object> fresh;
         String now = Ids.now();
         try {
             fresh = read(m.owner(), m.name(), m.prNumber(),
-                    previous);
+                    previous, sweepStart);
         } catch (RpcException e) {
-            String err = AgentBindings.errorText(e);
+            String err = ForgeRateLimit.GATE.paused() ? ForgeRateLimit.GATE.pauseError() : AgentBindings.errorText(e);
             store.tx(db -> store.exec(db, "UPDATE pr_monitor SET last_error = ?, last_polled_at = ?, updated_at = ? WHERE monitor_id = ?",
                     err, now, now, m.monitorId()));
             return;
@@ -1674,6 +2112,11 @@ final class PrMonitors {
     }
 
     private void wake(Row m, String message, String reason) {
+        wake(m, message, reason, null);
+    }
+
+    private void wake(Row m, String message, String reason,
+                      String adoptedBy) {
         var metadata = new LinkedHashMap<String, Object>();
         metadata.put("type", "pr_monitor_wake");
         metadata.put("monitorId", m.monitorId());
@@ -1683,6 +2126,13 @@ final class PrMonitors {
         var s = parse(m.lastSnapshot());
         if (s != null && s.get("url") instanceof String url) {
             metadata.put("url", url);
+        }
+        String paused = ForgeRateLimit.GATE.pausedUntil();
+        if (paused != null) {
+            metadata.put("pausedUntil", paused);
+        }
+        if (adoptedBy != null) {
+            metadata.put("adoptedBy", adoptedBy);
         }
         try {
             agents.deliverWake(m.workspaceId(), m.agentId(), message, metadata,

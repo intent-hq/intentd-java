@@ -1010,6 +1010,31 @@ public final class CompletionWatches {
         return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
     }
 
+    /**
+     * {@code WaitPolicy::PrMonitorTakeover}: any wait other than PR monitors (a
+     * queued message, event subscriptions, hooks, script monitors, outgoing
+     * watches, an attention request, an interrupted turn, pending questions).
+     */
+    boolean waitingBesidesPrMonitors(String agentId) {
+        if (!agents.queueSnapshot(agentId).isEmpty()) {
+            return true;
+        }
+        if (runtime.subscriptions != null && !runtime.subscriptions.waitEntries(agentId).isEmpty()) {
+            return true;
+        }
+        if ((runtime.hooks != null && runtime.hooks.hasActive(agentId))
+                || (runtime.scriptMonitors != null && runtime.scriptMonitors.hasActive(agentId))
+                || !waitingForParent(agentId).isEmpty()) {
+            return true;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT attention_request_kind, " + "(SELECT 1 FROM interrupted_agent WHERE agent_id = s.id AND resolution = 'pending') AS interrupted FROM agent_session s WHERE id = ?",
+                agentId));
+        if (!rows.isEmpty() && (rows.getFirst().get("attention_request_kind") != null || rows.getFirst().get("interrupted") != null)) {
+            return true;
+        }
+        return runtime.pending != null && runtime.pending.pendingQuestionCount(agentId) > 0;
+    }
+
     boolean isWaiting(String agentId, boolean countBusy) {
         if (countBusy && runtime.isBusy(agentId)) {
             return true;

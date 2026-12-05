@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -32,10 +33,11 @@ import dev.intentapp.intentd.store.Store;
  * merge-requirement probe with every check page and the base branch rules,
  * the reviews, the review decision, the review threads and the conversation
  * comments) and the merge-requirements checklist of {@code pr_ops.rs}.
- * Port differences: no folded one-request observation (the live base tip for
- * {@code requirements.ancestry} comes from the merge-requirements read), no PR
- * cache, and the presence-only {@code pausedUntil} key is never set (no global
- * forge rate-limit pause).
+ * Reads go through the PR cache the monitors share ({@code
+ * prCache.maxAgeSeconds}); {@code pausedUntil} names the global forge
+ * rate-limit pause while it holds. Port difference: no folded one-request
+ * observation (the live base tip for {@code requirements.ancestry} comes from
+ * the merge-requirements read).
  */
 final class PrSnapshot {
     static final Duration CHECKS_NOT_STARTED_AFTER = Duration.ofMinutes(15);
@@ -130,10 +132,115 @@ final class PrSnapshot {
 
     private final Store store;
     private final SecretStore secrets;
+    private final SettingsService settings;
 
-    PrSnapshot(Store store, SecretStore secrets) {
+    PrSnapshot(Store store, SecretStore secrets, SettingsService settings) {
         this.store = store;
         this.secrets = secrets;
+        this.settings = settings;
+    }
+
+    // ---- the shared PR cache (pr_monitor.rs PrCache) ---------------------------------------
+
+    /**
+     * {@code MIN_PR_CACHE_MAX_AGE_SECONDS} / {@code
+     * MAX_PR_CACHE_MAX_AGE_SECONDS}.
+     */
+    static final long MIN_CACHE_MAX_AGE_SECONDS = 10;
+
+    static final long MAX_CACHE_MAX_AGE_SECONDS = 600;
+
+    private record Cached(Read read, long atNanos) {}
+
+    private static final Map<String, Cached> CACHE = new ConcurrentHashMap<>();
+
+    private static String cacheKey(String owner, String repo, long number) {
+        return owner.toLowerCase(Locale.ROOT)
+                + "/"
+                + repo.toLowerCase(Locale.ROOT)
+                + "#"
+                + number;
+    }
+
+    /**
+     * {@code PrReadPolicy::REFRESH} / {@code Poll}: a full read, stored for the
+     * on-demand readers and sibling monitors.
+     */
+    static Read refresh(GitHub gh, String owner, String repo,
+                        long number) {
+        Read r = fullRead(gh, owner, repo, number);
+        long now = System.nanoTime();
+        CACHE.put(cacheKey(owner, repo, number), new Cached(copy(r), now));
+        if (CACHE.size() > 256) {
+            CACHE.values().removeIf(c -> now - c.atNanos() > Duration.ofSeconds(MAX_CACHE_MAX_AGE_SECONDS).toNanos());
+        }
+        return r;
+    }
+
+    /**
+     * {@code PrReadPolicy::Serve}: the cached read when a read (a monitor poll,
+     * a registration, an earlier snapshot) refreshed it within {@code maxAge},
+     * else a full read.
+     */
+    static Read served(GitHub gh, String owner, String repo,
+                       long number, Duration maxAge) {
+        Cached c = CACHE.get(cacheKey(owner, repo, number));
+        if (c != null && System.nanoTime() - c.atNanos() < maxAge.toNanos()) {
+            return copy(c.read());
+        }
+        return refresh(gh, owner, repo, number);
+    }
+
+    /** A cached read younger than {@code maxAge}, or null. */
+    static Read cachedWithin(String owner, String repo, long number,
+            Duration maxAge) {
+        Cached c = CACHE.get(cacheKey(owner, repo, number));
+        return c != null && System.nanoTime() - c.atNanos() < maxAge.toNanos()
+                ? copy(c.read())
+                : null;
+    }
+
+    static void clearCache() {
+        CACHE.clear();
+    }
+
+    /** Readers mutate the requirement maps, so every reader gets its own copy. */
+    @SuppressWarnings("unchecked")
+    static Read copy(Read r) {
+        return new Read(
+                r.pr(),
+                (Map<String, Object>) deepCopy(r.requirements()),
+                r.reviewCommentCount(),
+                r.conversationCount(),
+                r.checkRunsKnown(),
+                (List<Map<String, Object>>) deepCopy(r.statusChecks()),
+                r.ejectionKnown(),
+                r.evidenceHead(),
+                r.evidenceCommittedAt(),
+                r.checksRequired());
+    }
+
+    static Object deepCopy(Object v) {
+        if (v instanceof Map<?, ?> m) {
+            var out = new LinkedHashMap<Object, Object>();
+            m.forEach((k, x) -> out.put(k, deepCopy(x)));
+            return out;
+        }
+        if (v instanceof List<?> l) {
+            var out = new ArrayList<Object>(l.size());
+            for (Object x : l) {
+                out.add(deepCopy(x));
+            }
+            return out;
+        }
+        return v;
+    }
+
+    /** {@code pr_cache_max_age}: {@code prCache.maxAgeSeconds}, clamped. */
+    Duration cacheMaxAge() {
+        Object v = settings == null ? null : settings.effective("prCache.maxAgeSeconds");
+        long secs = v instanceof Long l ? l : 60;
+        return Duration.ofSeconds(Math.clamp(secs, MIN_CACHE_MAX_AGE_SECONDS, MAX_CACHE_MAX_AGE_SECONDS));
     }
 
     // ---- signals ---------------------------------------------------------------------------
@@ -1257,7 +1364,7 @@ final class PrSnapshot {
             }
         });
         try {
-            read = fullRead(gh, owner, repo, prNumber);
+            read = served(gh, owner, repo, prNumber, cacheMaxAge());
         } catch (ScError e) {
             throw GitHub.toRpc(e);
         }
@@ -1347,6 +1454,12 @@ final class PrSnapshot {
             if (overlaps != null) {
                 out.put("overlappingPrs", overlaps.wire());
             }
+        }
+        // Presence-detected: while the global forge rate-limit pause holds, the PR monitors' checklists are not
+        // being refreshed. Sampled after the reads; this one-shot read itself is not gated.
+        String paused = ForgeRateLimit.GATE.pausedUntil();
+        if (paused != null) {
+            out.put("pausedUntil", paused);
         }
         return out;
     }
