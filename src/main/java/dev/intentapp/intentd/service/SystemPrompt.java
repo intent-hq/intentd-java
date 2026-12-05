@@ -58,7 +58,8 @@ final class SystemPrompt {
             String harnessVersion,
             String sessionWorkspaceId,
             boolean skipAutoCommit,
-            Environment skills) {}
+            Environment skills,
+            NativeRules.Executor executor) {}
 
     /**
      * {@code assemble_system_prompt_sections}: the prompt, or null when no
@@ -91,7 +92,8 @@ final class SystemPrompt {
                 parts.add(wsOverride);
             }
             if (in.workspacePath() != null) {
-                String[] rules = workspaceRulesV1(in.workspacePath());
+                // Harness 3.10 (and 3.12 on): a picked rule file the provider loads by itself is not injected.
+                String[] rules = Harness.usesSkillCatalog(harness.version) ? workspaceRulesNativeAware(in.workspacePath(), in.executor()) : workspaceRulesV1(in.workspacePath());
                 if (rules != null && !SkillService.rustTrim(rules[0]).isEmpty()) {
                     parts.add(harness.userRulesWrapper(rules[0], rules[1]));
                 }
@@ -314,6 +316,21 @@ final class SystemPrompt {
         }
         Path dir = intent ? ws.resolve(".intent").resolve("rules") : ws.resolve(".augment").resolve("rules");
         return new String[] {String.join("\n\n---\n\n", joined), dir.toString()};
+    }
+
+    /**
+     * {@code workspace_rules_native_aware}: {@link #workspaceRulesV1}'s pick,
+     * except that a picked single file the executing provider loads by itself
+     * is not injected (the next file is not promoted).
+     */
+    static String[] workspaceRulesNativeAware(Path ws, NativeRules.Executor executor) {
+        var files = listRuleFiles(ws);
+        for (var f : files) {
+            if (!rulesDirFile(f)) {
+                return NativeRules.nativeLoader(f.source(), ws, executor) != null ? null : new String[] {f.content(), f.path()};
+            }
+        }
+        return workspaceRulesV1(ws);
     }
 
     // ---- RTK -------------------------------------------------------------------------------------

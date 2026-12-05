@@ -1869,7 +1869,8 @@ final class AgentRuntime {
                 s.harnessVersion,
                 s.workspaceId,
                 s.skipAutoCommit,
-                skills);
+                skills,
+                ruleExecutor(s, cwd));
         String prompt = SystemPrompt.assemble(store, in);
         if (prompt == null) {
             return null;
@@ -1882,6 +1883,44 @@ final class AgentRuntime {
                 s.id, stored));
         s.systemPrompt = prompt;
         return prompt;
+    }
+
+    /**
+     * {@code local_executor} for the session's provider: a remote agent's
+     * machine reports nothing, so every rule file stays injected there.
+     */
+    private NativeRules.Executor ruleExecutor(Session s, Path cwd) {
+        if (s.provider == null || cwd == null) {
+            return null;
+        }
+        var host = remoteHost;
+        if (host != null && host.placed(s.id)) {
+            return null;
+        }
+        String base = s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+        ProfileEnv profile;
+        try {
+            profile = profileEnv.apply(s.provider);
+        } catch (RuntimeException e) {
+            profile = null;
+        }
+        ProfileEnv overlay = profile;
+        try {
+            return NativeRules.localExecutor(base, key -> {
+                if (overlay == null) {
+                    return null;
+                }
+                for (var e : overlay.entries()) {
+                    if (e.key().equals(key)) {
+                        return e.value();
+                    }
+                }
+                return null;
+            },
+                    cwd);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** {@code try_begin_turn}: claim the agent's turn slot; false when busy. */
