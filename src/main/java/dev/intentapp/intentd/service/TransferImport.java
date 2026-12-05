@@ -1373,7 +1373,7 @@ final class TransferImport {
         }
         AppBundle.deleteTree(s.staging);
         var ws = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found"));
-        Map<String, Object> wire = WorkspaceService.plainWire(ws);
+        Map<String, Object> wire = workspaces != null ? workspaces.withMembership(WorkspaceService.plainWire(ws)) : WorkspaceService.plainWire(ws);
         var created = new LinkedHashMap<String, Object>();
         created.put("workspaceId", id);
         created.put("workspace", wire);

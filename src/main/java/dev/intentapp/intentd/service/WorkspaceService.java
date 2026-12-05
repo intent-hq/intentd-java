@@ -103,13 +103,17 @@ public final class WorkspaceService {
         router.register("workspace.getUiContext", (p, c) -> getUiContext(p));
         router.register("workspace.updateUiContext", (p, c) -> updateUiContext(p));
         router.register("workspace.archive",
-                (p, c) -> Map.of("workspace", archive(requireWorkspaceId(p))));
+                (p, c) ->
+                        Map.of("workspace", withMembership(archive(requireWorkspaceId(p)))));
         router.register("workspace.unarchive",
-                (p, c) -> Map.of("workspace", unarchive(requireWorkspaceId(p))));
+                (p, c) ->
+                        Map.of("workspace", withMembership(unarchive(requireWorkspaceId(p)))));
         router.register("workspace.markSeen",
-                (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), true)));
+                (p, c) ->
+                        Map.of("workspace", withMembership(clearAttention(requireWorkspaceId(p), true))));
         router.register("workspace.dismissAttention",
-                (p, c) -> Map.of("workspace", clearAttention(requireWorkspaceId(p), false)));
+                (p, c) ->
+                        Map.of("workspace", withMembership(clearAttention(requireWorkspaceId(p), false))));
         router.register("workspace.delete", (p, c) -> delete(p));
         router.register("workspace.initializeRepository", (p, c) -> initializeRepository(p));
         router.register("workspace.cleanup", (p, c) -> cleanupWorkspace(workspaceIdParam(p)));
@@ -117,9 +121,11 @@ public final class WorkspaceService {
         router.register("repo.warmCache", (p, c) -> warmCache(GitService.requireStr(p, "githubUrl")));
         router.register("repo.remove", (p, c) -> removeKnownRepo(GitService.requireStr(p, "path")));
         router.register("workspace.retire",
-                (p, c) -> Map.of("workspace", retire(requireWorkspaceId(p))));
+                (p, c) ->
+                        Map.of("workspace", withMembership(retire(requireWorkspaceId(p)))));
         router.register("workspace.restore",
-                (p, c) -> Map.of("workspace", unarchive(requireWorkspaceId(p))));
+                (p, c) ->
+                        Map.of("workspace", withMembership(unarchive(requireWorkspaceId(p)))));
         router.register("workspace.cancelDelete", (p, c) -> cancelDelete(requireWorkspaceId(p)));
     }
 
@@ -492,6 +498,21 @@ public final class WorkspaceService {
      * model picker on {@code myRole} / {@code canManage}. Best effort: a
      * failed read leaves the row without the fields, as intentd does.
      */
+    /**
+     * A reply's workspace row with the caller's membership summary
+     * ({@code attach_workspace_membership}); copied when the row is
+     * immutable. Rows without an {@code id} pass through.
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> withMembership(Object row) {
+        if (!(row instanceof Map<?, ?> m) || !(m.get("id") instanceof String id)) {
+            return (Map<String, Object>) row;
+        }
+        var copy = new LinkedHashMap<String, Object>((Map<String, Object>) m);
+        attachMembership(copy, id);
+        return copy;
+    }
+
     void attachMembership(Map<String, Object> row, String wsId) {
         try {
             var summary = store.tx(db -> membershipSummary(db, wsId));
@@ -3423,7 +3444,7 @@ public final class WorkspaceService {
         if (!changes.isEmpty() || wantArchived == null) {
             publishUpdated(id, changes);
         }
-        return Map.of("workspace", result);
+        return Map.of("workspace", withMembership(result));
     }
 
     /** Insert {@code key} at its serde position among the update fields. */

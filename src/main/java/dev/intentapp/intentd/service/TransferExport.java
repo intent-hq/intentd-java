@@ -641,7 +641,7 @@ final class TransferExport {
         var out = new LinkedHashMap<String, Object>();
         out.put("exportId", exportId);
         out.put("finalized", true);
-        out.put("workspace", ws);
+        out.put("workspace", workspaces.withMembership(ws));
         return out;
     }
 
