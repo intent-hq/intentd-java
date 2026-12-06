@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -153,7 +154,15 @@ final class AcpConnection {
         }
     }
 
+    /** Where the child's stderr is kept ({@link AgentLogs}), or null. */
+    private volatile Path logDir;
+
+    void logTo(Path dir) {
+        this.logDir = dir;
+    }
+
     private void stderrLine(byte[] raw) {
+        AgentLogs.append(logDir, raw);
         String text = new String(raw, StandardCharsets.UTF_8);
         if (text.endsWith("\r")) {
             text = text.substring(0, text.length() - 1);

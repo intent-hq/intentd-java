@@ -45,8 +45,8 @@ import dev.intentapp.intentd.store.Store;
  * intent-store/src/desktop_repo.rs}). Authority is volatile and bound to one
  * hello'd execution connection (its desktop epoch); remembered consent, the
  * consent requests, the terminal Stop credentials and the wake outbox are
- * durable rows of {@code desktop_state} (intentd keeps them under the
- * {@code desktop.v1/} keys of its settings table). Agents use {@code
+ * durable rows of intentd's {@code settings} table, under its {@code
+ * desktop.v1/} keys. Agents use {@code
  * ws.desktop.*}; the client uses {@code desktop.getState / setPermission /
  * respondPermission / revoke}; the executor serves the {@code
  * desktop.control} reverse request.
@@ -1656,7 +1656,7 @@ public final class DesktopControl {
 
     /** {@code delete_desktop_scope}: a deleted workspace or agent takes its rows. */
     public void forget(String workspace, String agent) {
-        store.tx(db -> store.exec(db, "DELETE FROM desktop_state WHERE json_extract(value,'$.workspaceId') = ? AND (? IS NULL OR json_extract(value,'$.agentId') = ?)",
+        store.tx(db -> store.exec(db, "DELETE FROM settings WHERE key GLOB 'desktop.v1/*' AND json_extract(value,'$.workspaceId') = ? AND (? IS NULL OR json_extract(value,'$.agentId') = ?)",
                 workspace, agent, agent));
     }
 
@@ -1714,7 +1714,7 @@ public final class DesktopControl {
             return;
         }
         try {
-            for (var row : store.tx(db -> store.rows(db, "SELECT key, value FROM desktop_state WHERE key GLOB 'desktop.v1/outbox/*' " + "AND json_extract(value,'$.delivered') = 0 ORDER BY rowid LIMIT 64"))) {
+            for (var row : store.tx(db -> store.rows(db, "SELECT key, value FROM settings WHERE key GLOB 'desktop.v1/outbox/*' " + "AND json_extract(value,'$.delivered') = 0 ORDER BY rowid LIMIT 64"))) {
                 String key = (String) row.get("key");
                 @SuppressWarnings("unchecked")
                 var record = (Map<String, Object>) Json.parse((String) row.get("value"));
@@ -1977,7 +1977,7 @@ public final class DesktopControl {
         Object principal = record.get("principalId");
         int n = store.exec(
                 db,
-                "INSERT INTO desktop_state(key, value) SELECT ?, ? WHERE EXISTS(SELECT 1 FROM agent_session a JOIN workspace w ON w.id = a.workspace_id " + "WHERE a.id = ? AND w.id = ?) AND (? IS NULL OR EXISTS(SELECT 1 FROM principal WHERE id = ?))",
+                "INSERT INTO settings(key, value) SELECT ?, ? WHERE EXISTS(SELECT 1 FROM agent_session a JOIN workspace w ON w.id = a.workspace_id " + "WHERE a.id = ? AND w.id = ?) AND (? IS NULL OR EXISTS(SELECT 1 FROM principal WHERE id = ?))",
                 key,
                 Json.write(record),
                 record.get("agentId"),
@@ -2002,14 +2002,14 @@ public final class DesktopControl {
 
     private boolean permission(String principal, String workspace, String agent,
             String computer) {
-        return !store.tx(db -> store.rows(db, "SELECT 1 FROM desktop_state WHERE key = ?", consentKey(principal, workspace, agent, computer))).isEmpty();
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM settings WHERE key = ?", consentKey(principal, workspace, agent, computer))).isEmpty();
     }
 
     private void setPermission(String principal, String workspace, String agent,
             String computer, boolean allowed) {
         String k = consentKey(principal, workspace, agent, computer);
         store.tx(db -> {
-            store.exec(db, "DELETE FROM desktop_state WHERE key = ?", k);
+            store.exec(db, "DELETE FROM settings WHERE key = ?", k);
             if (allowed) {
                 var record = new LinkedHashMap<String, Object>();
                 record.put("principalId", principal);
@@ -2050,7 +2050,7 @@ public final class DesktopControl {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> terminal(String id) {
-        var rows = store.tx(db -> store.rows(db, "SELECT value FROM desktop_state WHERE key = ? AND EXISTS(SELECT 1 FROM agent_session a JOIN workspace w " + "ON w.id = a.workspace_id WHERE a.id = json_extract(value,'$.agentId') AND w.id = json_extract(value,'$.workspaceId')) " + "AND EXISTS(SELECT 1 FROM principal WHERE id = json_extract(value,'$.principalId'))",
+        var rows = store.tx(db -> store.rows(db, "SELECT value FROM settings WHERE key = ? AND EXISTS(SELECT 1 FROM agent_session a JOIN workspace w " + "ON w.id = a.workspace_id WHERE a.id = json_extract(value,'$.agentId') AND w.id = json_extract(value,'$.workspaceId')) " + "AND EXISTS(SELECT 1 FROM principal WHERE id = json_extract(value,'$.principalId'))",
                 key("terminal", id)));
         return rows.isEmpty() ? null : (Map<String, Object>) Json.parse((String) rows.getFirst().get("value"));
     }
@@ -2058,7 +2058,7 @@ public final class DesktopControl {
     private boolean resolveRequest(String request, String workspace, String agent,
             String outcome, Map<String, Object> payload) {
         return store.tx(db -> {
-            int n = store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.outcome',?) WHERE key = ? AND json_extract(value,'$.outcome') IS NULL " + "AND json_extract(value,'$.workspaceId') = ? AND json_extract(value,'$.agentId') = ?",
+            int n = store.exec(db, "UPDATE settings SET value = json_set(value,'$.outcome',?) WHERE key = ? AND json_extract(value,'$.outcome') IS NULL " + "AND json_extract(value,'$.workspaceId') = ? AND json_extract(value,'$.agentId') = ?",
                     outcome, key("request", request), workspace, agent);
             if (n == 1) {
                 outbox(db, "request:" + request, workspace, agent, payload);
@@ -2080,7 +2080,7 @@ public final class DesktopControl {
         return store.tx(
                 db -> {
                     String terminalKey = key("terminal", session);
-                    var rows = store.rows(db, "SELECT value FROM desktop_state WHERE key = ?", terminalKey);
+                    var rows = store.rows(db, "SELECT value FROM settings WHERE key = ?", terminalKey);
                     if (rows.isEmpty()) {
                         throw error("not-found", "not found: desktop session");
                     }
@@ -2088,16 +2088,16 @@ public final class DesktopControl {
                     if (record.get("reportId") != null || report == null && record.get("reason") != null) {
                         return false;
                     }
-                    if (report != null && !store.rows(db, "SELECT 1 FROM desktop_state WHERE key GLOB 'desktop.v1/terminal/*' AND json_extract(value,'$.reportId') = ?", report).isEmpty()) {
+                    if (report != null && !store.rows(db, "SELECT 1 FROM settings WHERE key GLOB 'desktop.v1/terminal/*' AND json_extract(value,'$.reportId') = ?", report).isEmpty()) {
                         throw error("desktop-execution-failed", "invalid params: Stop report ID already belongs to a different session");
                     }
-                    store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.reason',?,'$.reportId',?) WHERE key = ?", reason, report, terminalKey);
+                    store.exec(db, "UPDATE settings SET value = json_set(value,'$.reason',?,'$.reportId',?) WHERE key = ?", reason, report, terminalKey);
                     if (payload != null) {
                         if (record.get("requestId") instanceof String request) {
-                            store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.outcome','invalidated') WHERE key = ? AND json_extract(value,'$.outcome') IS NULL", key("request", request));
-                            store.exec(db, "DELETE FROM desktop_state WHERE key = ? AND json_extract(value,'$.delivered') = 0", key("outbox", "request:" + request));
+                            store.exec(db, "UPDATE settings SET value = json_set(value,'$.outcome','invalidated') WHERE key = ? AND json_extract(value,'$.outcome') IS NULL", key("request", request));
+                            store.exec(db, "DELETE FROM settings WHERE key = ? AND json_extract(value,'$.delivered') = 0", key("outbox", "request:" + request));
                         }
-                        store.exec(db, "DELETE FROM desktop_state WHERE key GLOB 'desktop.v1/outbox/*' AND json_extract(value,'$.delivered') = 0 " + "AND json_extract(value,'$.payload.sessionId') = ?", session);
+                        store.exec(db, "DELETE FROM settings WHERE key GLOB 'desktop.v1/outbox/*' AND json_extract(value,'$.delivered') = 0 " + "AND json_extract(value,'$.payload.sessionId') = ?", session);
                         outbox(db, "session:" + session + ":" + reason, (String) record.get("workspaceId"),
                                 (String) record.get("agentId"), payload);
                     }
@@ -2106,7 +2106,7 @@ public final class DesktopControl {
     }
 
     private void delivered(String key) {
-        store.tx(db -> store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.delivered',json('true')) WHERE key = ? AND key GLOB 'desktop.v1/outbox/*'", key));
+        store.tx(db -> store.exec(db, "UPDATE settings SET value = json_set(value,'$.delivered',json('true')) WHERE key = ? AND key GLOB 'desktop.v1/outbox/*'", key));
     }
 
     private boolean wakeExists(String agent, String id) {
@@ -2129,7 +2129,7 @@ public final class DesktopControl {
         return store.tx(db -> {
             int n = store.exec(
                     db,
-                    "UPDATE workspace SET browser_client_id = ? WHERE id = ? AND owner_principal_id = ? AND browser_client_id IS NULL " + "AND NOT EXISTS(SELECT 1 FROM browser_tab WHERE workspace_id = ? AND closed_at IS NULL AND owner_agent_id IS NOT NULL) " + "AND EXISTS(SELECT 1 FROM desktop_state WHERE key = ? AND json_extract(value,'$.outcome') IS NULL AND json_extract(value,'$.claimed') IS NULL " + "AND json_extract(value,'$.assignmentGeneration') = ? AND julianday(json_extract(value,'$.expiresAt')) > julianday('now') " + "AND json_extract(value,'$.agentId') = ? AND json_extract(value,'$.workspaceId') = ? AND json_extract(value,'$.principalId') = ?)",
+                    "UPDATE workspace SET browser_client_id = ? WHERE id = ? AND owner_principal_id = ? AND browser_client_id IS NULL " + "AND NOT EXISTS(SELECT 1 FROM browser_tab WHERE workspace_id = ? AND closed_at IS NULL AND owner_agent_id IS NOT NULL) " + "AND EXISTS(SELECT 1 FROM settings WHERE key = ? AND json_extract(value,'$.outcome') IS NULL AND json_extract(value,'$.claimed') IS NULL " + "AND json_extract(value,'$.assignmentGeneration') = ? AND julianday(json_extract(value,'$.expiresAt')) > julianday('now') " + "AND json_extract(value,'$.agentId') = ? AND json_extract(value,'$.workspaceId') = ? AND json_extract(value,'$.principalId') = ?)",
                     client,
                     workspace,
                     principal,
@@ -2142,11 +2142,11 @@ public final class DesktopControl {
             if (n == 0) {
                 return false;
             }
-            store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.claimed',json(?)) WHERE key = ?",
+            store.exec(db, "UPDATE settings SET value = json_set(value,'$.claimed',json(?)) WHERE key = ?",
                     Json.write(binding), key("request", request));
             if (remember) {
                 String consent = consentKey(principal, workspace, agent, computer);
-                store.exec(db, "DELETE FROM desktop_state WHERE key = ?", consent);
+                store.exec(db, "DELETE FROM settings WHERE key = ?", consent);
                 var record = new LinkedHashMap<String, Object>();
                 record.put("workspaceId", workspace);
                 record.put("agentId", agent);
@@ -2162,8 +2162,8 @@ public final class DesktopControl {
     @SuppressWarnings("unchecked")
     private void invalidateRestart() {
         store.tx(db -> {
-            store.exec(db, "DELETE FROM desktop_state WHERE NOT EXISTS(SELECT 1 FROM agent_session a JOIN workspace w ON w.id = a.workspace_id " + "WHERE a.id = json_extract(value,'$.agentId') AND w.id = json_extract(value,'$.workspaceId')) OR (json_extract(value,'$.principalId') IS NOT NULL " + "AND NOT EXISTS(SELECT 1 FROM principal WHERE id = json_extract(value,'$.principalId')))");
-            for (var row : store.rows(db, "SELECT key, value FROM desktop_state WHERE key GLOB 'desktop.v1/request/*' AND json_extract(value,'$.outcome') IS NULL")) {
+            store.exec(db, "DELETE FROM settings WHERE key GLOB 'desktop.v1/*' AND (NOT EXISTS(SELECT 1 FROM agent_session a JOIN workspace w ON w.id = a.workspace_id " + "WHERE a.id = json_extract(value,'$.agentId') AND w.id = json_extract(value,'$.workspaceId')) OR (json_extract(value,'$.principalId') IS NOT NULL " + "AND NOT EXISTS(SELECT 1 FROM principal WHERE id = json_extract(value,'$.principalId'))))");
+            for (var row : store.rows(db, "SELECT key, value FROM settings WHERE key GLOB 'desktop.v1/request/*' AND json_extract(value,'$.outcome') IS NULL")) {
                 String k = (String) row.get("key");
                 String request = k.substring("desktop.v1/request/".length());
                 var record = (Map<String, Object>) Json.parse((String) row.get("value"));
@@ -2175,13 +2175,13 @@ public final class DesktopControl {
                 payload.put("message", "Daemon restarted; desktop control is not active. Do not automatically restart.");
                 outbox(db, "request:" + request, String.valueOf(record.getOrDefault("workspaceId", "")),
                         String.valueOf(record.getOrDefault("agentId", "")), payload);
-                store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.outcome','invalidated') WHERE key = ?", k);
+                store.exec(db, "UPDATE settings SET value = json_set(value,'$.outcome','invalidated') WHERE key = ?", k);
             }
-            for (var row : store.rows(db, "SELECT key, value FROM desktop_state WHERE key GLOB 'desktop.v1/terminal/*' AND json_extract(value,'$.reason') IS NULL")) {
+            for (var row : store.rows(db, "SELECT key, value FROM settings WHERE key GLOB 'desktop.v1/terminal/*' AND json_extract(value,'$.reason') IS NULL")) {
                 String k = (String) row.get("key");
                 String session = k.substring("desktop.v1/terminal/".length());
                 var record = (Map<String, Object>) Json.parse((String) row.get("value"));
-                store.exec(db, "DELETE FROM desktop_state WHERE key GLOB 'desktop.v1/outbox/*' AND json_extract(value,'$.delivered') = 0 AND " + "(json_extract(value,'$.payload.sessionId') = ? OR key = ?)",
+                store.exec(db, "DELETE FROM settings WHERE key GLOB 'desktop.v1/outbox/*' AND json_extract(value,'$.delivered') = 0 AND " + "(json_extract(value,'$.payload.sessionId') = ? OR key = ?)",
                         session, key("outbox", "request:" + (record.get("requestId") instanceof String r ? r : "")));
                 var payload = new LinkedHashMap<String, Object>();
                 payload.put("type", "desktop_control");
@@ -2194,7 +2194,7 @@ public final class DesktopControl {
                 }
                 outbox(db, "session:" + session + ":disconnected", String.valueOf(record.getOrDefault("workspaceId", "")),
                         String.valueOf(record.getOrDefault("agentId", "")), payload);
-                store.exec(db, "UPDATE desktop_state SET value = json_set(value,'$.reason','disconnected') WHERE key = ?", k);
+                store.exec(db, "UPDATE settings SET value = json_set(value,'$.reason','disconnected') WHERE key = ?", k);
             }
             return null;
         });

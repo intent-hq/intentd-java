@@ -232,7 +232,7 @@ public final class RemoteMachines {
 
     private Map<String, Object> list() {
         var machines = new ArrayList<Map<String, Object>>();
-        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"))) {
             machines.add(machineJson(row));
         }
         return Map.of("machines", machines);
@@ -425,7 +425,7 @@ public final class RemoteMachines {
             pending.add(m);
         }
         // The cloud entries, after the machines (a removed entry's retired key is none).
-        for (var row : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT id, config_json AS json FROM cloud_machine_provider ORDER BY rowid"))) {
             if (Json.parse((String) row.get("json")) instanceof Map<?, ?> entry && !entry.containsKey("retiredFrom")) {
                 var m = new LinkedHashMap<String, Object>();
                 m.put("kind", "cloud");
@@ -490,7 +490,7 @@ public final class RemoteMachines {
         String nodeId = text(p, "nodeId", false);
         String provider = text(p, "provider", false);
         String model = text(p, "model", false);
-        var all = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"));
+        var all = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE cloud_json IS NULL ORDER BY added_at, id"));
         if (nodeId != null && all.stream().noneMatch(r -> nodeId.equals(r.get("id")))) {
             throw coded(false, "machine-unknown", "No exposed machine has id " + nodeId + ".", Map.of());
         }
@@ -785,7 +785,8 @@ public final class RemoteMachines {
      */
     Map<String, Object> addMachine(AddParams p, Map<String, Object> cloud) {
         synchronized (lifecycle.computeIfAbsent(p.machineId(), k -> new Object())) {
-            var prev = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", p.machineId()));
+            var prev = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?",
+                    p.machineId()));
             var previous = prev.isEmpty() ? null : prev.getFirst();
             byte[] pin = NodeSocket.parsePin(p.fingerprint());
             if (pin == null) {
@@ -793,8 +794,10 @@ public final class RemoteMachines {
                         Map.of("attempts", List.of(new Attempt("none", "node-link-config").json())));
             }
             boolean keep = previous != null && previous.get("credential_id").equals(p.credentialId());
-            String leaseId = keep ? (String) previous.get("lease_id") : UUID.randomUUID().toString();
-            long[] generation = {keep ? Long.parseLong((String) previous.get("generation")) : 0};
+            // The kept lease is the machine's live node_lease (a machine whose lease ended takes a new one).
+            String keptLease = keep ? (String) previous.get("lease_id") : null;
+            String leaseId = keptLease != null ? keptLease : UUID.randomUUID().toString();
+            long[] generation = {keptLease != null ? Long.parseLong((String) previous.get("generation")) : 0};
             Linked linked;
             try {
                 linked = connect(
@@ -806,8 +809,8 @@ public final class RemoteMachines {
                         p.token(),
                         () -> {
                             generation[0]++;
-                            if (keep) {
-                                store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), p.machineId()));
+                            if (keptLease != null) {
+                                store.tx(db -> store.exec(db, NodeLedger.SET_GENERATION, Long.toString(generation[0]), p.machineId()));
                             }
                             return hello(p.machineId(), leaseId, generation[0]);
                         });
@@ -845,12 +848,12 @@ public final class RemoteMachines {
                     db -> store.exec(
                             db,
                             "INSERT INTO exposed_machine (id, name, hosts_json, port, tc_address, fingerprint, credential_id, platform_json, "
-                                    + "capabilities_json, observed_at, state, added_at, last_connected_at, node_protocol, lease_id, generation) "
-                                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disconnected', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, "
+                                    + "capabilities_json, observed_at, state, added_at, last_connected_at, node_protocol) "
+                                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disconnected', ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, "
                                     + "hosts_json = excluded.hosts_json, port = excluded.port, tc_address = excluded.tc_address, fingerprint = excluded.fingerprint, "
                                     + "credential_id = excluded.credential_id, platform_json = excluded.platform_json, capabilities_json = excluded.capabilities_json, "
                                     + "observed_at = excluded.observed_at, state = excluded.state, last_connected_at = excluded.last_connected_at, "
-                                    + "node_protocol = excluded.node_protocol, lease_id = excluded.lease_id, generation = excluded.generation",
+                                    + "node_protocol = excluded.node_protocol",
                             p.machineId(),
                             p.name(),
                             Json.write(hosts),
@@ -863,9 +866,7 @@ public final class RemoteMachines {
                             caps.get("observedAt"),
                             added,
                             now,
-                            welcome.get("protocol"),
-                            leaseId,
-                            Long.toString(generation[0])));
+                            welcome.get("protocol")));
             // intentd's node ledger for the same lease (record_new_lease), so remote_agent rows satisfy its keys.
             String headId = store.daemonId();
             store.tx(db -> {
@@ -884,7 +885,9 @@ public final class RemoteMachines {
                 store.tx(db -> store.exec(db, "UPDATE exposed_machine SET cloud_json = ? WHERE id = ?",
                         Json.write(cloud), p.machineId()));
             }
-            var row = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", p.machineId())).getFirst();
+            var row = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?",
+                    p.machineId()))
+                           .getFirst();
             var machine = machineJson(row);
             if (cloud != null) {
                 events.publish("cloudMachine:changed", cloud.get("workspaceId") instanceof String w ? w : "",
@@ -1107,7 +1110,7 @@ public final class RemoteMachines {
     private Map<String, Object> refresh(Map<String, Object> p) {
         String machineId = text(p, "machineId", true);
         synchronized (lifecycle.computeIfAbsent(machineId, k -> new Object())) {
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId));
             if (rows.isEmpty()) {
                 throw coded(false, "not-found", "No exposed machine has id " + machineId + ".", Map.of());
             }
@@ -1134,7 +1137,7 @@ public final class RemoteMachines {
                         token,
                         () -> {
                             generation[0]++;
-                            store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), machineId));
+                            store.tx(db -> store.exec(db, NodeLedger.SET_GENERATION, Long.toString(generation[0]), machineId));
                             return hello(machineId, (String) row.get("lease_id"), generation[0]);
                         });
             } catch (ConnectFailure f) {
@@ -1194,7 +1197,7 @@ public final class RemoteMachines {
                                     Json.write(wHosts),
                                     wTc,
                                     machineId));
-            var machine = machineJson(store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId))
+            var machine = machineJson(store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId))
                     .getFirst());
             publish(Map.of("machine", machine));
             return Map.of("machine", machine);
@@ -1203,7 +1206,7 @@ public final class RemoteMachines {
 
     private void setState(String machineId, String state) {
         store.tx(db -> store.exec(db, "UPDATE exposed_machine SET state = ? WHERE id = ?", state, machineId));
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId));
         if (!rows.isEmpty()) {
             publish(Map.of("machine", machineJson(rows.getFirst())));
         }
@@ -1242,7 +1245,11 @@ public final class RemoteMachines {
             } catch (IOException | RuntimeException e) {
                 // Best effort: the row goes either way.
             }
-            store.tx(db -> store.exec(db, "DELETE FROM exposed_machine WHERE id = ?", machineId));
+            store.tx(db -> {
+                // remove_machine: its live leases end (end_machine_leases) and the row goes.
+                NodeLedger.endLeases(db, machineId);
+                return store.exec(db, "DELETE FROM exposed_machine WHERE id = ?", machineId);
+            });
             var removed = new LinkedHashMap<String, Object>();
             removed.put("machineId", machineId);
             removed.put("removed", true);

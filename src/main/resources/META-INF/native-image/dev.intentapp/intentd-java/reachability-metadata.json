@@ -229,6 +229,18 @@
         "options": {
           "captureCallState": true
         }
+      },
+      {
+        "returnType": "jint",
+        "parameterTypes": [
+          "void*",
+          "jint",
+          "jint"
+        ],
+        "options": {
+          "captureCallState": true,
+          "firstVariadicArg": 2
+        }
       }
     ]
   },

@@ -1095,6 +1095,55 @@ public final class CompletionWatches {
 
     private void clearAdvised(String child) {
         advised.keySet().removeIf(k -> k.get(1).equals(child));
+        // clear_advisory_wake_deliveries_for_child: the persisted period marker ends too.
+        try {
+            store.tx(db -> store.exec(db, "DELETE FROM advisory_wake_delivery WHERE child_agent_id = ?", child));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "clearing the advisory-wake marker failed: " + e.getMessage());
+        }
+    }
+
+    /**
+     * The keys a pair's current period already advised: the process-local map,
+     * else intentd's persisted {@code advisory_wake_delivery} marker (a row
+     * without {@code advised_prs} counts as an empty period).
+     */
+    private Set<String> advisedFor(List<String> pair) {
+        var seen = advised.get(pair);
+        if (seen != null) {
+            return seen;
+        }
+        try {
+            var rows = store.tx(db -> store.rows(db, "SELECT advised_prs FROM advisory_wake_delivery WHERE parent_agent_id = ? AND child_agent_id = ?",
+                    pair.get(0), pair.get(1)));
+            if (rows.isEmpty()) {
+                return null;
+            }
+            var out = new TreeSet<String>();
+            if (rows.getFirst().get("advised_prs") instanceof String raw && Json.parse(raw) instanceof List<?> l) {
+                for (Object o : l) {
+                    out.add(String.valueOf(o));
+                }
+            }
+            return out;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@code record_advised_prs}: the process-local map first, then the
+     * persisted marker.
+     */
+    private void recordAdvised(List<String> pair, Set<String> covered) {
+        advised.put(pair, covered);
+        try {
+            store.tx(
+                    db -> store.exec(db, "INSERT INTO advisory_wake_delivery (parent_agent_id, child_agent_id, delivered_at, advised_prs) VALUES (?, ?, ?, ?) " + "ON CONFLICT(parent_agent_id, child_agent_id) DO UPDATE SET delivered_at = excluded.delivered_at, advised_prs = excluded.advised_prs",
+                            pair.get(0), pair.get(1), Ids.now(), Json.write(new ArrayList<>(covered))));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "recording the advisory-wake marker failed: " + e.getMessage());
+        }
     }
 
     private static String prKey(Map<?, ?> m) {
@@ -1150,7 +1199,7 @@ public final class CompletionWatches {
                 continue;
             }
             var pair = List.of(w.parentAgentId(), child);
-            var seen = advised.get(pair);
+            var seen = advisedFor(pair);
             var fresh = new TreeSet<String>(keys);
             if (seen != null) {
                 fresh.removeAll(seen);
@@ -1208,7 +1257,7 @@ public final class CompletionWatches {
             }
             var covered = new TreeSet<String>(seen == null ? Set.of() : seen);
             covered.addAll(keys);
-            advised.put(pair, covered);
+            recordAdvised(pair, covered);
         }
     }
 
@@ -1421,9 +1470,14 @@ public final class CompletionWatches {
         skippedIdles.remove(child);
         // A genuine settlement ends the wait: the next one may advise again.
         clearAdvised(child);
-        var session = store.tx(db -> store.rows(db, "SELECT parent_agent_id, name, completion_report, completion_report_timestamp FROM agent_session WHERE id = ?", child));
+        var session = store.tx(db -> store.rows(db, "SELECT parent_agent_id, name, completion_report, completion_report_timestamp, stop_reason_timestamp FROM agent_session WHERE id = ?", child));
         String sessionReport = session.isEmpty() ? null : (String) session.getFirst().get("completion_report");
         String sessionReportTs = session.isEmpty() ? null : (String) session.getFirst().get("completion_report_timestamp");
+        // The completion's identity (intentd's completion_wake_delivery): the report timestamp of a completion,
+        // the stop reason timestamp of a failure.
+        String identity = type.equals("agent:failed")
+                ? (session.isEmpty() ? null : (String) session.getFirst().get("stop_reason_timestamp"))
+                : type.equals("agent:idle") ? sessionReportTs : null;
         String genuineParent = data.get("parentAgentId") instanceof String p && !p.isEmpty()
                 ? p
                 : session.isEmpty() ? null : (String) session.getFirst().get("parent_agent_id");
@@ -1463,19 +1517,27 @@ public final class CompletionWatches {
                 publishSubscriptionsChanged(w.parentWorkspaceId, w.parentAgentId);
                 continue;
             }
+            if (identity != null && identity.equals(deliveredIdentity(w.parentAgentId, child))) {
+                // A replay of the completion the parent already heard (restart recovery, a re-armed watch):
+                // skipped; the watch stays armed for the next one.
+                continue;
+            }
             if (!remove(w.id)) {
                 continue;
+            }
+            if (identity != null) {
+                recordDelivered(w.parentAgentId, child, identity);
             }
             var metadata = EventSubscriptions.notificationMetadata(List.of(event));
             var retracted = agents.retractReportWakes(w.parentAgentId, w.parentWorkspaceId, child);
             for (int i = retracted.size() - 1; i >= 0; i--) {
                 mergeHeldReportMetadata(metadata, retracted.get(i).messageMetadata);
             }
-            String identity = report != null
+            String reportIdentity = report != null
                     ? (report.equals(sessionReport) ? sessionReportTs : null)
                     : sessionReportTs;
             String delivered = deliveredReportTs.remove(w.parentAgentId + "|" + child);
-            boolean alreadyDelivered = retracted.isEmpty() && identity != null && identity.equals(delivered);
+            boolean alreadyDelivered = retracted.isEmpty() && reportIdentity != null && reportIdentity.equals(delivered);
             String text = completionWake(child, w.parentAgentId.equals(genuineParent), name, type, report,
                     summary, error, true, alreadyDelivered)
                     + stallNote;
@@ -1485,6 +1547,26 @@ public final class CompletionWatches {
             } catch (RuntimeException e) {
                 LOG.log(Level.WARNING, "completion wake to " + w.parentAgentId + " failed: " + e.getMessage());
             }
+        }
+    }
+
+    private String deliveredIdentity(String parent, String child) {
+        try {
+            var rows = store.tx(db -> store.rows(db, "SELECT completion_identity FROM completion_wake_delivery WHERE parent_agent_id = ? AND child_agent_id = ?",
+                    parent, child));
+            return rows.isEmpty() ? null : (String) rows.getFirst().get("completion_identity");
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** {@code retire_completion_watch_after_delivery}'s marker. */
+    private void recordDelivered(String parent, String child, String identity) {
+        try {
+            store.tx(db -> store.exec(db, "INSERT INTO completion_wake_delivery (parent_agent_id, child_agent_id, completion_identity, delivered_at) VALUES (?, ?, ?, ?) " + "ON CONFLICT(parent_agent_id, child_agent_id) DO UPDATE SET completion_identity = excluded.completion_identity, delivered_at = excluded.delivered_at",
+                    parent, child, identity, Ids.now()));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "recording the completion delivery failed: " + e.getMessage());
         }
     }
 

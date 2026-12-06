@@ -62,7 +62,7 @@ def main():
         created = b("agent.create", workspaceId=ws, provider="mock", name="Far", placement={"target": "remote"})
         agent = created["agent"]["id"]
         con = sqlite3.connect(os.path.join(db, "intentd.db"))
-        pins = json.loads(con.execute("SELECT pins_json FROM remote_agent WHERE agent_id = ?", (agent,)).fetchone()[0])
+        pins = json.loads(con.execute("SELECT json_extract(metadata, '$.remotePlacement.submodules') FROM agent_session WHERE id = ?", (agent,)).fetchone()[0])
         ids["AGENT"] = agent
         out["pins"] = [[p["path"], p["name"], p["commit"] == subprocess.run(["git", "-C", sub, "rev-parse", "HEAD"], env=genv, capture_output=True, text=True).stdout.strip(),
                         p["moduleKey"].startswith("m")] for p in pins]

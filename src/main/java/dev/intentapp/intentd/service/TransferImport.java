@@ -179,8 +179,8 @@ final class TransferImport {
             throw invalid("unsupported transfer format version " + fv + " (this daemon supports " + WorkspaceTransfer.TRANSFER_FORMAT_VERSION + ")");
         }
         String version = (String) manifest.get("creatingIntentdVersion");
-        if (!version.equals(Version.DAEMON)) {
-            throw invalid("archive was created by intentd " + version + " but this daemon is " + Version.DAEMON + " — versions must match exactly");
+        if (!version.equals(Version.INTENTD_COMPAT)) {
+            throw invalid("archive was created by intentd " + version + " but this daemon is " + Version.INTENTD_COMPAT + " — versions must match exactly");
         }
         String id = (String) manifest.get("workspaceId");
         if (WorkspaceService.CHIEF_ID.equals(id)) {

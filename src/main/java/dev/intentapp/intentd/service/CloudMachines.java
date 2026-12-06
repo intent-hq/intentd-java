@@ -30,6 +30,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.NodeLedger;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -40,7 +41,7 @@ import dev.intentapp.intentd.store.Store;
  * E2B read and the size against the release's template manifest before it
  * saves anything; {@code list} returns the entries (keys never), {@code
  * remove} drops one with its key. The key lives in the secret store under
- * {@code cloudMachines.<id>.apiKey}; the entry under {@code cloud_provider}.
+ * {@code cloudMachines.<id>.apiKey}; the entry under {@code cloud_machine_provider}.
  *
  * <p>The providers are E2B, Northflank, Agent37 and Vercel; sandboxes start,
  * pause, resume and are killed through {@link CloudStarts}.
@@ -212,7 +213,7 @@ final class CloudMachines {
     @SuppressWarnings("unchecked")
     List<Entry<String, Map<String, Object>>> entries() {
         var out = new ArrayList<Entry<String, Map<String, Object>>>();
-        for (var r : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT id, config_json AS json FROM cloud_machine_provider ORDER BY rowid"))) {
             if (Json.parse((String) r.get("json")) instanceof Map<?, ?> m && !m.containsKey("retiredFrom")) {
                 out.add(Map.entry((String) r.get("id"), (Map<String, Object>) m));
             }
@@ -227,7 +228,7 @@ final class CloudMachines {
     @SuppressWarnings("unchecked")
     List<Entry<String, String>> retired() {
         var out = new ArrayList<Entry<String, String>>();
-        for (var r : store.tx(db -> store.rows(db, "SELECT id, json FROM cloud_provider ORDER BY rowid"))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT id, config_json AS json FROM cloud_machine_provider ORDER BY rowid"))) {
             if (Json.parse((String) r.get("json")) instanceof Map<?, ?> m && m.get("retiredFrom") instanceof String from) {
                 out.add(Map.entry((String) r.get("id"), from));
             }
@@ -242,7 +243,7 @@ final class CloudMachines {
         } catch (IOException e) {
             return;
         }
-        store.tx(db -> store.exec(db, "DELETE FROM cloud_provider WHERE id = ?", rowId));
+        store.tx(db -> store.exec(db, "DELETE FROM cloud_machine_provider WHERE id = ?", rowId));
     }
 
     Map<String, Object> find(String id) {
@@ -256,8 +257,8 @@ final class CloudMachines {
 
     void save(String id, Map<String, Object> entry) {
         String json = Json.write(entry);
-        store.tx(db -> store.exec(db, "INSERT INTO cloud_provider (id, json) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
-                id, json));
+        store.tx(db -> store.exec(db, "INSERT INTO cloud_machine_provider (id, config_json, updated_at) VALUES (?, ?, ?) " + "ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at",
+                id, json, Ids.now()));
     }
 
     EventBus events() {
@@ -409,7 +410,7 @@ final class CloudMachines {
     /** A row's saved json (a retired key's row too), or null. */
     @SuppressWarnings("unchecked")
     Map<String, Object> rawEntry(String rowId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", rowId));
+        var rows = store.tx(db -> store.rows(db, "SELECT config_json AS json FROM cloud_machine_provider WHERE id = ?", rowId));
         return rows.isEmpty()
                 ? null
                 : Json.parse((String) rows.getFirst().get("json")) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
@@ -1094,7 +1095,7 @@ final class CloudMachines {
         var out = new LinkedHashMap<String, Object>();
         out.put("providers", providers);
         var machines = new ArrayList<Object>();
-        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NOT NULL ORDER BY added_at, id"))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE cloud_json IS NOT NULL ORDER BY added_at, id"))) {
             machines.add(RemoteMachines.machineJson(row));
         }
         out.put("machines", machines);
@@ -1136,7 +1137,7 @@ final class CloudMachines {
         }
         boolean stopAgents = boolParam(p, "stopAgents");
         String asked = id;
-        var raw = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", asked));
+        var raw = store.tx(db -> store.rows(db, "SELECT config_json AS json FROM cloud_machine_provider WHERE id = ?", asked));
         if (!raw.isEmpty() && Json.parse((String) raw.getFirst().get("json")) instanceof Map<?, ?> rm && rm.containsKey("retiredFrom")) {
             // A removed entry's key kept for the reaper names no entry.
             return new LinkedHashMap<>(Map.of("ok", true, "unconfirmedStops", new ArrayList<>()));
@@ -1175,7 +1176,7 @@ final class CloudMachines {
             // The entry's sandboxes are stopped and deleted below with its settings.
             removing.put(id, saved);
         }
-        store.tx(db -> store.exec(db, "DELETE FROM cloud_provider WHERE id = ?", gone));
+        store.tx(db -> store.exec(db, "DELETE FROM cloud_machine_provider WHERE id = ?", gone));
         if (s != null) {
             s.waitEntryStarts(id);
             var unconfirmed = new ArrayList<Object>();

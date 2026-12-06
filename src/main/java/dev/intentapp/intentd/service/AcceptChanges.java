@@ -55,13 +55,27 @@ final class AcceptChanges {
         this.secrets = secrets;
     }
 
+    /**
+     * The review branch of prepare / execute (native review), set once GitLab
+     * is wired.
+     */
+    volatile NativeReview nativeReview;
+
+    void useNativeReview(NativeReview nativeReview) {
+        this.nativeReview = nativeReview;
+    }
+
     void register(Router router) {
         router.register("accept-changes.getStatus", (p, c) -> getStatus(requireWs(p)));
         router.register(
                 "accept-changes.prepare",
                 (p, c) -> {
                     if (p.raw().containsKey("review")) {
-                        throw RpcException.invalidParams("Invalid native review parameters");
+                        var nr = nativeReview;
+                        if (nr == null) {
+                            throw RpcException.invalidParams("Invalid native review parameters");
+                        }
+                        return nr.prepare(p, c);
                     }
                     String ws = requireWs(p);
                     String action = GitService.requireStr(p, "action");
@@ -71,7 +85,11 @@ final class AcceptChanges {
         router.register("accept-changes.execute",
                 (p, c) -> {
                     if (p.raw().containsKey("review")) {
-                        throw RpcException.invalidParams("Invalid native review parameters");
+                        var nr = nativeReview;
+                        if (nr == null) {
+                            throw RpcException.invalidParams("Invalid native review parameters");
+                        }
+                        return nr.execute(p, c);
                     }
                     String ws = requireWs(p);
                     GitService.requireStr(p, "action");

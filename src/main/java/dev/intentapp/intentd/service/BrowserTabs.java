@@ -945,6 +945,30 @@ public final class BrowserTabs {
         return route(workspaceId);
     }
 
+    /**
+     * {@code preferred_browser_sender}: the client of the latest accepted human
+     * message to the agent, else to its nearest ancestor that has one.
+     */
+    String preferredSender(String agentId, String workspaceId) {
+        String current = agentId;
+        var visited = new HashSet<String>();
+        for (int i = 0;
+             i < 16 && current != null && visited.add(current);
+             i++) {
+            String id = current;
+            var rows = store.tx(db -> store.rows(db, "SELECT a.parent_agent_id, r.submission_id, r.client_id FROM agent_session a " + "LEFT JOIN agent_browser_sender r ON r.agent_id = a.id AND r.submission_id = " + "(SELECT submission_id FROM agent_browser_sender WHERE agent_id = a.id ORDER BY received_order DESC LIMIT 1) " + "WHERE a.id = ? AND a.workspace_id = ?",
+                    id, workspaceId));
+            if (rows.isEmpty()) {
+                return null;
+            }
+            if (rows.getFirst().get("submission_id") != null) {
+                return (String) rows.getFirst().get("client_id");
+            }
+            current = (String) rows.getFirst().get("parent_agent_id");
+        }
+        return null;
+    }
+
     private volatile Presence presence;
 
     public void usePresence(Presence presence) {
@@ -1483,6 +1507,21 @@ public final class BrowserTabs {
         } else {
             target = (Target) browserRoute(workspaceId)[0];
             boolean newTabs = registry.isEmpty() && actions.stream().allMatch(a -> a instanceof Map<?, ?> m && "openTab".equals(m.get("action")));
+            // A human's latest sending device is a preference for new opens (preferred_browser_sender), never
+            // an ownership change: used when it can take the batch.
+            boolean startsNewTab = registry.isEmpty()
+                    && !actions.isEmpty()
+                    && actions.getFirst() instanceof Map<?, ?> first
+                    && "openTab".equals(first.get("action"));
+            if (startsNewTab && !target.kind().equals("Pinned") && agentId != null) {
+                String sender = preferredSender(agentId, workspaceId);
+                if (sender != null) {
+                    Target preferred = Target.client(sender);
+                    if (navigation ? clients.navigationReachable(preferred) : resolves(preferred)) {
+                        target = preferred;
+                    }
+                }
+            }
             if (newTabs && !target.kind().equals("Pinned") && !clients.navigationReachable(target)) {
                 target = Target.DEFAULT;
             }

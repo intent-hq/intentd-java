@@ -2286,6 +2286,7 @@ final class AgentRuntime {
         l.process = p;
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 List.of());
+        l.conn.logTo(AgentLogs.dir(s.id));
         l.conn.onNotification(n -> onNotification(s, l, n));
         l.root = cwd;
         l.session = s;
@@ -2404,6 +2405,7 @@ final class AgentRuntime {
         l.remoteSelection = s.provider;
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 List.of());
+        l.conn.logTo(AgentLogs.dir(s.id));
         l.conn.onNotification(n -> onNotification(s, l, n));
         l.root = cwd;
         l.session = s;
@@ -2539,6 +2541,7 @@ final class AgentRuntime {
         l.model = spawnedModel;
         l.conn = new AcpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream(),
                 patterns);
+        l.conn.logTo(AgentLogs.dir(s.id));
         l.conn.onNotification(n -> onNotification(s, l, n));
         l.root = cwd;
         l.session = s;

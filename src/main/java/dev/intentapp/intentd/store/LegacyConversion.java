@@ -10,8 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -32,48 +34,49 @@ final class LegacyConversion {
     private LegacyConversion() {}
 
     /** Java-only tables, indexes and columns (idempotent). */
-    static final List<String> OVERLAY = List.of(
-            "CREATE TABLE IF NOT EXISTS cloud_provider (id TEXT PRIMARY KEY, json TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS desktop_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-            """
-            CREATE TABLE IF NOT EXISTS gitlab_child_git_policy (
-              instance TEXT NOT NULL,
-              account_id TEXT NOT NULL,
-              enabled INTEGER NOT NULL DEFAULT 0,
-              revision TEXT NOT NULL,
-              PRIMARY KEY (instance, account_id))""",
-            """
-            CREATE TABLE IF NOT EXISTS repository_selection (
-              workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
-              git_root_id TEXT NOT NULL,
-              selection_revision INTEGER NOT NULL DEFAULT 1,
-              selection TEXT,
-              PRIMARY KEY (workspace_id, git_root_id))""",
-            // A cloud agent waiting for its machine is stored with an empty node and lease: placeholders, removed and
-            // finished, keep intentd's remote_agent keys satisfied (intentd ignores a removed node and a terminal lease).
-            "INSERT OR IGNORE INTO execution_node (id, head_id, node_identity, record_json) VALUES ('', '', '', " + "'{\"id\":\"\",\"headId\":\"\",\"nodeIdentity\":\"\",\"name\":\"\",\"kind\":\"static\",\"os\":\"linux\",\"arch\":\"x86_64\",\"state\":\"removed\"," + "\"draining\":false,\"capacity\":{\"maxAgents\":0,\"reservedAgents\":0,\"memoryBudgetBytes\":0,\"usedMemoryBytes\":0,\"exclusiveReserved\":false}," + "\"version\":\"\",\"endpoint\":null,\"certificateSha256\":null,\"lastSeenAt\":null}')",
-            "INSERT OR IGNORE INTO node_lease (id, node_id, terminal, record_json) VALUES ('', '', 1, " + "'{\"owner\":{\"headId\":\"\",\"nodeId\":\"\",\"nodeIdentity\":\"\",\"leaseId\":\"\",\"incarnation\":\"\"},\"state\":\"released\"," + "\"createdAt\":\"1970-01-01T00:00:00Z\",\"lastSeenAt\":null,\"ackSeq\":\"0\",\"linkGeneration\":\"0\",\"releaseRequested\":false,\"fence\":null}')",
-            "column exposed_machine lease_id TEXT",
-            "column exposed_machine generation TEXT NOT NULL DEFAULT '0'",
-            "column exposed_machine acked_seq TEXT NOT NULL DEFAULT '0'",
-            "column home_move target_json TEXT",
-            "column home_stop deleted INTEGER NOT NULL DEFAULT 0",
-            "column workspace_home backup_warning INTEGER NOT NULL DEFAULT 0",
-            "column remote_agent base_commit TEXT",
-            "column remote_agent placement_json TEXT",
-            "column remote_agent effective_isolation TEXT NOT NULL DEFAULT 'pending'",
-            "column remote_agent placement_error_json TEXT",
-            "column remote_agent repo_path TEXT",
-            "column remote_agent pins_json TEXT",
-            "column remote_agent setup_json TEXT",
-            "column remote_agent skills_json TEXT",
-            "column remote_agent checkout_of TEXT",
-            "column remote_agent cloud_json TEXT",
-            "column remote_agent launched_on TEXT");
+    static final List<String> OVERLAY = List.of("drop home_stop deleted",
+    // Columns earlier builds added that intentd keeps elsewhere (home_move's target is its own columns).
+    "drop home_move target_json", "drop workspace_home backup_warning");
+
+    /**
+     * The remote agent columns earlier intentd-java builds kept on {@code
+     * remote_agent}.
+     */
+    static final List<String> REMOTE_COLUMNS = List.of(
+            "base_commit TEXT",
+            "placement_json TEXT",
+            "effective_isolation TEXT NOT NULL DEFAULT 'pending'",
+            "placement_error_json TEXT",
+            "repo_path TEXT",
+            "pins_json TEXT",
+            "setup_json TEXT",
+            "skills_json TEXT",
+            "checkout_of TEXT",
+            "cloud_json TEXT",
+            "launched_on TEXT");
 
     static void overlay(Connection db) throws SQLException {
+        // Data an earlier intentd-java kept in its own tables moves into intentd's.
+        for (String table : MOVED.keySet()) {
+            if (hasTable(db, "main", table)) {
+                move(db, "main", table);
+                try (Statement st = db.createStatement()) {
+                    st.execute("DROP TABLE " + table);
+                }
+            }
+        }
+        absorbMachineLeases(db);
+        absorbRemoteAgents(db);
+        dropRetiredNotePaging(db);
         try (Statement st = db.createStatement()) {
             for (String step : OVERLAY) {
+                if (step.startsWith("drop ")) {
+                    String[] parts = step.split(" ", 3);
+                    if (columns(db, "main", parts[1]).contains(parts[2])) {
+                        st.execute("ALTER TABLE " + parts[1] + " DROP COLUMN " + parts[2]);
+                    }
+                    continue;
+                }
                 if (!step.startsWith("column ")) {
                     st.execute(step);
                     continue;
@@ -82,6 +85,170 @@ final class LegacyConversion {
                 if (!columns(db, "main", parts[1]).contains(parts[2])) {
                     st.execute("ALTER TABLE " + parts[1] + " ADD COLUMN " + parts[2] + " " + parts[3]);
                 }
+            }
+        }
+    }
+
+    /**
+     * Tables earlier intentd-java builds kept for data intentd stores
+     * elsewhere, with the statement that moves their rows ({@code %s} is the
+     * schema holding the old table) into intentd's place for it.
+     */
+    static final Map<String, String> MOVED = new LinkedHashMap<>();
+
+    static {
+        // Saved review choices: intentd's repository_selection_state rows (written by its triggers) take the
+        // choice for the root's current incarnation.
+        MOVED.put("repository_selection", "UPDATE main.repository_selection_state AS s SET selection_revision = s.selection_revision + 1, "
+                + "choice_incarnation = s.root_incarnation, "
+                + "choice_mode = CASE WHEN o.selection = 'reset' THEN 'reset' "
+                + "WHEN json_valid(o.selection) AND o.selection ->> '$.mode' = 'explicit-remote' THEN 'remote' ELSE 'automatic' END, "
+                + "remote_name = CASE WHEN o.selection <> 'reset' AND json_valid(o.selection) AND o.selection ->> '$.mode' = 'explicit-remote' "
+                + "THEN o.selection ->> '$.remoteName' END, historical_source = NULL, historical_record_id = NULL "
+                + "FROM %s.repository_selection AS o "
+                + "WHERE o.selection IS NOT NULL AND s.workspace_id = o.workspace_id AND s.root_present = 1 "
+                + "AND s.root_kind = CASE WHEN o.git_root_id = '' THEN 'primary' ELSE 'registered' END AND s.root_id = o.git_root_id");
+        // Cloud machine entries: the same JSON in intentd's cloud_machine_provider.
+        MOVED.put("cloud_provider", "INSERT OR REPLACE INTO main.cloud_machine_provider (id, config_json, updated_at) " + "SELECT id, json, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now') FROM %s.cloud_provider ORDER BY rowid");
+    }
+
+    static {
+        // Desktop control state: intentd keeps the same desktop.v1/ keys in its settings table.
+        MOVED.put("desktop_state", "INSERT OR REPLACE INTO main.settings (key, value) " + "SELECT key, value FROM %s.desktop_state WHERE key GLOB 'desktop.v1/*' ORDER BY rowid");
+    }
+
+    static void move(Connection db, String schema, String table) throws SQLException {
+        try (Statement st = db.createStatement()) {
+            st.executeUpdate(MOVED.get(table).formatted(schema));
+        }
+    }
+
+    /**
+     * Earlier intentd-java builds kept a machine's lease id, link generation
+     * and acknowledged sequence in {@code exposed_machine} columns; intentd
+     * keeps them in the machine's live {@code node_lease}. The values move
+     * there (the node and lease are recorded when missing) and the columns go.
+     */
+    static void absorbMachineLeases(Connection db) throws SQLException {
+        if (!hasTable(db, "main", "exposed_machine") || !columns(db, "main", "exposed_machine").contains("lease_id")) {
+            return;
+        }
+        String head = null;
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("SELECT value FROM settings WHERE key = 'executor.daemonId'")) {
+            if (rs.next()) {
+                String raw = rs.getString(1);
+                head = raw != null && raw.length() > 2 && raw.startsWith("\"")
+                        ? raw.substring(1, raw.length() - 1)
+                        : raw;
+            }
+        }
+        var rows = new ArrayList<Object[]>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("SELECT id, name, port, fingerprint, lease_id, generation, acked_seq FROM exposed_machine WHERE lease_id IS NOT NULL")) {
+            while (rs.next()) {
+                rows.add(
+                        new Object[] {
+                            rs.getString(1),
+                            rs.getString(2),
+                            rs.getLong(3),
+                            rs.getString(4),
+                            rs.getString(5),
+                            rs.getString(6),
+                            rs.getString(7)
+                        });
+            }
+        }
+        for (Object[] r : rows) {
+            long generation;
+            try {
+                generation = Long.parseLong((String) r[5]);
+            } catch (NumberFormatException e) {
+                generation = 0;
+            }
+            NodeLedger.recordLease(
+                    db,
+                    head == null ? "" : head,
+                    (String) r[0],
+                    (String) r[1],
+                    (Long) r[2],
+                    (String) r[3],
+                    (String) r[4],
+                    generation);
+            try (var ps = db.prepareStatement("UPDATE node_lease SET ack_seq = ?1, record_json = json_set(record_json, '$.ackSeq', ?1, '$.linkGeneration', ?2) " + "WHERE id = ?3 AND terminal = 0")) {
+                ps.setString(1,
+                        r[6] == null ? "0" : (String) r[6]);
+                ps.setString(2, Long.toString(generation));
+                ps.setString(3, (String) r[4]);
+                ps.executeUpdate();
+            }
+        }
+        try (Statement st = db.createStatement()) {
+            for (String column : List.of("lease_id", "generation", "acked_seq")) {
+                if (columns(db, "main", "exposed_machine").contains(column)) {
+                    st.execute("ALTER TABLE exposed_machine DROP COLUMN " + column);
+                }
+            }
+        }
+    }
+
+    /**
+     * Earlier intentd-java builds kept a remote agent's placement in extra
+     * {@code remote_agent} columns and stored a waiting cloud agent with an
+     * empty node and lease (placeholder node and lease rows). intentd keeps
+     * the placement in the session's {@code metadata.remotePlacement} and a
+     * row only under a live lease: the values move, unbound rows and the
+     * placeholders go, and the columns are dropped.
+     */
+    static void absorbRemoteAgents(Connection db) throws SQLException {
+        if (!hasTable(db, "main", "remote_agent") || !columns(db, "main", "remote_agent").contains("placement_json")) {
+            return;
+        }
+        String p = "'$.remotePlacement'";
+        try (Statement st = db.createStatement()) {
+            st.executeUpdate("UPDATE agent_session AS s SET metadata = json_set(CASE WHEN json_valid(s.metadata) THEN s.metadata ELSE '{}' END, "
+                    + p
+                    + ", "
+                    + "json_patch(json_object('nodeId', r.node_id, 'leaseId', r.lease_id, 'nodeName', COALESCE((SELECT name FROM exposed_machine WHERE id = r.node_id), r.node_id), "
+                    + "'placement', json(COALESCE(r.placement_json, '{}')), 'effectiveIsolation', COALESCE(r.effective_isolation, 'pending'), 'baseCommit', COALESCE(r.base_commit, '')), "
+                    + "json_object("
+                    + "'placementError', CASE WHEN r.placement_error_json IS NOT NULL THEN json(r.placement_error_json) END, "
+                    + "'submodules', CASE WHEN r.pins_json IS NOT NULL THEN json(r.pins_json) END, "
+                    + "'setup', CASE WHEN r.setup_json IS NOT NULL THEN json(r.setup_json) END, "
+                    + "'skills', CASE WHEN r.skills_json IS NOT NULL THEN json(r.skills_json) END, "
+                    + "'homeCheckout', CASE WHEN r.checkout_of LIKE 'home:%' THEN substr(r.checkout_of, 6) END, "
+                    + "'sharedCheckoutOf', CASE WHEN r.checkout_of IS NOT NULL AND r.checkout_of NOT LIKE 'home:%' THEN r.checkout_of END, "
+                    + "'cloudStart', CASE WHEN r.cloud_json IS NOT NULL THEN json(r.cloud_json) END, "
+                    + "'launchedOn', r.launched_on))) "
+                    + "FROM remote_agent AS r WHERE r.agent_id = s.id");
+            // json_patch with a null member removes it: the optional fields absent in the column stay absent.
+            st.executeUpdate("DELETE FROM remote_agent WHERE node_id = '' OR lease_id = ''");
+            for (String c : REMOTE_COLUMNS) {
+                String name = c.substring(0, c.indexOf(' '));
+                if (columns(db, "main", "remote_agent").contains(name)) {
+                    st.execute("ALTER TABLE remote_agent DROP COLUMN " + name);
+                }
+            }
+            st.executeUpdate("DELETE FROM node_lease WHERE id = '' AND NOT EXISTS (SELECT 1 FROM remote_agent WHERE lease_id = '')");
+            st.executeUpdate("DELETE FROM execution_node WHERE id = '' AND NOT EXISTS (SELECT 1 FROM node_lease WHERE node_id = '')");
+        }
+    }
+
+    /**
+     * {@code note_paging_cleanup}: the retired note paging index (migration
+     * 0164 leaves {@code note_page_entry} and {@code note_page_head}) is
+     * emptied in batches and dropped; nothing reads or writes it.
+     */
+    static void dropRetiredNotePaging(Connection db) throws SQLException {
+        for (String table : List.of("note_page_entry", "note_page_head")) {
+            if (!hasTable(db, "main", table)) {
+                continue;
+            }
+            try (Statement st = db.createStatement()) {
+                while (st.executeUpdate("DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " LIMIT 5000)") > 0) {
+                    // Short batches, as intentd's cleanup.
+                }
+                st.execute("DROP TABLE " + table);
             }
         }
     }
@@ -170,6 +337,22 @@ final class LegacyConversion {
                     tables.add(name);
                 }
             }
+            // Placement facts an older build kept on remote_agent are copied too, then moved into the metadata.
+            if (hasTable(db, "old", "remote_agent") && columns(db, "old", "remote_agent").contains("placement_json")) {
+                try (Statement st = db.createStatement()) {
+                    for (String c : REMOTE_COLUMNS) {
+                        st.execute("ALTER TABLE main.remote_agent ADD COLUMN " + c);
+                    }
+                }
+            }
+            // Lease facts an older build kept on exposed_machine are copied too, then moved into node_lease.
+            if (hasTable(db, "old", "exposed_machine") && columns(db, "old", "exposed_machine").contains("lease_id")) {
+                try (Statement st = db.createStatement()) {
+                    st.execute("ALTER TABLE main.exposed_machine ADD COLUMN lease_id TEXT");
+                    st.execute("ALTER TABLE main.exposed_machine ADD COLUMN generation TEXT NOT NULL DEFAULT '0'");
+                    st.execute("ALTER TABLE main.exposed_machine ADD COLUMN acked_seq TEXT NOT NULL DEFAULT '0'");
+                }
+            }
             db.setAutoCommit(false);
             try (Statement st = db.createStatement()) {
                 // Java once kept clients in its own client_identity table; intentd's is client.
@@ -201,6 +384,17 @@ final class LegacyConversion {
                             + " FROM old.\""
                             + t
                             + "\"");
+                }
+                for (String table : MOVED.keySet()) {
+                    if (hasTable(db, "old", table)) {
+                        move(db, "old", table);
+                    }
+                }
+                absorbMachineLeases(db);
+                absorbRemoteAgents(db);
+                // The child-git choice moves into the secret store at the next start (GitLabChildGit).
+                if (hasTable(db, "old", "gitlab_child_git_policy")) {
+                    st.execute("CREATE TABLE main.gitlab_child_git_policy AS SELECT * FROM old.gitlab_child_git_policy");
                 }
                 db.commit();
             } catch (SQLException e) {

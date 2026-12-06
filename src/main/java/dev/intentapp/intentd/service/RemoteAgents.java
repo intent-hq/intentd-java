@@ -64,6 +64,8 @@ import dev.intentapp.intentd.service.RemoteMachines.Live;
 import dev.intentapp.intentd.service.RemoteRouting.Route;
 import dev.intentapp.intentd.service.SecretRequests.MachineAnswer;
 import dev.intentapp.intentd.service.SecretRequests.MachineSecrets;
+import dev.intentapp.intentd.store.NodeLedger;
+import dev.intentapp.intentd.store.RemoteLedger;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
@@ -115,7 +117,7 @@ public final class RemoteAgents implements RemoteHost {
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
-                return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+                return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId)).isEmpty();
             }
 
             @Override
@@ -126,7 +128,7 @@ public final class RemoteAgents implements RemoteHost {
         agents.secrets.machine = new MachineSecrets() {
             @Override
             public boolean isRemote(String agentId) {
-                return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+                return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId)).isEmpty();
             }
 
             @Override
@@ -137,7 +139,7 @@ public final class RemoteAgents implements RemoteHost {
 
             @Override
             public void forgetAll(String workspaceId) {
-                for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ?", workspaceId))) {
+                for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE workspace_id = ?", workspaceId))) {
                     machineSecret((String) r.get("agent_id"), "forget", null, null);
                 }
             }
@@ -210,7 +212,7 @@ public final class RemoteAgents implements RemoteHost {
      * machine below protocol 12 offers none. Null for an agent not on a machine.
      */
     Map<String, Object> skillsFor(String agentId, List<Object> projectSkills) {
-        var rows = store.tx(db -> store.rows(db, "SELECT node_id, skills_json, effective_isolation FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id, skills_json, effective_isolation FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         if (rows.isEmpty()) {
             return null;
         }
@@ -331,8 +333,10 @@ public final class RemoteAgents implements RemoteHost {
     }
 
     private void setSetup(String ws, String agentId, Map<String, Object> setup) {
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET setup_json = ? WHERE agent_id = ?",
-                Json.write(setup), agentId));
+        store.tx(db -> {
+            RemoteLedger.setJson(db, agentId, "setup_json", Json.write(setup));
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
@@ -354,7 +358,7 @@ public final class RemoteAgents implements RemoteHost {
      */
     public void finalStop(String agentId, String reason) {
         setupTails.remove(agentId);
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         if (rows.isEmpty()) {
             return;
         }
@@ -393,7 +397,7 @@ public final class RemoteAgents implements RemoteHost {
 
     /** A retired or deleted workspace ends every remote agent in it for good. */
     void finalStopWorkspace(String ws, String reason) {
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ?", ws))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE workspace_id = ?", ws))) {
             String id = (String) r.get("agent_id");
             if ("workspace-retired".equals(reason) && drainedForRetire.remove(id)) {
                 continue;
@@ -427,10 +431,10 @@ public final class RemoteAgents implements RemoteHost {
         var machines = new HashMap<String, Map<String, Object>>();
         Function<String, Map<String, Object>> machine = id -> machines.computeIfAbsent(id,
                 k -> {
-                    var rows = store.tx(db -> store.rows(db, "SELECT id, name, lease_id FROM exposed_machine WHERE id = ?", k));
+                    var rows = store.tx(db -> store.rows(db, "SELECT id, name, lease_id FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", k));
                     return rows.isEmpty() ? Map.of() : rows.getFirst();
                 });
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, node_id, lease_id FROM remote_agent WHERE workspace_id = ?", ws))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, node_id, lease_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE workspace_id = ?", ws))) {
             String agent = (String) r.get("agent_id");
             if (agent.equals(caller)) {
                 continue;
@@ -550,7 +554,7 @@ public final class RemoteAgents implements RemoteHost {
      */
     List<String> stopMachineAgents(String machineId) {
         var ids = new ArrayList<String>();
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE node_id = ?", machineId))) {
             String id = (String) r.get("agent_id");
             ids.add(id);
             finalStop(id, "machine-removed");
@@ -610,8 +614,11 @@ public final class RemoteAgents implements RemoteHost {
             if (FORGETTING.contains(reason)) {
                 // A cloud agent whose sandbox was removed stays a cloud agent without a machine: its next
                 // message starts a new sandbox (never a local provider on this backend).
-                store.exec(db, "DELETE FROM remote_agent WHERE agent_id = ? AND NOT (? = 'machine-removed' AND cloud_json IS NOT NULL)",
-                        agentId, reason);
+                // finish_final_stop: the row goes (the placement stays on the session).
+                boolean cloud = !store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ? AND cloud_json IS NOT NULL", agentId).isEmpty();
+                if (!("machine-removed".equals(reason) && cloud)) {
+                    RemoteLedger.forget(db, agentId);
+                }
             }
             return null;
         });
@@ -717,7 +724,8 @@ public final class RemoteAgents implements RemoteHost {
         }
         requireRepository(ws);
         // A cloud machine is its agents' own: not placeable by its id (machine-unknown).
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND cloud_json IS NULL AND state NOT IN ('revoked', 'update-required')", nodeId));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND cloud_json IS NULL AND state NOT IN ('revoked', 'update-required')",
+                nodeId));
         if (!rows.isEmpty() && platformMatches(rows.getFirst(), os, arch)) {
             return rows.getFirst();
         }
@@ -808,7 +816,7 @@ public final class RemoteAgents implements RemoteHost {
         if (!open) {
             return admit(ws, raw);
         }
-        var parent = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
+        var parent = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM " + RemoteLedger.AGENTS + " r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
         String os = m.get("os") instanceof String o ? o : null;
         String arch = m.get("arch") instanceof String a ? a : null;
         RpcException first;
@@ -877,7 +885,7 @@ public final class RemoteAgents implements RemoteHost {
                 continue;
             }
             sawMachine = true;
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')",
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')",
                     key.get("nodeId")));
             if (rows.isEmpty() || !platformMatches(rows.getFirst(), os, arch)) {
                 continue;
@@ -1036,11 +1044,11 @@ public final class RemoteAgents implements RemoteHost {
         String ownerNode = null;
         int ownerProtocol = 0;
         if (parentId != null) {
-            var pr = store.tx(db -> store.rows(db, "SELECT agent_id, node_id, checkout_of FROM remote_agent WHERE agent_id = ?", parentId));
+            var pr = store.tx(db -> store.rows(db, "SELECT agent_id, node_id, checkout_of FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", parentId));
             if (!pr.isEmpty()) {
                 owner = pr.getFirst().get("checkout_of") instanceof String co ? co : parentId;
                 String o = owner;
-                var or = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", o));
+                var or = store.tx(db -> store.rows(db, "SELECT node_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", o));
                 ownerNode = or.isEmpty() ? null : (String) or.getFirst().get("node_id");
                 var c = ownerNode == null ? null : connectors.get(ownerNode);
                 if (c != null) {
@@ -1082,25 +1090,24 @@ public final class RemoteAgents implements RemoteHost {
      */
     private Map<String, Object> placeSharing(String ws, String agentId, Map<String, Object> machine,
             String owner) {
-        var or = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", owner)).getFirst();
+        var or = store.tx(db -> store.rows(db, "SELECT * FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", owner)).getFirst();
         var resolved = new LinkedHashMap<String, Object>();
         resolved.put("target", "remote");
         resolved.put("checkout", "isolated");
         resolved.put("nodeId", machine.get("id"));
         store.tx(
-                db -> store.exec(
+                db -> RemoteLedger.placeTx(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json, checkout_of) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
-                        machine.get("id"),
-                        machine.get("lease_id"),
-                        or.get("base_commit"),
+                        (String) machine.get("id"),
+                        (String) machine.get("lease_id"),
+                        (String) machine.get("name"),
+                        (String) or.get("base_commit"),
                         Json.write(resolved),
-                        Ids.now(),
-                        or.get("repo_path"),
-                        or.get("pins_json"),
-                        owner));
+                        (String) or.get("pins_json"),
+                        owner,
+                        null));
         return fields(agentId);
     }
 
@@ -1152,18 +1159,18 @@ public final class RemoteAgents implements RemoteHost {
         resolved.put("checkout", "isolated");
         resolved.put("nodeId", machine.get("id"));
         store.tx(
-                db -> store.exec(
+                db -> RemoteLedger.placeTx(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
-                        machine.get("id"),
-                        machine.get("lease_id"),
+                        (String) machine.get("id"),
+                        (String) machine.get("lease_id"),
+                        (String) machine.get("name"),
                         base,
                         Json.write(resolved),
-                        Ids.now(),
-                        repoPath,
-                        pins));
+                        pins,
+                        null,
+                        null));
         return fields(agentId);
     }
 
@@ -1187,7 +1194,7 @@ public final class RemoteAgents implements RemoteHost {
 
     @Override
     public boolean placed(String agentId) {
-        return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ?", agentId)).isEmpty();
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId)).isEmpty();
     }
 
     /**
@@ -1195,7 +1202,7 @@ public final class RemoteAgents implements RemoteHost {
      * {@code effectiveIsolation}, {@code placementError}; null when local.
      */
     Map<String, Object> fields(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS node_name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS node_name FROM " + RemoteLedger.AGENTS + " r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
         if (rows.isEmpty()) {
             return null;
         }
@@ -1250,7 +1257,7 @@ public final class RemoteAgents implements RemoteHost {
      */
     void setupOutput(String machineId, String agentId, long seq,
                      String data) {
-        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ? AND node_id = ?",
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ? AND node_id = ?",
                 agentId, machineId));
         if (rows.isEmpty()) {
             return;
@@ -1317,7 +1324,7 @@ public final class RemoteAgents implements RemoteHost {
 
     @Override
     public Process open(Session s) {
-        var rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM remote_agent r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM " + RemoteLedger.AGENTS + " r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
         if (rows.isEmpty()) {
             throw new IllegalStateException("node-agent-unplaced: the agent has no lease on a machine");
         }
@@ -1329,7 +1336,7 @@ public final class RemoteAgents implements RemoteHost {
             } catch (RpcException e) {
                 throw new IllegalStateException(e.getMessage());
             }
-            rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM remote_agent r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
+            rows = store.tx(db -> store.rows(db, "SELECT r.*, w.title AS ws_title FROM " + RemoteLedger.AGENTS + " r LEFT JOIN workspace w ON w.id = r.workspace_id WHERE r.agent_id = ?", s.id));
             r = rows.getFirst();
         }
         var connector = connectors.computeIfAbsent((String) r.get("node_id"), Connector::new);
@@ -1576,8 +1583,10 @@ public final class RemoteAgents implements RemoteHost {
         var err = new LinkedHashMap<String, Object>();
         err.put("code", code);
         err.put("detail", detail);
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_error_json = ? WHERE agent_id = ?",
-                Json.write(err), agentId));
+        store.tx(db -> {
+            RemoteLedger.setJson(db, agentId, "placement_error_json", Json.write(err));
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
@@ -1735,7 +1744,7 @@ public final class RemoteAgents implements RemoteHost {
      */
     @SuppressWarnings("unchecked")
     Map<String, Object> retrySetup(String ws, String agentId, boolean byAgent) {
-        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS machine_name FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.*, m.name AS machine_name FROM " + RemoteLedger.AGENTS + " r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
         if (rows.isEmpty() || !(rows.getFirst().get("setup_json") instanceof String sj) || !(Json.parse(sj) instanceof Map<?, ?> setupNow)) {
             throw retryRefusal("setup-retry-not-remote", "Retry setup is for a remote agent's checkout on its machine; this agent has no setup there.");
         }
@@ -1892,16 +1901,17 @@ public final class RemoteAgents implements RemoteHost {
         cloud.put("entryName", entry.entryName());
         cloud.put("step", "creating-sandbox");
         store.tx(
-                db -> store.exec(
+                db -> RemoteLedger.placeTx(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, pins_json, cloud_json) " + "VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
+                        "",
+                        "",
+                        "",
                         base,
                         Json.write(resolved),
-                        Ids.now(),
-                        repoPath,
                         pins,
+                        null,
                         Json.write(cloud)));
         cloudStarts.begin(ws, agentId);
         return fields(agentId);
@@ -1909,7 +1919,7 @@ public final class RemoteAgents implements RemoteHost {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> cloudOf(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         return !rows.isEmpty() && rows.getFirst().get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> m
                 ? new LinkedHashMap<>((Map<String, Object>) m)
                 : new LinkedHashMap<>();
@@ -1920,7 +1930,7 @@ public final class RemoteAgents implements RemoteHost {
      * sandbox).
      */
     boolean cloudAgent(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT cloud_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         return !rows.isEmpty() && rows.getFirst().get("cloud_json") != null;
     }
 
@@ -1941,10 +1951,10 @@ public final class RemoteAgents implements RemoteHost {
                 .noneMatch(e -> e.value() != null)) {
             throw CloudStarts.cloudProfileRequired(providerRef);
         }
-        var parentWs = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ?", parentId));
+        var parentWs = store.tx(db -> store.rows(db, "SELECT workspace_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", parentId));
         c.waitLinked(parentWs.isEmpty() ? ws : (String) parentWs.getFirst().get("workspace_id"),
                 parentId);
-        var rows = store.tx(db -> store.rows(db, "SELECT m.* FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT m.* FROM " + RemoteLedger.AGENTS + " r JOIN " + NodeLedger.MACHINES + " m ON m.id = r.node_id WHERE r.agent_id = ?", parentId));
         if (rows.isEmpty()) {
             throw unavailable(true);
         }
@@ -1964,19 +1974,22 @@ public final class RemoteAgents implements RemoteHost {
         placement.put("target", "e2b");
         placement.put("checkout", "isolated");
         placement.put("cloudMachineId", cloudEntry(parentId));
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_json = ? WHERE agent_id = ?",
-                Json.write(cloud), Json.write(placement), childId));
+        store.tx(db -> {
+            RemoteLedger.setJson(db, childId, "cloud_json", Json.write(cloud));
+            RemoteLedger.setJson(db, childId, "placement_json", Json.write(placement));
+            return null;
+        });
     }
 
     /** Whether the cloud agent runs on its sandbox's machine row. */
     boolean cloudLinked(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         return !rows.isEmpty() && rows.getFirst().get("node_id") instanceof String n && !n.isEmpty();
     }
 
     /** The E2B entry a cloud agent's sandbox starts with. */
     String cloudEntry(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         if (!rows.isEmpty() && Json.parse((String) rows.getFirst().get("placement_json")) instanceof Map<?, ?> p && p.get("cloudMachineId") instanceof String id) {
             return id;
         }
@@ -1988,13 +2001,16 @@ public final class RemoteAgents implements RemoteHost {
      * {@code id}.
      */
     void forgetCloudEntry(String id) {
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id, placement_json FROM remote_agent WHERE cloud_json IS NOT NULL"))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id, placement_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE cloud_json IS NOT NULL"))) {
             if (Json.parse((String) r.get("placement_json")) instanceof Map<?, ?> p && id.equals(p.get("cloudMachineId"))) {
                 var next = new LinkedHashMap<String, Object>();
                 p.forEach((k, v) -> next.put(String.valueOf(k), v));
                 next.remove("cloudMachineId");
-                store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_json = ? WHERE agent_id = ?",
-                        Json.write(next), r.get("agent_id")));
+                store.tx(db -> {
+                    RemoteLedger.setJson(db, (String) r.get("agent_id"), "placement_json",
+                            Json.write(next));
+                    return null;
+                });
                 agentUpdated((String) r.get("workspace_id"), (String) r.get("agent_id"));
             }
         }
@@ -2003,7 +2019,7 @@ public final class RemoteAgents implements RemoteHost {
     /** Keep the entry picked again for a cloud agent (its view names it). */
     void setCloudEntry(String ws, String agentId, String entryId,
                        String entryName) {
-        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT placement_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         if (rows.isEmpty() || !(Json.parse((String) rows.getFirst().get("placement_json")) instanceof Map<?, ?> p)) {
             return;
         }
@@ -2012,8 +2028,11 @@ public final class RemoteAgents implements RemoteHost {
         next.put("cloudMachineId", entryId);
         var cloud = cloudOf(agentId);
         cloud.put("entryName", entryName);
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_json = ?, cloud_json = ? WHERE agent_id = ?",
-                Json.write(next), Json.write(cloud), agentId));
+        store.tx(db -> {
+            RemoteLedger.setJson(db, agentId, "placement_json", Json.write(next));
+            RemoteLedger.setJson(db, agentId, "cloud_json", Json.write(cloud));
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
@@ -2033,28 +2052,36 @@ public final class RemoteAgents implements RemoteHost {
     void cloudStep(String ws, String agentId, String step) {
         var cloud = cloudOf(agentId);
         cloud.put("step", step);
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = NULL WHERE agent_id = ?",
-                Json.write(cloud), agentId));
+        store.tx(db -> {
+            RemoteLedger.setJson(db, agentId, "cloud_json", Json.write(cloud));
+            RemoteLedger.setJson(db, agentId, "placement_error_json", null);
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
     /** The link: the agent runs on the sandbox's machine row, with its lease. */
     void cloudLink(String ws, String agentId, String machineId,
                    String entryName) {
-        var rows = store.tx(db -> store.rows(db, "SELECT lease_id FROM exposed_machine WHERE id = ?", machineId));
+        var rows = store.tx(db -> store.rows(db, "SELECT lease_id FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId));
         if (rows.isEmpty()) {
             throw CloudMachines.unavailable("api-error", true, null, "the cloud machine's row is gone", null);
         }
         var cloud = new LinkedHashMap<String, Object>();
         cloud.put("entryName", entryName);
-        store.tx(
-                db -> store.exec(
-                        db,
-                        "UPDATE remote_agent SET node_id = ?, lease_id = ?, cloud_json = ?, placement_error_json = NULL WHERE agent_id = ?",
-                        machineId,
-                        rows.getFirst().get("lease_id"),
-                        Json.write(cloud),
-                        agentId));
+        store.tx(db -> {
+            RemoteLedger.link(
+                    db,
+                    agentId,
+                    ws,
+                    machineId,
+                    (String) rows.getFirst().get("lease_id"),
+                    entryName,
+                    Ids.now());
+            RemoteLedger.setJson(db, agentId, "cloud_json", Json.write(cloud));
+            RemoteLedger.setJson(db, agentId, "placement_error_json", null);
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
@@ -2065,8 +2092,13 @@ public final class RemoteAgents implements RemoteHost {
     void cloudFailed(String ws, String agentId, Map<String, Object> error) {
         var cloud = cloudOf(agentId);
         cloud.remove("step");
-        store.tx(db -> store.exec(db, "UPDATE remote_agent SET cloud_json = ?, placement_error_json = ?, node_id = '', lease_id = '' WHERE agent_id = ?",
-                Json.write(cloud), Json.write(error), agentId));
+        store.tx(db -> {
+            RemoteLedger.link(db, agentId, ws, "", "", "",
+                    Ids.now());
+            RemoteLedger.setJson(db, agentId, "cloud_json", Json.write(cloud));
+            RemoteLedger.setJson(db, agentId, "placement_error_json", Json.write(error));
+            return null;
+        });
         agentUpdated(ws, agentId);
     }
 
@@ -2215,7 +2247,7 @@ public final class RemoteAgents implements RemoteHost {
 
     /** A cloud entry's name (its id when it is gone). */
     String cloudEntryName(String id) {
-        var rows = store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", id));
+        var rows = store.tx(db -> store.rows(db, "SELECT config_json AS json FROM cloud_machine_provider WHERE id = ?", id));
         return !rows.isEmpty() && Json.parse((String) rows.getFirst().get("json")) instanceof Map<?, ?> m && m.get("name") instanceof String n
                 ? n
                 : id;
@@ -2232,7 +2264,7 @@ public final class RemoteAgents implements RemoteHost {
     /** The turns running on agents placed on {@code machineId}. */
     int turnsOn(String machineId) {
         int n = 0;
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE node_id = ?", machineId))) {
             if (agents.runtime.isBusy((String) r.get("agent_id"))) {
                 n++;
             }
@@ -2273,14 +2305,19 @@ public final class RemoteAgents implements RemoteHost {
      * message starts a new sandbox).
      */
     void unlinkAgentsOf(String machineId, Map<String, Object> error) {
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id FROM remote_agent WHERE node_id = ?", machineId))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id, workspace_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE node_id = ?", machineId))) {
             String id = (String) r.get("agent_id");
             var proxy = proxies.remove(id);
             if (proxy != null) {
                 proxy.exited(null);
             }
-            store.tx(db -> store.exec(db, "UPDATE remote_agent SET node_id = '', lease_id = '', placement_error_json = ? WHERE agent_id = ?",
-                    error == null ? null : Json.write(error), id));
+            store.tx(db -> {
+                RemoteLedger.link(db, id, (String) r.get("workspace_id"), "",
+                        "", "", Ids.now());
+                RemoteLedger.setJson(db, id, "placement_error_json",
+                        error == null ? null : Json.write(error));
+                return null;
+            });
             agentUpdated((String) r.get("workspace_id"), id);
         }
     }
@@ -2299,7 +2336,11 @@ public final class RemoteAgents implements RemoteHost {
         } catch (IOException | RuntimeException e) {
             // Best effort: the row goes either way.
         }
-        store.tx(db -> store.exec(db, "DELETE FROM exposed_machine WHERE id = ?", machineId));
+        store.tx(db -> {
+            // remove_machine: its live leases end (end_machine_leases) and the row goes.
+            NodeLedger.endLeases(db, machineId);
+            return store.exec(db, "DELETE FROM exposed_machine WHERE id = ?", machineId);
+        });
     }
 
     /**
@@ -2370,18 +2411,18 @@ public final class RemoteAgents implements RemoteHost {
         resolved.put("nodeId", machine.get("id"));
         String base = head.strip();
         store.tx(
-                db -> store.exec(
+                db -> RemoteLedger.placeTx(
                         db,
-                        "INSERT INTO remote_agent (agent_id, workspace_id, node_id, lease_id, base_commit, placement_json, created_at, repo_path, checkout_of) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         agentId,
                         ws,
-                        machine.get("id"),
-                        machine.get("lease_id"),
+                        (String) machine.get("id"),
+                        (String) machine.get("lease_id"),
+                        (String) machine.get("name"),
                         base,
                         Json.write(resolved),
-                        Ids.now(),
-                        repoPath,
-                        "home:" + homeId));
+                        null,
+                        "home:" + homeId,
+                        null));
         return fields(agentId);
     }
 
@@ -2398,7 +2439,7 @@ public final class RemoteAgents implements RemoteHost {
         }
         String head = git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/head");
         String wip = git(repo, "rev-parse", "--verify", "-q", "refs/intent/ws/" + ws + "/home/wip");
-        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE workspace_id = ? AND checkout_of = ?",
+        for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE workspace_id = ? AND checkout_of = ?",
                 ws, "home:" + oldHomeId))) {
             String agentId = (String) r.get("agent_id");
             if (head != null) {
@@ -2409,12 +2450,18 @@ public final class RemoteAgents implements RemoteHost {
                 git(repo, "update-ref", "refs/intent/ws/" + ws + "/agents/" + agentId + "/wip",
                         wip.strip());
             }
-            store.tx(db -> store.exec(db, "UPDATE remote_agent SET checkout_of = NULL, pins_json = '[]', base_commit = COALESCE(?, base_commit) WHERE agent_id = ?",
-                    head == null ? null : head.strip(), agentId));
+            store.tx(db -> {
+                RemoteLedger.setCheckout(db, agentId, null);
+                RemoteLedger.setJson(db, agentId, "pins_json", "[]");
+                if (head != null) {
+                    RemoteLedger.setText(db, agentId, "base_commit", head.strip());
+                }
+                return null;
+            });
             agentUpdated(ws, agentId);
             // home_moved_notice: the agent learns at its next prompt (and in its transcript) that it now
             // works on its own copy.
-            var names = store.tx(db -> store.rows(db, "SELECT m.name FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
+            var names = store.tx(db -> store.rows(db, "SELECT m.name FROM " + RemoteLedger.AGENTS + " r JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?", agentId));
             String machineName = names.isEmpty() ? "" : String.valueOf(names.getFirst().get("name"));
             String notice = "The workspace's home moved. This agent stays on \"" + machineName + "\" with its own copy of the home's last saved work. Changes here and in the home no longer reach each other.";
             store.tx(db -> store.exec(db, "UPDATE agent_session SET metadata = json_set(COALESCE(metadata, '{}'), '$.pendingHomeMovedNotice', ?) WHERE id = ?",
@@ -2453,7 +2500,7 @@ public final class RemoteAgents implements RemoteHost {
                 continue;
             }
             String nodeId = String.valueOf(key.get("nodeId"));
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')", nodeId));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND state NOT IN ('revoked', 'update-required')", nodeId));
             if (rows.isEmpty()) {
                 continue;
             }
@@ -2751,7 +2798,8 @@ public final class RemoteAgents implements RemoteHost {
      * checkoutRead}); below protocol 16 {@code file-pull-unsupported}.
      */
     Piece checkoutRead(String agentId, PieceRequest read) {
-        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id WHERE r.agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, m.name FROM " + RemoteLedger.AGENTS + " r JOIN node_lease ml ON ml.node_id = r.node_id AND ml.id = r.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?",
+                agentId));
         if (rows.isEmpty()) {
             throw CheckoutTransfer.refused("source-unavailable", "the agent's machine no longer serves it");
         }
@@ -2840,7 +2888,8 @@ public final class RemoteAgents implements RemoteHost {
     MachineAnswer machineSecret(String agentId, String op, String name,
             String value) {
         boolean forget = op.equals("forget");
-        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id WHERE r.agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id FROM " + RemoteLedger.AGENTS + " r JOIN node_lease ml ON ml.node_id = r.node_id AND ml.id = r.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ?",
+                agentId));
         if (rows.isEmpty()) {
             // No machine to reach: a forget has nothing left to drop.
             return new MachineAnswer(forget ? "forgotten" : "offline", null, false);
@@ -2965,7 +3014,8 @@ public final class RemoteAgents implements RemoteHost {
      */
     private void flushBound(Connector c, NodeLink l) {
         for (String agentId : List.copyOf(secretForgets.keySet())) {
-            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent WHERE agent_id = ? AND node_id = ?", agentId, c.machineId));
+            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ? AND node_id = ?",
+                    agentId, c.machineId));
             if (rows.isEmpty()) {
                 continue;
             }
@@ -3060,7 +3110,7 @@ public final class RemoteAgents implements RemoteHost {
             }
             // A use of the machine: a paused sandbox is wanted again.
             pausedClose = false;
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", machineId));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId));
             if (rows.isEmpty()) {
                 throw RpcException.invalidParams("node-agent-unplaced: the machine was removed");
             }
@@ -3093,11 +3143,11 @@ public final class RemoteAgents implements RemoteHost {
                         token,
                         () -> {
                             generation[0]++;
-                            store.tx(db -> store.exec(db, "UPDATE exposed_machine SET generation = ? WHERE id = ?", Long.toString(generation[0]), machineId));
+                            store.tx(db -> store.exec(db, NodeLedger.SET_GENERATION, Long.toString(generation[0]), machineId));
                             var hello = machines.hello(machineId, leaseId, generation[0]);
                             hello.put("ackedSeq", Long.toString(acked));
                             var lease = new ArrayList<Object>();
-                            for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ? AND lease_id = ? ORDER BY agent_id", machineId, leaseId))) {
+                            for (var r : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE node_id = ? AND lease_id = ? ORDER BY agent_id", machineId, leaseId))) {
                                 lease.add(r.get("agent_id"));
                             }
                             hello.put("leaseAgents", lease);
@@ -3286,7 +3336,7 @@ public final class RemoteAgents implements RemoteHost {
                 return repo;
             }
             // A final stop's push: receive-pack only, into the repository recorded with the stop.
-            var finals = store.tx(db -> store.rows(db, "SELECT f.repo_path FROM remote_final_stop f JOIN exposed_machine m ON m.id = f.machine_id AND m.lease_id = f.lease_id " + "WHERE f.agent_id = ? AND f.workspace_id = ? AND f.machine_id = ?",
+            var finals = store.tx(db -> store.rows(db, "SELECT f.repo_path FROM remote_final_stop f JOIN node_lease ml ON ml.node_id = f.machine_id AND ml.id = f.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = f.machine_id " + "WHERE f.agent_id = ? AND f.workspace_id = ? AND f.machine_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (!finals.isEmpty()) {
                 if (!String.valueOf(service).contains("receive-pack")) {
@@ -3301,7 +3351,7 @@ public final class RemoteAgents implements RemoteHost {
             if (remote.moduleKey() != null) {
                 return moduleRepository(remote);
             }
-            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+            var rows = store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " r JOIN node_lease ml ON ml.node_id = r.node_id AND ml.id = r.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = r.node_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (rows.isEmpty()) {
                 throw new Refused("node-git-denied");
@@ -3324,7 +3374,7 @@ public final class RemoteAgents implements RemoteHost {
             if (l == null || l.protocol < SUB_AGENT_FETCH_PROTOCOL) {
                 throw new Refused("node-git-invalid");
             }
-            var rows = store.tx(db -> store.rows(db, "SELECT r.checkout_of FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+            var rows = store.tx(db -> store.rows(db, "SELECT r.checkout_of FROM " + RemoteLedger.AGENTS + " r JOIN node_lease ml ON ml.node_id = r.node_id AND ml.id = r.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = r.node_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (rows.isEmpty()) {
                 throw new Refused("node-git-denied");
@@ -3359,7 +3409,7 @@ public final class RemoteAgents implements RemoteHost {
             if (l == null || l.protocol < PREPARED_CHECKOUT_PROTOCOL) {
                 throw new Refused("node-git-invalid");
             }
-            var rows = store.tx(db -> store.rows(db, "SELECT r.pins_json FROM remote_agent r JOIN exposed_machine m ON m.id = r.node_id AND m.lease_id = r.lease_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
+            var rows = store.tx(db -> store.rows(db, "SELECT r.pins_json FROM " + RemoteLedger.AGENTS + " r JOIN node_lease ml ON ml.node_id = r.node_id AND ml.id = r.lease_id AND ml.terminal = 0 JOIN exposed_machine m ON m.id = r.node_id " + "WHERE r.agent_id = ? AND r.workspace_id = ? AND r.node_id = ?",
                     remote.agentId(), remote.workspaceId(), machineId));
             if (rows.isEmpty() || !(rows.getFirst().get("pins_json") instanceof String pj) || !(Json.parse(pj) instanceof List<?> pins)) {
                 throw new Refused("node-git-denied");
@@ -3745,7 +3795,7 @@ public final class RemoteAgents implements RemoteHost {
                 return refusal(FORBIDDEN, RemoteRouting.forwardRefusal(method));
             }
             String agentId = frame.get("agentId") instanceof String a ? a : "";
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM remote_agent WHERE agent_id = ?", agentId));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
             if (rows.isEmpty() || !machineId.equals(rows.getFirst().get("node_id")) || !String.valueOf(lease).equals(rows.getFirst()
                     .get("lease_id"))) {
                 return refusal(FORBIDDEN, "node-agent-denied: the agent is not running on this node's lease");
@@ -3842,7 +3892,7 @@ public final class RemoteAgents implements RemoteHost {
          */
         private List<Object> machineRoots(String agentId, String workspaceId, List<?> rows) {
             var pins = new HashSet<String>();
-            var rec = store.tx(db -> store.rows(db, "SELECT pins_json FROM remote_agent WHERE agent_id = ?", agentId));
+            var rec = store.tx(db -> store.rows(db, "SELECT pins_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
             if (!rec.isEmpty() && rec.getFirst().get("pins_json") instanceof String pj && Json.parse(pj) instanceof List<?> list) {
                 for (Object o : list) {
                     if (o instanceof Map<?, ?> pin && pin.get("path") instanceof String path) {
@@ -3892,7 +3942,7 @@ public final class RemoteAgents implements RemoteHost {
 
         private synchronized void ingest(NodeLink l, Map<String, Object> record) {
             long seq = Executor.counter(record.get("seq"));
-            var rows = store.tx(db -> store.rows(db, "SELECT acked_seq FROM exposed_machine WHERE id = ?", machineId));
+            var rows = store.tx(db -> store.rows(db, "SELECT acked_seq FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", machineId));
             if (rows.isEmpty() || seq < 0) {
                 return;
             }
@@ -3903,8 +3953,7 @@ public final class RemoteAgents implements RemoteHost {
                 } else {
                     deliver(machineId, record);
                 }
-                store.tx(db -> store.exec(db, "UPDATE exposed_machine SET acked_seq = ? WHERE id = ?",
-                        Long.toString(seq), machineId));
+                store.tx(db -> store.exec(db, NodeLedger.SET_ACKED, Long.toString(seq), machineId));
             }
             var ack = new LinkedHashMap<String, Object>();
             ack.put("type", "ack");
@@ -3946,14 +3995,14 @@ public final class RemoteAgents implements RemoteHost {
 
     @Override
     public boolean cloud(String agentId) {
-        return !store.tx(db -> store.rows(db, "SELECT 1 FROM remote_agent r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ? AND (r.cloud_json IS NOT NULL OR m.cloud_json IS NOT NULL)",
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " r LEFT JOIN exposed_machine m ON m.id = r.node_id WHERE r.agent_id = ? AND (r.cloud_json IS NOT NULL OR m.cloud_json IS NOT NULL)",
                 agentId))
                      .isEmpty();
     }
 
     @Override
     public String machineName(String agentId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ?", agentId));
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
         return rows.isEmpty() || !(rows.getFirst().get("node_id") instanceof String n) || n.isEmpty()
                 ? "its machine"
                 : nodeName(n);
@@ -3968,7 +4017,7 @@ public final class RemoteAgents implements RemoteHost {
      * launch there.
      */
     void markDiskResumed(String machineId) {
-        for (var row : store.tx(db -> store.rows(db, "SELECT agent_id FROM remote_agent WHERE node_id = ?", machineId))) {
+        for (var row : store.tx(db -> store.rows(db, "SELECT agent_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE node_id = ?", machineId))) {
             diskResumed.add((String) row.get("agent_id"));
         }
     }
@@ -3994,9 +4043,12 @@ public final class RemoteAgents implements RemoteHost {
             case "skills" -> {
                 Object skills = body.get("skills") instanceof List<?> l ? l : List.of();
                 String json = Json.write(skills);
-                var rows = store.tx(db -> store.rows(db, "SELECT skills_json FROM remote_agent WHERE agent_id = ?", agentId));
+                var rows = store.tx(db -> store.rows(db, "SELECT skills_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
                 boolean changed = rows.isEmpty() || !json.equals(rows.getFirst().get("skills_json"));
-                store.tx(db -> store.exec(db, "UPDATE remote_agent SET skills_json = ? WHERE agent_id = ?", json, agentId));
+                store.tx(db -> {
+                    RemoteLedger.setJson(db, agentId, "skills_json", json);
+                    return null;
+                });
                 if (changed) {
                     var data = new LinkedHashMap<String, Object>();
                     data.put("workspaceId", ws);
@@ -4018,7 +4070,7 @@ public final class RemoteAgents implements RemoteHost {
                         setup.put(k, body.get(k));
                     }
                 }
-                var rows = store.tx(db -> store.rows(db, "SELECT setup_json FROM remote_agent WHERE agent_id = ?", agentId));
+                var rows = store.tx(db -> store.rows(db, "SELECT setup_json FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
                 if (!rows.isEmpty()
                         && rows.getFirst().get("setup_json") instanceof String sj
                         && Json.parse(sj) instanceof Map<?, ?> prev
@@ -4031,8 +4083,18 @@ public final class RemoteAgents implements RemoteHost {
             case "started" -> {
                 // The machine of the last start, only for the one the agent is placed on now: a record
                 // replayed by a machine it left never points back (node-link.md "New machine notice").
-                store.tx(db -> store.exec(db, "UPDATE remote_agent SET effective_isolation = 'isolated', placement_error_json = NULL, launched_on = CASE WHEN node_id <> '' AND node_id = ? THEN node_id ELSE launched_on END WHERE agent_id = ?",
-                        machineId, agentId));
+                store.tx(db -> {
+                    RemoteLedger.setText(db, agentId, "effective_isolation", "isolated");
+                    RemoteLedger.setJson(db, agentId, "placement_error_json", null);
+                    var placed = store.rows(db, "SELECT node_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId);
+                    if (!placed.isEmpty()
+                            && machineId != null
+                            && !machineId.isEmpty()
+                            && machineId.equals(placed.getFirst().get("node_id"))) {
+                        RemoteLedger.setText(db, agentId, "launched_on", machineId);
+                    }
+                    return null;
+                });
                 agentUpdated(ws, agentId);
                 if (proxy != null) {
                     proxy.started.complete(null);
@@ -4070,8 +4132,10 @@ public final class RemoteAgents implements RemoteHost {
                         err.put("detail", detail);
                         err.put("data", data);
                         err.put("retryable", true);
-                        store.tx(db -> store.exec(db, "UPDATE remote_agent SET placement_error_json = ? WHERE agent_id = ?",
-                                Json.write(err), agentId));
+                        store.tx(db -> {
+                            RemoteLedger.setJson(db, agentId, "placement_error_json", Json.write(err));
+                            return null;
+                        });
                         agentUpdated(ws, agentId);
                     } else {
                         fail(ws, agentId, code, detail);

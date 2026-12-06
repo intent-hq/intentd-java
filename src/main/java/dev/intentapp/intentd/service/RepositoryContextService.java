@@ -433,6 +433,36 @@ final class RepositoryContextService {
     }
 
     private Map<String, Object> observeAt(Path path, Map<String, Object> root, Map<String, Object> saved) {
+        return observeAt(path, root, saved, null, null);
+    }
+
+    /**
+     * The context a native review preparation observes ({@code
+     * read_context_root_with_resolver}): the root at its real path, the saved
+     * choice or an explicit per-call target, and in {@code privateOut} the
+     * facts that never reach the wire ({@code sourceRef}, {@code gitDir},
+     * {@code commonDir}, the configured {@code fetchConfig} / {@code
+     * pushConfig} URLs per remote).
+     */
+    Map<String, Object> observeForReview(Map<String, Object> root, Map<String, Object> saved, Map<String, Object> explicit,
+            Map<String, Object> privateOut) {
+        Path path;
+        try {
+            path = rootPath(root).toRealPath();
+        } catch (IOException e) {
+            throw unavailable();
+        }
+        privateOut.put("path", path);
+        return observeAt(path, root, saved, explicit, privateOut);
+    }
+
+    /** The root's worktree path (unavailable when it is gone). */
+    Path reviewRootPath(Map<String, Object> root) {
+        return rootPath(root);
+    }
+
+    private Map<String, Object> observeAt(Path path, Map<String, Object> root, Map<String, Object> saved,
+            Map<String, Object> explicit, Map<String, Object> privateOut) {
         String top = line(path, false, "rev-parse", "--show-toplevel");
         try {
             if (top == null || !Path.of(top)
@@ -522,7 +552,7 @@ final class RepositoryContextService {
             remote.put("push", push);
             remotes.add(remote);
         }
-        var selection = selection(saved, remotes);
+        var selection = explicit != null ? explicitSelection(saved, remotes, explicit) : selection(saved, remotes);
         if (selection.get("outcome") instanceof Map<?, ?> o && o.get("target") instanceof Map<?, ?> t) {
             @SuppressWarnings("unchecked")
             var target = (Map<String, Object>) t;
@@ -540,6 +570,38 @@ final class RepositoryContextService {
                 || !Objects.equals(gitDir, line(path, false, "rev-parse", "--path-format=absolute", "--git-dir"))
                 || !Objects.equals(commonDir, line(path, false, "rev-parse", "--path-format=absolute", "--git-common-dir"))) {
             throw unavailable();
+        }
+        if (privateOut != null) {
+            privateOut.put("sourceRef", sourceRef);
+            privateOut.put("gitDir", gitDir);
+            privateOut.put("commonDir", commonDir);
+            var fetchConfig = new LinkedHashMap<String, List<String>>();
+            var pushConfig = new LinkedHashMap<String, List<String>>();
+            for (String name : remoteNames) {
+                var fetchUrls = fetchConfigured.getOrDefault(name, List.of());
+                fetchConfig.put(name, List.copyOf(fetchUrls));
+                var pushConfigured = new ArrayList<String>();
+                String raw = run(path, true, "config", "--null", "--get-all",
+                        "remote." + name + ".pushurl");
+                for (String v : raw.split("\0")) {
+                    if (!v.isEmpty()) {
+                        pushConfigured.add(v);
+                    }
+                }
+                pushConfig.put(name, pushConfigured.isEmpty() ? List.copyOf(fetchUrls) : pushConfigured);
+            }
+            privateOut.put("fetchConfig", fetchConfig);
+            privateOut.put("pushConfig", pushConfig);
+            privateOut.put(
+                    "observed",
+                    List.of(
+                            String.valueOf(originsBefore),
+                            String.valueOf(relevantBefore),
+                            String.valueOf(branch),
+                            String.valueOf(head),
+                            String.valueOf(sourceRef),
+                            String.valueOf(gitDir),
+                            String.valueOf(commonDir)));
         }
         var out = new LinkedHashMap<String, Object>();
         out.put("root", root);
@@ -600,6 +662,23 @@ final class RepositoryContextService {
         e.put("url", GitCli.redactCredentials(display));
         e.put("resolution", resolution);
         return e;
+    }
+
+    /**
+     * {@code resolve_review_selection} with an explicit per-call target: it
+     * resolves to that target ({@code explicit-call}); the saved choice is
+     * reported unchanged.
+     */
+    static Map<String, Object> explicitSelection(Map<String, Object> saved, List<Map<String, Object>> remotes, Map<String, Object> target) {
+        var outcome = new LinkedHashMap<String, Object>();
+        outcome.put("state", "resolved");
+        outcome.put("target", target);
+        outcome.put("source", "explicit-call");
+        var out = new LinkedHashMap<String, Object>();
+        out.put("saved", saved);
+        out.put("noRemotes", remotes.isEmpty());
+        out.put("outcome", outcome);
+        return out;
     }
 
     /** {@code resolve_review_selection} for the saved choice. */

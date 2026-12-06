@@ -31,6 +31,8 @@ import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
+import dev.intentapp.intentd.store.NodeLedger;
+import dev.intentapp.intentd.store.RemoteLedger;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.ScriptDef;
@@ -426,7 +428,8 @@ final class Homes {
         // starting until the switch; the store keeps the old home moving, so calls stay refused.
         Map<?, ?> shownTarget = null;
         if ("moving".equals(h.state())) {
-            var mv = store.tx(db -> store.rows(db, "SELECT target_json, from_home_id, pushed FROM home_move WHERE workspace_id = ?", ws));
+            var mv = store.tx(db -> store.rows(db, "SELECT json_patch('{}', json_object('homeId', home_id, 'nodeId', node_id, 'name', name, 'cloudMachineId', cloud_machine_id)) AS target_json, from_home_id, pushed FROM home_move WHERE workspace_id = ?",
+                    ws));
             if (!mv.isEmpty()
                     && h.homeId().equals(mv.getFirst().get("from_home_id"))
                     && mv.getFirst().get("pushed") instanceof Number pushed
@@ -511,7 +514,7 @@ final class Homes {
                 continue;
             }
             String nodeId = String.valueOf(key.get("nodeId"));
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state != 'revoked'", nodeId));
+            var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND state != 'revoked'", nodeId));
             if (rows.isEmpty() || !allowsHomes(rows.getFirst())) {
                 continue;
             }
@@ -525,7 +528,7 @@ final class Homes {
                 }
                 continue;
             }
-            var fresh = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ?", nodeId));
+            var fresh = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", nodeId));
             if (fresh.isEmpty() || !allowsHomes(fresh.getFirst())) {
                 continue;
             }
@@ -992,10 +995,21 @@ final class Homes {
                 }
                 changed(ws);
                 // autoStart scripts start once a new checkout's setup completed or was skipped (once per homeId).
+                // The record that started them (its lease and journal seq) is kept on the home, so a record
+                // replayed after a restart starts nothing (workspace_home.auto_start_*); a move's new home keeps
+                // it on the move (home_move.setup_*) for the switch to claim.
+                boolean done = List.of("completed", "skipped").contains(s.get("state"));
+                String lease = leaseOf(nodeId);
+                Long seq = record.get("seq") == null ? null : Executor.counter(record.get("seq"));
+                if (done && moveTarget && lease != null && seq != null) {
+                    store.tx(db -> store.exec(db, "UPDATE home_move SET setup_lease_id = ?, setup_seq = ? WHERE workspace_id = ? AND home_id = ?",
+                            lease, seq, ws, homeId));
+                }
                 var auto = autoStart;
                 if (auto != null
                         && !moveTarget
-                        && List.of("completed", "skipped").contains(s.get("state"))
+                        && done
+                        && claimAutoStart(ws, homeId, lease, seq)
                         && autoStarted.add(homeId)) {
                     Thread.ofVirtual().start(() -> auto.accept(ws));
                 }
@@ -1350,10 +1364,9 @@ final class Homes {
             }
             store.exec(
                     db,
-                    // intentd's columns carry the target too (home_id, name, node_id, cloud_machine_id).
-                    "INSERT INTO home_move (workspace_id, target_json, from_home_id, from_state, from_since, pushed, started_at, home_id, name, node_id, cloud_machine_id) " + "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                    // intentd's columns carry the target (home_id, name, node_id, cloud_machine_id).
+                    "INSERT INTO home_move (workspace_id, from_home_id, from_state, from_since, pushed, started_at, home_id, name, node_id, cloud_machine_id) " + "VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                     ws,
-                    Json.write(target),
                     h.homeId(),
                     h.state(),
                     h.since(),
@@ -1384,7 +1397,7 @@ final class Homes {
         target.put("homeId", UUID.randomUUID().toString());
         String nodeId = value;
         if (kind.equals("cloud")) {
-            if (store.tx(db -> store.rows(db, "SELECT json FROM cloud_provider WHERE id = ?", value))
+            if (store.tx(db -> store.rows(db, "SELECT config_json AS json FROM cloud_machine_provider WHERE id = ?", value))
                      .stream()
                      .noneMatch(r ->
                              Json.parse((String) r.get("json")) instanceof Map<?, ?> m && !m.containsKey("retiredFrom"))) {
@@ -1395,7 +1408,7 @@ final class Homes {
             return target;
         }
         if (kind.equals("agent")) {
-            var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM remote_agent WHERE agent_id = ? AND workspace_id = ?",
+            var rows = store.tx(db -> store.rows(db, "SELECT node_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ? AND workspace_id = ?",
                     value, ws));
             if (rows.isEmpty() || !(rows.getFirst().get("node_id") instanceof String n) || n.isEmpty()) {
                 throw targetUnavailable("that agent is not on a machine of this workspace");
@@ -1403,7 +1416,7 @@ final class Homes {
             nodeId = n;
         }
         String node = nodeId;
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND state != 'revoked'", node));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND state != 'revoked'", node));
         if (rows.isEmpty() || !allowsHomes(rows.getFirst())) {
             throw targetUnavailable("the machine is unknown, removed, offline or does not allow homes");
         }
@@ -1450,7 +1463,8 @@ final class Homes {
 
     /** The move's target homeId, while the workspace's home moves. */
     String moveTarget(String ws) {
-        var rows = store.tx(db -> store.rows(db, "SELECT target_json FROM home_move WHERE workspace_id = ?", ws));
+        var rows = store.tx(db -> store.rows(db, "SELECT json_patch('{}', json_object('homeId', home_id, 'nodeId', node_id, 'name', name, 'cloudMachineId', cloud_machine_id)) AS target_json FROM home_move WHERE workspace_id = ?",
+                ws));
         return !rows.isEmpty() && Json.parse((String) rows.getFirst().get("target_json")) instanceof Map<?, ?> t
                 ? (String) t.get("homeId")
                 : null;
@@ -1461,7 +1475,8 @@ final class Homes {
      * move.
      */
     boolean isMoveTarget(String ws, String homeId, String nodeId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT target_json FROM home_move WHERE workspace_id = ?", ws));
+        var rows = store.tx(db -> store.rows(db, "SELECT json_patch('{}', json_object('homeId', home_id, 'nodeId', node_id, 'name', name, 'cloudMachineId', cloud_machine_id)) AS target_json FROM home_move WHERE workspace_id = ?",
+                ws));
         return !rows.isEmpty()
                 && Json.parse((String) rows.getFirst().get("target_json")) instanceof Map<?, ?> t
                 && homeId.equals(t.get("homeId"))
@@ -1471,7 +1486,8 @@ final class Homes {
     @SuppressWarnings("unchecked")
     void runMove(String ws) {
         synchronized (moveLocks.computeIfAbsent(ws, k -> new Object())) {
-            var rows = store.tx(db -> store.rows(db, "SELECT * FROM home_move WHERE workspace_id = ?", ws));
+            var rows = store.tx(db -> store.rows(db, "SELECT *, json_patch('{}', json_object('homeId', home_id, 'nodeId', node_id, 'name', name, " + "'cloudMachineId', cloud_machine_id)) AS target_json FROM home_move WHERE workspace_id = ?",
+                    ws));
             if (rows.isEmpty()) {
                 return;
             }
@@ -1525,8 +1541,7 @@ final class Homes {
             nodeId = c.startMoveHome(ws, (String) target.get("cloudMachineId"));
             target.put("nodeId", nodeId);
             String placed = nodeId;
-            store.tx(db -> store.exec(db, "UPDATE home_move SET target_json = ?, node_id = ? WHERE workspace_id = ?",
-                    Json.write(target), placed, ws));
+            store.tx(db -> store.exec(db, "UPDATE home_move SET node_id = ? WHERE workspace_id = ?", placed, ws));
         }
         setups.put(newHomeId, new LinkedHashMap<>(Map.of("state", "pending")));
         String error = openOn(ws, newHomeId, nodeId);
@@ -1541,16 +1556,20 @@ final class Homes {
         String node = nodeId;
         String now = Ids.now();
         var old = get(ws);
+        Object[] moveSetup = new Object[2];
         boolean switched = store.tx(
                 db -> {
-                    if (store.rows(db, "SELECT 1 FROM home_move WHERE workspace_id = ?", ws).isEmpty()) {
+                    var moveRow = store.rows(db, "SELECT setup_lease_id, setup_seq FROM home_move WHERE workspace_id = ?", ws);
+                    if (moveRow.isEmpty()) {
                         return false;
                     }
+                    moveSetup[0] = moveRow.getFirst().get("setup_lease_id");
+                    moveSetup[1] = moveRow.getFirst().get("setup_seq");
                     var oldRow = store.rows(db, "SELECT * FROM workspace_home WHERE workspace_id = ?", ws);
                     if (!oldRow.isEmpty() && oldRow.getFirst().get("node_id") instanceof String oldNode) {
                         store.exec(
                                 db,
-                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, orphaned_at) VALUES (?, ?, ?, ?, 'moved', 0, ?, ?) " + "ON CONFLICT DO NOTHING",
+                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, recorded_at, orphaned_at) VALUES (?, ?, ?, ?, 'moved', ?, ?) " + "ON CONFLICT DO NOTHING",
                                 UUID.randomUUID().toString(),
                                 ws,
                                 oldRow.getFirst().get("home_id"),
@@ -1558,7 +1577,7 @@ final class Homes {
                                 now,
                                 orphanedAtOf(Instant.now()));
                     }
-                    store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = ?, cloud_machine_id = ?, name = ?, state = 'attached', since = ?, backup_failing_since = NULL WHERE workspace_id = ?",
+                    store.exec(db, "UPDATE workspace_home SET home_id = ?, node_id = ?, cloud_machine_id = ?, name = ?, state = 'attached', since = ?, backup_failing_since = NULL, " + "auto_start_lease_id = NULL, auto_start_seq = NULL WHERE workspace_id = ?",
                             newHomeId, node, target.get("cloudMachineId"), target.get("name"), now, ws);
                     store.exec(db, "DELETE FROM home_move WHERE workspace_id = ?", ws);
                     return true;
@@ -1579,6 +1598,8 @@ final class Homes {
         if (auto != null
                 && done != null
                 && List.of("completed", "skipped").contains(done.get("state"))
+                && claimAutoStart(ws, newHomeId, (String) moveSetup[0],
+                        (Long) moveSetup[1])
                 && autoStarted.add(newHomeId)) {
             Thread.ofVirtual().start(() -> auto.accept(ws));
         }
@@ -1605,7 +1626,7 @@ final class Homes {
                 store.exec(
                         db,
                         // intentd stop_move_target: the move's target gets a retired stop whose last push is discarded.
-                        "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, discard_push) VALUES (?, ?, ?, ?, 'retired', 0, ?, 1) " + "ON CONFLICT DO NOTHING",
+                        "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, recorded_at, discard_push) VALUES (?, ?, ?, ?, 'retired', ?, 1) " + "ON CONFLICT DO NOTHING",
                         UUID.randomUUID().toString(),
                         ws,
                         target.get("homeId"),
@@ -1687,6 +1708,27 @@ final class Homes {
 
     /** {@code start_auto_start} of a workspace (set with the script service). */
     volatile Consumer<String> autoStart;
+
+    /** The live lease of a machine (its node_lease), or null. */
+    String leaseOf(String nodeId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT id FROM node_lease WHERE node_id = ? AND terminal = 0", nodeId));
+        return rows.isEmpty() ? null : (String) rows.getFirst().get("id");
+    }
+
+    /**
+     * Claims the home's autoStart for the {@code setupFinished} record ({@code
+     * lease}, {@code seq}): true once per home; a replay of the claimed record,
+     * or any record after it, is false.
+     */
+    boolean claimAutoStart(String ws, String homeId, String lease,
+                           Long seq) {
+        if (lease == null || seq == null) {
+            return true;
+        }
+        return store.tx(db -> store.exec(db, "UPDATE workspace_home SET auto_start_lease_id = ?, auto_start_seq = ? WHERE workspace_id = ? AND home_id = ? " + "AND auto_start_lease_id IS NULL",
+                lease, seq, ws, homeId))
+                == 1;
+    }
 
     /** The homeIds whose autoStart ran. */
     private final Set<String> autoStarted = ConcurrentHashMap.newKeySet();
@@ -1835,15 +1877,12 @@ final class Homes {
         }
         String stopId = UUID.randomUUID().toString();
         store.tx(db -> {
-            store.exec(
-                    db,
-                    "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'retired', ?, ?) " + "ON CONFLICT DO NOTHING",
-                    stopId,
-                    ws,
-                    h.homeId(),
-                    h.nodeId(),
-                    deleted ? 1L : 0L,
-                    Ids.now());
+            store.exec(db, "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, recorded_at) VALUES (?, ?, ?, ?, 'retired', ?) " + "ON CONFLICT DO NOTHING",
+                    stopId, ws, h.homeId(), h.nodeId(), Ids.now());
+            if (deleted) {
+                // retire_workspace_home: a deleted workspace's pending moved stops end as retired (nothing is pushed).
+                store.exec(db, "UPDATE home_stop SET reason = 'retired', orphaned_at = NULL WHERE workspace_id = ? AND reason = 'moved'", ws);
+            }
             store.exec(db, "DELETE FROM workspace_home WHERE workspace_id = ?", ws);
             return null;
         });
@@ -1991,7 +2030,7 @@ final class Homes {
      * deleted workspace).
      */
     boolean stopPending(String ws, String homeId, String nodeId) {
-        return !store.tx(db -> store.rows(db, "SELECT 1 FROM home_stop WHERE workspace_id = ? AND home_id = ? AND node_id = ? AND deleted = 0",
+        return !store.tx(db -> store.rows(db, "SELECT 1 FROM home_stop WHERE workspace_id = ? AND home_id = ? AND node_id = ? " + "AND EXISTS (SELECT 1 FROM workspace WHERE id = home_stop.workspace_id)",
                 ws, homeId, nodeId))
                      .isEmpty();
     }

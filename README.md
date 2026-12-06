@@ -8,28 +8,18 @@ over the same JSON-RPC protocol; see "Not ported" for the gaps.
 
 The port covers the request methods of intentd at `038f9949d` (0.11.344) except these:
 
-- **Native review** (PROTOCOL change-tracking, "Native review preparation and receipts" and
-  "Commit companion preparation"): the qualified branch of `accept-changes.prepare` /
-  `accept-changes.execute` (requests that carry `review`), `accept-changes.reconcile`,
-  `accept-changes.release`, the private `accept-changes.retired` feed, and the
-  `nativeReview` / `nativeReviewCompanion` capabilities, which are not advertised. GitLab
-  merge requests through native review are therefore unavailable. The app's native review
-  is an opt-in preference (off by default); without it the app uses the ordinary
-  `accept-changes.*` commit, push and pull request flow, which is ported.
 - **Local Whisper**: the daemon behaves as a build without the engine (the `whisper`
   provider and `voice.whisperModels.*` answer "built without local Whisper"; `localWhisper`
   is not advertised).
 - **Not in scope**: the Postgres store and orchestrator replicas, node mode, the
   `intentd-sitter` supervisor, and Windows.
 
-The database file is shared with intentd 0.11.357 (see "Database"), but the rest of the
-data directory is not: Java transfers name version `0.1.0`, which intentd refuses on import.
-A few Java-only tables (repository selection, cloud providers, desktop state, GitLab child
-git policy) are not yet stored in intentd's own tables, so intentd does not see that data.
+The database is shared with intentd 0.11.357 (see "Database"), and workspace transfers move
+between the two daemons in both directions (archives name intentd `0.11.357`).
 
 ## What is ported
 
-Every request method of the baseline is served except native review (see "Not ported").
+Every request method of the baseline is served.
 "Ported" means the methods, events and stored data follow intentd; the notes list known
 behavior differences. The full comparison is kept in the workspace's "Rust vs Java intentd:
 differences" report.
@@ -37,7 +27,7 @@ differences" report.
 | Area | Status | Notes |
 |---|---|---|
 | Transports | Ported | Unix socket and WSS (`/ws`) with TLS, bearer tokens, origin checks, heartbeats and size caps; `/health`, `/tunnel` port forwarding, `/invite` and `/node/*`; the Tailcat sidecar for relayed access; guest connection caps; token rotation closes old connections |
-| Envelope, errors and `client.hello` | Ported | JSON-RPC 2.0 envelope, intentd's error codes and `data.code` values, method access by role (owner, member, guest, agent); 65 capability flags (not `nativeReview`, `nativeReviewCompanion`, `localWhisper`) |
+| Envelope, errors and `client.hello` | Ported | JSON-RPC 2.0 envelope, intentd's error codes and `data.code` values, method access by role (owner, member, guest, agent); 67 capability flags (not `localWhisper`) |
 | Store | Ported | SQLite with intentd's own migrations, so intentd opens a Java database and Java opens intentd's (see "Database"); WAL bounds and checkpoints, message and note full-text search |
 | Settings, secrets and pairing | Ported | intentd's settings catalog in `config.toml`, secrets in `.secrets.json`, live listener changes, pairing and invitations. TOML values are checked for type, enum and range only, not by the full typed schema |
 | Workspaces | Ported | Create (git worktrees, plain folders, remote homes), the lifecycle (archive, retire, restore, delete with undo), membership summaries, setup and archive scripts, disk usage, local changes, repository context and selection, transfer (`workspace.export.*` / `workspace.import.*`). Repository context and selection settle at once (never pending) |
@@ -46,15 +36,14 @@ differences" report.
 | Providers and models | Ported | Provider catalog, discovery, sign-in checks, profiles, model catalogs (including the Hugging Face Unsloth catalog), npx adapter preparation. Auggie is not probed for sign-in; one-shot completions have no quota failover or web tools |
 | Unsloth | Ported | Managed model servers per model, memory budget and eviction, idle stop, the switch confirmation, `unsloth.status` / `unsloth.stop` |
 | Scripts, terminals and processes | Ported | Saved scripts and monitors, PTY terminals, `host.exec`, workload memory containment (cgroup v2 or `oom_score_adj`) |
-| Git and source control | Ported | Git through the `git` CLI (no libgit2), roots, commits, diffs, file tracking, the ordinary `accept-changes.*` flow, GitHub (PRs, reviews, checks, monitors, overlaps) and GitLab (checkout, reads). PR monitors poll on the hourly request budget and the remaining forge quota, share a PR cache with `ws.pr.snapshot`, pause on a forge rate limit, and hand off between parent and sub-agent; PR discovery is not cached |
+| Git and source control | Ported | Git through the `git` CLI (no libgit2), roots, commits, diffs, file tracking, the ordinary `accept-changes.*` flow, native review for GitLab merge requests (the `review` branch of `accept-changes.prepare` / `execute`, `reconcile`, `release`, the private `accept-changes.retired` feed and the commit companion), GitHub (PRs, reviews, checks, monitors, overlaps) and GitLab (checkout, reads). PR monitors poll on the hourly request budget and the remaining forge quota, share a PR cache with `ws.pr.snapshot`, pause on a forge rate limit, and hand off between parent and sub-agent; PR discovery is not cached |
 | Remote machines and cloud | Ported | The node protocol through version 23, remote agents, workspace homes, checkout transfer, warm checkouts, E2B, Vercel, Northflank and Agent37. Probe links close when done; machine PTYs do not resend unacknowledged output |
 | Collaboration and clients | Ported | Principals, sharing, invitations, presence, discussions, client registry, browser tabs and desktop control, push notifications. Guest counts are read live; only GitHub identities work for invites |
 | Integrations | Ported | MCP servers and plugins, skills, specialists, rules, Linear, Sentry, voice (OpenAI and fal.ai; local Whisper is not available), Intent Apps, storage cleanup, metrics and stats |
 | Events | Ported | Durable event log, subscriptions with recovery, retention, file events from inotify (renames included; the JDK watch service is the fallback off Linux). Skill and specialist folders are checked every 2 s instead of watched |
 
 `client.hello` reports `protocolVersion` `18.1`, `server.implementation: "intentd-java"` and
-intentd's capability map for the ported features (65 flags), without `nativeReview`,
-`nativeReviewCompanion` and `localWhisper`.
+intentd's capability map for the ported features (67 flags), without `localWhisper`.
 
 ## Build
 
@@ -105,16 +94,24 @@ daemons:
   it does not know the newest migration.
 - Java opens a database made by intentd 0.11.357 or older. It refuses a newer one (an unknown
   applied migration), a failed migration and a changed checksum, as intentd does.
-- Java-only tables and columns are added after the migrations. All are nullable or have
-  defaults, so intentd's inserts still work, and intentd ignores them.
+- Java keeps every piece of data where intentd keeps it, so each daemon sees the other's
+  data: repository selections in `repository_selection_state`, cloud machine entries in
+  `cloud_machine_provider`, desktop control state under the `desktop.v1/` keys of
+  `settings`, the GitLab child-git choice as the `sourceControl.gitlab.childGitPolicy`
+  secret, machine leases in `execution_node` / `node_lease`, and a remote agent's placement
+  in its session's `metadata.remotePlacement` (with a `remote_agent` row under a live lease).
+- Per-agent provider stderr goes to `agent-logs/<agent-id>/<YYYY-MM-DD>.log` (7 days), and
+  the retired note paging tables are dropped, as in intentd.
+- Both daemons take the same OS locks (`flock` on `intentd.lock` and `intentd.db.daemon.lock`)
+  and write `intentd.pid`, so neither starts on a data directory or database the other holds.
 - A database made by an older intentd-java (its own `schema_migrations` table) is converted
   once on the first start: the rows are copied into a new file with intentd's schema, and the
-  old file is kept as `intentd.db.java-legacy`.
+  old file is kept as `intentd.db.java-legacy`. Data that earlier builds kept in their own
+  tables or columns moves into intentd's places at the same time.
 
 To move to a newer intentd release, copy its `crates/intent-store/migrations/*.sql` into the
 resources folder, update `index.txt` and `SOURCE`, and run the e2e suite.
 
-Do not run both daemons on the same file at the same time.
 
 ## Test
 

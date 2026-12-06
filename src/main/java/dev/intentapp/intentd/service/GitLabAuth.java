@@ -74,6 +74,11 @@ final class GitLabAuth {
     private long startingId;
     private final Set<String> unsupportedHosts = new HashSet<>();
 
+    /** The secret store (the child-git policy grant lives next to the token). */
+    SecretStore secrets() {
+        return secrets;
+    }
+
     GitLabAuth(SecretStore secrets, SettingsService settings, EventBus events) {
         this.secrets = secrets;
         this.settings = settings;

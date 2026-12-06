@@ -21,6 +21,7 @@ import dev.intentapp.intentd.mcp.McpBridge;
 import dev.intentapp.intentd.mcp.WorkspaceMcpServer;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.service.AgentLogs;
 import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AgentTmp;
 import dev.intentapp.intentd.service.AssetService;
@@ -80,6 +81,7 @@ import dev.intentapp.intentd.service.Workloads;
 import dev.intentapp.intentd.service.WorkspaceService;
 import dev.intentapp.intentd.service.WorkspaceStats;
 import dev.intentapp.intentd.service.WorkspaceTransfer;
+import dev.intentapp.intentd.store.DaemonLocks;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.tls.SelfSignedCert;
 import dev.intentapp.intentd.transport.HostAddresses;
@@ -181,9 +183,18 @@ public final class Main {
 
     private static void serve(Path dataDir, Path socket, boolean insecureFlag) throws Exception {
         GitCredential.useDataDir(dataDir.toAbsolutePath());
+        AgentLogs.useDataDir(dataDir.toAbsolutePath());
         boolean insecure = insecureFlag || "1".equals(System.getenv("INTENTD_INSECURE"));
         var stopped = new CountDownLatch(1);
         var router = new Router();
+        // intentd's single-instance locks (§5.6), so intentd and intentd-java never share a live data dir or database.
+        try {
+            DaemonLocks.lockDataDir(dataDir);
+            DaemonLocks.writePidFile(dataDir);
+            DaemonLocks.lockDatabase(dataDir.resolve("intentd.db"));
+        } catch (IOException e) {
+            fail(e.getMessage());
+        }
         try (var store = new Store(dataDir.resolve("intentd.db"))) {
             // One-time auto_vacuum activation (activate_incremental_vacuum), before any listener
             // serves; a failure is logged and the daemon runs without returning freed pages.

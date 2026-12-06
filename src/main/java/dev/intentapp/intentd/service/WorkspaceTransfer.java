@@ -391,7 +391,7 @@ public final class WorkspaceTransfer {
                 .sum();
         var manifest = new LinkedHashMap<String, Object>();
         manifest.put("formatVersion", (long) TRANSFER_FORMAT_VERSION);
-        manifest.put("creatingIntentdVersion", Version.DAEMON);
+        manifest.put("creatingIntentdVersion", Version.INTENTD_COMPAT);
         manifest.put("workspaceId", id);
         manifest.put("createdAt", Ids.now());
         manifest.put("tables", tables);

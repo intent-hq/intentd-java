@@ -23,6 +23,20 @@ import dev.intentapp.intentd.service.Ids;
 public final class NodeLedger {
     private NodeLedger() {}
 
+    /**
+     * Exposed machines with the facts of their live {@code node_lease} (where
+     * intentd keeps them): {@code lease_id}, the link {@code generation}
+     * ({@code linkGeneration}) and the delivered-record watermark {@code
+     * acked_seq} ({@code ack_seq}). Use as {@code FROM MACHINES AS exposed_machine}.
+     */
+    public static final String MACHINES = "(SELECT m.*, l.id AS lease_id, COALESCE(json_extract(l.record_json, '$.linkGeneration'), '0') AS generation, " + "COALESCE(l.ack_seq, '0') AS acked_seq FROM exposed_machine m LEFT JOIN node_lease l ON l.node_id = m.id AND l.terminal = 0)";
+
+    /** Sets the live lease's link generation. */
+    public static final String SET_GENERATION = "UPDATE node_lease SET record_json = json_set(record_json, '$.linkGeneration', ?) WHERE node_id = ? AND terminal = 0";
+
+    /** Sets the live lease's acknowledged sequence. */
+    public static final String SET_ACKED = "UPDATE node_lease SET ack_seq = ?1, record_json = json_set(record_json, '$.ackSeq', ?1) WHERE node_id = ?2 AND terminal = 0";
+
     /** {@code record_new_lease} for exposed machine {@code machineId}. */
     public static void recordLease(
             Connection db,
@@ -87,7 +101,7 @@ public final class NodeLedger {
             }
         }
         // end_live_leases: the machine's earlier live lease is lost.
-        exec(db, "UPDATE node_lease SET terminal = 1, record_json = json_set(record_json, '$.state', 'lost') WHERE node_id = ? AND terminal = 0", machineId);
+        endLeases(db, machineId);
         var owner = new LinkedHashMap<String, Object>();
         owner.put("headId", headId);
         owner.put("nodeId", machineId);
@@ -105,6 +119,15 @@ public final class NodeLedger {
         lease.put("fence", null);
         exec(db, "INSERT INTO node_lease (id, node_id, record_json) VALUES (?, ?, ?)",
                 leaseId, machineId, Json.write(lease));
+    }
+
+    /**
+     * {@code end_live_leases}: every live lease of the machine is {@code lost},
+     * fenced now ({@code processes_stopped}).
+     */
+    public static void endLeases(Connection db, String machineId) throws SQLException {
+        exec(db, "UPDATE node_lease SET terminal = 1, record_json = json_set(record_json, '$.state', 'lost', '$.fence', " + "json_object('kind', 'processes_stopped', 'recordedAt', ?)) WHERE node_id = ? AND terminal = 0",
+                Ids.now(), machineId);
     }
 
     private static void exec(Connection db, String sql, Object... args) throws SQLException {

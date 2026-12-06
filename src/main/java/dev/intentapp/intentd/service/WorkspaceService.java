@@ -57,6 +57,7 @@ import dev.intentapp.intentd.service.RemoteAgents.Drain;
 import dev.intentapp.intentd.service.RemoteAgents.DrainHold;
 import dev.intentapp.intentd.service.StandaloneWork.RemoteLookup;
 import dev.intentapp.intentd.service.StandaloneWork.RemoteRefCache;
+import dev.intentapp.intentd.store.RemoteLedger;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.NoteRow;
 import dev.intentapp.intentd.store.Store.VersionAuthor;
@@ -2174,7 +2175,7 @@ public final class WorkspaceService {
         if (caller == null || !isStandalone(ws)) {
             return;
         }
-        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM remote_agent WHERE agent_id = ?", caller));
+        var rows = store.tx(db -> store.rows(db, "SELECT workspace_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", caller));
         if (!rows.isEmpty() && ws.id().equals(rows.getFirst().get("workspace_id"))) {
             throw RpcException.invalidParams("invalid input: workspace " + ws.id() + " cannot be retired by its own remote agent " + caller + ": its machine pushes into the folder; retire it from the app or another agent");
         }

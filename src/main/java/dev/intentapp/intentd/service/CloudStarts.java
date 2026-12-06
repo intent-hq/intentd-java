@@ -30,6 +30,7 @@ import dev.intentapp.intentd.service.E2bClient.Lost;
 import dev.intentapp.intentd.service.E2bClient.Sandbox;
 import dev.intentapp.intentd.service.RemoteMachines.AddParams;
 import dev.intentapp.intentd.service.VercelClient.SessionCap;
+import dev.intentapp.intentd.store.NodeLedger;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -855,7 +856,7 @@ final class CloudStarts {
     private final Map<String, Object> lifecycle = new ConcurrentHashMap<>();
 
     private Map<String, Object> row(String machineId) {
-        var rows = store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE id = ? AND cloud_json IS NOT NULL", machineId));
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND cloud_json IS NOT NULL", machineId));
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
@@ -1348,7 +1349,7 @@ final class CloudStarts {
             lastReap = now0;
             reap(clock);
         }
-        for (var r : store.tx(db -> store.rows(db, "SELECT * FROM exposed_machine WHERE cloud_json IS NOT NULL"))) {
+        for (var r : store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE cloud_json IS NOT NULL"))) {
             String machineId = (String) r.get("id");
             var c = cloudOf(r);
             String entryId = (String) c.getOrDefault("cloudMachineId", CloudMachines.LEGACY_ENTRY);

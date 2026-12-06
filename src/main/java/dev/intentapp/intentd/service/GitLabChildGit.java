@@ -1,5 +1,7 @@
 package dev.intentapp.intentd.service;
 
+import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -7,8 +9,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
+import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
@@ -28,6 +31,11 @@ import dev.intentapp.intentd.store.Store;
  * GitCredential}), which answers {@code oauth2} and the stored token.
  * Refusals are -32003 "Child Git unavailable".
  *
+ * <p>The choice is intentd's grant: the secret {@code
+ * sourceControl.gitlab.childGitPolicy} holding {@code {version: 1,
+ * instanceBaseUrl, accountId, enabled}}; a grant for another instance or
+ * account counts as off. The revision is process-local, as in intentd.
+ *
  * <p>Port differences: the connection scope is derived from the instance
  * and the account id ({@code connectionGeneration} 1); the account comes
  * from a {@code GET /user} probe on each read.
@@ -39,6 +47,32 @@ final class GitLabChildGit {
     GitLabChildGit(Store store, GitLabAuth gitlab) {
         this.store = store;
         this.gitlab = gitlab;
+        adoptLegacy();
+    }
+
+    /**
+     * Earlier intentd-java builds kept the choice in a {@code
+     * gitlab_child_git_policy} table: an enabled row becomes intentd's grant
+     * (unless one is already saved), and the table is dropped.
+     */
+    private void adoptLegacy() {
+        try {
+            if (store.tx(db -> store.rows(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gitlab_child_git_policy'")).isEmpty()) {
+                return;
+            }
+            var rows = store.tx(db -> store.rows(db, "SELECT instance, account_id FROM gitlab_child_git_policy WHERE enabled = 1 ORDER BY rowid DESC LIMIT 1"));
+            if (!rows.isEmpty() && gitlab.secrets().load(ACCOUNT) == null) {
+                var grant = new LinkedHashMap<String, Object>();
+                grant.put("version", 1L);
+                grant.put("instanceBaseUrl", rows.getFirst().get("instance"));
+                grant.put("accountId", rows.getFirst().get("account_id"));
+                grant.put("enabled", true);
+                gitlab.secrets().store(ACCOUNT, Json.write(grant));
+            }
+            store.tx(db -> store.exec(db, "DROP TABLE gitlab_child_git_policy"));
+        } catch (IOException | RuntimeException e) {
+            System.getLogger("intentd.gitlab").log(Level.WARNING, "cannot move the child git policy: " + e.getMessage());
+        }
     }
 
     static RpcException unavailable() {
@@ -73,17 +107,41 @@ final class GitLabChildGit {
         }
     }
 
-    private Object[] stored(String instance, String account) {
-        var r = store.tx(db -> store.rows(db, "SELECT enabled, revision FROM gitlab_child_git_policy WHERE instance = ? AND account_id = ?",
-                instance, account));
-        if (r.isEmpty()) {
-            String revision = UUID.randomUUID().toString();
-            store.tx(db -> store.exec(db, "INSERT OR IGNORE INTO gitlab_child_git_policy (instance, account_id, enabled, revision) VALUES (?,?,0,?)",
-                    instance, account, revision));
-            r = store.tx(db -> store.rows(db, "SELECT enabled, revision FROM gitlab_child_git_policy WHERE instance = ? AND account_id = ?",
-                    instance, account));
+    static final String ACCOUNT = "sourceControl.gitlab.childGitPolicy";
+
+    /** The policy revision: process-local, advanced on each write. */
+    private final AtomicLong revision = new AtomicLong(1);
+
+    /** {@code Grant::load}: the stored grant, or null when absent or invalid. */
+    private Map<?, ?> grant() {
+        String raw = gitlab.secrets().load(ACCOUNT);
+        if (raw == null) {
+            return null;
         }
-        return new Object[] {(Long) r.getFirst().get("enabled") == 1, r.getFirst().get("revision")};
+        try {
+            if (Json.parse(raw) instanceof Map<?, ?> g
+                    && Long.valueOf(1).equals(g.get("version"))
+                    && g.get("instanceBaseUrl") instanceof String
+                    && g.get("accountId") instanceof String a
+                    && !a.isEmpty()
+                    && g.get("enabled") instanceof Boolean
+                    && g.size() == 4) {
+                return g;
+            }
+        } catch (RuntimeException e) {
+            // An unreadable grant grants nothing.
+        }
+        return null;
+    }
+
+    /** {enabled for this instance and account, revision}. */
+    private Object[] stored(String instance, String account) {
+        var g = grant();
+        boolean enabled = g != null
+                && instance.equals(g.get("instanceBaseUrl"))
+                && account.equals(g.get("accountId"))
+                && Boolean.TRUE.equals(g.get("enabled"));
+        return new Object[] {enabled, Long.toString(revision.get())};
     }
 
     static String connectionId(String instance, String account) {
@@ -161,9 +219,22 @@ final class GitLabChildGit {
             throw unavailable();
         }
         boolean enabled = (Boolean) q.get("enabled");
-        String revision = UUID.randomUUID().toString();
-        store.tx(db -> store.exec(db, "UPDATE gitlab_child_git_policy SET enabled = ?, revision = ? WHERE instance = ? AND account_id = ? AND revision = ?",
-                enabled ? 1 : 0, revision, current[0], current[1], s[1]));
+        var grant = new LinkedHashMap<String, Object>();
+        grant.put("version", 1L);
+        grant.put("instanceBaseUrl", current[0]);
+        grant.put("accountId", current[1]);
+        grant.put("enabled", enabled);
+        synchronized (this) {
+            if (!Long.toString(revision.get()).equals(s[1])) {
+                throw unavailable();
+            }
+            try {
+                gitlab.secrets().store(ACCOUNT, Json.write(grant));
+            } catch (IOException e) {
+                throw unavailable();
+            }
+            revision.incrementAndGet();
+        }
         return policy();
     }
 
@@ -171,8 +242,10 @@ final class GitLabChildGit {
     String helperKey() {
         try {
             String instance = gitlab.checkoutInstance();
-            var r = store.tx(db -> store.rows(db, "SELECT 1 FROM gitlab_child_git_policy WHERE instance = ? AND enabled = 1", instance));
-            return r.isEmpty() ? null : "credential." + instance + ".helper";
+            var g = grant();
+            return g != null && instance.equals(g.get("instanceBaseUrl")) && Boolean.TRUE.equals(g.get("enabled"))
+                    ? "credential." + instance + ".helper"
+                    : null;
         } catch (RuntimeException e) {
             return null;
         }

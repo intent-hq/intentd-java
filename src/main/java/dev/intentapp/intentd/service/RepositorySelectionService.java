@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -84,26 +85,94 @@ final class RepositorySelectionService {
 
     // ---- stored selections ------------------------------------------------------------------------
 
+    /**
+     * intentd's {@code repository_selection_state} key of a root: the primary
+     * root is ({@code primary}, ""), a registered root ({@code registered},
+     * its id). The rows are written by intentd's triggers on {@code workspace}
+     * and {@code workspace_git_root}; only a saved choice is written here.
+     */
+    private static Object[] key(String ws, String gitRoot) {
+        return gitRoot == null || gitRoot.isEmpty()
+                ? new Object[] {ws, "primary", ""}
+                : new Object[] {ws, "registered", gitRoot};
+    }
+
+    static Map<String, Object> stateRow(Store store, java.sql.Connection db, String ws,
+            String gitRoot)
+            throws SQLException {
+        var r = store.rows(db, "SELECT * FROM repository_selection_state WHERE workspace_id = ? AND root_kind = ? AND root_id = ?",
+                key(ws, gitRoot));
+        return r.isEmpty() ? null : r.getFirst();
+    }
+
+    /**
+     * {@code repository_selection_repo::project}: the stored choice of a row as
+     * null (never saved), {@code "reset"} or the saved value's JSON. A choice
+     * saved for an earlier incarnation of the root is unresolved history.
+     */
+    static Object selectionOf(Map<String, Object> row, String gitRoot) {
+        if (row == null) {
+            return null;
+        }
+        String mode = (String) row.get("choice_mode");
+        long incarnation = (Long) row.get("root_incarnation");
+        long choiceIncarnation = (Long) row.get("choice_incarnation");
+        var saved = new LinkedHashMap<String, Object>();
+        boolean primary = gitRoot == null || gitRoot.isEmpty();
+        if (choiceIncarnation != incarnation && !mode.equals("never")) {
+            saved.put("mode", "unresolved-historical");
+            saved.put("source", primary ? "workspace-metadata" : "registered-root-metadata");
+            saved.put("recordId", primary ? row.get("workspace_id") : gitRoot);
+            return Json.write(saved);
+        }
+        switch (mode) {
+            case "never" -> {
+                return null;
+            }
+            case "reset" -> {
+                return "reset";
+            }
+            case "automatic" -> saved.put("mode", "automatic");
+            case "remote" -> {
+                saved.put("mode", "explicit-remote");
+                saved.put("remoteName", row.get("remote_name"));
+            }
+            default -> {
+                saved.put("mode", "unresolved-historical");
+                if (row.get("historical_source") != null) {
+                    saved.put("source", row.get("historical_source"));
+                }
+                if (row.get("historical_record_id") != null) {
+                    saved.put("recordId", row.get("historical_record_id"));
+                }
+            }
+        }
+        return Json.write(saved);
+    }
+
     /** The saved choice of a root for repository context: {@code {mode: ...}}. */
     static Map<String, Object> savedChoice(Store store, String ws, String gitRoot) {
-        var r = store.tx(db -> store.rows(db, "SELECT selection FROM repository_selection WHERE workspace_id = ? AND git_root_id = ?", ws,
-                gitRoot == null ? "" : gitRoot));
-        if (r.isEmpty() || !(r.getFirst().get("selection") instanceof String text) || text.equals("reset")) {
+        Object text = store.tx(db -> selectionOf(stateRow(store, db, ws, gitRoot), gitRoot));
+        if (!(text instanceof String json) || json.equals("reset")) {
             return Map.of("mode", "automatic");
         }
         @SuppressWarnings("unchecked")
-        var saved = (Map<String, Object>) Json.parse(text);
+        var saved = (Map<String, Object>) Json.parse(json);
         return saved;
     }
 
-    /** {revision, stored selection} of a root (never saved: revision 1, no row). */
+    /**
+     * {revision, stored selection, root incarnation} of a root (no row yet:
+     * revision 1, never saved, incarnation 1).
+     */
     private Object[] stored(String ws, String gitRoot) {
-        var r = store.tx(db -> store.rows(db, "SELECT selection_revision, selection FROM repository_selection WHERE workspace_id = ? AND git_root_id = ?", ws,
-                gitRoot == null ? "" : gitRoot));
-        if (r.isEmpty()) {
-            return new Object[] {1L, null};
-        }
-        return new Object[] {r.getFirst().get("selection_revision"), r.getFirst().get("selection")};
+        return store.tx(db -> {
+            var row = stateRow(store, db, ws, gitRoot);
+            if (row == null) {
+                return new Object[] {1L, null, 1L};
+            }
+            return new Object[] {row.get("selection_revision"), selectionOf(row, gitRoot), row.get("root_incarnation")};
+        });
     }
 
     static Map<String, Object> storedWire(Object selection) {
@@ -120,10 +189,10 @@ final class RepositorySelectionService {
     }
 
     static Map<String, Object> snapshot(String ws, String gitRoot, long revision,
-            Object selection) {
+            Object selection, long incarnation) {
         var s = new LinkedHashMap<String, Object>();
         s.put("root", RepositoryContextService.rootId(ws, gitRoot));
-        s.put("rootIncarnation", "1");
+        s.put("rootIncarnation", Long.toString(incarnation));
         s.put("selectionRevision", Long.toString(revision));
         s.put("selection", storedWire(selection));
         return s;
@@ -187,7 +256,8 @@ final class RepositorySelectionService {
             throw unavailable();
         }
         Object[] cur = stored(ws, gitRoot);
-        var snap = snapshot(ws, gitRoot, (Long) cur[0], cur[1]);
+        var snap = snapshot(ws, gitRoot, (Long) cur[0], cur[1],
+                (Long) cur[2]);
         var capture = new Capture(ws, gitRoot, (Long) cur[0], generation,
                 snap);
         var s = state(c);
@@ -326,25 +396,49 @@ final class RepositorySelectionService {
             }
             String ws = cap.workspaceId;
             String root = cap.gitRootId == null ? "" : cap.gitRootId;
+            String mode;
+            String remote = null;
+            if (value.equals("reset")) {
+                mode = "reset";
+            } else if (Json.parse(value) instanceof Map<?, ?> m && "explicit-remote".equals(m.get("mode"))) {
+                mode = "remote";
+                remote = (String) m.get("remoteName");
+            } else {
+                mode = "automatic";
+            }
+            final String wantMode = mode;
+            final String wantRemote = remote;
             Object[] outcome = store.tx(
                     db -> {
-                        var r = store.rows(db, "SELECT selection_revision, selection FROM repository_selection WHERE workspace_id = ? AND git_root_id = ?", ws, root);
-                        long revision = r.isEmpty() ? 1L : (Long) r.getFirst().get("selection_revision");
-                        Object current = r.isEmpty() ? null : r.getFirst().get("selection");
-                        if (revision != cap.revision) {
-                            return new Object[] {"conflict", revision, current};
+                        var row = stateRow(store, db, ws, cap.gitRootId);
+                        if (row == null) {
+                            return new Object[] {"conflict", 1L, null, 1L};
                         }
-                        if (value.equals(current)) {
-                            return new Object[] {"unchanged", revision, current};
+                        long revision = (Long) row.get("selection_revision");
+                        long incarnation = (Long) row.get("root_incarnation");
+                        Object current = selectionOf(row, cap.gitRootId);
+                        if (revision != cap.revision) {
+                            return new Object[] {"conflict", revision, current, incarnation};
+                        }
+                        // classify: unchanged when the current incarnation already holds this choice.
+                        if ((Long) row.get("choice_incarnation") == incarnation && wantMode.equals(row.get("choice_mode")) && Objects.equals(wantRemote, row.get("remote_name"))) {
+                            return new Object[] {"unchanged", revision, current, incarnation};
                         }
                         long next = revision + 1;
-                        store.exec(db, "INSERT INTO repository_selection (workspace_id, git_root_id, selection_revision, selection) VALUES (?,?,?,?) " + "ON CONFLICT(workspace_id, git_root_id) DO UPDATE SET selection_revision = excluded.selection_revision, selection = excluded.selection",
-                                ws, root, next, value);
-                        return new Object[] {"applied", next, value};
+                        Object[] k = key(ws, cap.gitRootId);
+                        int changed = store.exec(db, "UPDATE repository_selection_state SET selection_revision = ?, choice_incarnation = root_incarnation, choice_mode = ?, " + "remote_name = ?, historical_source = NULL, historical_record_id = NULL " + "WHERE workspace_id = ? AND root_kind = ? AND root_id = ? AND root_incarnation = ? AND selection_revision = ?",
+                                next, wantMode, wantRemote, k[0], k[1], k[2], incarnation, revision);
+                        if (changed != 1) {
+                            throw new SQLException("invalid or unavailable repository selection continuity");
+                        }
+                        return new Object[] {"applied", next, selectionOf(stateRow(store, db, ws, cap.gitRootId), cap.gitRootId), incarnation};
                     });
             var result = new LinkedHashMap<String, Object>();
             result.put("kind", outcome[0]);
-            result.put("snapshot", snapshot(ws, cap.gitRootId, (Long) outcome[1], outcome[2]));
+            result.put(
+                    "snapshot",
+                    snapshot(ws, cap.gitRootId, (Long) outcome[1], outcome[2],
+                            (Long) outcome[3]));
             var persistence = new LinkedHashMap<String, Object>();
             if (outcome[0].equals("applied")) {
                 persistence.put("kind", "committed");

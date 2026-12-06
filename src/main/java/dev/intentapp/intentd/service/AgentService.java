@@ -2809,6 +2809,13 @@ public final class AgentService {
         var resourceRead = new ResourceRead(store, gitlabAuth);
         resourceRead.useContext(repositoryContext);
         resourceRead.register(router);
+        var accept = acceptChanges;
+        if (accept != null) {
+            // Native review for GitLab merge requests: the review branch of accept-changes.prepare / execute.
+            var nativeReview = new NativeReview(store, gitlabAuth, repositoryContext, accept);
+            nativeReview.register(router);
+            accept.useNativeReview(nativeReview);
+        }
         new Voice(store, secrets, settings).register(router);
         var prRefresh = new PrRefresh(store, events, secrets);
         prRefresh.register(router);
@@ -2822,8 +2829,12 @@ public final class AgentService {
     }
 
     /** accept-changes.* (§5.18). */
+    /** The accept-changes methods, set by {@link #useAcceptChanges}. */
+    volatile AcceptChanges acceptChanges;
+
     public void useAcceptChanges(SecretStore secrets, Router router) {
         var accept = new AcceptChanges(store, events, this, secrets);
+        acceptChanges = accept;
         accept.register(router);
         accept.startStatusRefresher();
     }
@@ -2869,7 +2880,11 @@ public final class AgentService {
         router.register("agent.sendMessage",
                 (p, c) -> {
                     refuseLocalAgent(p.raw().get("agentId"), "agent.sendMessage");
-                    return sendMessage(p.raw());
+                    var result = sendMessage(p.raw());
+                    if (c != null && p.raw().get("agentId") instanceof String agentId) {
+                        recordBrowserSender(agentId, result, c.clientId());
+                    }
+                    return result;
                 });
         router.register("agent.setGoal", (p, c) -> goals.setGoal(p.raw()));
         router.register("agent.dismissQuestions", (p, c) -> pending.dismissQuestions(p.raw()));
@@ -6036,6 +6051,26 @@ public final class AgentService {
                 + CONFIRM_UNSLOTH_SWITCH
                 + " to continue",
                 data);
+    }
+
+    /**
+     * {@code persist_browser_sender}: an accepted human submission on a client
+     * connection records its sending client (null without a hello, which
+     * clears an older preference) for the agent's new browser tabs.
+     */
+    private void recordBrowserSender(String agentId, Map<String, Object> result, String clientId) {
+        String submission = result.get("submissionIds") instanceof List<?> ids && !ids.isEmpty() && ids.getFirst() instanceof String first
+                ? first
+                : result.get("messageId") instanceof String m ? m : null;
+        if (submission == null) {
+            return;
+        }
+        try {
+            store.tx(db -> store.exec(db, "INSERT OR IGNORE INTO agent_browser_sender (agent_id, submission_id, received_order, client_id) " + "SELECT ?, ?, ?, (SELECT id FROM client WHERE id = ?) WHERE EXISTS (SELECT 1 FROM agent_session WHERE id = ?)",
+                    agentId, submission, EventBus.uuidV7(), clientId, agentId));
+        } catch (RuntimeException e) {
+            System.getLogger("intentd.agents").log(Level.WARNING, "could not persist browser sender preference: " + e.getMessage());
+        }
     }
 
     Map<String, Object> sendMessage(Map<String, Object> p) {

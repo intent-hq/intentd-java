@@ -232,8 +232,7 @@ public final class SystemService {
         server.put("implementation", "intentd-java");
         server.put("protocolVersion", Version.PROTOCOL);
         // Exact integer flags, in intentd's order, for the contracts this port serves whole.
-        // Not advertised: nativeReview and nativeReviewCompanion (not ported) and localWhisper
-        // (no in-process engine).
+        // Not advertised: localWhisper (no in-process engine).
         var capabilities = new LinkedHashMap<String, Object>();
         for (String k : List.of(
                 "desktopControl",
@@ -263,6 +262,8 @@ public final class SystemService {
                 "gitlabCheckoutOwnerAvatar",
                 "repositoryContext",
                 "repositorySelection",
+                "nativeReview",
+                "nativeReviewCompanion",
                 "gitlabChildGitPolicy",
                 "repositoryResourceRead",
                 "repositoryResourcePages",
