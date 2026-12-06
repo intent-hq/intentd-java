@@ -22,9 +22,10 @@ The port covers the request methods of intentd at `038f9949d` (0.11.344) except 
 - **Not in scope**: the Postgres store and orchestrator replicas, node mode, the
   `intentd-sitter` supervisor, and Windows.
 
-The data directory is not compatible with intentd's: intentd refuses a Java database (it
-has no `_sqlx_migrations` record), and Java transfers name version `0.1.0`, which intentd
-refuses on import.
+The database file is shared with intentd 0.11.357 (see "Database"), but the rest of the
+data directory is not: Java transfers name version `0.1.0`, which intentd refuses on import.
+A few Java-only tables (repository selection, cloud providers, desktop state, GitLab child
+git policy) are not yet stored in intentd's own tables, so intentd does not see that data.
 
 ## What is ported
 
@@ -37,7 +38,7 @@ differences" report.
 |---|---|---|
 | Transports | Ported | Unix socket and WSS (`/ws`) with TLS, bearer tokens, origin checks, heartbeats and size caps; `/health`, `/tunnel` port forwarding, `/invite` and `/node/*`; the Tailcat sidecar for relayed access; guest connection caps; token rotation closes old connections |
 | Envelope, errors and `client.hello` | Ported | JSON-RPC 2.0 envelope, intentd's error codes and `data.code` values, method access by role (owner, member, guest, agent); 65 capability flags (not `nativeReview`, `nativeReviewCompanion`, `localWhisper`) |
-| Store | Ported | SQLite with intentd's table and column names, WAL bounds and checkpoints, message and note full-text search. The schema is created in code, so intentd cannot open a Java database (see "Not ported") |
+| Store | Ported | SQLite with intentd's own migrations, so intentd opens a Java database and Java opens intentd's (see "Database"); WAL bounds and checkpoints, message and note full-text search |
 | Settings, secrets and pairing | Ported | intentd's settings catalog in `config.toml`, secrets in `.secrets.json`, live listener changes, pairing and invitations. TOML values are checked for type, enum and range only, not by the full typed schema |
 | Workspaces | Ported | Create (git worktrees, plain folders, remote homes), the lifecycle (archive, retire, restore, delete with undo), membership summaries, setup and archive scripts, disk usage, local changes, repository context and selection, transfer (`workspace.export.*` / `workspace.import.*`). Repository context and selection settle at once (never pending) |
 | Notes, tasks and comments | Ported | Versions, three-way merge, bounded reads, primitives, `@@@task` conversion, relations, readiness, comment threads and re-anchoring, subscriptions |
@@ -92,6 +93,29 @@ the owner token, in `<data-dir>/.secrets.json` (mode `0600`). Older `config.json
 Use `--data-dir <dir>` or `INTENTD_JAVA_DATA_DIR` to isolate state. It never uses the real
 intentd data directory or socket.
 
+## Database
+
+The store is `<data-dir>/intentd.db`. Java runs intentd's own SQLite migrations, bundled
+from intentd 0.11.357 in `src/main/resources/dev/intentapp/intentd/store/migrations/`
+(`SOURCE` names the release). They are recorded in `_sqlx_migrations` exactly as intentd's
+sqlx records them (version, description, SHA-384 checksum), so the file opens in both
+daemons:
+
+- intentd 0.11.357 or newer opens a database Java made. An older intentd refuses it, because
+  it does not know the newest migration.
+- Java opens a database made by intentd 0.11.357 or older. It refuses a newer one (an unknown
+  applied migration), a failed migration and a changed checksum, as intentd does.
+- Java-only tables and columns are added after the migrations. All are nullable or have
+  defaults, so intentd's inserts still work, and intentd ignores them.
+- A database made by an older intentd-java (its own `schema_migrations` table) is converted
+  once on the first start: the rows are copied into a new file with intentd's schema, and the
+  old file is kept as `intentd.db.java-legacy`.
+
+To move to a newer intentd release, copy its `crates/intent-store/migrations/*.sql` into the
+resources folder, update `index.txt` and `SOURCE`, and run the e2e suite.
+
+Do not run both daemons on the same file at the same time.
+
 ## Test
 
 ```sh
@@ -104,6 +128,16 @@ talk JSON-RPC over the Unix socket or WSS, use `scripts/mock-acp-agent.mjs` inst
 provider CLIs, loopback stubs instead of GitHub, GitLab, Linear, Sentry, Hugging Face and
 the cloud providers, and pairs of daemons for remote machines. It does not drive the
 desktop app.
+
+Probes that read the database need a Python whose SQLite is 3.38 or newer (intentd's schema
+uses the `->>` operator), and the push relay probe needs the `cryptography` module. When the
+system `python3` is older, the suite uses `E2E_PYTHON` or else `uv python find 3.12`, for
+example:
+
+```sh
+uv venv -p 3.12 ~/.cache/e2e-python && VIRTUAL_ENV=~/.cache/e2e-python uv pip install cryptography
+E2E_PYTHON=~/.cache/e2e-python/bin/python3 scripts/e2e.sh
+```
 
 ## Layout
 
