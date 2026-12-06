@@ -1654,7 +1654,9 @@ final class PrMonitors {
             store.tx(
                     db -> store.exec(
                             db,
-                            "INSERT INTO pr_monitor (monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, " + "state, last_snapshot, baseline_snapshot, pending_changes, last_polled_at, last_error, created_at, updated_at) VALUES " + "(?, ?, ?, ?, ?, ?, 'active', ?, ?, '[]', ?, ?, ?, ?)",
+                            "INSERT INTO pr_monitor (monitor_id, workspace_id, agent_id, repo_owner, repo_name, pr_number, " + "state, last_snapshot, baseline_snapshot, pending_changes, last_polled_at, last_error, created_at, updated_at, "
+                                    // intentd's qualified target, as its legacy GitHub writer records it, so intentd can poll the row too.
+                                    + "target_provider, target_instance_base_url, target_project_path, target_kind, target_provenance, target_unresolved_reason) VALUES " + "(?, ?, ?, ?, ?, ?, 'active', ?, ?, '[]', ?, ?, ?, ?, 'github', 'https://github.com', ? || '/' || ?, 'pull-request', 'legacy-github-writer', NULL)",
                             id,
                             workspaceId,
                             agentId,
@@ -1666,7 +1668,9 @@ final class PrMonitors {
                             polledAt,
                             error,
                             now,
-                            now));
+                            now,
+                            slug[0],
+                            slug[1]));
         }
         if (!deferred) {
             synchronized (pollLock) {

@@ -242,7 +242,8 @@ def main():
     out["generatedId"] = [generated["id"][:4], len(generated["id"]), generated["name"] == generated["id"], generated["enabled"]]
     for server in call("mcp.servers.list")["servers"]:
         call("mcp.servers.delete", serverId=server["id"])
-    print(json.dumps(out))
+    # The interpreter path depends on which Python runs the probe (e2e.sh may pick a newer one).
+    print(json.dumps(out).replace(json.dumps(sys.executable)[1:-1], "/usr/bin/python3"))
 
 
 if __name__ == "__main__":

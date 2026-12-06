@@ -111,7 +111,7 @@ public final class RemoteAgents implements RemoteHost {
         TerminalService.homeTerminals = homes.homeTerminals;
         workspaces.onArchive(ws -> homes.stop(ws, false));
         workspaces.onRetire(ws -> homes.stop(ws, false));
-        workspaces.onDelete(ws -> homes.stop(ws, true));
+        workspaces.onBeforeDelete(ws -> homes.stop(ws, true));
         agents.pulls.remote = new RemoteSource() {
             @Override
             public boolean isRemote(String agentId) {
@@ -181,7 +181,7 @@ public final class RemoteAgents implements RemoteHost {
         workspaces.onRetire(ws -> finalStopWorkspace(ws, "workspace-retired"));
         workspaces.usePurgeDrain(this::drainForPurge);
         SkillService.remoteSkills = this::skillsFor;
-        workspaces.onDelete(ws -> finalStopWorkspace(ws, "workspace-deleted"));
+        workspaces.onBeforeDelete(ws -> finalStopWorkspace(ws, "workspace-deleted"));
         agents.remoteAgents = this;
     }
 

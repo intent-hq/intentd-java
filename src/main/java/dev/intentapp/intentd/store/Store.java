@@ -1844,6 +1844,7 @@ public final class Store implements AutoCloseable {
         } catch (IOException e) {
             throw new SQLException("cannot create data directory: " + e.getMessage(), e);
         }
+        LegacyConversion.convertIfNeeded(file);
         boolean fresh;
         try {
             fresh = !Files.exists(file) || Files.size(file) == 0;
@@ -1880,7 +1881,22 @@ public final class Store implements AutoCloseable {
         migrate();
     }
 
+    /**
+     * intentd's own migrations ({@link SqlxMigrations}), then the Java-only
+     * tables and columns ({@link LegacyConversion#OVERLAY}), which intentd
+     * never reads and which are all nullable or defaulted, so the file works in
+     * both daemons.
+     */
     private void migrate() throws SQLException {
+        SqlxMigrations.run(db);
+        LegacyConversion.overlay(db);
+    }
+
+    /**
+     * The Java-only migration chain, kept to bring an old Java database up to
+     * date before its conversion.
+     */
+    static void migrateLegacy(Connection db) throws SQLException {
         try (var st = db.createStatement()) {
             st.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)");
             int current = 0;
@@ -3360,7 +3376,7 @@ public final class Store implements AutoCloseable {
     public void touchClient(Connection c, String clientId, String name,
                             String now)
             throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement("INSERT INTO client_identity(client_id,name,first_seen,last_seen) VALUES (?,?,?,?) " + "ON CONFLICT(client_id) DO UPDATE SET name=COALESCE(excluded.name, client_identity.name), last_seen=excluded.last_seen")) {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO client(id,name,first_seen,last_seen) VALUES (?,?,?,?) " + "ON CONFLICT(id) DO UPDATE SET name=COALESCE(excluded.name, client.name), last_seen=excluded.last_seen")) {
             ps.setString(1, clientId);
             ps.setString(2, name);
             ps.setString(3, now);
@@ -3386,7 +3402,7 @@ public final class Store implements AutoCloseable {
             throws SQLException {
         exec(
                 c,
-                "INSERT INTO client_identity(client_id,name,first_seen,last_seen,capabilities,hostname,pretty_hostname,device_kind,last_hello_at) " + "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(client_id) DO UPDATE SET name=excluded.name, capabilities=excluded.capabilities, " + "hostname=excluded.hostname, pretty_hostname=excluded.pretty_hostname, device_kind=excluded.device_kind, " + "last_seen=excluded.last_seen, last_hello_at=excluded.last_hello_at",
+                "INSERT INTO client(id,name,first_seen,last_seen,capabilities,hostname,pretty_hostname,device_kind,last_hello_at) " + "VALUES (?,?,?,?,COALESCE(?, '{}'),?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, capabilities=excluded.capabilities, " + "hostname=excluded.hostname, pretty_hostname=excluded.pretty_hostname, device_kind=excluded.device_kind, " + "last_seen=excluded.last_seen, last_hello_at=excluded.last_hello_at",
                 clientId,
                 name,
                 now,

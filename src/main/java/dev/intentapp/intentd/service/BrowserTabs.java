@@ -678,7 +678,7 @@ public final class BrowserTabs {
         }
         Map<String, Object> caps = clients.liveCapabilities(client);
         if (caps == null) {
-            var rows = store.tx(db -> store.rows(db, "SELECT capabilities FROM client_identity WHERE client_id = ?", client));
+            var rows = store.tx(db -> store.rows(db, "SELECT capabilities FROM client WHERE id = ?", client));
             Object parsed = rows.isEmpty() || rows.getFirst().get("capabilities") == null
                     ? null
                     : Json.parse((String) rows.getFirst().get("capabilities"));
@@ -1009,7 +1009,7 @@ public final class BrowserTabs {
         }
         String name = e.name;
         if (name == null) {
-            var rows = store.tx(db -> store.rows(db, "SELECT name FROM client_identity WHERE client_id = ?", e.clientId));
+            var rows = store.tx(db -> store.rows(db, "SELECT name FROM client WHERE id = ?", e.clientId));
             name = rows.isEmpty() ? null : (String) rows.getFirst().get("name");
         }
         return name != null ? "browser client \"" + name + "\" (" + e.clientId + ") for this workspace is not connected" : "browser client " + e.clientId + " for this workspace is not connected";
@@ -1174,7 +1174,7 @@ public final class BrowserTabs {
             throw RpcException.invalidParams("invalid params: cannot set browserClient on chief workspace");
         }
         if (clientId != null) {
-            var rows = store.tx(db -> store.rows(db, "SELECT last_hello_at FROM client_identity WHERE client_id = ?", clientId));
+            var rows = store.tx(db -> store.rows(db, "SELECT last_hello_at FROM client WHERE id = ?", clientId));
             if (rows.isEmpty() || rows.getFirst().get("last_hello_at") == null) {
                 throw RpcException.invalidParams("invalid params: unknown clientId " + clientId + ": the client has never connected");
             }

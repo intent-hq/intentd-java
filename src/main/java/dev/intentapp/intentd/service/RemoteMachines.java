@@ -29,6 +29,7 @@ import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.store.NodeLedger;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.transport.HostAddresses;
 import dev.intentapp.intentd.transport.NodeSocket;
@@ -865,6 +866,20 @@ public final class RemoteMachines {
                             welcome.get("protocol"),
                             leaseId,
                             Long.toString(generation[0])));
+            // intentd's node ledger for the same lease (record_new_lease), so remote_agent rows satisfy its keys.
+            String headId = store.daemonId();
+            store.tx(db -> {
+                NodeLedger.recordLease(
+                        db,
+                        headId,
+                        p.machineId(),
+                        p.name(),
+                        p.port(),
+                        p.fingerprint(),
+                        leaseId,
+                        generation[0]);
+                return null;
+            });
             if (cloud != null) {
                 store.tx(db -> store.exec(db, "UPDATE exposed_machine SET cloud_json = ? WHERE id = ?",
                         Json.write(cloud), p.machineId()));

@@ -29,6 +29,9 @@
         "pattern": "dev/intentapp/intentd/native/.*"
       },
       {
+        "pattern": "dev/intentapp/intentd/store/migrations/.*"
+      },
+      {
         "pattern": "dev/intentapp/intentd/js/.*"
       },
       {

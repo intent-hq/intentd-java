@@ -1350,13 +1350,18 @@ final class Homes {
             }
             store.exec(
                     db,
-                    "INSERT INTO home_move (workspace_id, target_json, from_home_id, from_state, from_since, pushed, started_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    // intentd's columns carry the target too (home_id, name, node_id, cloud_machine_id).
+                    "INSERT INTO home_move (workspace_id, target_json, from_home_id, from_state, from_since, pushed, started_at, home_id, name, node_id, cloud_machine_id) " + "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                     ws,
                     Json.write(target),
                     h.homeId(),
                     h.state(),
                     h.since(),
-                    now);
+                    now,
+                    target.get("homeId"),
+                    target.get("name") == null ? "" : target.get("name"),
+                    target.get("nodeId"),
+                    target.get("cloudMachineId"));
             store.exec(db, "UPDATE workspace_home SET state = 'moving', since = ? WHERE workspace_id = ? AND home_id = ?",
                     now, ws, h.homeId());
             return true;
@@ -1519,8 +1524,9 @@ final class Homes {
             }
             nodeId = c.startMoveHome(ws, (String) target.get("cloudMachineId"));
             target.put("nodeId", nodeId);
-            store.tx(db -> store.exec(db, "UPDATE home_move SET target_json = ? WHERE workspace_id = ?",
-                    Json.write(target), ws));
+            String placed = nodeId;
+            store.tx(db -> store.exec(db, "UPDATE home_move SET target_json = ?, node_id = ? WHERE workspace_id = ?",
+                    Json.write(target), placed, ws));
         }
         setups.put(newHomeId, new LinkedHashMap<>(Map.of("state", "pending")));
         String error = openOn(ws, newHomeId, nodeId);
@@ -1544,7 +1550,7 @@ final class Homes {
                     if (!oldRow.isEmpty() && oldRow.getFirst().get("node_id") instanceof String oldNode) {
                         store.exec(
                                 db,
-                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, orphaned_at) VALUES (?, ?, ?, ?, 'moved', 0, ?, ?)",
+                                "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, orphaned_at) VALUES (?, ?, ?, ?, 'moved', 0, ?, ?) " + "ON CONFLICT DO NOTHING",
                                 UUID.randomUUID().toString(),
                                 ws,
                                 oldRow.getFirst().get("home_id"),
@@ -1598,7 +1604,8 @@ final class Homes {
             if (targetNode != null) {
                 store.exec(
                         db,
-                        "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'moved', 0, ?)",
+                        // intentd stop_move_target: the move's target gets a retired stop whose last push is discarded.
+                        "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at, discard_push) VALUES (?, ?, ?, ?, 'retired', 0, ?, 1) " + "ON CONFLICT DO NOTHING",
                         UUID.randomUUID().toString(),
                         ws,
                         target.get("homeId"),
@@ -1830,7 +1837,7 @@ final class Homes {
         store.tx(db -> {
             store.exec(
                     db,
-                    "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'retired', ?, ?)",
+                    "INSERT INTO home_stop (stop_id, workspace_id, home_id, node_id, reason, deleted, recorded_at) VALUES (?, ?, ?, ?, 'retired', ?, ?) " + "ON CONFLICT DO NOTHING",
                     stopId,
                     ws,
                     h.homeId(),
