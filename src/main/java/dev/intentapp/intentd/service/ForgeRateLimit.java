@@ -42,6 +42,101 @@ final class ForgeRateLimit {
     static final String PAUSE_MARKER = "rate limited; PR monitor polling paused";
 
     static final ForgeRateLimit GATE = new ForgeRateLimit();
+    static final String DEFAULT_FORGE_KEY = "github:https://api.github.com";
+    static final double COST_MONITOR_POLL = 3.0;
+    static final double COST_RECORD_READ = 4.0;
+    static final double COST_DISCOVERY_LIST = 40.0;
+
+    private volatile Store store;
+
+    /**
+     * Wire the shared SQLite {@code forge_budget} table and hydrate any active
+     * pause (#4201).
+     */
+    synchronized void useStore(Store store) {
+        this.store = store;
+        if (store == null) {
+            return;
+        }
+        try {
+            var rows = store.tx(db -> store.rows(db, "SELECT paused_until, pause_early_lift, probed_at, probe_remaining, probe_limit, probe_reset_at " + "FROM forge_budget WHERE forge_key = ?", DEFAULT_FORGE_KEY));
+            if (!rows.isEmpty()) {
+                var r = rows.getFirst();
+                if (r.get("paused_until") instanceof Number pu && pu.longValue() > System.currentTimeMillis()) {
+                    this.until = Instant.ofEpochMilli(pu.longValue());
+                    this.allowEarlyLift = !(r.get("pause_early_lift") instanceof Number pel) || pel.intValue() != 0;
+                }
+                if (r.get("probed_at") instanceof Number pa) {
+                    this.probedAt = Instant.ofEpochMilli(pa.longValue());
+                    this.probed = new Status(
+                            r.get("probe_remaining") instanceof Number n ? n.longValue() : null,
+                            r.get("probe_limit") instanceof Number n ? n.longValue() : null,
+                            r.get("probe_reset_at") instanceof Number n ? n.longValue() : null);
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Best-effort hydration on startup.
+        }
+    }
+
+    /**
+     * Reserve {@code cost} tokens from the shared {@code forge_budget} bucket (#4201).
+     * Returns true if admitted; false if the bucket is empty or paused.
+     */
+    synchronized boolean tryReserve(double cost, double hourlyBudget) {
+        if (paused()) {
+            return false;
+        }
+        Store s = store;
+        if (s == null) {
+            return true;
+        }
+        double capacity = Math.max(50.0, hourlyBudget / 10.0);
+        double refillPerMs = Math.max(1.0, hourlyBudget) / 3_600_000.0;
+        long now = System.currentTimeMillis();
+        try {
+            return s.tx(
+                    db -> {
+                        var rows = s.rows(db, "SELECT tokens, refilled_at, paused_until FROM forge_budget WHERE forge_key = ?", DEFAULT_FORGE_KEY);
+                        double tokens = capacity;
+                        if (!rows.isEmpty()) {
+                            var r = rows.getFirst();
+                            if (r.get("paused_until") instanceof Number pu && pu.longValue() > now) {
+                                return false;
+                            }
+                            double cur = r.get("tokens") instanceof Number n ? n.doubleValue() : capacity;
+                            long refilledAt = r.get("refilled_at") instanceof Number n ? n.longValue() : now;
+                            tokens = Math.min(capacity, cur + Math.max(0L, now - refilledAt) * refillPerMs);
+                        }
+                        if (tokens < 1.0) {
+                            return false;
+                        }
+                        double after = tokens - cost;
+                        s.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, updated_at) VALUES (?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, updated_at = excluded.updated_at",
+                                DEFAULT_FORGE_KEY, after, now, now);
+                        return true;
+                    });
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    /** Settle a prior reservation against the actual HTTP attempts made (#4201). */
+    synchronized void settle(double reserved, double actual, double hourlyBudget) {
+        double diff = reserved - actual;
+        Store s = store;
+        if (s == null || Math.abs(diff) < 1e-6) {
+            return;
+        }
+        double capacity = Math.max(50.0, hourlyBudget / 10.0);
+        long now = System.currentTimeMillis();
+        try {
+            s.tx(db -> s.exec(db, "UPDATE forge_budget SET tokens = MIN(?, tokens + ?), updated_at = ? WHERE forge_key = ?",
+                    capacity, diff, now, DEFAULT_FORGE_KEY));
+        } catch (RuntimeException ignored) {
+            // Best-effort settlement.
+        }
+    }
 
     /**
      * Persist or read shared forge-call budget state in the {@code forge_budget}
@@ -161,6 +256,7 @@ final class ForgeRateLimit {
             }
             allowEarlyLift = !contradicted;
         }
+        persistBudgetPause(store, DEFAULT_FORGE_KEY, until.toEpochMilli(), allowEarlyLift);
         if (fresh) {
             LOG.warning("forge rate limited; PR monitor polling paused until " + pausedUntil() + ": " + detail);
         }
@@ -187,6 +283,7 @@ final class ForgeRateLimit {
             until = null;
             allowEarlyLift = true;
         }
+        persistBudgetPause(store, DEFAULT_FORGE_KEY, null, true);
         LOG.info("forge quota recovered; PR monitor polling resumed");
         return true;
     }

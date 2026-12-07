@@ -72,6 +72,7 @@ final class PrMonitors {
         this.secrets = secrets;
         this.settings = settings;
         this.agents = agents;
+        ForgeRateLimit.GATE.useStore(store);
     }
 
     void start() {
