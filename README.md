@@ -14,8 +14,10 @@ The port covers the request methods of intentd at `038f9949d` (0.11.344) except 
 - **Not in scope**: the Postgres store and orchestrator replicas, node mode, the
   `intentd-sitter` supervisor, and Windows.
 
-The database is shared with intentd 0.11.357 (see "Database"), and workspace transfers move
+The database is shared with intentd 0.11.370+ (see "Database"), and workspace transfers move
 between the two daemons in both directions (archives name intentd `0.11.357`).
+Upstream catch-up state (tracked commit, ported PRs, and remaining PRs) is recorded in
+`UPSTREAM_SYNC.json`.
 
 ## What is ported
 
@@ -85,7 +87,7 @@ intentd data directory or socket.
 ## Database
 
 The store is `<data-dir>/intentd.db`. Java runs intentd's own SQLite migrations, bundled
-from intentd 0.11.357 in `src/main/resources/dev/intentapp/intentd/store/migrations/`
+from intentd 0.11.370+ in `src/main/resources/dev/intentapp/intentd/store/migrations/`
 (`SOURCE` names the release). They are recorded in `_sqlx_migrations` exactly as intentd's
 sqlx records them (version, description, SHA-384 checksum), so the file opens in both
 daemons:

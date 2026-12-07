@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger.Level;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -288,6 +289,7 @@ public final class SystemService {
                 "agentPlugins",
                 "intentApps",
                 "intentAppPackages",
+                "intentAppsWorkspaceRead",
                 "intentAppsPrivileged",
                 "sessionImport",
                 "conversationGoal",
@@ -348,6 +350,14 @@ public final class SystemService {
         m.put("protocolVersion", Version.PROTOCOL);
         m.put("pid", ProcessHandle.current().pid());
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
+        double[] loadAvg = sampleLoadAverage();
+        if (loadAvg != null) {
+            var la = new LinkedHashMap<String, Object>();
+            la.put("one", loadAvg[0]);
+            la.put("five", loadAvg[1]);
+            la.put("fifteen", loadAvg[2]);
+            m.put("loadAverage", la);
+        }
         m.put("nativeImage", System.getProperty("org.graalvm.nativeimage.imagecode") != null);
         m.put("workloadContainment", Workloads.status());
         var extra = statusExtras;
@@ -417,5 +427,40 @@ public final class SystemService {
             arch = "arm64";
         }
         return os + "/" + arch;
+    }
+
+    /**
+     * Host 1-, 5-, and 15-minute load averages, or null when
+     * unavailable/invalid (#4179).
+     */
+    private static double[] sampleLoadAverage() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.startsWith("windows")) {
+            return null;
+        }
+        try {
+            Path procLoad = Path.of("/proc/loadavg");
+            if (Files.isReadable(procLoad)) {
+                String[] parts = Files.readString(procLoad)
+                        .trim()
+                        .split("\\s+");
+                if (parts.length >= 3) {
+                    double one = Double.parseDouble(parts[0]);
+                    double five = Double.parseDouble(parts[1]);
+                    double fifteen = Double.parseDouble(parts[2]);
+                    if (Double.isFinite(one)
+                            && one >= 0.0
+                            && Double.isFinite(five)
+                            && five >= 0.0
+                            && Double.isFinite(fifteen)
+                            && fifteen >= 0.0) {
+                        return new double[] {one, five, fifteen};
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Fall through to null.
+        }
+        return null;
     }
 }

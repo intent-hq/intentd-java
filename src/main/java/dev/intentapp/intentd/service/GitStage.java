@@ -271,6 +271,16 @@ final class GitStage {
         return raw;
     }
 
+    static String submoduleExact(TreeSet<String> submodules, String relPath, boolean ignoreCase) {
+        for (String sm : submodules) {
+            List<String> rest = stripComponents(relPath, sm, ignoreCase);
+            if (rest != null && rest.isEmpty()) {
+                return sm;
+            }
+        }
+        return null;
+    }
+
     static void rejectSubmoduleInternal(Path workdir, TreeSet<String> submodules, boolean ignoreCase,
             List<String> paths) {
         if (submodules.isEmpty()) {
@@ -280,6 +290,48 @@ final class GitStage {
             String sm = submoduleContaining(submodules, toRepoRelative(workdir, raw, ignoreCase), ignoreCase);
             if (sm != null) {
                 throw RpcException.internal("fatal: Pathspec '" + raw + "' is in submodule '" + sm + "'");
+            }
+        }
+    }
+
+    /**
+     * Refuse explicit {@code git.agentCommit} files that name a registered git
+     * root, an unregistered submodule gitlink, or a path inside a submodule (#4125).
+     */
+    static void rejectAgentCommitPaths(Path workdir, TreeSet<String> submodules, boolean ignoreCase,
+            List<String> paths, List<Map<String, Object>> otherRoots) {
+        for (String raw : paths) {
+            String rel = toRepoRelative(workdir, raw, ignoreCase);
+            Path candidate = Path.of(raw).isAbsolute() ? Path.of(raw).normalize() : workdir.resolve(raw).normalize();
+            if (otherRoots != null) {
+                for (var root : otherRoots) {
+                    if (!(root.get("path") instanceof String rp)) {
+                        continue;
+                    }
+                    Path rootPath = Path.of(rp)
+                            .toAbsolutePath()
+                            .normalize();
+                    if (candidate.equals(rootPath)) {
+                        String rid = String.valueOf(root.get("id"));
+                        throw RpcException.internal("Cannot commit registered git root '"
+                                + raw
+                                + "' (gitRootId '"
+                                + rid
+                                + "') from this repository. Commit inside that git root using gitRootId: \""
+                                + rid
+                                + "\" instead.");
+                    }
+                }
+            }
+            if (!submodules.isEmpty()) {
+                String exact = submoduleExact(submodules, rel, ignoreCase);
+                if (exact != null) {
+                    throw RpcException.internal("Cannot commit submodule path '" + raw + "' (submodule '" + exact + "') from the superproject via explicit files. Commit inside the submodule repository instead.");
+                }
+                String inside = submoduleContaining(submodules, rel, ignoreCase);
+                if (inside != null) {
+                    throw RpcException.internal("Cannot commit path(s) inside a submodule from the superproject: " + raw + " (submodule '" + inside + "'). Commit these changes from within the submodule repo instead.");
+                }
             }
         }
     }

@@ -394,15 +394,26 @@ final class AcpMapping {
                 && Boolean.TRUE.equals(meta.get("is_mcp_tool_call"))
                 && meta.get("mcp") instanceof Map<?, ?> mcp
                 && mcp.get("server") instanceof String server
-                && mcp.get("tool") instanceof String tool
-                && rawInput instanceof Map<?, ?> ri
-                && ri.get("arguments") instanceof Map<?, ?> args
-                && title.equals(server + "_" + tool)) {
-            var input = new LinkedHashMap<String, Object>((Map<String, Object>) args);
-            if (ri.containsKey("_acpTitle")) {
-                input.put("_acpTitle", ri.get("_acpTitle"));
+                && mcp.get("tool") instanceof String tool) {
+            String rewritten = server + "_" + tool;
+            boolean isLegacyTitle = title.equals(rewritten);
+            String unwrapped = stripRunMcpTitleWrapper(title);
+            boolean isFlatMcpTitle = unwrapped.startsWith("mcp_") && unwrapped.substring("mcp_".length()).equals(rewritten);
+            if (isLegacyTitle
+                    && rawInput instanceof Map<?, ?> ri
+                    && ri.get("arguments") instanceof Map<?, ?> args
+                    && ri.keySet()
+                         .stream()
+                         .allMatch(k -> k.equals("arguments") || k.equals("_acpTitle"))) {
+                var input = new LinkedHashMap<String, Object>((Map<String, Object>) args);
+                if (ri.containsKey("_acpTitle")) {
+                    input.put("_acpTitle", ri.get("_acpTitle"));
+                }
+                return new Object[] {input, stripAffix(rewritten), true};
             }
-            return new Object[] {input, stripAffix(title), true};
+            if (isLegacyTitle || isFlatMcpTitle) {
+                return new Object[] {rawInput, stripAffix(rewritten), true};
+            }
         }
         Object[] codex = unwrapCodex(rawInput);
         if (codex != null) {
@@ -432,9 +443,14 @@ final class AcpMapping {
                 && obj.get("code") instanceof String c
                 && !c.isEmpty()
                 && obj.get("summary") instanceof String
+                && (!obj.containsKey("toolSummary") || obj.get("toolSummary") instanceof String)
                 && obj.keySet()
                       .stream()
-                      .allMatch(k -> k.equals("code") || k.equals("summary") || k.equals("_acpTitle"));
+                      .allMatch(k ->
+                              k.equals("code")
+                                      || k.equals("summary")
+                                      || k.equals("toolSummary")
+                                      || k.equals("_acpTitle"));
     }
 
     /** {@code derive_tool_name_inner}: [name, authoritative]. */
@@ -442,6 +458,9 @@ final class AcpMapping {
         String rewritten = splitMcpTitle(title, "mcp.", ".");
         if (rewritten == null) {
             rewritten = splitMcpTitle(title, "mcp__", "__");
+        }
+        if (rewritten == null) {
+            rewritten = splitAntigravityMcpTitle(title);
         }
         if (rewritten != null) {
             return new Object[] {stripAffix(rewritten), true};
@@ -469,16 +488,46 @@ final class AcpMapping {
         return new Object[] {stripped, false};
     }
 
+    private static String stripRunMcpTitleWrapper(String title) {
+        String rest = null;
+        if (title.startsWith("Run ")) {
+            rest = title.substring("Run ".length());
+        } else if (title.startsWith("Running ")) {
+            rest = title.substring("Running ".length());
+        }
+        if (rest != null) {
+            return rest.endsWith("?") ? rest.substring(0, rest.length() - 1) : rest;
+        }
+        return title;
+    }
+
     private static String splitMcpTitle(String title, String prefix, String sep) {
-        if (title.codePoints().anyMatch(Plugins::rustWhitespace) || !title.startsWith(prefix)) {
+        String candidate = stripRunMcpTitleWrapper(title);
+        if (candidate.codePoints().anyMatch(Plugins::rustWhitespace) || !candidate.startsWith(prefix)) {
             return null;
         }
-        String rest = title.substring(prefix.length());
+        String rest = candidate.substring(prefix.length());
         int at = rest.indexOf(sep);
         if (at <= 0 || at + sep.length() >= rest.length()) {
             return null;
         }
         return rest.substring(0, at) + "_" + rest.substring(at + sep.length());
+    }
+
+    private static String splitAntigravityMcpTitle(String title) {
+        String candidate = stripRunMcpTitleWrapper(title);
+        if (candidate.codePoints().anyMatch(Plugins::rustWhitespace) || !candidate.startsWith("mcp_")) {
+            return null;
+        }
+        String rest = candidate.substring("mcp_".length());
+        if (rest.startsWith("_")) {
+            return null;
+        }
+        int at = rest.indexOf('_');
+        if (at <= 0 || at + 1 >= rest.length()) {
+            return null;
+        }
+        return rest;
     }
 
     static String splitNamePrefix(String title) {

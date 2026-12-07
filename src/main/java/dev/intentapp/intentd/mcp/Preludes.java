@@ -50,6 +50,7 @@ public final class Preludes {
         var fragments = new ArrayList<String>(List.of(p("app/workspaces", "PRELUDE"), p("app/agents", "PRELUDE"), p("app/proposal", "PRELUDE")));
         if (f.structuredQuestions()) {
             fragments.add(p("app/question", "PRELUDE"));
+            fragments.add("if (ws.app && ws.app.question) { ws.app.question.list = () => __call('app.question.list', {}); ws.app.question.dismiss = () => __call('app.question.dismiss', {}); }");
         }
         fragments.addAll(List.of(p("app/settings", "PRELUDE"), p("app/specialists", "PRELUDE"), p("app/ui", "PRELUDE")));
         return String.join("\n", fragments);

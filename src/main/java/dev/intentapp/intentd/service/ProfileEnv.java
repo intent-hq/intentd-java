@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -248,6 +249,14 @@ public final class ProfileEnv {
         try {
             Files.createDirectories(dir);
             Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+            if ("INTENTD_ANTIGRAVITY_GEMINI_DIR".equals(homeKey)) {
+                Path appDir = dir.resolve("antigravity-cli");
+                Files.createDirectories(appDir);
+                Path settingsFile = appDir.resolve("settings.json");
+                Path tmp = appDir.resolve(".settings.json.tmp");
+                Files.writeString(tmp, "{\"modelProvider\":\"gemini\"}\n", StandardCharsets.UTF_8);
+                Files.move(tmp, settingsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            }
         } catch (IOException | UnsupportedOperationException e) {
             LOG.warning("could not create the home of an API key profile (" + homeKey + "): " + e.getMessage());
         }

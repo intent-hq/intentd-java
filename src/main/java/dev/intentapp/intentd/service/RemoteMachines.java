@@ -549,7 +549,9 @@ public final class RemoteMachines {
             if (row.get("platform_json") instanceof String pj) {
                 m.put("platform", Json.parse(pj));
             }
-            m.put("state", connected ? "connected" : row.get("state"));
+            Object rawState = row.get("state");
+            m.put("state",
+                    connected ? "connected" : "disconnected".equals(rawState) ? "standby" : rawState);
             if (row.get("last_connected_at") != null) {
                 m.put("lastConnectedAt", row.get("last_connected_at"));
             }

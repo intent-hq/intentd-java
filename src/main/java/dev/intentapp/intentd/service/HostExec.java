@@ -232,6 +232,7 @@ public final class HostExec {
             pb.directory(cwd.toFile());
         }
         Map<String, String> env = pb.environment();
+        env.remove("XPC_FLAGS");
         String path = ScriptRuns.enhancedShellPath();
         if (path != null) {
             env.put("PATH", path);

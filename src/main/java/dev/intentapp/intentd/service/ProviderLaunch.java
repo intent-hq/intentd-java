@@ -308,6 +308,11 @@ final class ProviderLaunch {
         if (profile != null) {
             profile.applyTo(env);
         }
+        String geminiDir = env.remove("INTENTD_ANTIGRAVITY_GEMINI_DIR");
+        if (geminiDir != null && !geminiDir.isBlank() && "antigravity".equals(providerId)) {
+            l.argv.add("--gemini-dir");
+            l.argv.add(geminiDir);
+        }
         env.putAll(explicit);
         if (l.viaNpx) {
             env.keySet().removeIf(AdapterProbe::isNpmWorkspaceSelectorEnv);

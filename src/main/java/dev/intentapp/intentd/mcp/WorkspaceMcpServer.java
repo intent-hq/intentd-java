@@ -10,6 +10,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
@@ -537,6 +538,22 @@ public final class WorkspaceMcpServer {
         switch (rest) {
             case "get" -> {
                 if (ns != null) {
+                    String trimmedNs = ns.strip();
+                    if (isChief
+                            && (trimmedNs.equalsIgnoreCase("guide") || trimmedNs.toLowerCase(Locale.ROOT).startsWith("guide.") || trimmedNs.toLowerCase(Locale.ROOT).startsWith("guide "))) {
+                        if (trimmedNs.equalsIgnoreCase("guide")) {
+                            return AppGuide.index();
+                        }
+                        if (trimmedNs.toLowerCase(Locale.ROOT).startsWith("guide.")) {
+                            String slug = trimmedNs.substring("guide.".length()).strip();
+                            String sec = AppGuide.section(slug);
+                            if (sec == null) {
+                                throw new HostError("unknown guide section `" + slug + "`. Call ws.help(\"guide\") to list sections.");
+                            }
+                            return sec;
+                        }
+                        return AppGuide.search(trimmedNs.substring("guide ".length()));
+                    }
                     String norm = normalizeTopic(ns);
                     String top = norm.contains(".") ? norm.substring(0, norm.indexOf('.')) : norm;
                     if (plain && List.of("git", "pr", "mr").contains(top)) {

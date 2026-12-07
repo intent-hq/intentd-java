@@ -83,6 +83,8 @@ final class AppLibrary implements AppGate {
             "app.storage.get",
             "app.storage.list",
             "app.storage.set",
+            "app.workspaces.get",
+            "app.workspaces.list",
             "principal.me");
     static final List<String> LEVEL2_METHODS = List.of(
             "app.complete",
@@ -92,6 +94,8 @@ final class AppLibrary implements AppGate {
             "app.storage.get",
             "app.storage.list",
             "app.storage.set",
+            "app.workspaces.get",
+            "app.workspaces.list",
             "principal.me");
 
     /** The app principal an attached connection runs as. */
@@ -526,6 +530,8 @@ final class AppLibrary implements AppGate {
         router.register("app.storage.list", (p, c) -> storageList(p));
         router.register("app.notify", (p, c) -> notify(p));
         router.register("app.models.list", (p, c) -> modelsList());
+        router.register("app.workspaces.list", (p, c) -> workspacesList(p));
+        router.register("app.workspaces.get", (p, c) -> workspacesGet(p));
         privileged = new AppPrivileged(this, store, events);
         privileged.register(router);
         router.register("app.complete", (p, c) -> complete(p));
@@ -1716,5 +1722,184 @@ final class AppLibrary implements AppGate {
                 }
             }
         }
+    }
+
+    private static final int WORKSPACES_PER_MINUTE = 60;
+    private static final long WORKSPACES_WINDOW_MS = 60_000L;
+    private static final int WORKSPACES_DEFAULT_LIMIT = 50;
+    private static final int WORKSPACES_MAX_LIMIT = 200;
+    private final Map<String, ArrayDeque<Long>> workspaceReadStarts = new HashMap<>();
+
+    private void admitWorkspaceRead(Principal app) {
+        if (!app.hasFeature("workspaceRead")) {
+            throw RpcException.forbidden("app does not have the workspaceRead feature");
+        }
+        if (!stillGranted(app)) {
+            throw RpcException.forbidden("app session ended");
+        }
+        long now = System.currentTimeMillis();
+        synchronized (workspaceReadStarts) {
+            var q = workspaceReadStarts.computeIfAbsent(app.appId(), k -> new ArrayDeque<>());
+            while (!q.isEmpty() && now - q.peekFirst() >= WORKSPACES_WINDOW_MS) {
+                q.pollFirst();
+            }
+            if (q.size() >= WORKSPACES_PER_MINUTE) {
+                long wait = Math.max(1L, WORKSPACES_WINDOW_MS - (now - q.peekFirst()));
+                throw AppBundle.appError("rate-limited", "app.workspaces rate limit exceeded", Map.of("retryAfterMs", wait));
+            }
+            q.addLast(now);
+        }
+    }
+
+    private Map<String, Object> workspacesList(Params p) {
+        var app = liveApp();
+        admitWorkspaceRead(app);
+        boolean includeArchived = Boolean.TRUE.equals(p.raw().get("includeArchived"));
+        if (p.raw().get("includeArchived") != null && !(p.raw().get("includeArchived") instanceof Boolean)) {
+            throw invalidParams("includeArchived must be a boolean");
+        }
+        boolean includeRetired = Boolean.TRUE.equals(p.raw().get("includeRetired"));
+        if (p.raw().get("includeRetired") != null && !(p.raw().get("includeRetired") instanceof Boolean)) {
+            throw invalidParams("includeRetired must be a boolean");
+        }
+        int limit = WORKSPACES_DEFAULT_LIMIT;
+        Object rawLimit = p.raw().get("limit");
+        if (rawLimit != null) {
+            if (!(rawLimit instanceof Number n) || n.doubleValue() != n.longValue()) {
+                throw invalidParams("limit must be an integer");
+            }
+            long v = n.longValue();
+            if (v < 1 || v > WORKSPACES_MAX_LIMIT) {
+                throw invalidParams("limit must be 1–" + WORKSPACES_MAX_LIMIT);
+            }
+            limit = (int) v;
+        }
+        String cursor = optStr(p, "cursor");
+        String afterCreated = null;
+        String afterId = null;
+        if (cursor != null && !cursor.isEmpty()) {
+            try {
+                String decoded = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8);
+                int sep = decoded.indexOf('\0');
+                if (sep <= 0 || sep >= decoded.length() - 1) {
+                    throw invalidParams("invalid cursor");
+                }
+                afterCreated = decoded.substring(0, sep);
+                afterId = decoded.substring(sep + 1);
+            } catch (IllegalArgumentException e) {
+                throw invalidParams("invalid cursor");
+            }
+        }
+        final String fAfterCreated = afterCreated;
+        final String fAfterId = afterId;
+        final int fetchLimit = limit + 1;
+        var rows = store.tx(
+                db -> {
+                    var sql = new StringBuilder("SELECT * FROM workspace WHERE id != '__chief__' AND id NOT LIKE '__home_%' AND status != 'Deleted'");
+                    var args = new ArrayList<Object>();
+                    if (!includeArchived && !includeRetired) {
+                        sql.append(" AND archived = 0 AND status = 'Active'");
+                    } else if (!includeArchived) {
+                        sql.append(" AND (status = 'Active' OR status = 'Retired')");
+                    } else if (!includeRetired) {
+                        sql.append(" AND status != 'Retired'");
+                    }
+                    if (fAfterCreated != null) {
+                        sql.append(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+                        args.add(fAfterCreated);
+                        args.add(fAfterCreated);
+                        args.add(fAfterId);
+                    }
+                    sql.append(" ORDER BY created_at DESC, id DESC LIMIT ?");
+                    args.add(fetchLimit);
+                    return store.rows(db, sql.toString(), args.toArray());
+                });
+        boolean hasMore = rows.size() > limit;
+        if (hasMore) {
+            rows = rows.subList(0, limit);
+        }
+        var outList = new ArrayList<Map<String, Object>>(rows.size());
+        for (var r : rows) {
+            outList.add(appWorkspaceWire(r));
+        }
+        String nextCursor = null;
+        if (hasMore && !rows.isEmpty()) {
+            var last = rows.getLast();
+            String raw = String.valueOf(last.get("created_at")) + '\0' + last.get("id");
+            nextCursor = Base64.getUrlEncoder()
+                    .withoutPadding()
+                    .encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+        }
+        var res = new LinkedHashMap<String, Object>();
+        res.put("workspaces", outList);
+        res.put("nextCursor", nextCursor);
+        return res;
+    }
+
+    private Map<String, Object> workspacesGet(Params p) {
+        var app = liveApp();
+        admitWorkspaceRead(app);
+        String wsId = reqStr(p, "workspaceId");
+        if (wsId.isEmpty()) {
+            throw invalidParams("workspaceId must be a non-empty string");
+        }
+        if ("__chief__".equals(wsId) || wsId.startsWith("__home_")) {
+            throw AppBundle.appError("not-found", "workspace not found: " + wsId, null);
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM workspace WHERE id = ? AND status != 'Deleted'", wsId));
+        if (rows.isEmpty()) {
+            throw AppBundle.appError("not-found", "workspace not found: " + wsId, null);
+        }
+        return Map.of("workspace", appWorkspaceWire(rows.getFirst()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> appWorkspaceWire(Map<String, Object> r) {
+        String id = String.valueOf(r.get("id"));
+        String rawTitle = r.get("title") instanceof String s ? s.strip() : "";
+        boolean hasTitle = !rawTitle.isEmpty() && !rawTitle.equals(id);
+        String title = rawTitle.isEmpty() ? id : rawTitle;
+        String status = r.get("status") instanceof String s ? s : "Active";
+        boolean isRemote = r.get("is_remote") instanceof Number n && n.intValue() != 0;
+        boolean archived = (r.get("archived") instanceof Number n && n.intValue() != 0)
+                || "Archived".equals(status)
+                || "Retired".equals(status);
+        String statusMessage = r.get("status_message") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        String worktreePath = null;
+        if (!isRemote && !"Retired".equals(status)) {
+            for (String col : List.of("worktree_path", "path", "repository_path")) {
+                if (r.get(col) instanceof String s && !s.isEmpty()) {
+                    worktreePath = s;
+                    break;
+                }
+            }
+        }
+        List<Object> tags = List.of();
+        if (r.get("tags") instanceof String tj && !tj.isEmpty()) {
+            try {
+                if (Json.parse(tj) instanceof List<?> l) {
+                    tags = (List<Object>) l;
+                }
+            } catch (RuntimeException ignored) {
+                tags = List.of();
+            }
+        }
+        var m = new LinkedHashMap<String, Object>();
+        m.put("id", id);
+        m.put("title", title);
+        m.put("hasTitle", hasTitle);
+        m.put("status", status);
+        m.put("archived", archived);
+        m.put("statusMessage", statusMessage);
+        m.put("branch", r.get("branch"));
+        m.put("repositoryName", r.get("repository_name"));
+        m.put("worktreePath", worktreePath);
+        m.put("createdAt", r.get("created_at"));
+        m.put("updatedAt", r.get("updated_at"));
+        m.put("lastActivity", r.get("last_activity"));
+        m.put("tags", tags);
+        return m;
     }
 }

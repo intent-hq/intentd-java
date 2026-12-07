@@ -55,11 +55,12 @@ final class AppBundle {
             "notifications",
             "openExternal",
             "secrets",
-            "tray");
+            "tray",
+            "workspaceRead");
     static final List<String> LEVEL3_FEATURES = List.of("clipboardRead", "exec", "fsRead", "fsWrite", "network", "secrets");
     static final List<String> M3_FEATURES = List.of("clipboardRead", "clipboardWrite", "exec", "fsRead", "fsWrite", "network",
             "openExternal", "secrets", "tray");
-    static final List<String> RESERVED_FEATURES = List.of("agentTasks", "mcp", "workspaceRead");
+    static final List<String> RESERVED_FEATURES = List.of("agentTasks", "mcp");
 
     private static final Pattern ID = Pattern.compile("^[a-z0-9](?:[a-z0-9-]{1,62})[a-z0-9]$");
     private static final Pattern SEMVER = Pattern.compile("^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$");

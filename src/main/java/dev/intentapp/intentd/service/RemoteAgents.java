@@ -1197,6 +1197,24 @@ public final class RemoteAgents implements RemoteHost {
         return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId)).isEmpty();
     }
 
+    @Override
+    public boolean worksInWorkspaceHome(String workspaceId, String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, r.checkout_of, h.home_id, h.node_id AS home_node_id, h.state AS home_state " + "FROM " + RemoteLedger.AGENTS + " r " + "LEFT JOIN workspace_home h ON h.workspace_id = r.workspace_id " + "WHERE r.agent_id = ? AND r.workspace_id = ?",
+                agentId, workspaceId));
+        if (rows.isEmpty()) {
+            return false;
+        }
+        var row = rows.getFirst();
+        if (!(row.get("checkout_of") instanceof String co) || !co.startsWith("home:")) {
+            return false;
+        }
+        String homeId = co.substring("home:".length());
+        return homeId.equals(row.get("home_id"))
+                && row.get("node_id") instanceof String nid
+                && nid.equals(row.get("home_node_id"))
+                && !"moving".equals(row.get("home_state"));
+    }
+
     /**
      * The placed agent's {@code nodeId}, {@code nodeName}, {@code placement},
      * {@code effectiveIsolation}, {@code placementError}; null when local.
@@ -1345,6 +1363,13 @@ public final class RemoteAgents implements RemoteHost {
         } catch (RpcException e) {
             fail(s.workspaceId, s.id, "node-unavailable", e.getMessage());
             throw new IllegalStateException("node-unavailable: " + e.getMessage());
+        }
+        if (r.get("placement_error_json") != null) {
+            store.tx(db -> {
+                RemoteLedger.setJson(db, s.id, "placement_error_json", null);
+                return null;
+            });
+            agentUpdated(s.workspaceId, s.id);
         }
         var proxy = new Proxy(s.id, s.workspaceId, connector);
         var old = proxies.put(s.id, proxy);

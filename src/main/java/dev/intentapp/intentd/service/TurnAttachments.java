@@ -75,6 +75,36 @@ final class TurnAttachments {
                             .count();
     }
 
+    synchronized List<Attachment> listByMime(String agentId, String mimeType) {
+        var entries = inner.get(agentId);
+        if (entries == null) {
+            return List.of();
+        }
+        evictExpired(entries);
+        return entries.stream()
+                      .filter(e -> e.attachment()
+                                    .mimeType()
+                                    .equals(mimeType))
+                      .map(Entry::attachment)
+                      .toList();
+    }
+
+    synchronized int removeByMime(String agentId, String mimeType) {
+        var entries = inner.get(agentId);
+        if (entries == null) {
+            return 0;
+        }
+        evictExpired(entries);
+        int before = entries.size();
+        entries.removeIf(e -> e.attachment()
+                               .mimeType()
+                               .equals(mimeType));
+        if (entries.isEmpty()) {
+            inner.remove(agentId);
+        }
+        return before - entries.size();
+    }
+
     /**
      * {@code finish_turn}: the turn-end attachments, in registration order;
      * every entry of the agent is cleared.

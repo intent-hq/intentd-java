@@ -511,6 +511,15 @@
   "proposable": false
  },
  {
+  "path": "sourceControl.gitlab.shareTokenWithRemoteMachines",
+  "label": "Share the GitLab token with remote machines",
+  "description": "Hand the daemon's GitLab token to its remote machines, where every remote agent gets it as GITLAB_TOKEN and agents of a GitLab workspace can push and use glab",
+  "category": "sourceControl",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": false
+ },
+ {
   "path": "sourceControl.gitlab.token",
   "label": "GitLab token",
   "description": "Access token used by the GitLab client (device grant or personal access token)",
@@ -814,6 +823,15 @@
   "label": "Provider switch choices",
   "description": "Last provider and model chosen per failed provider and model when switching failed agents in bulk",
   "category": "providers",
+  "type": "object",
+  "defaultValue": {},
+  "proposable": false
+ },
+ {
+  "path": "setupScriptBanner.state",
+  "label": "Setup script banner state",
+  "description": "Per-repository and per-folder dismissals for the terminal setup script suggestion banner",
+  "category": "workspace",
   "type": "object",
   "defaultValue": {},
   "proposable": false
@@ -1394,6 +1412,15 @@
   "category": "remoteAgents",
   "type": "boolean",
   "defaultValue": true,
+  "proposable": false
+ },
+ {
+  "path": "remoteAgents.workDir",
+  "label": "Remote agents working directory",
+  "description": "Base directory where this machine stores remote agent checkouts and workspace homes (must be an absolute path disjoint from workspaces.root and workspace.worktreesLocation)",
+  "category": "remoteAgents",
+  "type": "string",
+  "defaultValue": "",
   "proposable": false
  },
  {

@@ -2449,6 +2449,17 @@ public final class WorkspaceService {
         changes.put("statusMessage", PURGED_STATUS);
         publishUpdated(id, changes);
         retireHooks.forEach(h -> h.accept(id));
+        try {
+            while (true) {
+                int removed = store.tx(db -> store.exec(db, "DELETE FROM pr_monitor WHERE rowid IN (" + "SELECT rowid FROM pr_monitor WHERE workspace_id = ? AND state IN ('completed', 'cancelled') LIMIT 500)",
+                        id));
+                if (removed < 500) {
+                    break;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Retention sweep will retry (#4195).
+        }
         // The archive above ran the archive script; wait for it before the checkout goes.
         archiveScripts.waitFor(id);
         // Remove the checkout: detach the worktree (keeping the branch), then the workspace folders.

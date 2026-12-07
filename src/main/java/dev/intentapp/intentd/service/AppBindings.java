@@ -59,6 +59,8 @@ final class AppBindings {
         if (ns.equals("question")) {
             return switch (rest) {
                 case "ask" -> runtime.pending.ask(agentId, args);
+                case "list" -> runtime.pending.listQuestions(agentId);
+                case "dismiss" -> runtime.pending.dismissOwnQuestions(workspaceId, agentId);
                 default -> throw new HostError("host: unknown method `app.question." + rest + "`");
             };
         }

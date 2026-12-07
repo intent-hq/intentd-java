@@ -200,6 +200,14 @@ public final class EventRetention {
             LOG.warning("tool-payload retention sweep failed: " + e.getMessage());
         }
         try {
+            long removed = sweepFinishedPrMonitors(now);
+            if (removed > 0) {
+                LOG.info("pr-monitor retention sweep removed " + removed + " stale finished monitors");
+            }
+        } catch (RuntimeException e) {
+            LOG.warning("pr-monitor retention sweep failed: " + e.getMessage());
+        }
+        try {
             var drain = drainFreelist(interval(hours).dividedBy(VACUUM_DRAIN_TICK_DIVISOR));
             if (drain[0] > 0) {
                 LOG.info("incremental vacuum released "
@@ -284,6 +292,40 @@ public final class EventRetention {
             LOG.info("tool-payload retention sweep compacted " + total + " full tool bodies into replay previews");
         }
         return total;
+    }
+
+    static final int PR_MONITOR_RETENTION_DAYS = 30;
+    private static final int PR_MONITOR_SWEEP_BATCH = 500;
+
+    /**
+     * {@code Store::sweep_finished_pr_monitors} (#4195): delete every finished
+     * PR monitor row on a Retired workspace, every cancelled row older than 30
+     * days, and every completed row older than 30 days except the newest
+     * completed row per non-retired workspace.
+     */
+    long sweepFinishedPrMonitors(Instant now) {
+        String cutoff = Ids.iso(now.minus(Duration.ofDays(PR_MONITOR_RETENTION_DAYS)));
+        long removed = 0;
+        while (true) {
+            int affected = store.tx(db -> store.exec(db, "WITH ranked AS ( "
+                    + "SELECT m.rowid AS rid, m.state, m.updated_at, w.status AS ws_status, "
+                    + "ROW_NUMBER() OVER (PARTITION BY m.workspace_id, m.state ORDER BY m.updated_at DESC, m.rowid ASC) AS state_rank "
+                    + "FROM pr_monitor m "
+                    + "JOIN workspace w ON w.id = m.workspace_id "
+                    + "WHERE m.state IN ('completed', 'cancelled') "
+                    + ") "
+                    + "DELETE FROM pr_monitor WHERE rowid IN ( "
+                    + "SELECT rid FROM ranked "
+                    + "WHERE ws_status = 'Retired' "
+                    + "OR (state = 'cancelled' AND updated_at < ?) "
+                    + "OR (state = 'completed' AND state_rank > 1 AND updated_at < ?) "
+                    + "LIMIT ?)",
+                    cutoff, cutoff, PR_MONITOR_SWEEP_BATCH));
+            removed += affected;
+            if (affected < PR_MONITOR_SWEEP_BATCH) {
+                return removed;
+            }
+        }
     }
 
     /**

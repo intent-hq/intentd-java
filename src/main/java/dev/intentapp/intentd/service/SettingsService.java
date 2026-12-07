@@ -97,6 +97,7 @@ public final class SettingsService {
             "sourceControl.github.oauthClientId",
             "sourceControl.github.exposeGitCredentialToChildren",
             "sourceControl.gitlab.host",
+            "sourceControl.gitlab.shareTokenWithRemoteMachines",
             "sourceControl.gitlab.instanceBaseUrl",
             "sourceControl.gitlab.oauthClientId",
             "sourceControl.gitlab.apiBaseUrl",
@@ -167,7 +168,8 @@ public final class SettingsService {
             "sharing.machineName",
             "sharing.maxGuestsPerWorkspace",
             "sharing.maxGuestConnections",
-            "sharing.maxConnectionsPerGuest");
+            "sharing.maxConnectionsPerGuest",
+            "remoteAgents.workDir");
     private static final Set<String> IGNORED_PATHS = Set.of(
             "backgroundAgents.defaultModel",
             "backgroundAgents.typeOverrides",

@@ -119,6 +119,7 @@ final class ProviderPreparation {
         try {
             dir = Files.createTempDirectory("intentd-npx-prepare-");
             var pb = new ProcessBuilder(argv).directory(dir.toFile());
+            pb.environment().remove("XPC_FLAGS");
             pb.redirectInput(Redirect.from(new File("/dev/null")));
             pb.redirectOutput(Redirect.DISCARD);
             pb.redirectError(Redirect.DISCARD);

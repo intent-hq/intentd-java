@@ -937,8 +937,16 @@ public final class GitService {
         boolean attributionFiltered = false;
         String agentId = CallerAgent.id();
         if (files != null && !files.isEmpty()) {
-            GitStage.rejectSubmoduleInternal(GitStage.workdir(worktree), GitStage.submodulePaths(worktree, GitStage.index(worktree)), GitStage.ignoresCase(worktree),
-                    files);
+            var otherRoots = store.tx(db -> store.rows(db, "SELECT id, path FROM git_root WHERE workspace_id = ?", id));
+            Path targetNorm = worktree.toAbsolutePath().normalize();
+            otherRoots = otherRoots.stream()
+                                   .filter(r -> r.get("path") instanceof String rp && !Path.of(rp)
+                                           .toAbsolutePath()
+                                           .normalize()
+                                           .equals(targetNorm))
+                                   .toList();
+            GitStage.rejectAgentCommitPaths(GitStage.workdir(worktree), GitStage.submodulePaths(worktree, GitStage.index(worktree)), GitStage.ignoresCase(worktree),
+                    files, otherRoots);
             toCommit = files;
             needsStage = true;
         } else if (userRequested) {

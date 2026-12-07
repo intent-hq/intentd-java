@@ -23,6 +23,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -140,6 +141,7 @@ public final class StorageService {
             double idleDays,
             String workspaceId,
             String workspaceTitle,
+            String repository,
             String artifactType,
             boolean autoEligible,
             String reason) {
@@ -155,6 +157,7 @@ public final class StorageService {
             m.put("idleDays", idleDays);
             m.put("workspaceId", workspaceId);
             m.put("workspaceTitle", workspaceTitle);
+            m.put("repository", repository);
             m.put("artifactType", artifactType);
             m.put("autoEligible", autoEligible);
             m.put("reason", reason);
@@ -173,8 +176,27 @@ public final class StorageService {
                     idleDays,
                     workspaceId,
                     workspaceTitle,
+                    repository,
                     artifactType,
                     v,
+                    reason);
+        }
+
+        Item withContext(String title, String repo) {
+            return new Item(
+                    id,
+                    tier,
+                    category,
+                    label,
+                    path,
+                    bytes,
+                    fileCount,
+                    idleDays,
+                    workspaceId,
+                    title,
+                    repo,
+                    artifactType,
+                    autoEligible,
                     reason);
         }
     }
@@ -662,7 +684,7 @@ public final class StorageService {
     }
 
     private List<Map<String, Object>> workspaceRows() {
-        return store.tx(db -> store.rows(db, "SELECT id, title, status, archived, archived_at, retired_at, last_activity, updated_at FROM workspace"));
+        return store.tx(db -> store.rows(db, "SELECT id, title, status, archived, archived_at, retired_at, last_activity, updated_at, " + "repository_owner, repository_name, repository_path, worktree_path, branch FROM workspace"));
     }
 
     private List<String> activeAgents(String ws) {
@@ -722,6 +744,7 @@ public final class StorageService {
                 idleSecs / 86_400.0,
                 wsId,
                 wsTitle,
+                null,
                 artifact,
                 auto,
                 reason);
@@ -755,19 +778,20 @@ public final class StorageService {
             }
             var stats = measureTree(slot.path());
             if (stats.bytes() >= MIN_ARTIFACT_ITEM_BYTES) {
-                items.add(
-                        item(
+                String repoSlug = slot.owner() + "/" + slot.repo();
+                items.add(item(
                                 slot.path(),
                                 2,
                                 "repo_cache",
-                                "Repo cache · " + slot.owner() + "/" + slot.repo(),
+                                "Repo cache · " + repoSlug,
                                 stats,
                                 age,
                                 null,
                                 null,
                                 null,
                                 true,
-                                "Warm repository cache (automatically rebuilt on next checkout)"));
+                                "Warm repository cache (automatically rebuilt on next checkout)")
+                        .withContext(null, repoSlug));
             }
         }
     }
@@ -1070,6 +1094,35 @@ public final class StorageService {
             }
         }
 
+        // Enrich workspace-scoped cleanup items with workspaceTitle and repository (#4168).
+        var wsById = new HashMap<String, Map<String, Object>>();
+        for (var w : workspaceRows()) {
+            if (w.get("id") instanceof String wid) {
+                wsById.put(wid, w);
+            }
+        }
+        for (int idx = 0; idx < items.size(); idx++) {
+            Item cur = items.get(idx);
+            if (cur.workspaceId() != null) {
+                Map<String, Object> ws = wsById.get(cur.workspaceId());
+                if (ws != null) {
+                    String title = cur.workspaceTitle();
+                    if ((title == null || title.isBlank())
+                            && ws.get("title") instanceof String wt
+                            && !wt.isBlank()) {
+                        title = wt.strip();
+                    }
+                    String repo = cur.repository();
+                    if (repo == null) {
+                        repo = resolveWorkspaceRepository(ws);
+                    }
+                    if (!Objects.equals(title, cur.workspaceTitle()) || !Objects.equals(repo, cur.repository())) {
+                        items.set(idx, cur.withContext(title, repo));
+                    }
+                }
+            }
+        }
+
         items.sort(Comparator.comparingInt(Item::tier)
                 .thenComparing(Comparator.comparingLong(Item::bytes).reversed())
                 .thenComparing(Item::path));
@@ -1087,6 +1140,45 @@ public final class StorageService {
         inv.items = List.copyOf(items.subList(0, Math.min(items.size(), MAX_INVENTORY_ITEMS)));
         recount(inv);
         return inv;
+    }
+
+    private static String stripGitSuffix(String name) {
+        if (name != null && name.length() >= 4 && name.regionMatches(true, name.length() - 4, ".git", 0, 4)) {
+            return name.substring(0, name.length() - 4);
+        }
+        return name;
+    }
+
+    private static String resolveWorkspaceRepository(Map<String, Object> ws) {
+        String owner = ws.get("repository_owner") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        String name = ws.get("repository_name") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        if (owner != null && name != null) {
+            return owner + "/" + name;
+        }
+        if (name != null) {
+            return name;
+        }
+        String branch = ws.get("branch") instanceof String s ? s.strip() : "";
+        String wt = ws.get("worktree_path") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        String rp = ws.get("repository_path") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        if ((!branch.isEmpty() || wt != null) && rp != null) {
+            Path leaf = Path.of(rp).getFileName();
+            if (leaf != null) {
+                String clean = stripGitSuffix(leaf.toString().strip());
+                if (!clean.isEmpty()) {
+                    return clean;
+                }
+            }
+        }
+        return null;
     }
 
     /**

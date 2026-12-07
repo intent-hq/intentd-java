@@ -69,6 +69,9 @@ final class UnslothServers {
     static final String HF_API_BASE_ENV = "INTENTD_TEST_HF_API_BASE";
     static final Duration HF_FILES_TIMEOUT = Duration.ofSeconds(8);
     static final String INSTALL_HINT = "install the Unsloth CLI and ensure `unsloth` is on PATH (https://docs.unsloth.ai/)";
+    static final String UPDATE_HINT = "update Unsloth Studio and its bundled llama.cpp (`curl -fsSL https://unsloth.ai/install.sh | sh`, or `brew upgrade --cask unsloth` on macOS if installed via Homebrew) and retry";
+    static final String LLAMA_MODEL_LOAD_PREFIX = "llama_model_load: error loading model:";
+    static final String STOP_REQUESTED_ABORT = "unsloth server startup aborted: unsloth.stop was called";
     static final long FOOTPRINT_FACTOR = 3;
     static final Duration UNKNOWN_FOOTPRINT_TTL = Duration.ofSeconds(300);
     static final Duration IDLE_STOP_AFTER = Duration.ofMinutes(15);
@@ -141,7 +144,11 @@ final class UnslothServers {
     }
 
     static StartError stopRequested() {
-        return new StartError("unsloth server startup aborted: unsloth.stop was called", false);
+        return new StartError(STOP_REQUESTED_ABORT, false);
+    }
+
+    static boolean isStopRequestedAbort(StartError e) {
+        return !e.invalidInput && e.getMessage().startsWith(STOP_REQUESTED_ABORT);
     }
 
     static StartError serverStopped() {
@@ -516,15 +523,22 @@ final class UnslothServers {
         return text.substring(0, text.offsetByCodePoints(0, max)) + "…";
     }
 
+    record TailSnapshot(String cause, String llamaLoadError, String tail) {}
+
     /** {@code OutputCapture}: a rolling tail plus the crash's root cause. */
     static final class OutputCapture {
         final ArrayDeque<String> tail = new ArrayDeque<>();
         String cause;
+        String llamaLoadError;
         boolean chained;
         boolean newTraceback;
 
         synchronized void push(String line) {
             String trimmed = stripAnsi(line).stripTrailing();
+            String llamaDetail = extractLlamaModelLoadDetailFromPlain(trimmed);
+            if (llamaDetail != null) {
+                llamaLoadError = llamaDetail;
+            }
             if (trimmed.equals("The above exception was the direct cause of the following exception:") || trimmed.equals("During handling of the above exception, another exception occurred:")) {
                 chained = true;
             } else if (trimmed.endsWith("Traceback (most recent call last):")) {
@@ -543,9 +557,111 @@ final class UnslothServers {
             tail.addLast(line);
         }
 
-        synchronized String[] snapshot() {
-            return new String[] {cause, String.join("\n", tail)};
+        synchronized TailSnapshot snapshot() {
+            return new TailSnapshot(cause, llamaLoadError, String.join("\n", tail));
         }
+    }
+
+    static String extractLlamaModelLoadDetail(String line) {
+        return extractLlamaModelLoadDetailFromPlain(stripAnsi(line)
+                .stripTrailing());
+    }
+
+    static String extractLlamaModelLoadDetailFromPlain(String plain) {
+        int prefixIdx = plain.lastIndexOf(LLAMA_MODEL_LOAD_PREFIX);
+        if (prefixIdx < 0) {
+            return null;
+        }
+        for (int braceIdx = plain.indexOf('{');
+             braceIdx >= 0 && braceIdx < prefixIdx;
+             braceIdx = plain.indexOf('{', braceIdx + 1)) {
+            try {
+                Object parsed = Json.parse(plain.substring(braceIdx));
+                if (parsed instanceof Map<?, ?> map && map.get("detail") instanceof String detail && detail.contains(LLAMA_MODEL_LOAD_PREFIX)) {
+                    String last = null;
+                    for (String l : detail.split("\\R")) {
+                        String d = extractLlamaModelLoadDetailInline(l);
+                        if (d != null) {
+                            last = d;
+                        }
+                    }
+                    if (last != null) {
+                        return last;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // Not valid standalone JSON at this brace.
+            }
+        }
+        String after = plain.substring(prefixIdx + LLAMA_MODEL_LOAD_PREFIX.length());
+        String raw = after;
+        if (plain.substring(0, prefixIdx).contains("{\"")) {
+            int cut = after.length();
+            int n = after.indexOf("\\n");
+            if (n >= 0 && n < cut) {
+                cut = n;
+            }
+            int r = after.indexOf("\\r");
+            if (r >= 0 && r < cut) {
+                cut = r;
+            }
+            raw = after.substring(0, cut);
+        }
+        String detail = raw.strip();
+        return detail.isEmpty() ? null : truncateChars(detail, CAUSE_MAX_CHARS);
+    }
+
+    private static String extractLlamaModelLoadDetailInline(String line) {
+        String plain = stripAnsi(line);
+        int idx = plain.lastIndexOf(LLAMA_MODEL_LOAD_PREFIX);
+        if (idx < 0) {
+            return null;
+        }
+        String detail = plain.substring(idx + LLAMA_MODEL_LOAD_PREFIX.length()).strip();
+        return detail.isEmpty() ? null : truncateChars(detail, CAUSE_MAX_CHARS);
+    }
+
+    private static String extractLlamaModelLoadDetailFromText(String text) {
+        if (text == null) {
+            return null;
+        }
+        String last = null;
+        for (String l : text.split("\\R")) {
+            String d = extractLlamaModelLoadDetail(l);
+            if (d != null) {
+                last = d;
+            }
+        }
+        return last;
+    }
+
+    private static boolean isOutdatedLlamaCppError(String detail) {
+        String lower = detail.toLowerCase(Locale.ROOT);
+        return lower.contains("unknown pre-tokenizer type")
+                || lower.contains("unknown model architecture")
+                || lower.contains("unknown tokenizer type")
+                || lower.contains("unknown model type")
+                || lower.contains("unsupported gguf version");
+    }
+
+    static StartError formatStartupFailure(String repoId, StartError err, TailSnapshot snapshot,
+            boolean shuttingDown) {
+        String tail = redactKeyMaterial(snapshot.tail());
+        boolean isAbort = shuttingDown || isShuttingDownAbort(err) || isStopRequestedAbort(err);
+        String llamaDetail = snapshot.llamaLoadError() != null ? snapshot.llamaLoadError() : extractLlamaModelLoadDetailFromText(err.getMessage());
+        if (!isAbort && llamaDetail != null && isOutdatedLlamaCppError(llamaDetail)) {
+            String detail = redactKeyMaterial(llamaDetail);
+            String headline = "Unsloth's llama-server does not support model " + repoId + " (" + detail + ") — " + UPDATE_HINT;
+            return new StartError(tail.isEmpty() ? headline : headline + "\nserver output tail:\n" + tail, true);
+        }
+        if (tail.isEmpty()) {
+            return err;
+        }
+        String causeText = isAbort
+                ? snapshot.cause()
+                : (llamaDetail != null ? LLAMA_MODEL_LOAD_PREFIX + " " + llamaDetail : snapshot.cause());
+        String cause = causeText == null ? "" : "\ncause: " + redactKeyMaterial(causeText);
+        return new StartError(err.getMessage() + cause + "\nserver output tail:\n" + tail, err.invalidInput);
     }
 
     // ---- HTTP -----------------------------------------------------------------------------------
@@ -974,13 +1090,8 @@ final class UnslothServers {
                             Thread.currentThread().interrupt();
                         }
                     }
-                    String[] snap = failed.output.snapshot();
-                    String tail = redactKeyMaterial(snap[1]);
-                    if (tail.isEmpty()) {
-                        throw f.error;
-                    }
-                    String cause = snap[0] == null ? "" : "\ncause: " + redactKeyMaterial(snap[0]);
-                    throw new StartError(f.error.display() + cause + "\nserver output tail:\n" + tail, false);
+                    TailSnapshot snap = failed.output.snapshot();
+                    throw formatStartupFailure(repoId, f.error, snap, isShuttingDown());
                 }
             } finally {
                 state.unlock();

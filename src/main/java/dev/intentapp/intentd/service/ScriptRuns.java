@@ -26,7 +26,7 @@ import java.util.Set;
 final class ScriptRuns {
     private ScriptRuns() {}
 
-    static final List<String> SCRUBBED_ENV_VARS = List.of("npm_config_prefix");
+    static final List<String> SCRUBBED_ENV_VARS = List.of("npm_config_prefix", "XPC_FLAGS");
     static final List<String> GIT_IDENTITY_ENV_VARS = List.of("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL");
     static final String OUTPUT_TAIL_TRUNCATED_NOTE = "older output omitted to fit the reply size limit";
 

@@ -70,6 +70,96 @@ final class PendingInput {
         return out;
     }
 
+    /**
+     * {@code ws.app.question.list} (#4106): caller's pending questions (queued
+     * + shown).
+     */
+    @SuppressWarnings("unchecked")
+    Map<String, Object> listQuestions(String caller) {
+        if (caller == null) {
+            throw new HostError("ws.app.question.list is only available from a live agent turn");
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        var md = metadata(caller);
+        if (md != null
+                && md.get("pendingQuestionsMessageId") instanceof String pending
+                && !pending.isEmpty()
+                && !pending.equals(md.get("dismissedQuestionsMessageId"))) {
+            Object content = contentOf(caller, pending);
+            if (content instanceof List<?> blocks) {
+                for (Object b : blocks) {
+                    if (b instanceof Map<?, ?> bm
+                            && "resource".equals(bm.get("type"))
+                            && bm.get("resource") instanceof Map<?, ?> res
+                            && QUESTION_MIME.equals(res.get("mimeType"))
+                            && res.get("text") instanceof String text) {
+                        var entry = new LinkedHashMap<String, Object>();
+                        try {
+                            if (Json.parse(text) instanceof Map<?, ?> parsed) {
+                                entry.putAll((Map<String, Object>) parsed);
+                            }
+                        } catch (RuntimeException ignored) {
+                            // keep empty base
+                        }
+                        entry.put("state", "shown");
+                        out.add(entry);
+                    }
+                }
+            }
+        }
+        for (var att : attachments.listByMime(caller, QUESTION_MIME)) {
+            var entry = new LinkedHashMap<String, Object>();
+            try {
+                if (Json.parse(att.text()) instanceof Map<?, ?> parsed) {
+                    entry.putAll((Map<String, Object>) parsed);
+                }
+            } catch (RuntimeException ignored) {
+                // keep empty base
+            }
+            entry.put("state", "queued");
+            out.add(entry);
+        }
+        return Map.of("questions", out);
+    }
+
+    /**
+     * {@code ws.app.question.dismiss} (#4106): withdraw caller's queued and
+     * shown questions.
+     */
+    Map<String, Object> dismissOwnQuestions(String ws, String caller) {
+        if (caller == null) {
+            throw new HostError("ws.app.question.dismiss is only available from a live agent turn");
+        }
+        int droppedQueued = attachments.removeByMime(caller, QUESTION_MIME);
+        int dismissedShown = 0;
+        var md = metadata(caller);
+        if (md != null
+                && md.get("pendingQuestionsMessageId") instanceof String pending
+                && !pending.isEmpty()
+                && !pending.equals(md.get("dismissedQuestionsMessageId"))) {
+            int count = questionBlockCount(contentOf(caller, pending));
+            boolean wrote = editAnnounced(
+                    ws,
+                    caller,
+                    cur -> {
+                        if (!pending.equals(cur.get("pendingQuestionsMessageId")) || pending.equals(cur.get("dismissedQuestionsMessageId"))) {
+                            return null;
+                        }
+                        var data = new LinkedHashMap<String, Object>();
+                        data.put("dismissedQuestionsMessageId", pending);
+                        data.put("pendingQuestionsMessageId", pending);
+                        return Map.entry(Map.of("dismissedQuestionsMessageId", pending), data);
+                    });
+            if (wrote) {
+                dismissedShown = count;
+            }
+        }
+        var res = new LinkedHashMap<String, Object>();
+        res.put("ok", true);
+        res.put("dismissedCount", (long) (droppedQueued + dismissedShown));
+        return res;
+    }
+
     static Map<String, Object> validateQuestion(Object question) {
         if (!(question instanceof Map<?, ?> q)) {
             throw new HostError("`question` is required and must be an object: { header, question, options, explanation?, multiSelect? }");

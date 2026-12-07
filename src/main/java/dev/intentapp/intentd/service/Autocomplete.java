@@ -8,6 +8,7 @@ import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -300,7 +301,74 @@ final class Autocomplete {
                 return trimStart(rest);
             }
         }
+        return stripTrailingEcho(text, reply);
+    }
+
+    /**
+     * Drop the longest run of whole words at the start of {@code reply} that
+     * repeats the last words of {@code text}, case-insensitively (#4129).
+     */
+    static String stripTrailingEcho(String text, String reply) {
+        var draft = new ArrayList<String>();
+        for (int[] span : wordSpans(text, Integer.MAX_VALUE)) {
+            draft.add(text.substring(span[0], span[1]));
+        }
+        var words = wordSpans(reply, draft.size());
+        boolean endsWs = !text.isEmpty() && Plugins.rustWhitespace(text.codePointBefore(text.length()));
+        boolean startsWs = !reply.isEmpty() && Plugins.rustWhitespace(reply.codePointAt(0));
+        boolean midWord = !endsWs && !startsWs;
+        int minCount = midWord ? 2 : 1;
+        for (int count = words.size();
+             count >= minCount;
+             count--) {
+            int tailStart = draft.size() - count;
+            boolean headRepeats = true;
+            for (int j = 0; j < count - 1; j++) {
+                int[] span = words.get(j);
+                if (!eqCi(draft.get(tailStart + j), reply.substring(span[0], span[1]))) {
+                    headRepeats = false;
+                    break;
+                }
+            }
+            if (!headRepeats) {
+                continue;
+            }
+            String lastDraft = draft.get(draft.size() - 1);
+            int[] lastSpan = words.get(count - 1);
+            String punct = stripPrefixCi(reply.substring(lastSpan[0], lastSpan[1]), lastDraft);
+            if (punct != null && punct.codePoints().noneMatch(Character::isLetterOrDigit)) {
+                return reply.substring(lastSpan[1] - punct.length());
+            }
+        }
         return reply;
+    }
+
+    private static List<int[]> wordSpans(String s, int max) {
+        var spans = new ArrayList<int[]>();
+        int start = -1;
+        for (int i = 0; i < s.length(); ) {
+            if (spans.size() == max) {
+                break;
+            }
+            int cp = s.codePointAt(i);
+            boolean ws = Plugins.rustWhitespace(cp);
+            if (ws && start >= 0) {
+                spans.add(new int[] {start, i});
+                start = -1;
+            } else if (!ws && start < 0) {
+                start = i;
+            }
+            i += Character.charCount(cp);
+        }
+        if (start >= 0 && spans.size() < max) {
+            spans.add(new int[] {start, s.length()});
+        }
+        return spans;
+    }
+
+    private static boolean eqCi(String a, String b) {
+        String rest = stripPrefixCi(a, b);
+        return rest != null && rest.isEmpty();
     }
 
     private static String stripPrefixCi(String reply, String prefix) {

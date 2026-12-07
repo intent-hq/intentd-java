@@ -1156,10 +1156,10 @@ final class AgentRuntime {
     }
 
     /**
-     * {@code split_turn_for_steer}: before a steer, the running turn persists
-     * its output so far as its own assistant row and continues in a new one,
-     * so the steered user row lands between them. Skipped (one row) while a
-     * tool call or a proposal is open: a staged block would move.
+     * {@code split_turn_for_steer} (#4086): before a steer, the running turn
+     * persists its finished blocks as its own assistant row and carries only
+     * still-open tool calls (and proposals) into the new row, so work finished
+     * between two steers stays above the steered message.
      */
     void splitTurnForSteer(String agentId) {
         Live l = live.get(agentId);
@@ -1172,10 +1172,7 @@ final class AgentRuntime {
         String rowId;
         String segmentStart;
         synchronized (t) {
-            if (t.aborted
-                    || l.transcript != t
-                    || !t.openToolCalls.isEmpty()
-                    || !t.proposalIndex.isEmpty()) {
+            if (t.aborted || l.transcript != t) {
                 return;
             }
             publishHeldText(s, t);
@@ -1183,14 +1180,65 @@ final class AgentRuntime {
             if (t.blocks.isEmpty()) {
                 return;
             }
-            blocks = new ArrayList<>(t.blocks);
+            var movedIndices = new HashSet<Integer>();
+            for (String callId : t.openToolCalls) {
+                Integer ui = t.toolUse.get(callId);
+                if (ui != null) {
+                    movedIndices.add(ui);
+                }
+                Integer ri = t.toolResult.get(callId);
+                if (ri != null) {
+                    movedIndices.add(ri);
+                }
+            }
+            movedIndices.addAll(t.proposalIndex.values());
+            var kept = new ArrayList<Map<String, Object>>();
+            var carried = new ArrayList<Map<String, Object>>();
+            var newIndexByOld = new HashMap<Integer, Integer>();
+            for (int i = 0; i < t.blocks.size(); i++) {
+                if (movedIndices.contains(i)) {
+                    newIndexByOld.put(i, carried.size());
+                    carried.add(t.blocks.get(i));
+                } else {
+                    kept.add(t.blocks.get(i));
+                }
+            }
+            if (kept.isEmpty()) {
+                return;
+            }
+            blocks = kept;
             rowId = t.messageId;
             segmentStart = t.startedAt;
             t.messageId = EventBus.uuidV7();
             t.blocks.clear();
+            t.blocks.addAll(carried);
+            var nextToolUse = new LinkedHashMap<String, Integer>();
+            for (var e : t.toolUse.entrySet()) {
+                Integer ni = newIndexByOld.get(e.getValue());
+                if (ni != null) {
+                    nextToolUse.put(e.getKey(), ni);
+                }
+            }
             t.toolUse.clear();
+            t.toolUse.putAll(nextToolUse);
+            var nextToolResult = new LinkedHashMap<String, Integer>();
+            for (var e : t.toolResult.entrySet()) {
+                Integer ni = newIndexByOld.get(e.getValue());
+                if (ni != null) {
+                    nextToolResult.put(e.getKey(), ni);
+                }
+            }
             t.toolResult.clear();
+            t.toolResult.putAll(nextToolResult);
+            var nextProposals = new LinkedHashMap<String, Integer>();
+            for (var e : t.proposalIndex.entrySet()) {
+                Integer ni = newIndexByOld.get(e.getValue());
+                if (ni != null) {
+                    nextProposals.put(e.getKey(), ni);
+                }
+            }
             t.proposalIndex.clear();
+            t.proposalIndex.putAll(nextProposals);
             t.startedAt = Ids.now();
         }
         String ended = Ids.now();
@@ -1881,6 +1929,10 @@ final class AgentRuntime {
             return null;
         }
         assembled.appendTo(Tag.intent("provider-note", "Provider note"), SystemPrompt.withProviderNote(assembled.prompt, s.provider == null ? "" : s.provider));
+        boolean isRemote = host != null && host.placed(s.id);
+        if (isRemote && !SystemPrompt.CHIEF_WORKSPACE_ID.equals(s.workspaceId) && !host.worksInWorkspaceHome(s.workspaceId, s.id)) {
+            assembled.appendTo(Tag.intent("remote-files", "Remote files notice"), assembled.prompt + "\n\n" + REMOTE_FILES_NOTICE);
+        }
         String prompt = assembled.prompt;
         String stored = prompt;
         // The per-section breakdown (3.10 and 3.12 on), stored in the same write as the prompt it describes.
@@ -2268,6 +2320,7 @@ final class AgentRuntime {
             mockArgv.add(mcp.configFile().toString());
         }
         var pb = new ProcessBuilder(Workloads.wrap(Kind.AGENT, mockArgv)).directory(cwd.toFile());
+        pb.environment().remove("XPC_FLAGS");
         injectGitCredential(pb.environment(), cwd);
         // The agent's private temp folder (agent_tmp.rs): TMPDIR, TMP and TEMP no other agent shares.
         Held mockTmp = AgentTmp.hold(s.id);
@@ -2380,7 +2433,25 @@ final class AgentRuntime {
         default String machineName(String agentId) {
             return "its machine";
         }
+
+        /**
+         * Whether this remote agent works in the workspace home's own checkout
+         * (#4160).
+         */
+        default boolean worksInWorkspaceHome(String workspaceId, String agentId) {
+            return false;
+        }
     }
+
+    static final String REMOTE_FILES_NOTICE = "## Files on this machine\n\n"
+            + "You run on another machine. The user's app reads workspace files from the workspace's "
+            + "own checkout, not from yours, and your changes reach it only as git refs. This replaces "
+            + "the guidance above on app file links and media embeds for files you create or change: "
+            + "`intent://local/file/...` links to them do not open in the app, or open an older "
+            + "version, and media shows \"Media could not load.\" To show an image or video, upload it "
+            + "with `ws.note.saveAsset({ data, mimeType, originalName? })` and embed the returned `url`. "
+            + "Put text the user must read in a note or in chat. The user cannot open other files you "
+            + "make, such as PDFs, from the app.";
 
     volatile RemoteHost remoteHost;
 
@@ -2515,6 +2586,7 @@ final class AgentRuntime {
         var pb = new ProcessBuilder(Workloads.wrap(Kind.AGENT, argv)).directory(launch.processCwd.toFile());
         pb.environment().clear();
         pb.environment().putAll(launch.env);
+        pb.environment().remove("XPC_FLAGS");
         injectGitCredential(pb.environment(), cwd);
         Held tmp = AgentTmp.hold(s.id);
         AgentTmp.apply(pb.environment(), tmp);
@@ -5840,20 +5912,50 @@ final class AgentRuntime {
 
     /**
      * {@code context_usages}: the latest ACP {@code usage_update} {@code
-     * used} / {@code size} per agent, never persisted.
+     * used} / {@code size} per agent, persisted in {@code agent_context_usage}
+     * (migration 0214, #4151/#4191) so it survives daemon restarts.
      */
     private final Map<String, Map<String, Object>> contextUsages = new ConcurrentHashMap<>();
 
     void recordContextUsage(String agentId, long used, long size) {
+        String now = Ids.now();
         var m = new LinkedHashMap<String, Object>();
         m.put("used", used);
         m.put("size", size);
-        m.put("updatedAt", Ids.now());
+        m.put("updatedAt", now);
         contextUsages.put(agentId, m);
+        try {
+            store.tx(db -> store.exec(db, "INSERT INTO agent_context_usage (agent_id, used, size, updated_at, compactable) VALUES (?, ?, ?, ?, 0) " + "ON CONFLICT(agent_id) DO UPDATE SET used = excluded.used, size = excluded.size, updated_at = excluded.updated_at",
+                    agentId, used, size, now));
+        } catch (RuntimeException ignored) {
+            // Best-effort persistence (e.g. if agent row was deleted concurrently).
+        }
     }
 
     Map<String, Object> contextUsageFor(String agentId) {
-        return contextUsages.get(agentId);
+        Map<String, Object> cached = contextUsages.get(agentId);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            var rows = store.tx(db -> store.rows(db, "SELECT used, size, updated_at FROM agent_context_usage WHERE agent_id = ?", agentId));
+            if (!rows.isEmpty()) {
+                var r = rows.getFirst();
+                if (r.get("used") instanceof Number u && r.get("size") instanceof Number sz) {
+                    var m = new LinkedHashMap<String, Object>();
+                    m.put("used", u.longValue());
+                    m.put("size", sz.longValue());
+                    if (r.get("updated_at") instanceof String ts) {
+                        m.put("updatedAt", ts);
+                    }
+                    contextUsages.put(agentId, m);
+                    return m;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through to null.
+        }
+        return null;
     }
 
     /** Stops one agent's process (delete / retire). */

@@ -94,6 +94,8 @@ final class RemoteRouting {
             "terminal.readOutput",
             "search.workspace",
             "app.question.ask",
+            "app.question.list",
+            "app.question.dismiss",
             "secret.request",
             "secret.list",
             "secret.forget");
