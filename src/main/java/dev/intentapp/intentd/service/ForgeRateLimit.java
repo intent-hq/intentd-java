@@ -6,6 +6,8 @@ import java.time.temporal.ChronoUnit;
 import java.util.Map;
 import java.util.logging.Logger;
 
+import dev.intentapp.intentd.store.Store;
+
 /**
  * The global forge rate-limit pause for the PR monitor sweep (intentd {@code
  * rate_limit.rs} {@code RateLimitGate}, monorepo#2961): the first
@@ -40,6 +42,24 @@ final class ForgeRateLimit {
     static final String PAUSE_MARKER = "rate limited; PR monitor polling paused";
 
     static final ForgeRateLimit GATE = new ForgeRateLimit();
+
+    /**
+     * Persist or read shared forge-call budget state in the {@code forge_budget}
+     * table (migration 0216, intentd #4189).
+     */
+    static void persistBudgetPause(Store store, String forgeKey, Long pausedUntilMs,
+            boolean earlyLift) {
+        if (store == null || forgeKey == null || forgeKey.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        try {
+            store.tx(db -> store.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, paused_until, pause_early_lift, updated_at) " + "VALUES (?, 0.0, ?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET paused_until = excluded.paused_until, " + "pause_early_lift = excluded.pause_early_lift, updated_at = excluded.updated_at",
+                    forgeKey, now, pausedUntilMs, earlyLift ? 1 : 0, now));
+        } catch (RuntimeException ignored) {
+            // Best-effort store sync.
+        }
+    }
 
     /** {@code RateLimitStatus}: the core window as the forge reports it. */
     record Status(Long remaining, Long limit, Long resetUnix) {}

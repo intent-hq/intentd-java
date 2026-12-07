@@ -1081,12 +1081,32 @@ public final class ModelCatalog {
             return staticResponse(providerId, "no dynamic model discovery for provider '" + providerId + "'");
         }
         Resolved r;
+        ClaudeAccountModels claudeCheck = "claude-code".equals(providerId) ? ClaudeAccountModels.fromEnv(System::getenv) : null;
+        if (claudeCheck != null && force) {
+            try {
+                if (claudeCheck.clearStale(nowMs())) {
+                    LOG.info("cleared Claude Code's stale saved account models before the refresh");
+                }
+            } catch (IOException e) {
+                LOG.warning("could not clear Claude Code's stale saved account models: " + e.getMessage());
+            }
+        }
         if (isInstalledCli(providerId)) {
             r = resolveInstalled(providerId, force);
         } else {
             String key = versionKey(source);
             r = resolveWithCache(providerId, key, force, nowMs(),
                     () -> fetch(providerId));
+        }
+        if (claudeCheck != null
+                && r.warning() == null
+                && r.models() != null
+                && !r.models().isEmpty()) {
+            String w = claudeCheck.warning(nowMs());
+            if (w != null) {
+                r = new Resolved(r.models(), r.stale(), w,
+                        r.warningKind());
+            }
         }
         Map<String, Object> out;
         if (r.models() != null) {

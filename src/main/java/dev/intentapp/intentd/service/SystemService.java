@@ -294,6 +294,8 @@ public final class SystemService {
                 "sessionImport",
                 "conversationGoal",
                 "agentSteer",
+                "agentCompact",
+                "agentHandOff",
                 "scriptOutputCursor")) {
             capabilities.put(k, 1L);
         }
@@ -320,6 +322,9 @@ public final class SystemService {
         capabilities.put("remoteScripts", 1L);
         capabilities.put("remoteAgentSkills", 1L);
         capabilities.put("remoteSetupRetry", 1L);
+        if (!DaemonMode.orchestrator()) {
+            capabilities.put("providerAuthFlow", 1L);
+        }
         if (DaemonMode.orchestrator()) {
             // Only an orchestrator keeps workspaces' files on homes.
             capabilities.put("workspaceHomes", 1L);

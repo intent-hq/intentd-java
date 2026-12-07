@@ -101,6 +101,7 @@ public final class Preludes {
             fragments.add(p("mcp", "PRELUDE"));
         }
         fragments.add(p("file", "PRELUDE"));
+        fragments.add("if (ws.file) { ws.file.publish = (pathOrOpts, opts) => { const args = typeof pathOrOpts === 'string' ? Object.assign({}, opts || {}, { path: pathOrOpts }) : (pathOrOpts || {}); return __call('file.publish', args); }; }");
         fragments.add(p("app_library", "PRELUDE"));
         fragments.add(app(f));
         return String.join("\n", fragments) + "\n";

@@ -244,15 +244,46 @@ public final class AssetService {
         int dot = assetId.lastIndexOf('.');
         String ext = dot < 0 ? "" : assetId.substring(dot + 1).toLowerCase(Locale.ROOT);
         return switch (ext) {
+            case "", "png" -> "image/png";
             case "jpg", "jpeg" -> "image/jpeg";
             case "gif" -> "image/gif";
             case "webp" -> "image/webp";
             case "svg" -> "image/svg+xml";
             case "bmp" -> "image/bmp";
-            case "tiff" -> "image/tiff";
+            case "tiff", "tif" -> "image/tiff";
+            case "ico" -> "image/x-icon";
+            case "avif" -> "image/avif";
             case "mp4" -> "video/mp4";
             case "webm" -> "video/webm";
-            default -> "image/png";
+            case "mov" -> "video/quicktime";
+            case "mkv" -> "video/x-matroska";
+            case "mp3" -> "audio/mpeg";
+            case "wav" -> "audio/wav";
+            case "ogg" -> "audio/ogg";
+            case "m4a" -> "audio/mp4";
+            case "flac" -> "audio/flac";
+            case "pdf" -> "application/pdf";
+            case "md", "markdown" -> "text/markdown";
+            case "txt", "log" -> "text/plain";
+            case "csv" -> "text/csv";
+            case "tsv" -> "text/tab-separated-values";
+            case "html", "htm" -> "text/html";
+            case "json" -> "application/json";
+            case "xml" -> "application/xml";
+            case "doc" -> "application/msword";
+            case "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "xls" -> "application/vnd.ms-excel";
+            case "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+            case "ppt" -> "application/vnd.ms-powerpoint";
+            case "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+            case "rtf" -> "application/rtf";
+            case "epub" -> "application/epub+zip";
+            case "zip" -> "application/zip";
+            case "gz", "tgz" -> "application/gzip";
+            case "tar" -> "application/x-tar";
+            case "7z" -> "application/x-7z-compressed";
+            case "wasm" -> "application/wasm";
+            default -> "application/octet-stream";
         };
     }
 

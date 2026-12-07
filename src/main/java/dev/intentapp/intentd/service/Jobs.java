@@ -278,6 +278,17 @@ public final class Jobs {
     }
 
     /**
+     * {@code wake_job} (#4181): pull a scheduled keyed job forward to {@code
+     * dueAtMs}, recording {@code wake_due_at} when a run is in flight so
+     * finishJob keeps the wake.
+     */
+    synchronized boolean wakeJob(String kind, String key, long dueAtMs) {
+        int n = store.tx(db -> store.exec(db, "UPDATE job SET " + "due_at = CASE WHEN last_started_at IS NOT NULL AND last_finished_at IS NULL THEN due_at ELSE MIN(due_at, ?) END, " + "wake_due_at = CASE WHEN last_started_at IS NOT NULL AND last_finished_at IS NULL THEN MIN(COALESCE(wake_due_at, ?), ?) ELSE wake_due_at END " + "WHERE kind = ? AND job_key = ? AND state = 'scheduled'",
+                dueAtMs, dueAtMs, dueAtMs, kind, key));
+        return n > 0;
+    }
+
+    /**
      * {@code next_job_due_in}: ms until the next scheduled job of {@code kinds}
      * (0 when due), or null.
      */
@@ -299,7 +310,7 @@ public final class Jobs {
         var rows = store.tx(
                 db -> store.rows(
                         db,
-                        "UPDATE job SET attempt = attempt + 1, last_started_at = ?, last_token = ?, last_lease_id = ?, " + "last_finished_at = NULL, due_at = ? WHERE kind = ? AND job_key = ? AND state = 'scheduled' AND due_at <= ? " + "RETURNING period_ms, attempt, payload",
+                        "UPDATE job SET attempt = attempt + 1, last_started_at = ?, last_token = ?, last_lease_id = ?, " + "last_finished_at = NULL, wake_due_at = NULL, due_at = ? " + "WHERE kind = ? AND job_key = ? AND state = 'scheduled' AND due_at <= ? " + "RETURNING period_ms, attempt, payload",
                         now,
                         lease.token(),
                         lease.id(),
@@ -344,11 +355,14 @@ public final class Jobs {
         String run = "kind = ? AND job_key = ? AND last_token = ? AND last_lease_id = ? AND last_finished_at IS NULL AND state = 'scheduled'";
         int matched = store.tx(db -> switch (result.type()) {
             case "done" -> {
+                Long next = result.nextMs() == null ? null : clampDelay(result.nextMs());
                 int periodic = store.exec(
                         db,
-                        "UPDATE job SET due_at = ? + COALESCE(?, period_ms), attempt = 0, last_error = NULL, last_finished_at = ? WHERE " + run + " AND period_ms IS NOT NULL",
+                        "UPDATE job SET due_at = CASE WHEN wake_due_at IS NOT NULL THEN MIN(? + COALESCE(?, period_ms), wake_due_at) " + "ELSE ? + COALESCE(?, period_ms) END, wake_due_at = NULL, attempt = 0, last_error = NULL, last_finished_at = ? " + "WHERE " + run + " AND period_ms IS NOT NULL",
                         now,
-                        result.nextMs() == null ? null : clampDelay(result.nextMs()),
+                        next,
+                        now,
+                        next,
                         now,
                         lease.kind(),
                         lease.key(),

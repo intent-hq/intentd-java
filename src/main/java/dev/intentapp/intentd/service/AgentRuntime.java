@@ -57,6 +57,7 @@ import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AcpConnection.Incoming;
+import dev.intentapp.intentd.service.AcpMapping.AvailableCommands;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
 import dev.intentapp.intentd.service.AcpMapping.Mapped;
 import dev.intentapp.intentd.service.AcpMapping.Notice;
@@ -4070,6 +4071,7 @@ final class AgentRuntime {
                     t.usageCost = new Cost(u.costAmount(), u.costCurrency());
                 }
             }
+            case AvailableCommands ac -> recordCompactable(s.workspaceId, s.id, ac.compactable());
             case Notice n -> {
                 // diagnostics only
             }
@@ -5916,6 +5918,78 @@ final class AgentRuntime {
      * (migration 0214, #4151/#4191) so it survives daemon restarts.
      */
     private final Map<String, Map<String, Object>> contextUsages = new ConcurrentHashMap<>();
+
+    private final Map<String, Boolean> compactables = new ConcurrentHashMap<>();
+
+    void recordCompactable(String workspaceId, String agentId, boolean compactable) {
+        Boolean prev = compactables.put(agentId, compactable);
+        try {
+            store.tx(db -> store.exec(db, "INSERT INTO agent_context_usage (agent_id, compactable) VALUES (?, ?) " + "ON CONFLICT(agent_id) DO UPDATE SET compactable = excluded.compactable", agentId,
+                    compactable ? 1 : 0));
+        } catch (RuntimeException ignored) {
+            // Best-effort persistence.
+        }
+        if (prev == null || prev != compactable) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("agentId", agentId);
+            data.put("compactable", compactable);
+            events.publishAgent("agent:updated", workspaceId, agentId, data);
+        }
+    }
+
+    boolean compactableFor(String agentId) {
+        Boolean cached = compactables.get(agentId);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            var rows = store.tx(db -> store.rows(db, "SELECT compactable FROM agent_context_usage WHERE agent_id = ?", agentId));
+            if (!rows.isEmpty() && rows.getFirst().get("compactable") instanceof Number n) {
+                boolean v = n.intValue() != 0;
+                compactables.put(agentId, v);
+                return v;
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through.
+        }
+        return false;
+    }
+
+    /** Exact known prompt-cache TTL in ms, or null when unknown (#4151, #4191). */
+    static Long promptCacheLifetimeMs(String provider) {
+        if (provider == null) {
+            return null;
+        }
+        String base = provider.contains("@") ? provider.substring(0, provider.indexOf('@')) : provider;
+        if ("claude-code".equals(base)) {
+            return 60L * 60_000L;
+        }
+        return null;
+    }
+
+    Map<String, Object> contextUsageFor(String agentId, String provider) {
+        Map<String, Object> raw = contextUsageFor(agentId);
+        if (raw == null) {
+            return null;
+        }
+        Long ttlMs = promptCacheLifetimeMs(provider);
+        if (ttlMs == null) {
+            return raw;
+        }
+        var out = new LinkedHashMap<String, Object>(raw);
+        out.put("cacheLifetimeMs", ttlMs);
+        if (raw.get("updatedAt") instanceof String ts) {
+            try {
+                out.put("cacheExpiresAt",
+                        Instant.parse(ts)
+                                .plusMillis(ttlMs)
+                                .toString());
+            } catch (RuntimeException ignored) {
+                // Omit expiresAt if timestamp unparseable.
+            }
+        }
+        return out;
+    }
 
     void recordContextUsage(String agentId, long used, long size) {
         String now = Ids.now();

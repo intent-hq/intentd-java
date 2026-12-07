@@ -9,6 +9,7 @@ import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse.BodyHandlers;
@@ -72,6 +73,10 @@ final class UnslothServers {
     static final String UPDATE_HINT = "update Unsloth Studio and its bundled llama.cpp (`curl -fsSL https://unsloth.ai/install.sh | sh`, or `brew upgrade --cask unsloth` on macOS if installed via Homebrew) and retry";
     static final String LLAMA_MODEL_LOAD_PREFIX = "llama_model_load: error loading model:";
     static final String STOP_REQUESTED_ABORT = "unsloth server startup aborted: unsloth.stop was called";
+    static final String START_API_KEY_MARKER_ENV = "_UNSLOTH_START_API_KEY_MARKER";
+    static final String START_API_KEY_PREFIX = "UNSLOTH_START_API_KEY: ";
+    static final long DOWNLOAD_RATE_WINDOW_NANOS = Duration.ofSeconds(15).toNanos();
+    static final long DOWNLOAD_RATE_MIN_ELAPSED_NANOS = Duration.ofSeconds(1).toNanos();
     static final long FOOTPRINT_FACTOR = 3;
     static final Duration UNKNOWN_FOOTPRINT_TTL = Duration.ofSeconds(300);
     static final Duration IDLE_STOP_AFTER = Duration.ofMinutes(15);
@@ -530,11 +535,20 @@ final class UnslothServers {
         final ArrayDeque<String> tail = new ArrayDeque<>();
         String cause;
         String llamaLoadError;
+        volatile String earlyApiKey;
         boolean chained;
         boolean newTraceback;
 
         synchronized void push(String line) {
             String trimmed = stripAnsi(line).stripTrailing();
+            String trimmedBoth = trimmed.strip();
+            if (trimmedBoth.startsWith(START_API_KEY_PREFIX)) {
+                String k = trimmedBoth.substring(START_API_KEY_PREFIX.length()).strip();
+                if (k.startsWith("sk-") && k.chars().noneMatch(Character::isWhitespace)) {
+                    earlyApiKey = k;
+                }
+                return;
+            }
             String llamaDetail = extractLlamaModelLoadDetailFromPlain(trimmed);
             if (llamaDetail != null) {
                 llamaLoadError = llamaDetail;
@@ -847,6 +861,7 @@ final class UnslothServers {
     static final class Managed {
         final Process child;
         final String repoId;
+        String quant = "";
         Endpoint endpoint;
         final OutputCapture output = new OutputCapture();
         final long startedAt = System.nanoTime();
@@ -864,6 +879,156 @@ final class UnslothServers {
 
         Long pid() {
             return child == null ? null : child.pid();
+        }
+    }
+
+    /**
+     * Live model download progress poller ({@code DownloadProgressPoller}, #4175):
+     * queries {@code /api/hub/gguf-download-progress} (or {@code /api/models/...}
+     * on 404) and formats percentage, total size and 15 s sliding-window rate.
+     */
+    static final class DownloadProgressPoller {
+        private final String repoId;
+        private final String quant;
+        private final ArrayDeque<long[]> samples = new ArrayDeque<>();
+        private String prefix = "/api/hub";
+        private boolean httpDisabled;
+        private long lastExpected;
+        private boolean sawDownload;
+        private boolean announcedLoading;
+        private String lastEmitted;
+
+        DownloadProgressPoller(String repoId, String quant) {
+            this.repoId = repoId;
+            this.quant = quant == null ? "" : quant;
+        }
+
+        boolean hasProgress() {
+            return sawDownload || lastEmitted != null;
+        }
+
+        boolean poll(int port, String apiKey, StatusCallback status) {
+            if (httpDisabled || apiKey == null || apiKey.isEmpty()) {
+                return false;
+            }
+            try {
+                String encRepo = URLEncoder.encode(repoId, StandardCharsets.UTF_8);
+                String path = quant.isEmpty() ? prefix + "/download-progress?repo_id=" + encRepo : prefix + "/gguf-download-progress?repo_id=" + encRepo + "&quant=" + URLEncoder.encode(quant, StandardCharsets.UTF_8);
+                var req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                        .timeout(PROBE_REQUEST_TIMEOUT)
+                        .header("Authorization", "Bearer " + apiKey)
+                        .GET()
+                        .build();
+                var resp = HTTP.send(req, BodyHandlers.ofString());
+                if (resp.statusCode() == 404 && prefix.equals("/api/hub")) {
+                    prefix = "/api/models";
+                    return false;
+                }
+                if (resp.statusCode() == 404 || resp.statusCode() == 401 || resp.statusCode() == 403) {
+                    httpDisabled = true;
+                    return false;
+                }
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                    return false;
+                }
+                if (!(Json.parse(resp.body()) instanceof Map<?, ?> m)) {
+                    return false;
+                }
+                long downloaded = m.get("downloaded_bytes") instanceof Number n ? n.longValue() : 0L;
+                long completed = m.get("completed_bytes") instanceof Number n ? n.longValue() : 0L;
+                long expected = Math.max(lastExpected, m.get("expected_bytes") instanceof Number n ? n.longValue() : 0L);
+                lastExpected = expected;
+                double progress = m.get("progress") instanceof Number n ? n.doubleValue() : 0.0;
+                boolean completeOnDisk = Boolean.TRUE.equals(m.get("complete_on_disk"));
+                String msg = recordReading(downloaded, completed, expected, progress, completeOnDisk,
+                        System.nanoTime());
+                if (msg != null && !msg.equals(lastEmitted)) {
+                    lastEmitted = msg;
+                    status.accept(Level.INFO, msg);
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Best-effort progress only; never fail startup.
+            }
+            return false;
+        }
+
+        private String recordReading(long downloaded, long completed, long expected,
+                double progress, boolean completeOnDisk, long nowNanos) {
+            boolean active = downloaded > 0 && !completeOnDisk && downloaded > completed;
+            if (!active) {
+                if (!sawDownload) {
+                    return null;
+                }
+                boolean finished = completeOnDisk
+                        || (downloaded > 0
+                                && completed >= downloaded
+                                && (expected == 0 || downloaded >= expected));
+                if (finished && !announcedLoading) {
+                    announcedLoading = true;
+                    return "Loading model " + repoId + "…";
+                }
+                return null;
+            }
+            sawDownload = true;
+            samples.addLast(new long[] {nowNanos, downloaded});
+            while (samples.size() > 2 && nowNanos - samples.peekFirst()[0] > DOWNLOAD_RATE_WINDOW_NANOS) {
+                samples.pollFirst();
+            }
+            String rate = null;
+            if (samples.size() >= 2) {
+                long[] first = samples.peekFirst();
+                long[] last = samples.peekLast();
+                long elapsed = last[0] - first[0];
+                long delta = last[1] - first[1];
+                if (elapsed >= DOWNLOAD_RATE_MIN_ELAPSED_NANOS && delta > 0) {
+                    double bps = delta / (elapsed / 1e9);
+                    if (Double.isFinite(bps) && bps > 0) {
+                        rate = formatBytes(Math.max(1L, Math.round(bps))) + "/s";
+                    }
+                }
+            }
+            Integer pct = null;
+            String totalSize = null;
+            if (expected > 0) {
+                double frac = Double.isFinite(progress) && progress > 0.0
+                        ? Math.min(1.0, Math.max(0.0, progress))
+                        : Math.min(0.99, Math.max(0.0, (double) downloaded / expected));
+                pct = (int) Math.min(100, Math.max(0, Math.floor(frac * 100.0)));
+                totalSize = formatBytes(expected);
+            }
+            if (pct != null && totalSize != null && rate != null) {
+                return "Downloading model "
+                        + repoId
+                        + "… "
+                        + pct
+                        + "% of "
+                        + totalSize
+                        + " ("
+                        + rate
+                        + ")";
+            }
+            if (pct != null && totalSize != null) {
+                return "Downloading model " + repoId + "… " + pct + "% of " + totalSize;
+            }
+            if (rate != null) {
+                return "Downloading model " + repoId + "… (" + rate + ")";
+            }
+            return "Downloading model " + repoId + "…";
+        }
+
+        static String formatBytes(long bytes) {
+            String[] units = {"B", "KB", "MB", "GB", "TB"};
+            if (bytes < 1024) {
+                return bytes + " B";
+            }
+            double val = bytes;
+            int u = 0;
+            while (val >= 1024.0 && u + 1 < units.length) {
+                val /= 1024.0;
+                u++;
+            }
+            return u <= 1 ? String.format(Locale.ROOT, "%.0f %s", val, units[u]) : String.format(Locale.ROOT, "%.1f %s", val, units[u]);
         }
     }
 
@@ -1127,6 +1292,7 @@ final class UnslothServers {
                     "--disable-tools", "-p", Integer.toString(port))));
             pb.directory(cwd.toFile());
             pb.redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
+            pb.environment().put(START_API_KEY_MARKER_ENV, "1");
             Process child;
             try {
                 child = pb.start();
@@ -1134,6 +1300,7 @@ final class UnslothServers {
                 throw new StartError("failed to spawn unsloth server: " + e.getMessage(), false);
             }
             var m = new Managed(child, repoId, port);
+            m.quant = quant;
             drain(child.getInputStream(), m.output);
             drain(child.getErrorStream(), m.output);
             LOG.info("spawned managed unsloth server " + repoId + " quant=" + quant + " port=" + port);
@@ -1182,14 +1349,20 @@ final class UnslothServers {
             phase = "minting";
             Endpoint ep = mintEndpoint(binary, repoId, m, status, config.mintTimeout);
             phase = "loading";
+            var poller = new DownloadProgressPoller(repoId, m.quant);
             long[] last = {System.nanoTime()};
-            WaitError ready = waitUntil(config.modelReadyTimeout, m, () -> {
-                if (System.nanoTime() - last[0] >= STATUS_UPDATE_INTERVAL.toNanos()) {
-                    last[0] = System.nanoTime();
-                    status.accept(Level.INFO, "Downloading/loading model " + repoId + "… (first use may take several minutes)");
-                }
-                return classifyProbe(probeStatus(url, ep.apiKey())) == Probe.READY;
-            });
+            WaitError ready = waitUntil(config.modelReadyTimeout, m,
+                    () -> {
+                        String apiKey = ep.apiKey() != null ? ep.apiKey() : m.output.earlyApiKey;
+                        boolean emitted = poller.poll(m.port, apiKey, status);
+                        if (emitted) {
+                            last[0] = System.nanoTime();
+                        } else if (!poller.hasProgress() && System.nanoTime() - last[0] >= STATUS_UPDATE_INTERVAL.toNanos()) {
+                            last[0] = System.nanoTime();
+                            status.accept(Level.INFO, "Downloading/loading model " + repoId + "… (first use may take several minutes)");
+                        }
+                        return classifyProbe(probeStatus(url, ep.apiKey())) == Probe.READY;
+                    });
             if (ready != null) {
                 throw switch (ready) {
                     case CHILD_EXITED -> new StartupFailure(new StartError("unsloth server exited while loading model " + repoId, false), false);

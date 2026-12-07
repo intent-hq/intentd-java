@@ -8,9 +8,11 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
@@ -4015,6 +4017,10 @@ final class AgentBindings implements Bindings {
                     throw new HostError(notFound ? "not found: " + e.getMessage() : errorText(e));
                 }
             }
+            case "publish" -> {
+                String relPath = reqStr(a, "path", "path is required");
+                return publishFile(relPath, optStr(a, "originalName"), optStr(a, "mimeType"));
+            }
             case "pull" -> {
                 String from = reqStr(a, "fromAgentId", "fromAgentId and path are required");
                 String path = reqStr(a, "path", "fromAgentId and path are required");
@@ -4032,6 +4038,78 @@ final class AgentBindings implements Bindings {
     }
 
     // ---- frame context ---------------------------------------------------------------------------
+
+    private Map<String, Object> publishFile(String relPath, String originalName, String mimeType) {
+        Path wsRoot = workspaceRoot();
+        if (wsRoot == null) {
+            throw new HostError("workspace has no folder");
+        }
+        Path root;
+        Path target;
+        try {
+            root = wsRoot.toRealPath();
+            Path raw = Path.of(relPath);
+            if (raw.isAbsolute()) {
+                throw new HostError("path must be relative to the workspace root");
+            }
+            target = root.resolve(raw).toRealPath();
+            if (!target.startsWith(root) || !Files.isRegularFile(target)) {
+                throw new HostError("file not found in workspace: " + relPath);
+            }
+            long size = Files.size(target);
+            if (size > 50L * 1024 * 1024) {
+                throw new HostError("file exceeds the 50 MiB publish limit");
+            }
+            byte[] bytes = Files.readAllBytes(target);
+            String fileName = originalName != null && !originalName.isBlank()
+                    ? originalName.strip()
+                    : target.getFileName().toString();
+            String mime = mimeType != null && !mimeType.isBlank()
+                    ? mimeType.strip()
+                    : AssetService.mimeFromExtension(fileName);
+            String b64 = Base64.getEncoder().encodeToString(bytes);
+            var sp = new LinkedHashMap<String, Object>();
+            sp.put("workspaceId", session.workspaceId);
+            sp.put("data", b64);
+            sp.put("mimeType", mime);
+            sp.put("originalName", fileName);
+            try {
+                @SuppressWarnings("unchecked")
+                var saved = (Map<String, Object>) rpc("note.saveAsset", sp);
+                var out = new LinkedHashMap<String, Object>(saved);
+                out.putIfAbsent("mimeType", mime);
+                out.putIfAbsent("sizeBytes", size);
+                out.putIfAbsent("originalName", fileName);
+                return out;
+            } catch (RpcException e) {
+                // Non-media general files (PDF, CSV, ZIP, etc.): write directly to workspace assets dir.
+                int dot = fileName.lastIndexOf('.');
+                String ext = dot > 0 && dot < fileName.length() - 1
+                        ? "." + fileName.substring(dot + 1)
+                                        .toLowerCase(Locale.ROOT)
+                                        .replaceAll("[^a-z0-9]", "")
+                        : ".bin";
+                String hash8 = String.format("%08x", Arrays.hashCode(bytes));
+                String assetId = AssetService.toBase36(System.currentTimeMillis()) + "-" + hash8 + ext;
+                Path assetsDir = root.resolve(".intent").resolve("assets");
+                Files.createDirectories(assetsDir);
+                Files.write(assetsDir.resolve(assetId), bytes);
+                var meta = new LinkedHashMap<String, Object>();
+                meta.put("mimeType", mime);
+                meta.put("originalName", fileName);
+                Files.writeString(assetsDir.resolve(assetId + ".meta.json"), Json.write(meta), StandardCharsets.UTF_8);
+                var out = new LinkedHashMap<String, Object>();
+                out.put("assetId", assetId);
+                out.put("url", "workspace-asset://" + session.workspaceId + "/" + assetId);
+                out.put("mimeType", mime);
+                out.put("sizeBytes", size);
+                out.put("originalName", fileName);
+                return out;
+            }
+        } catch (IOException e) {
+            throw new HostError("file.publish failed: " + e.getMessage());
+        }
+    }
 
     @Override
     public boolean callerRetired() {

@@ -1078,6 +1078,46 @@
   "proposable": true
  },
  {
+  "path": "agents.resumePromptEnabled",
+  "label": "Warn before resuming large idle agents",
+  "description": "Ask whether to hand off or compact a large idle agent before sending a message after its prompt cache expires",
+  "category": "agents",
+  "type": "boolean",
+  "defaultValue": true,
+  "proposable": true
+ },
+ {
+  "path": "agents.resumePromptThresholdTokens",
+  "label": "Large idle agent prompt threshold (tokens)",
+  "description": "Context size above which the app offers Hand off or Compact before resuming an idle agent with an expired prompt cache",
+  "category": "agents",
+  "type": "number",
+  "defaultValue": 100000,
+  "min": 10000,
+  "max": 10000000,
+  "proposable": true
+ },
+ {
+  "path": "agents.autoCompactEnabled",
+  "label": "Auto-compact large idle agents",
+  "description": "Automatically compact large idle agents shortly before their prompt cache expires",
+  "category": "agents",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": true
+ },
+ {
+  "path": "agents.autoCompactThresholdTokens",
+  "label": "Auto-compact threshold (tokens)",
+  "description": "Context size above which idle agents with long-lived prompt caches are automatically compacted",
+  "category": "agents",
+  "type": "number",
+  "defaultValue": 200000,
+  "min": 10000,
+  "max": 10000000,
+  "proposable": true
+ },
+ {
   "path": "agents.permissionPolicy",
   "label": "Tool approvals",
   "description": "How agents' tool permission requests are answered by default: interactive asks you in the chat, allow approves every request, auto approves reads and denies the rest, deny refuses every request. A chat's own setting overrides it, and the INTENTD_PERMISSION_POLICY environment variable overrides this setting. Applies at each agent's next turn; agents on remote machines use remoteAgents.permission. Except under allow, Codex runs in its workspace-write sandbox and asks only to write outside the workspace or use the network",

@@ -17,7 +17,7 @@ import java.util.Map;
 final class AcpMapping {
     private AcpMapping() {}
 
-    sealed interface Mapped permits Chunk, ToolCall, Usage, Notice {}
+    sealed interface Mapped permits Chunk, ToolCall, Usage, Notice, AvailableCommands {}
 
     /**
      * {@code content} is the event payload; {@code text} the transcript text of
@@ -44,6 +44,8 @@ final class AcpMapping {
 
     record Notice(Map<String, Object> notice) implements Mapped {}
 
+    record AvailableCommands(boolean compactable) implements Mapped {}
+
     /** {@code map_notification}: null when not a mapped {@code session/update}. */
     @SuppressWarnings("unchecked")
     static Mapped map(String method, Object params) {
@@ -62,6 +64,7 @@ final class AcpMapping {
             case "tool_call" -> toolCall(update);
             case "tool_call_update" -> toolCallUpdate(update);
             case "usage_update" -> usage(update);
+            case "available_commands_update" -> availableCommands(update);
             case "notice" ->
                     update.get("severity") instanceof String && update.get("title") instanceof String
                             ? new Notice(update)
@@ -82,6 +85,19 @@ final class AcpMapping {
         }
         Map<String, Object> typed = normalizeBlock(block);
         return typed == null ? null : new Chunk(typed, null, thought);
+    }
+
+    private static AvailableCommands availableCommands(Map<String, Object> update) {
+        boolean compact = false;
+        if (update.get("availableCommands") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m && m.get("name") instanceof String name && name.strip().equalsIgnoreCase("compact")) {
+                    compact = true;
+                    break;
+                }
+            }
+        }
+        return new AvailableCommands(compact);
     }
 
     /**

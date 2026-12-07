@@ -69,6 +69,7 @@ final class RemoteRouting {
             "file.mkdir",
             "file.rename",
             "file.getAttachment",
+            "file.publish",
             "file.pull",
             "git.commit",
             "host.exec",

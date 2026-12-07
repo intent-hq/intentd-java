@@ -2982,6 +2982,8 @@ public final class AgentService {
         router.register("agent.delete", (p, c) -> delete(p.raw()));
         router.register("agent.cancelDelete", (p, c) -> cancelDelete(p.raw()));
         router.register("agent.retire", (p, c) -> retire(p.raw()));
+        router.register("agent.compact", (p, c) -> compact(p.raw()));
+        router.register("agent.handOff", (p, c) -> handOff(p.raw()));
         router.register("agent.restore", (p, c) -> restore(p.raw()));
         router.register("agent.markSeen", (p, c) -> markSeen(p.raw()));
         router.register("agent.update", (p, c) -> update(p.raw()));
@@ -4140,7 +4142,8 @@ public final class AgentService {
             }
         }
         String streamAt = live != null ? live.lastActivityAt : null;
-        var context = runtime.contextUsageFor(s.id);
+        var context = runtime.contextUsageFor(s.id, s.provider);
+        boolean compactable = runtime.compactableFor(s.id);
         Preview preview = null;
         if (live != null) {
             synchronized (live) {
@@ -4173,8 +4176,13 @@ public final class AgentService {
             if (k.equals("turnInFlight") && streamAt != null) {
                 out.put("lastStreamActivityAt", streamAt);
             }
-            if (k.equals("steerable") && context != null) {
-                out.put("contextUsage", context);
+            if (k.equals("steerable")) {
+                if (context != null) {
+                    out.put("contextUsage", context);
+                }
+                if (compactable) {
+                    out.put("compactable", true);
+                }
             }
             if (k.equals("permissionPolicy")) {
                 out.put("effectivePermissionPolicy", policy);
@@ -5055,6 +5063,168 @@ public final class AgentService {
      * {@code retired_at} write), stop its process, {@code agent:retired}, and
      * cascade to idle descendants; refused while a descendant runs a turn.
      */
+    private final Map<String, Map<String, Object>> handOffIdempotency = new ConcurrentHashMap<>();
+
+    /**
+     * {@code agent.compact} (#4151): compact an idle agent's context and
+     * optionally queue a follow-up message.
+     */
+    Map<String, Object> compact(Map<String, Object> p) {
+        if (CallerAgent.id() != null) {
+            throw RpcException.forbidden("agent.compact is not available to agents");
+        }
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        var s = load(id);
+        if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: cannot compact a retired agent");
+        }
+        if (!runtime.compactableFor(id)) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "agent does not advertise a compact command", Map.of("code", "no_compact_command"));
+        }
+        if (runningTurn(s.status)) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "agent is busy running a turn", Map.of("code", "agent_busy"));
+        }
+        String compactionId = EventBus.uuidV7();
+        var sendParams = new LinkedHashMap<String, Object>();
+        sendParams.put("workspaceId", s.workspaceId);
+        sendParams.put("agentId", id);
+        sendParams.put("message", "/compact");
+        sendMessage(sendParams);
+        String thenMessageId = null;
+        if (p.get("thenMessage") instanceof Map<?, ?> tm && tm.get("message") instanceof String text && !text.isEmpty()) {
+            var qp = new LinkedHashMap<String, Object>();
+            qp.put("workspaceId", s.workspaceId);
+            qp.put("agentId", id);
+            qp.put("message", text);
+            if (tm.get("noteIds") != null) {
+                qp.put("noteIds", tm.get("noteIds"));
+            }
+            if (tm.get("contextReferences") != null) {
+                qp.put("contextReferences", tm.get("contextReferences"));
+            }
+            Map<String, Object> qres = queueMessage(qp);
+            if (qres.get("queuedMessage") instanceof Map<?, ?> qm && qm.get("id") instanceof String qid) {
+                thenMessageId = qid;
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("success", true);
+        out.put("compactionId", compactionId);
+        if (thenMessageId != null) {
+            out.put("thenMessageId", thenMessageId);
+        }
+        return out;
+    }
+
+    /**
+     * {@code agent.handOff} (#4151): continue a large conversation in a fresh
+     * successor and retire the source.
+     */
+    Map<String, Object> handOff(Map<String, Object> p) {
+        if (CallerAgent.id() != null) {
+            throw RpcException.forbidden("agent.handOff is not available to agents");
+        }
+        String id = requireAgentId(p);
+        String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()
+                ? w
+                : null;
+        String idemKey = p.get("idempotencyKey") instanceof String k && !k.isBlank()
+                ? k.strip()
+                : null;
+        if (idemKey != null) {
+            Map<String, Object> cached = handOffIdempotency.get(id + ":" + idemKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        var s = load(id);
+        if (s == null || (ws != null && !ws.equals(s.workspaceId))) {
+            throw RpcException.notFound("not found: agent session " + id);
+        }
+        if (s.retiredAt != null) {
+            throw RpcException.invalidParams("invalid params: cannot hand off a retired agent");
+        }
+        if (!(p.get("kickoffMessage") instanceof String kickoff) || kickoff.isBlank()) {
+            throw RpcException.invalidParams("kickoffMessage is required");
+        }
+        var createParams = new LinkedHashMap<String, Object>();
+        createParams.put("workspaceId", s.workspaceId);
+        createParams.put("name", s.name);
+        createParams.put("provider",
+                p.get("provider") instanceof String pr && !pr.isBlank()
+                        ? pr
+                        : s.provider);
+        if (p.get("model") instanceof String m && !m.isBlank()) {
+            createParams.put("model", m);
+        } else if (s.model != null) {
+            createParams.put("model", s.model);
+        }
+        if (p.get("reasoningEffort") instanceof String re && !re.isBlank()) {
+            createParams.put("reasoningEffort", re);
+        } else if (s.reasoningEffort != null) {
+            createParams.put("reasoningEffort", s.reasoningEffort);
+        }
+        if (s.specialist != null) {
+            createParams.put("specialist", s.specialist);
+        }
+        if (p.get("placement") != null) {
+            createParams.put("placement", p.get("placement"));
+        }
+        Map<String, Object> created = create(createParams);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> successor = (Map<String, Object>) created.get("agent");
+        String succId = String.valueOf(successor.get("id"));
+        String now = Ids.now();
+
+        // Transfer active PR monitors, completion watches, and task assignments.
+        store.tx(db -> {
+            store.exec(db, "UPDATE pr_monitor SET agent_id = ?, updated_at = ? WHERE agent_id = ? AND state = 'active'",
+                    succId, now, id);
+            store.exec(db, "UPDATE completion_watch SET parent_agent_id = ? WHERE parent_agent_id = ?",
+                    succId, id);
+            store.exec(db, "UPDATE completion_watch SET child_agent_id = ? WHERE child_agent_id = ?",
+                    succId, id);
+            store.exec(db, "UPDATE note SET metadata = json_set(COALESCE(metadata, '{}'), '$.assignedAgentId', ?) WHERE workspace_id = ? AND json_extract(metadata, '$.assignedAgentId') = ?",
+                    succId, s.workspaceId, id);
+            return null;
+        });
+
+        var sendParams = new LinkedHashMap<String, Object>();
+        sendParams.put("workspaceId", s.workspaceId);
+        sendParams.put("agentId", succId);
+        sendParams.put("message", kickoff);
+        sendMessage(sendParams);
+
+        boolean retired = false;
+        String skipReason = null;
+        var activeChildren = descendants(id)
+                .stream()
+                .filter(c -> c.retiredAt == null && runningTurn(c.status))
+                .toList();
+        if (!activeChildren.isEmpty()) {
+            skipReason = "active_children";
+        } else {
+            retireOne(s, "handed off to " + succId);
+            retired = true;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("successor", successor);
+        out.put("retired", retired);
+        if (skipReason != null) {
+            out.put("retirementSkippedReason", skipReason);
+        }
+        if (idemKey != null) {
+            handOffIdempotency.put(id + ":" + idemKey, out);
+        }
+        return out;
+    }
+
     Map<String, Object> retire(Map<String, Object> p) {
         String id = requireAgentId(p);
         String ws = p.get("workspaceId") instanceof String w && !w.isEmpty()

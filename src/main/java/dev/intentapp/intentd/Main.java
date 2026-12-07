@@ -28,6 +28,7 @@ import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
 import dev.intentapp.intentd.service.BrowserTabs;
 import dev.intentapp.intentd.service.ChatChannel;
+import dev.intentapp.intentd.service.ClaudeAuthFlow;
 import dev.intentapp.intentd.service.Clients;
 import dev.intentapp.intentd.service.CommentService;
 import dev.intentapp.intentd.service.CrossWorkspace;
@@ -326,6 +327,8 @@ public final class Main {
             providers.cleanupPending();
             providers.migrateRemoteChoices();
             providers.register(router);
+            var authFlow = new ClaudeAuthFlow(events, providers);
+            authFlow.register(router);
             var specialists = new SpecialistService(store);
             specialists.useSettings(settings);
             providers.useSpecialists(specialists);
