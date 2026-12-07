@@ -61,6 +61,7 @@ import dev.intentapp.intentd.service.RemoteAgents;
 import dev.intentapp.intentd.service.RemoteMachines;
 import dev.intentapp.intentd.service.RepoConfigService;
 import dev.intentapp.intentd.service.RulesService;
+import dev.intentapp.intentd.service.SavedHostsService;
 import dev.intentapp.intentd.service.ScriptMonitors;
 import dev.intentapp.intentd.service.ScriptService;
 import dev.intentapp.intentd.service.SearchService;
@@ -407,6 +408,7 @@ public final class Main {
             executor.register(router);
             var remoteMachines = new RemoteMachines(store, events, secrets, executor);
             remoteMachines.register(router);
+            new SavedHostsService(store, events, secrets, cert::fingerprint).register(router);
             var remoteAgents = new RemoteAgents(store, events, secrets, remoteMachines, workspaces, agents);
             remoteAgents.useCloudMachines(router);
             workspaces.useInitialAgents(agents.initialAgents());
