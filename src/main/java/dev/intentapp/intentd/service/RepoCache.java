@@ -41,6 +41,12 @@ final class RepoCache {
 
     static final String DIR_NAME = ".repo-cache";
 
+    private static volatile Supplier<String> githubToken;
+
+    static void useGithubToken(Supplier<String> supplier) {
+        githubToken = supplier;
+    }
+
     /** A cache ensure event: a step, or a chunk of clone / submodule output. */
     record Event(String kind, String text) {
         static Event step(String step) {
@@ -184,11 +190,25 @@ final class RepoCache {
      */
     static void runGit(Path dir, Duration timeout, Consumer<String> onChunk,
                        String... args) {
-        var cmd = new ArrayList<>(List.of("setsid", "git", "-C", dir.toString()));
+        String token = githubToken == null ? null : githubToken.get();
+        var cmd = new ArrayList<String>();
+        cmd.add("setsid");
+        cmd.add("git");
+        if (token != null && !token.isEmpty()) {
+            cmd.add("-c");
+            cmd.add("credential.https://github.com.helper=");
+            cmd.add("-c");
+            cmd.add(GitHub.TOKEN_HELPER_CONFIG);
+        }
+        cmd.add("-C");
+        cmd.add(dir.toString());
         cmd.addAll(List.of(args));
         var pb = new ProcessBuilder(cmd);
         pb.environment().put("LC_ALL", "C");
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+        if (token != null && !token.isEmpty()) {
+            pb.environment().put(GitHub.TOKEN_ENV, token);
+        }
         Process p;
         try {
             p = pb.start();

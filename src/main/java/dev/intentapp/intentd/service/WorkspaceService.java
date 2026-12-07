@@ -752,6 +752,8 @@ public final class WorkspaceService {
 
     public void useSettings(SettingsService settings) {
         purgeGithubToken = settings == null ? null : settings::githubToken;
+        GitClone.useGithubToken(purgeGithubToken);
+        RepoCache.useGithubToken(purgeGithubToken);
         this.settings = settings;
     }
 

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Utf8;
@@ -32,6 +33,12 @@ final class GitClone {
     static final Duration CLONE_TIMEOUT = Duration.ofSeconds(300);
     static final int STDERR_TAIL_MAX = 4096;
     static final int SUBMODULE_LOCAL_CAP = 95;
+
+    private static volatile Supplier<String> githubToken;
+
+    static void useGithubToken(Supplier<String> supplier) {
+        githubToken = supplier;
+    }
 
     /** {@code derive_default_target}: the URL's basename without {@code .git}. */
     static String defaultTarget(String url) {
@@ -512,7 +519,18 @@ final class GitClone {
                 // git reports the failure.
             }
         }
-        var cmd = new ArrayList<>(List.of("setsid", "git", "clone", "--progress"));
+        String token = githubToken == null ? null : githubToken.get();
+        var cmd = new ArrayList<String>();
+        cmd.add("setsid");
+        cmd.add("git");
+        if (token != null && !token.isEmpty()) {
+            cmd.add("-c");
+            cmd.add("credential.https://github.com.helper=");
+            cmd.add("-c");
+            cmd.add(GitHub.TOKEN_HELPER_CONFIG);
+        }
+        cmd.add("clone");
+        cmd.add("--progress");
         if (recurseSubmodules) {
             cmd.add("--recurse-submodules");
         }
@@ -522,6 +540,9 @@ final class GitClone {
         pb.environment().put("GIT_LFS_SKIP_SMUDGE", "1");
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("LC_ALL", "C");
+        if (token != null && !token.isEmpty()) {
+            pb.environment().put(GitHub.TOKEN_ENV, token);
+        }
         Process p;
         try {
             p = pb.start();
