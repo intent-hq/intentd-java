@@ -127,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
         for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()

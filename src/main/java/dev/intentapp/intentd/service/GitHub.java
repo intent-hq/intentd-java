@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
@@ -368,6 +369,26 @@ final class GitHub {
 
     private Response send(String method, String route, List<String[]> params,
                           Object body) {
+        return send(method, route, params, body, false);
+    }
+
+    private static boolean isStaleConnection(IOException e) {
+        for (Throwable t = e;
+             t != null;
+             t = t.getCause()) {
+            if (t instanceof EOFException) {
+                return true;
+            }
+            String m = t.getMessage();
+            if (m != null && m.contains("header parser received no bytes")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private Response send(String method, String route, List<String[]> params,
+                          Object body, boolean retryOnStale) {
         var url = new StringBuilder(base).append(route);
         if (params != null && !params.isEmpty()) {
             url.append('?');
@@ -400,14 +421,23 @@ final class GitHub {
         } else {
             b.method(method, BodyPublishers.noBody());
         }
+        HttpRequest req = b.build();
         HttpResponse<byte[]> resp;
-        try {
-            resp = CLIENT.send(b.build(), BodyHandlers.ofByteArray());
-        } catch (IOException e) {
-            throw new ScError(Kind.API, "Error in the HTTP transport: " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ScError(Kind.API, "interrupted");
+        for (int attempt = 0; ; attempt++) {
+            try {
+                resp = CLIENT.send(req, BodyHandlers.ofByteArray());
+                break;
+            } catch (IOException e) {
+                // JDK HttpClient does not retry POST when a pooled connection closed before
+                // replying; read-only GraphQL queries are safe to retry once on a fresh socket.
+                if (attempt == 0 && retryOnStale && isStaleConnection(e)) {
+                    continue;
+                }
+                throw new ScError(Kind.API, "Error in the HTTP transport: " + e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ScError(Kind.API, "interrupted");
+            }
         }
         String text = new String(resp.body(), StandardCharsets.UTF_8);
         int status = resp.statusCode();
@@ -468,7 +498,9 @@ final class GitHub {
         var payload = new LinkedHashMap<String, Object>();
         payload.put("query", query);
         payload.put("variables", variables);
-        Object resp = post("/graphql", payload);
+        String trimmed = query == null ? "" : query.stripLeading();
+        boolean readOnly = trimmed.startsWith("query") || trimmed.startsWith("{");
+        Object resp = send("POST", "/graphql", null, payload, readOnly).body();
         if (resp instanceof Map<?, ?> m && m.get("errors") instanceof List<?> errs && !errs.isEmpty()) {
             var messages = new ArrayList<String>();
             for (Object e : errs) {
