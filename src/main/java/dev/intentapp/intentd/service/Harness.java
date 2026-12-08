@@ -28,7 +28,7 @@ final class Harness {
     }
 
     /** {@code LATEST_VERSION}. */
-    static final String LATEST_VERSION = "3.21";
+    static final String LATEST_VERSION = "3.23";
 
     /** {@code REGISTRY}: version → text implementation. */
     static final Map<String, Impl> REGISTRY = registry();
@@ -64,7 +64,8 @@ final class Harness {
         for (String v : List.of("3.14", "3.15", "3.16")) {
             m.put(v, Impl.V3_14);
         }
-        for (String v : List.of("3.17", "3.18", "3.19", "3.20", "3.21")) {
+        for (String v : List.of("3.17", "3.18", "3.19", "3.20", "3.21", "3.22",
+                "3.23")) {
             m.put(v, Impl.V3_17);
         }
         return Collections.unmodifiableMap(m);
@@ -89,8 +90,20 @@ final class Harness {
      * skill_catalog::build}: 3.10 and 3.12 on (3.11 keeps the v1 context).
      */
     static boolean usesSkillCatalog(String version) {
-        return List.of("3.10", "3.12", "3.13", "3.14", "3.15", "3.16",
-                "3.17", "3.18", "3.19", "3.20", "3.21")
+        return List.of(
+                "3.10",
+                "3.12",
+                "3.13",
+                "3.14",
+                "3.15",
+                "3.16",
+                "3.17",
+                "3.18",
+                "3.19",
+                "3.20",
+                "3.21",
+                "3.22",
+                "3.23")
                 .contains(version);
     }
 

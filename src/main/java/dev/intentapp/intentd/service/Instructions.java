@@ -502,7 +502,9 @@ final class Instructions {
             Map.entry("3.18", V3_13),
             Map.entry("3.19", V3_13),
             Map.entry("3.20", V3_20),
-            Map.entry("3.21", V3_20));
+            Map.entry("3.21", V3_20),
+            Map.entry("3.22", V3_20),
+            Map.entry("3.23", V3_20));
 
     /**
      * The doctrine of harness {@code version}; an unknown version resolves to

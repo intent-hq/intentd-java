@@ -794,7 +794,25 @@ public final class SpecialistService {
             new String[] {"developer", "v3.8-developer.md"},
             new String[] {"pr-reviewer", "v3.8-pr-reviewer.md"},
             new String[] {"developer", "v3.18-developer.md"},
-            new String[] {"developer", "v3.19-developer.md"});
+            new String[] {"developer", "v3.19-developer.md"},
+            new String[] {"pr-reviewer", "v3.23-pr-reviewer.md"});
+
+    private static String withoutGithubReview(String body) {
+        var out = new ArrayList<String>();
+        boolean inSection = false;
+        for (String line : SkillService.lines(body)) {
+            if (line.startsWith("# ")) {
+                inSection = "# GitHub Review".equals(line);
+            }
+            if (inSection || line.startsWith("4. Submit a GitHub review")) {
+                continue;
+            }
+            out.add(line);
+        }
+        return String.join("\n", out)
+                .replace(", and approve the PR on GitHub", "")
+                .replace("; when they resolve every \uD83D\uDD34 issue, approve the PR on GitHub", "");
+    }
 
     private static String versionedResource(String name) {
         try (InputStream in = SpecialistService.class.getResourceAsStream("/dev/intentapp/intentd/specialists-versions/" + name)) {
@@ -833,11 +851,11 @@ public final class SpecialistService {
                                     .filter(line -> !line.startsWith("At the start of the conversation, when you've figured out the nature of the task, rename the branch") && !line.startsWith("- Commit your changes") && !line.startsWith("- Only open pull requests"))
                                     .toList());
                 } else {
-                    body = fm.body()
-                             .replace("PR review specialist conducting a code review for a pull request", "review specialist reviewing changes in this folder")
-                             .replace("PR changes", "changes")
-                             .replace("locations in the PR", "locations in the changes")
-                             .replace("PR Review #[PR_NUMBER]", "Review findings");
+                    body = withoutGithubReview(fm.body())
+                            .replace("PR review specialist conducting a code review for a pull request", "review specialist reviewing changes in this folder")
+                            .replace("PR changes", "changes")
+                            .replace("locations in the PR", "locations in the changes")
+                            .replace("PR Review #[PR_NUMBER]", "Review findings");
                 }
                 def.put("behaviorPrompt", body);
                 if (c[0].equals("pr-reviewer") && Objects.equals(def.get("name"),
