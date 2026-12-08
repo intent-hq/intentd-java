@@ -304,6 +304,7 @@ public final class SystemService {
         capabilities.put("workspaceLineage", 1L);
         // Only daemon-composed sends carry a cross-workspace sender (intentd b4f475614, §5.17).
         capabilities.put("lineageSenderVerified", 1L);
+        capabilities.put("chiefAttachments", 1L);
         capabilities.put("startupStatus", 1L);
         // Daemon-to-daemon remote agents (nodeProtocol 7) and node invite claims; workspace.create accepts
         // initialAgent.placement (remoteInitialAgent).
