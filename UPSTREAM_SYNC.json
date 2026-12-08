@@ -3,12 +3,12 @@
   "branch": "main",
   "baselineCommit": "038f9949dd285d32bd19ebf5755d13a3a59a06f8",
   "baselineVersion": "0.11.344",
-  "targetCommit": "52ee0a2fdd95f50159cf45a91a4471cd875e446a",
-  "targetVersion": "0.11.377",
-  "targetPr": 4234,
-  "migrationsCommit": "52ee0a2fdd95f50159cf45a91a4471cd875e446a",
+  "targetCommit": "5a187b65f35678298d89202b7ec0198e5f6ceac7",
+  "targetVersion": "0.11.377+",
+  "targetPr": 4229,
+  "migrationsCommit": "5a187b65f35678298d89202b7ec0198e5f6ceac7",
   "migrationsHighest": 218,
-  "updatedAt": "2026-12-08T12:00:00Z",
+  "updatedAt": "2026-12-08T16:01:00Z",
   "portedPrsSinceBaseline": [
     4029, 4033, 4035, 4037, 4039, 4041, 4042, 4045, 4047, 4052,
     4065, 4067, 4068, 4070, 4071, 4074, 4078, 4079, 4083, 4084,
@@ -17,15 +17,16 @@
     4168, 4169, 4173, 4175, 4176, 4179, 4181, 4184, 4185, 4189,
     4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204, 4206, 4207,
     4209, 4210, 4211, 4212, 4213, 4214, 4215, 4216, 4217, 4218,
-    4221, 4222, 4223, 4224, 4226, 4228, 4230, 4233, 4234
+    4221, 4222, 4223, 4224, 4226, 4228, 4229, 4230, 4233, 4234,
+    4237, 4238
   ],
   "pendingDeepFollowUps": [
     { "pr": 4087, "sha": "c7465fe6b", "title": "feat(node): nodeProtocol 24 GitLab forgeToken relay to remote machines (setting ported)" },
-    { "pr": 4165, "sha": "5e60b29f3", "title": "feat(agents): isolated local sub-agent checkouts (plus #4192 runner-start report wait and isolated child notice)" },
+    { "pr": 4165, "sha": "5e60b29f3", "title": "feat(agents): isolated local sub-agent checkouts (plus #4192 and #4231 runner-start report wait, cloud copy, and isolated child notice)" },
     { "pr": 4172, "sha": "08d4232fb", "title": "feat(machines): copy-only remoteMachines.transferExport/transferImport, nodeProtocol 25 nodeInvite, and machines CLI (savedHosts.* + assistant-app-guide.md ported)" },
     { "pr": 4178, "sha": "904d97e48", "title": "feat(executor): full executor workDir migration & home pointer resolution (setting ported)" },
     { "pr": 4194, "sha": "52e456667", "title": "feat(hooks): migrate HookService scheduler loop onto keyed jobs + pending_wake outbox (0217 migration synced)" },
-    { "pr": 4197, "sha": "34785dd8a", "title": "fix(remote): resume remote agents after a node intentd restart (disk-backed runner resume + continuation admission)" },
+    { "pr": 4197, "sha": "34785dd8a", "title": "fix(remote): resume remote agents after a node intentd restart (plus #4235 explicit recorded session reload on LaunchCommand)" },
     { "pr": 4198, "sha": "1855a456c", "title": "fix: nodeProtocol 26 remote agent_workers forwarding, workerStop, and remote script monitor restart recovery" },
     { "pr": 4205, "sha": "040c7b6b8", "title": "feat(services): move git-root maintenance into periodic git.root-maintenance job" },
     { "pr": 4220, "sha": "564fa8040", "title": "fix(remote): defer self-archive HomeStop and restore home on unarchive" }
