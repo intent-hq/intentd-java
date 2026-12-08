@@ -3881,6 +3881,7 @@ final class AgentRuntime {
             Thread.currentThread().interrupt();
         }
         List<Map<String, Object>> blocks;
+        var trailing = new ArrayList<Map<String, Object>>();
         synchronized (t) {
             if (l.transcript != t || t.aborted) {
                 return;
@@ -3888,6 +3889,12 @@ final class AgentRuntime {
             l.transcript = null;
             publishHeldText(s, t);
             t.flushText();
+            // §7.1 turn-end attachment drain on harness-wake turns (#4230).
+            if (pending != null) {
+                for (var a : pending.attachments.finishTurn(s.id)) {
+                    trailing.add(t.blocks.get(t.pushBlock(a.resourceItem())));
+                }
+            }
             blocks = new ArrayList<>(t.blocks);
         }
         var end = new LinkedHashMap<String, Object>();
@@ -3901,6 +3908,12 @@ final class AgentRuntime {
                 var message = appendMessage(s.id, t.messageId, "assistant", blocks, meta, ended);
                 publishMessageEvents(s.workspaceId, s.id, message, null);
                 end.put("messageId", t.messageId);
+                if (!trailing.isEmpty()) {
+                    end.put("trailingBlocks", trailing);
+                }
+                if (pending != null) {
+                    pending.afterTurnPersisted(s.workspaceId, s.id, t.messageId, blocks);
+                }
             } catch (RuntimeException e) {
                 LOG.warning("harness-wake turn persist failed: " + s.id + ": " + e.getMessage());
             }
