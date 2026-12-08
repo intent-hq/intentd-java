@@ -1442,9 +1442,11 @@ border and tint when a provider with a known cache lifetime has an expired promp
 for a large context (the next message then re-sends the whole context at full price).
 Clicking the ring opens a popover with token usage, remaining capacity, prompt cache
 status (when the provider's cache lifetime is known), and direct **Compact** (disabled
-while a turn is running) and **Hand off** actions. When you send to a large agent whose
-prompt cache has expired, Intent also asks first:
+while a turn is running) and **Hand off** actions. When **Ask before resuming a large
+idle agent** is turned on in **Settings → Large idle agents** (off by default), sending
+to a large agent whose prompt cache has expired also asks first:
 
+- **Send anyway** (the default action) sends the message as is.
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,
   and a model picker that starts on the agent's current model and machine. The new
@@ -1459,9 +1461,8 @@ prompt cache has expired, Intent also asks first:
 - **Compact first** asks the agent to compact its conversation, then sends your
   message. This saves usage on later messages, not on this one. It appears only for
   providers that can compact.
-- **Send anyway** sends the message as is.
 
-In **Settings → Large idle agents** you can turn the prompt off or change the size it
+In **Settings → Large idle agents** you can turn the prompt on and change the size it
 asks from. You can also have Intent compact large idle agents automatically shortly
 before their cache expires; this is off by default and works only for providers with a
 long prompt cache. Apps without these controls send messages normally. Older versions
@@ -2388,9 +2389,13 @@ For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
 The same controls appear on queued messages in a Notch conversation (older versions
-show Notch queued messages read-only).
+show Notch queued messages read-only). When the prompt input is blank, pressing
+**⌘Enter** (or your force-send shortcut) sends ready queued messages immediately
+in chat and Notch conversations, steering them in order if **⌘Enter steers a running
+agent** is on and the agent supports steering, or interrupting otherwise (older
+versions ignore **⌘Enter** on a blank prompt).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte; src/lib/components/chat/input/SimpleRichInput.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 

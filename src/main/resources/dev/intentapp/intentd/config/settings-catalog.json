@@ -1083,7 +1083,7 @@
   "description": "Ask whether to hand off or compact a large idle agent before sending a message after its prompt cache expires",
   "category": "agents",
   "type": "boolean",
-  "defaultValue": true,
+  "defaultValue": false,
   "proposable": true
  },
  {

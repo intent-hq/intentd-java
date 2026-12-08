@@ -3,20 +3,21 @@
   "branch": "main",
   "baselineCommit": "038f9949dd285d32bd19ebf5755d13a3a59a06f8",
   "baselineVersion": "0.11.344",
-  "targetCommit": "12807bb47a4359b4e6cace44be6c2c2ea25a79f5",
-  "targetVersion": "0.11.372+",
-  "targetPr": 4216,
-  "migrationsCommit": "12807bb47a4359b4e6cace44be6c2c2ea25a79f5",
+  "targetCommit": "c7b667290784ee7ddd1426595026edd1f4b19d3c",
+  "targetVersion": "0.11.373+",
+  "targetPr": 4218,
+  "migrationsCommit": "c7b667290784ee7ddd1426595026edd1f4b19d3c",
   "migrationsHighest": 218,
-  "updatedAt": "2026-12-08T07:01:00Z",
+  "updatedAt": "2026-12-08T08:01:00Z",
   "portedPrsSinceBaseline": [
     4029, 4033, 4035, 4037, 4039, 4041, 4042, 4045, 4047, 4052,
     4065, 4067, 4068, 4070, 4071, 4074, 4078, 4079, 4083, 4084,
     4086, 4095, 4106, 4111, 4112, 4113, 4114, 4115, 4120, 4122,
     4125, 4128, 4129, 4135, 4138, 4139, 4140, 4144, 4151, 4160,
     4168, 4169, 4173, 4175, 4176, 4179, 4181, 4184, 4185, 4189,
-    4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204, 4206, 4209,
-    4210, 4211, 4212, 4213, 4215, 4216, 4217, 4221, 4222
+    4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204, 4206, 4207,
+    4209, 4210, 4211, 4212, 4213, 4214, 4215, 4216, 4217, 4218,
+    4221, 4222
   ],
   "pendingDeepFollowUps": [
     { "pr": 4087, "sha": "c7465fe6b", "title": "feat(node): nodeProtocol 24 GitLab forgeToken relay to remote machines (setting ported)" },
@@ -26,7 +27,8 @@
     { "pr": 4194, "sha": "52e456667", "title": "feat(hooks): migrate HookService scheduler loop onto keyed jobs + pending_wake outbox (0217 migration synced)" },
     { "pr": 4197, "sha": "34785dd8a", "title": "fix(remote): resume remote agents after a node intentd restart (disk-backed runner resume + continuation admission)" },
     { "pr": 4198, "sha": "1855a456c", "title": "fix: nodeProtocol 26 remote agent_workers forwarding, workerStop, and remote script monitor restart recovery" },
-    { "pr": 4205, "sha": "040c7b6b8", "title": "feat(services): move git-root maintenance into periodic git.root-maintenance job" }
+    { "pr": 4205, "sha": "040c7b6b8", "title": "feat(services): move git-root maintenance into periodic git.root-maintenance job" },
+    { "pr": 4220, "sha": "564fa8040", "title": "fix(remote): defer self-archive HomeStop and restore home on unarchive" }
   ],
   "outOfScope": [
     "localWhisper",
