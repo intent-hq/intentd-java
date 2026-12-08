@@ -6082,6 +6082,9 @@ public final class AgentService {
             Object imageBlocks, Object fileBlocks, Object metadata) {
         var md = metadata instanceof Map<?, ?> m ? new LinkedHashMap<String, Object>((Map<String, Object>) m) : new LinkedHashMap<String, Object>();
         md.put("delivery", "steer");
+        if (!md.containsKey("recoverySources") && !md.containsKey("submissionIds")) {
+            md.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        }
         var blocks = Attachments.userBlocks(content, imageBlocks, fileBlocks);
         String turnId = runtime.currentTurnId(s.id);
         var message = runtime.appendMessage(s.id, messageId, "user", blocks, md,
@@ -6091,7 +6094,13 @@ public final class AgentService {
         out.put("success", true);
         out.put("queued", false);
         out.put("messageId", messageId);
-        out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        if (md.get("recoverySources") != null) {
+            out.put("recoverySources", md.get("recoverySources"));
+        } else if (md.get("submissionIds") != null) {
+            out.put("submissionIds", md.get("submissionIds"));
+        } else {
+            out.put("submissionIds", new ArrayList<Object>(List.of(messageId)));
+        }
         if (turnId != null) {
             out.put("turnId", turnId);
         }
@@ -6796,6 +6805,7 @@ public final class AgentService {
                         steered.imageBlocks, steered.fileBlocks, null)) {
                     queue.finishDraining(id);
                     queue.persistAndPublish(id, s.workspaceId);
+                    AgentRuntime.stampQueuedMessageId(steered);
                     return persistSteerRow(s, steered.id, steered.content, steered.imageBlocks, steered.fileBlocks, steered.messageMetadata);
                 }
                 steered.userOrigin = true;
@@ -6833,7 +6843,9 @@ public final class AgentService {
             out.put("queuedMessage", restored);
             return out;
         }
-        if (!entry.persisted) {
+        if (entry.persisted) {
+            queue.publishProcessing(id, s.workspaceId, List.of(entry));
+        } else {
             var block = new LinkedHashMap<String, Object>();
             block.put("type", "text");
             block.put("text", entry.content);
@@ -6843,9 +6855,9 @@ public final class AgentService {
             Map<String, Object> md = entry.messageMetadata instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
             var message = runtime.appendMessage(id, entry.id, "user", blocks, md,
                     Ids.now());
+            queue.publishProcessing(id, s.workspaceId, List.of(entry));
             runtime.publishMessageEvents(s.workspaceId, id, message, entry.turnId);
         }
-        queue.publishProcessing(id, s.workspaceId, List.of(entry));
         queue.finishDraining(id);
         queue.publishUpdated(id, s.workspaceId);
         runtime.startTurn(s, entry.content, entry.turnId);
