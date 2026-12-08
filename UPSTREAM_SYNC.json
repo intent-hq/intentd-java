@@ -3,12 +3,12 @@
   "branch": "main",
   "baselineCommit": "038f9949dd285d32bd19ebf5755d13a3a59a06f8",
   "baselineVersion": "0.11.344",
-  "targetCommit": "13b45c6d6c1f171f4951ada81d4a9049bd2d8f8e",
-  "targetVersion": "0.11.381+",
-  "targetPr": 4246,
-  "migrationsCommit": "13b45c6d6c1f171f4951ada81d4a9049bd2d8f8e",
-  "migrationsHighest": 219,
-  "updatedAt": "2026-12-08T20:00:00Z",
+  "targetCommit": "a89bfac46f20886516cb70dea6b15a427c57fb13",
+  "targetVersion": "0.11.382+",
+  "targetPr": 4247,
+  "migrationsCommit": "a89bfac46f20886516cb70dea6b15a427c57fb13",
+  "migrationsHighest": 220,
+  "updatedAt": "2026-12-08T21:00:00Z",
   "portedPrsSinceBaseline": [
     4029, 4033, 4035, 4037, 4039, 4041, 4042, 4045, 4047, 4052,
     4065, 4067, 4068, 4070, 4071, 4074, 4078, 4079, 4083, 4084,
@@ -18,7 +18,7 @@
     4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204, 4206, 4207,
     4209, 4210, 4211, 4212, 4213, 4214, 4215, 4216, 4217, 4218,
     4221, 4222, 4223, 4224, 4226, 4228, 4229, 4230, 4233, 4234,
-    4237, 4238, 4240, 4241, 4242, 4243, 4244, 4245, 4246
+    4237, 4238, 4240, 4241, 4242, 4243, 4244, 4245, 4246, 4248
   ],
   "pendingDeepFollowUps": [
     { "pr": 4087, "sha": "c7465fe6b", "title": "feat(node): nodeProtocol 24 GitLab forgeToken relay to remote machines (setting ported)" },
@@ -32,7 +32,8 @@
     { "pr": 4219, "sha": "66385825c", "title": "feat(jobs): run background PR refresh as keyed pr.refresh jobs (0219 migration synced)" },
     { "pr": 4220, "sha": "564fa8040", "title": "fix(remote): defer self-archive HomeStop and restore home on unarchive" },
     { "pr": 4225, "sha": "14b67c005", "title": "fix(remote): reconcile plain-stop exit push with stop-ack wait and distinguish node-stop-timeout" },
-    { "pr": 4232, "sha": "8d989edb8", "title": "feat(agents): nodeProtocol 27 remote agent steering over the machine link" }
+    { "pr": 4232, "sha": "8d989edb8", "title": "feat(agents): nodeProtocol 27 remote agent steering over the machine link" },
+    { "pr": 4247, "sha": "a89bfac46", "title": "feat: run PR monitors as keyed pr.monitor jobs (0220 migration synced)" }
   ],
   "outOfScope": [
     "localWhisper",
