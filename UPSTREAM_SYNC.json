@@ -3,19 +3,19 @@
   "branch": "main",
   "baselineCommit": "038f9949dd285d32bd19ebf5755d13a3a59a06f8",
   "baselineVersion": "0.11.344",
-  "targetCommit": "fc8fd129692b95d2bb71c5839d3e6c1397a274e3",
+  "targetCommit": "bfe1d0274cc55806b8b0849d727bd8782adb1cc4",
   "targetVersion": "0.11.372+",
-  "targetPr": 4199,
-  "migrationsCommit": "fc8fd129692b95d2bb71c5839d3e6c1397a274e3",
-  "migrationsHighest": 217,
-  "updatedAt": "2026-12-08T01:01:00Z",
+  "targetPr": 4206,
+  "migrationsCommit": "bfe1d0274cc55806b8b0849d727bd8782adb1cc4",
+  "migrationsHighest": 218,
+  "updatedAt": "2026-12-08T02:01:00Z",
   "portedPrsSinceBaseline": [
     4029, 4033, 4035, 4037, 4039, 4041, 4042, 4045, 4047, 4052,
     4065, 4067, 4068, 4070, 4071, 4074, 4078, 4079, 4083, 4084,
     4086, 4095, 4106, 4111, 4112, 4113, 4114, 4115, 4120, 4122,
     4125, 4128, 4129, 4135, 4138, 4139, 4140, 4144, 4151, 4160,
     4168, 4169, 4173, 4175, 4176, 4179, 4181, 4184, 4185, 4189,
-    4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204
+    4191, 4195, 4196, 4199, 4200, 4201, 4203, 4204, 4206
   ],
   "pendingDeepFollowUps": [
     { "pr": 4087, "sha": "c7465fe6b", "title": "feat(node): nodeProtocol 24 GitLab forgeToken relay to remote machines (setting ported)" },

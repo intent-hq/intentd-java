@@ -46,6 +46,8 @@ final class ForgeRateLimit {
     static final double COST_MONITOR_POLL = 3.0;
     static final double COST_RECORD_READ = 4.0;
     static final double COST_DISCOVERY_LIST = 40.0;
+    static final double HOLD_MIN_COST = COST_DISCOVERY_LIST;
+    static final long HOLD_TTL_MS = Duration.ofMinutes(20).toMillis();
 
     private volatile Store store;
 
@@ -80,40 +82,99 @@ final class ForgeRateLimit {
     }
 
     /**
-     * Reserve {@code cost} tokens from the shared {@code forge_budget} bucket (#4201).
-     * Returns true if admitted; false if the bucket is empty or paused.
+     * Reserve {@code cost} tokens from the shared {@code forge_budget} bucket
+     * (#4201, #4206). While a denied list take ({@code cost >= HOLD_MIN_COST})
+     * holds a live waiting mark, smaller takes must leave the waiting cost in
+     * the bucket; a granted take of at least the waiting cost clears the mark.
      */
     synchronized boolean tryReserve(double cost, double hourlyBudget) {
-        if (paused()) {
+        if (cost <= 0.0) {
             return false;
         }
         Store s = store;
         if (s == null) {
-            return true;
+            return !paused();
         }
         double capacity = Math.max(50.0, hourlyBudget / 10.0);
         double refillPerMs = Math.max(1.0, hourlyBudget) / 3_600_000.0;
         long now = System.currentTimeMillis();
+        boolean isListTake = cost >= HOLD_MIN_COST;
         try {
             return s.tx(
                     db -> {
-                        var rows = s.rows(db, "SELECT tokens, refilled_at, paused_until FROM forge_budget WHERE forge_key = ?", DEFAULT_FORGE_KEY);
+                        var rows = s.rows(db, "SELECT tokens, refilled_at, paused_until, waiting_cost, waiting_since, waiting_until " + "FROM forge_budget WHERE forge_key = ?", DEFAULT_FORGE_KEY);
                         double tokens = capacity;
+                        Long pausedUntil = null;
+                        Long waitCost = null;
+                        Long waitSince = null;
+                        Long waitUntil = null;
                         if (!rows.isEmpty()) {
                             var r = rows.getFirst();
                             if (r.get("paused_until") instanceof Number pu && pu.longValue() > now) {
-                                return false;
+                                pausedUntil = pu.longValue();
                             }
                             double cur = r.get("tokens") instanceof Number n ? n.doubleValue() : capacity;
                             long refilledAt = r.get("refilled_at") instanceof Number n ? n.longValue() : now;
                             tokens = Math.min(capacity, cur + Math.max(0L, now - refilledAt) * refillPerMs);
+                            if (r.get("waiting_cost") instanceof Number wc
+                                    && r.get("waiting_since") instanceof Number ws
+                                    && r.get("waiting_until") instanceof Number wu
+                                    && wu.longValue() > now
+                                    && wc.longValue() > 0) {
+                                waitCost = wc.longValue();
+                                waitSince = ws.longValue();
+                                waitUntil = wu.longValue();
+                            }
                         }
-                        if (tokens < 1.0) {
+                        if (pausedUntil != null || paused()) {
+                            if (isListTake) {
+                                long pauseEnd = pausedUntil != null
+                                        ? pausedUntil
+                                        : (until != null ? until.toEpochMilli() : now);
+                                long newCost = Math.max(waitCost != null ? waitCost : 0L,
+                                        (long) Math.ceil(cost));
+                                long newSince = waitSince != null ? waitSince : now;
+                                long newUntil = Math.max(waitUntil != null ? waitUntil : 0L, pauseEnd + HOLD_TTL_MS);
+                                s.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, waiting_cost, waiting_since, waiting_until, updated_at) " + "VALUES (?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, " + "waiting_cost = excluded.waiting_cost, waiting_since = excluded.waiting_since, waiting_until = excluded.waiting_until, updated_at = excluded.updated_at",
+                                        DEFAULT_FORGE_KEY, tokens, now, newCost, newSince, newUntil, now);
+                            }
+                            return false;
+                        }
+                        if (waitCost != null && cost < waitCost) {
+                            // Smaller take while a list waits: must leave waitCost in the bucket.
+                            if (cost + waitCost > capacity || tokens < cost + waitCost) {
+                                return false;
+                            }
+                            double after = tokens - cost;
+                            s.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, waiting_cost, waiting_since, waiting_until, updated_at) " + "VALUES (?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, " + "waiting_cost = excluded.waiting_cost, waiting_since = excluded.waiting_since, waiting_until = excluded.waiting_until, updated_at = excluded.updated_at",
+                                    DEFAULT_FORGE_KEY, after, now, waitCost, waitSince, waitUntil, now);
+                            return true;
+                        }
+                        double need = Math.min(cost, capacity);
+                        if (tokens < need) {
+                            if (isListTake) {
+                                long waitMs = (long) Math.ceil((need - tokens) / refillPerMs);
+                                long newCost = Math.max(waitCost != null ? waitCost : 0L,
+                                        (long) Math.ceil(cost));
+                                long newSince = waitSince != null ? waitSince : now;
+                                long newUntil = Math.max(waitUntil != null ? waitUntil : 0L, now + waitMs + HOLD_TTL_MS);
+                                s.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, waiting_cost, waiting_since, waiting_until, updated_at) " + "VALUES (?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, " + "waiting_cost = excluded.waiting_cost, waiting_since = excluded.waiting_since, waiting_until = excluded.waiting_until, updated_at = excluded.updated_at",
+                                        DEFAULT_FORGE_KEY, tokens, now, newCost, newSince, newUntil, now);
+                            }
                             return false;
                         }
                         double after = tokens - cost;
-                        s.exec(db, "INSERT INTO forge_budget (forge_key, tokens, refilled_at, updated_at) VALUES (?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, updated_at = excluded.updated_at",
-                                DEFAULT_FORGE_KEY, after, now, now);
+                        boolean clearWait = waitCost == null || cost >= waitCost;
+                        s.exec(
+                                db,
+                                "INSERT INTO forge_budget (forge_key, tokens, refilled_at, waiting_cost, waiting_since, waiting_until, updated_at) " + "VALUES (?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(forge_key) DO UPDATE SET tokens = excluded.tokens, refilled_at = excluded.refilled_at, " + "waiting_cost = excluded.waiting_cost, waiting_since = excluded.waiting_since, waiting_until = excluded.waiting_until, updated_at = excluded.updated_at",
+                                DEFAULT_FORGE_KEY,
+                                after,
+                                now,
+                                clearWait ? null : waitCost,
+                                clearWait ? null : waitSince,
+                                clearWait ? null : waitUntil,
+                                now);
                         return true;
                     });
         } catch (RuntimeException e) {
