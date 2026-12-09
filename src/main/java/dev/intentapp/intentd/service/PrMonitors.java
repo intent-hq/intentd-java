@@ -28,6 +28,7 @@ import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ForgeRateLimit.Status;
 import dev.intentapp.intentd.service.GitHub.Kind;
 import dev.intentapp.intentd.service.GitHub.ScError;
+import dev.intentapp.intentd.service.Jobs.Runner;
 import dev.intentapp.intentd.service.PrOverlap.Listing;
 import dev.intentapp.intentd.service.PrOverlap.Mark;
 import dev.intentapp.intentd.service.PrSnapshot.Read;
@@ -73,6 +74,42 @@ final class PrMonitors {
         this.settings = settings;
         this.agents = agents;
         ForgeRateLimit.GATE.useStore(store);
+    }
+
+    private volatile Jobs jobs;
+    private volatile Runner jobRunner;
+
+    void useJobs(Jobs jobs, Runner runner) {
+        this.jobs = jobs;
+        this.jobRunner = runner;
+    }
+
+    /** #4247: seed keyed {@code pr.monitor} jobs for all active PR monitors. */
+    void seedActiveMonitors(Jobs jobs) {
+        var active = rows("SELECT * FROM pr_monitor WHERE state = 'active' ORDER BY created_at, monitor_id");
+        long periodMs = Math.max(10_000L, pollSeconds() * 1000L);
+        for (var m : active) {
+            jobs.upsertKeyedJob("pr.monitor", m.monitorId(), periodMs, 2_000L, null);
+        }
+    }
+
+    /**
+     * #4247/#4251: execute one keyed {@code pr.monitor} job under its job lease
+     * (polling the PR and flushing any due debounced wakes). Returns the next
+     * delay in ms, or null once the monitor is no longer active.
+     */
+    Long runPrMonitorJob(String monitorId) {
+        var found = rows("SELECT * FROM pr_monitor WHERE monitor_id = ? AND state = 'active'", monitorId);
+        if (found.isEmpty()) {
+            return null;
+        }
+        var m = found.getFirst();
+        pollOne(m, false);
+        var after = rows("SELECT * FROM pr_monitor WHERE monitor_id = ? AND state = 'active'", monitorId);
+        if (after.isEmpty()) {
+            return null;
+        }
+        return Math.max(10_000L, pollSeconds() * 1000L);
     }
 
     void start() {

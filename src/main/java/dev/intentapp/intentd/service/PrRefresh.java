@@ -45,6 +45,37 @@ final class PrRefresh {
         this.secrets = secrets;
     }
 
+    /**
+     * #4219: run one keyed {@code pr.refresh} job for {@code workspaceId};
+     * returns the next delay in ms (3 minutes), or null to stop if the
+     * workspace is archived or deleted.
+     */
+    Long runPrRefreshJob(String workspaceId) {
+        var wsOpt = store.tx(db -> store.findWorkspace(db, workspaceId));
+        if (wsOpt.isEmpty() || wsOpt.get().archived() || wsOpt.get().flag("plain_folder")) {
+            return null;
+        }
+        try {
+            refreshAutomatically(workspaceId);
+        } catch (RuntimeException ignored) {
+            // Rate-limited or transient failure retries on next tick.
+        }
+        return Duration.ofMinutes(3).toMillis();
+    }
+
+    /** #4219: seed keyed {@code pr.refresh} jobs for active git workspaces. */
+    void seedActiveWorkspaces(Jobs jobs) {
+        var rows = store.tx(db -> store.rows(db, "SELECT id FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0"));
+        long periodMs = Duration.ofMinutes(3).toMillis();
+        long stagger = 15_000L;
+        for (var r : rows) {
+            if (r.get("id") instanceof String id) {
+                jobs.upsertKeyedJob("pr.refresh", id, periodMs, stagger, null);
+                stagger = Math.min(stagger + 5_000L, periodMs);
+            }
+        }
+    }
+
     void register(Router router) {
         router.register("workspace.findByPullRequest", (p, c) -> findByPullRequest(p));
         router.register("pr.refresh",

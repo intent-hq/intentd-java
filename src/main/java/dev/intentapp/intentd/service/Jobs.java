@@ -177,6 +177,15 @@ public final class Jobs {
                     null);
         }
 
+        /**
+         * Keyed job kind: keys are created dynamically via {@link
+         * Jobs#upsertKeyedJob}.
+         */
+        static Spec keyed(String kind) {
+            return new Spec(kind, null, null, 0, DEFAULT_LEASE_TTL, DEFAULT_MAX_ATTEMPTS,
+                    null);
+        }
+
         Spec withFirstDelay(Duration d) {
             return new Spec(kind, key, periodMs, d.toMillis(), leaseTtl,
                     maxAttempts, payload);
@@ -224,6 +233,24 @@ public final class Jobs {
 
     private static long clampDelay(long ms) {
         return Math.min(Math.max(0, ms), DELAY_MAX_MS);
+    }
+
+    /**
+     * Upserts a keyed job row in the {@code job} table scheduled for
+     * {@code now + delayMs}, resetting its state to {@code scheduled}.
+     */
+    void upsertKeyedJob(String kind, String key, Long periodMs,
+                        long delayMs, String payload) {
+        long now = nowMs();
+        long due = now + clampDelay(delayMs);
+        Long clampedPeriod = periodMs == null ? null : clampDelay(periodMs);
+        store.tx(db -> store.exec(db, "INSERT INTO job (kind, job_key, state, period_ms, due_at, attempt, payload, created_at) " + "VALUES (?, ?, 'scheduled', ?, ?, 0, ?, ?) " + "ON CONFLICT (kind, job_key) DO UPDATE SET state = 'scheduled', period_ms = excluded.period_ms, due_at = excluded.due_at, payload = excluded.payload",
+                kind, key, clampedPeriod, due, payload, now));
+    }
+
+    /** Deletes a keyed job row from the {@code job} table. */
+    void cancelKeyedJob(String kind, String key) {
+        store.tx(db -> store.exec(db, "DELETE FROM job WHERE kind = ? AND job_key = ?", kind, key));
     }
 
     /**
@@ -525,9 +552,21 @@ public final class Jobs {
             }
         }
 
+        /** Wakes the runner loop immediately (e.g. after scheduling a keyed job). */
+        void wake() {
+            synchronized (wake) {
+                wake.notifyAll();
+            }
+        }
+
         private long pass() {
             for (var e : List.copyOf(specs.entrySet())) {
                 if (seeded.contains(e.getKey())) {
+                    continue;
+                }
+                if (e.getValue().key() == null) {
+                    // Keyed job kind: keys are enqueued dynamically; no singleton row to seed.
+                    seeded.add(e.getKey());
                     continue;
                 }
                 try {

@@ -1277,11 +1277,62 @@ public final class HookService {
         if (note != null) {
             content += "\n\n" + note;
         }
+        String wakeId = "hw-" + UUID.randomUUID();
+        String now = iso(Instant.now());
+        try {
+            update("INSERT OR IGNORE INTO hook_pending_wake (id, hook_id, workspace_id, agent_id, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    wakeId, h.hookId, h.workspaceId, h.agentId, content, Json.write(metadata), now);
+        } catch (RuntimeException ignored) {
+            // Best-effort outbox write.
+        }
         try {
             agents.deliverWake(h.workspaceId, h.agentId, content, metadata, null);
+            try {
+                update("DELETE FROM hook_pending_wake WHERE id = ?", wakeId);
+            } catch (RuntimeException ignored) {
+            }
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "hook owner wake delivery failed for " + h.hookId + ": " + e.getMessage());
         }
+    }
+
+    /**
+     * #4194: drain any undelivered {@code hook_pending_wake} outbox rows after
+     * restart.
+     */
+    @SuppressWarnings("unchecked")
+    void drainPendingWakes() {
+        List<Map<String, Object>> pending;
+        try {
+            pending = store.tx(db -> store.rows(db, "SELECT id, hook_id, workspace_id, agent_id, content, metadata_json FROM hook_pending_wake ORDER BY created_at ASC LIMIT 50"));
+        } catch (RuntimeException e) {
+            return;
+        }
+        for (var r : pending) {
+            String id = (String) r.get("id");
+            String ws = (String) r.get("workspace_id");
+            String agentId = (String) r.get("agent_id");
+            String content = (String) r.get("content");
+            Map<String, Object> md = r.get("metadata_json") instanceof String j && Json.parse(j) instanceof Map<?, ?> m
+                    ? (Map<String, Object>) m
+                    : Map.of();
+            try {
+                agents.deliverWake(ws, agentId, content, md, null);
+                update("DELETE FROM hook_pending_wake WHERE id = ?", id);
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "pending hook wake redelivery failed for " + r.get("hook_id") + ": " + e.getMessage());
+            }
+        }
+    }
+
+    /** #4194: run one keyed {@code hook.run} job (draining pending wakes first). */
+    Long runHookJob(String hookId) {
+        drainPendingWakes();
+        Hook h = load(hookId);
+        if (h == null || !h.active()) {
+            return null;
+        }
+        return executeRun(new Task(h.hookId, h.workspaceId, h.agentId), h);
     }
 
     /** {@code emit_hook_event}. */

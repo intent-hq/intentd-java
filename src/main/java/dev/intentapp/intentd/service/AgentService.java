@@ -2796,6 +2796,8 @@ public final class AgentService {
     /** The PR monitors, set by {@link #useGitHub}. */
     volatile PrMonitors prMonitors;
 
+    volatile PrRefresh prRefresh;
+
     /**
      * The {@code github.*} methods; {@code cacheParent} is the repo cache's
      * parent folder.
@@ -2827,7 +2829,7 @@ public final class AgentService {
             accept.useNativeReview(nativeReview);
         }
         new Voice(store, secrets, settings).register(router);
-        var prRefresh = new PrRefresh(store, events, secrets);
+        prRefresh = new PrRefresh(store, events, secrets);
         prRefresh.register(router);
         prSnapshot = new PrSnapshot(store, secrets, settings);
         prMonitors = new PrMonitors(store, events, secrets, settings, this);

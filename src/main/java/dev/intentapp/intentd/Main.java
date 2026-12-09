@@ -28,6 +28,7 @@ import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AgentTmp;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
+import dev.intentapp.intentd.service.BackgroundJobs;
 import dev.intentapp.intentd.service.BrowserTabs;
 import dev.intentapp.intentd.service.ChatChannel;
 import dev.intentapp.intentd.service.ClaudeAuthFlow;
@@ -457,6 +458,13 @@ public final class Main {
             workspaces.onRetire(agents::clearWorkspaceSecrets);
             Runtime.getRuntime().addShutdownHook(new Thread(hooks::close));
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
+            var backgroundJobs = BackgroundJobs.start(store, workspaces, hooks, agents);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    backgroundJobs.close();
+                } catch (Exception ignored) {
+                }
+            }));
             var mcp = new McpService(secrets, store, events);
             agents.useMcp(mcp);
             mcp.useSettings(settings);

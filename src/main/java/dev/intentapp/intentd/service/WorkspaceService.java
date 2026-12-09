@@ -8,6 +8,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -3512,6 +3513,40 @@ public final class WorkspaceService {
             publishUpdated(id, changes);
         }
         return Map.of("workspace", withMembership(result));
+    }
+
+    /**
+     * #4205: periodic {@code git.root-maintenance} job — prunes stale worktrees
+     * and runs {@code git gc --auto} on active git workspaces (recently active
+     * within 30 minutes on normal ticks, all non-archived git workspaces on
+     * full sweeps every 10th tick).
+     */
+    void runGitRootMaintenance(boolean fullSweep) {
+        String sql = fullSweep ? "SELECT id, repo_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repo_path IS NOT NULL" : "SELECT id, repo_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repo_path IS NOT NULL AND last_activity >= ?";
+        List<Map<String, Object>> rows = fullSweep ? store.tx(db -> store.rows(db, sql)) : store.tx(db -> store.rows(db, sql,
+                Ids.iso(Instant.now().minus(Duration.ofMinutes(30)))));
+        var seen = new HashSet<String>();
+        for (var r : rows) {
+            if (!(r.get("repo_path") instanceof String repoPath) || repoPath.isBlank() || !seen.add(repoPath)) {
+                continue;
+            }
+            Path p = Path.of(repoPath);
+            if (!Files.isDirectory(p)) {
+                continue;
+            }
+            try {
+                new ProcessBuilder("git", "-C", repoPath, "worktree", "prune")
+                        .redirectErrorStream(true)
+                        .start()
+                        .waitFor(10, TimeUnit.SECONDS);
+                new ProcessBuilder("git", "-C", repoPath, "gc", "--auto")
+                        .redirectErrorStream(true)
+                        .start()
+                        .waitFor(30, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // Best-effort periodic git maintenance.
+            }
+        }
     }
 
     /** Insert {@code key} at its serde position among the update fields. */
