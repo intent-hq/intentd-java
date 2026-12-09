@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -433,7 +434,7 @@ public final class EventSubscriptions {
         return loaded;
     }
 
-    private long currentEventLogHead(Connection db) {
+    private long currentEventLogHead(Connection db) throws SQLException {
         var rows = store.rows(db, "SELECT COALESCE(MAX(rowid), 0) AS seq FROM event");
         if (rows.isEmpty()) {
             return 0L;
