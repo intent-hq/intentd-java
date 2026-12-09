@@ -43,8 +43,23 @@ public final class Json {
         return parser.readValue();
     }
 
+    private static final String[] ESCAPE = new String[128];
+
+    static {
+        for (int i = 0; i < 0x20; i++) {
+            ESCAPE[i] = String.format("\\u%04x", i);
+        }
+        ESCAPE['"'] = "\\\"";
+        ESCAPE['\\'] = "\\\\";
+        ESCAPE['\b'] = "\\b";
+        ESCAPE['\f'] = "\\f";
+        ESCAPE['\n'] = "\\n";
+        ESCAPE['\r'] = "\\r";
+        ESCAPE['\t'] = "\\t";
+    }
+
     public static String write(Object value) {
-        var out = new StringBuilder();
+        var out = new StringBuilder(256);
         write(value, out);
         return out.toString();
     }
@@ -105,7 +120,9 @@ public final class Json {
         switch (value) {
             case null -> out.append("null");
             case String s -> writeString(s, out);
-            case Boolean b -> out.append(b);
+            case Boolean b -> out.append(b.booleanValue());
+            case Long l -> out.append(l.longValue());
+            case Integer i -> out.append(i.intValue());
             case Double d when d.isNaN() || d.isInfinite() -> out.append("null");
             case Float f when f.isNaN() || f.isInfinite() -> out.append("null");
             case Double d -> out.append(formatDouble(d));
@@ -222,26 +239,23 @@ public final class Json {
 
     private static void writeString(String s, StringBuilder out) {
         out.append('"');
-        for (int i = 0; i < s.length(); i++) {
+        int len = s.length();
+        int start = 0;
+        for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
-            switch (c) {
-                case '"' -> out.append("\\\"");
-                case '\\' -> out.append("\\\\");
-                case '\n' -> out.append("\\n");
-                case '\r' -> out.append("\\r");
-                case '\t' -> out.append("\\t");
-                case '\b' -> out.append("\\b");
-                case '\f' -> out.append("\\f");
-                default -> {
-                    // As serde_json: only control characters get a hex escape (U+2028 / U+2029 stay raw),
-                    // so reply bytes and the read-budget sizes match intentd.
-                    if (c < 0x20) {
-                        out.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        out.append(c);
+            if (c < 128) {
+                String esc = ESCAPE[c];
+                if (esc != null) {
+                    if (i > start) {
+                        out.append(s, start, i);
                     }
+                    out.append(esc);
+                    start = i + 1;
                 }
             }
+        }
+        if (start < len) {
+            out.append(s, start, len);
         }
         out.append('"');
     }
@@ -363,21 +377,31 @@ public final class Json {
 
         String readString() {
             pos++;
-            var sb = new StringBuilder();
-            while (true) {
-                if (pos >= text.length()) {
-                    throw error("unterminated string");
-                }
+            int len = text.length();
+            int start = pos;
+            StringBuilder sb = null;
+            while (pos < len) {
                 char c = text.charAt(pos++);
                 if (c == '"') {
+                    if (sb == null) {
+                        return text.substring(start, pos - 1);
+                    }
+                    if (pos - 1 > start) {
+                        sb.append(text, start, pos - 1);
+                    }
                     return sb.toString();
                 }
                 if (c < 0x20) {
                     throw error("control character in string");
                 }
                 if (c != '\\') {
-                    sb.append(c);
                     continue;
+                }
+                if (sb == null) {
+                    sb = new StringBuilder(Math.max(16, (pos - start) + 16));
+                }
+                if (pos - 1 > start) {
+                    sb.append(text, start, pos - 1);
                 }
                 char e = next();
                 switch (e) {
@@ -388,11 +412,11 @@ public final class Json {
                     case 'b' -> sb.append('\b');
                     case 'f' -> sb.append('\f');
                     case 'u' -> {
-                        if (pos + 4 > text.length()) {
+                        if (pos + 4 > len) {
                             throw error("bad unicode escape");
                         }
                         try {
-                            sb.append((char) Integer.parseInt(text.substring(pos, pos + 4), 16));
+                            sb.append((char) Integer.parseInt(text, pos, pos + 4, 16));
                         } catch (NumberFormatException ex) {
                             throw error("bad unicode escape");
                         }
@@ -400,7 +424,9 @@ public final class Json {
                     }
                     default -> throw error("bad escape");
                 }
+                start = pos;
             }
+            throw error("unterminated string");
         }
 
         Number readNumber() {
