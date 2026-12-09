@@ -83,7 +83,7 @@ public final class SystemService {
                     snapshot.put("progressAgeMs", 0L);
                     return snapshot;
                 });
-        router.register("system.status", (p, c) -> status());
+        router.register("system.status", (p, c) -> status(c));
         router.register("system.requestUpdate", (p, c) -> requestUpdate(p));
         router.register("system.shutdown",
                 (p, c) -> {
@@ -337,7 +337,7 @@ public final class SystemService {
         return server;
     }
 
-    private Map<String, Object> status() {
+    private Map<String, Object> status(Connection connection) {
         var runtime = Runtime.getRuntime();
         var m = new LinkedHashMap<String, Object>();
         m.put("running", true);
@@ -352,11 +352,20 @@ public final class SystemService {
         if (tc != null) {
             m.put("tcAddress", tc);
         }
+        m.put("hostname", resolveHostname());
         m.put("agents", 0);
+        m.put("busyAgents", 0);
         m.put("version", Version.DAEMON);
         m.put("implementation", "intentd-java");
         m.put("uptimeSeconds", (System.currentTimeMillis() - startedAtMillis) / 1000);
         m.put("protocolVersion", Version.PROTOCOL);
+        m.put("updateSupported", false);
+        var host = new LinkedHashMap<String, Object>();
+        host.put("os", hostOs());
+        host.put("arch", hostArch());
+        host.put("hasDisplay", false);
+        host.put("locality", connection != null && connection.isLocal() ? "local" : "remote");
+        m.put("host", host);
         m.put("pid", ProcessHandle.current().pid());
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
         double[] loadAvg = sampleLoadAverage();
@@ -419,6 +428,39 @@ public final class SystemService {
                         }
                     }
                 });
+    }
+
+    private static String hostOs() {
+        String os = System.getProperty("os.name", "unknown").toLowerCase();
+        if (os.startsWith("mac")) {
+            return "macos";
+        }
+        if (os.startsWith("windows")) {
+            return "windows";
+        }
+        if (os.startsWith("linux")) {
+            return "linux";
+        }
+        return os;
+    }
+
+    private static String hostArch() {
+        String arch = System.getProperty("os.arch", "unknown");
+        if (arch.equals("amd64")) {
+            return "x86_64";
+        }
+        return arch;
+    }
+
+    private static String resolveHostname() {
+        try {
+            String name = java.net.InetAddress.getLocalHost().getHostName();
+            if (name != null && !name.isBlank()) {
+                return name;
+            }
+        } catch (Exception ignored) {
+        }
+        return "localhost";
     }
 
     private static String osArch() {
