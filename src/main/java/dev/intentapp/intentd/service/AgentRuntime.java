@@ -1099,6 +1099,77 @@ final class AgentRuntime {
     private final Map<String, Boolean> steerables = new ConcurrentHashMap<>();
 
     /**
+     * nodeProtocol 27 (#4232): remote steer route per agent, guarded by
+     * placement machineId and monotonic generation.
+     */
+    record RemoteSteerRoute(String workspaceId, String machineId, long generation,
+                            Function<List<Object>, Boolean> sender) {}
+
+    private final Map<String, RemoteSteerRoute> remoteSteerRoutes = new ConcurrentHashMap<>();
+    private final AtomicLong remoteSteerGen = new AtomicLong();
+    private final Object steerPublishLock = new Object();
+
+    private void publishSteerable(String workspaceId, String agentId) {
+        synchronized (steerPublishLock) {
+            boolean now = steerable(agentId);
+            Boolean prev = steerables.put(agentId, now);
+            if (prev == null ? now : prev != now) {
+                var data = new LinkedHashMap<String, Object>();
+                data.put("agentId", agentId);
+                data.put("steerable", now);
+                events.publishAgent("agent:updated", workspaceId, agentId, data);
+            }
+        }
+    }
+
+    /** Registers or clears a remote agent's steer route for {@code machineId}. */
+    long setRemoteSteerRoute(String workspaceId, String agentId, String machineId,
+            boolean supported, Function<List<Object>, Boolean> sender) {
+        if (!supported || sender == null) {
+            remoteSteerRoutes.computeIfPresent(agentId, (k, cur) -> cur.machineId().equals(machineId) ? null : cur);
+            publishSteerable(workspaceId, agentId);
+            return 0L;
+        }
+        long gen = remoteSteerGen.incrementAndGet();
+        remoteSteerRoutes.put(agentId, new RemoteSteerRoute(workspaceId, machineId, gen, sender));
+        publishSteerable(workspaceId, agentId);
+        return gen;
+    }
+
+    /**
+     * Clears a remote steer route if it still matches {@code machineId} (and
+     * optional {@code generation > 0}).
+     */
+    void clearRemoteSteerRoute(String workspaceId, String agentId, String machineId,
+            long generation) {
+        remoteSteerRoutes.computeIfPresent(agentId,
+                (k, cur) -> {
+                    if (!cur.machineId().equals(machineId)) {
+                        return cur;
+                    }
+                    if (generation > 0 && cur.generation() != generation) {
+                        return cur;
+                    }
+                    return null;
+                });
+        publishSteerable(workspaceId, agentId);
+    }
+
+    /** Captures all active remote steer route generations for {@code machineId}. */
+    Map<String, Long> captureRemoteSteerRoutes(String machineId) {
+        var out = new LinkedHashMap<String, Long>();
+        for (var e : remoteSteerRoutes.entrySet()) {
+            if (e.getValue()
+                 .machineId()
+                 .equals(machineId)) {
+                out.put(e.getKey(),
+                        e.getValue().generation());
+            }
+        }
+        return out;
+    }
+
+    /**
      * {@code install_steer_route}: the session steers when initialize's {@code
      * _meta.steering.supported} is true; a change publishes {@code
      * agent:updated { agentId, steerable }}.
@@ -1117,13 +1188,7 @@ final class AgentRuntime {
         steerHandoffs.remove(s.id);
         advertised = advertised || l.steerConcurrent;
         l.steerable = advertised;
-        Boolean prev = steerables.put(s.id, advertised);
-        if (prev == null ? advertised : prev != advertised) {
-            var data = new LinkedHashMap<String, Object>();
-            data.put("agentId", s.id);
-            data.put("steerable", advertised);
-            events.publishAgent("agent:updated", s.workspaceId, s.id, data);
-        }
+        publishSteerable(s.workspaceId, s.id);
     }
 
     /**
@@ -1132,10 +1197,13 @@ final class AgentRuntime {
      */
     boolean steerable(String agentId) {
         Live l = live.get(agentId);
-        return l != null
+        if (l != null
                 && l.steerable
                 && l.process != null
-                && l.process.isAlive();
+                && l.process.isAlive()) {
+            return true;
+        }
+        return remoteSteerRoutes.containsKey(agentId);
     }
 
     /**
@@ -1145,6 +1213,9 @@ final class AgentRuntime {
     String steerTarget(String agentId) {
         if (!isBusy(agentId)) {
             return "idle";
+        }
+        if (remoteSteerRoutes.containsKey(agentId)) {
+            return "live";
         }
         Live l = live.get(agentId);
         if (l == null || !l.steerable) {
@@ -1265,17 +1336,27 @@ final class AgentRuntime {
      */
     boolean deliverSteer(String agentId, String text, Object imageBlocks,
                          Object fileBlocks, Object noteIds) {
-        Live l = live.get(agentId);
-        if (l == null || l.acpSessionId == null) {
-            return false;
-        }
         var block = new LinkedHashMap<String, Object>();
         block.put("type", "text");
         block.put("text", text);
         var prompt = new ArrayList<Object>();
         prompt.add(block);
-        Session owner = l.session;
         prompt.addAll(Attachments.promptBlocks(store, imageBlocks, fileBlocks));
+        var remoteRoute = remoteSteerRoutes.get(agentId);
+        if (remoteRoute != null) {
+            prompt.addAll(TurnContext.noteReferenceBlocks(store, remoteRoute.workspaceId(), noteIds));
+            try {
+                return Boolean.TRUE.equals(remoteRoute.sender().apply(prompt));
+            } catch (RuntimeException e) {
+                LOG.warning("remote steer failed; delivering as an ordinary send: " + agentId + ": " + e.getMessage());
+                return false;
+            }
+        }
+        Live l = live.get(agentId);
+        if (l == null || l.acpSessionId == null) {
+            return false;
+        }
+        Session owner = l.session;
         if (owner != null) {
             prompt.addAll(TurnContext.noteReferenceBlocks(store, owner.workspaceId, noteIds));
         }

@@ -408,6 +408,9 @@ public final class LinkTraffic {
         if (type.equals("forgeToken") && copy.get("token") != null) {
             copy.put("token", MASK);
         }
+        if (type.equals("nodeInviteReply") && copy.get("uri") != null) {
+            copy.put("uri", MASK);
+        }
         return copy;
     }
 
@@ -485,6 +488,37 @@ public final class LinkTraffic {
                 m.put("outcome", outcome);
             }
             case "cancelRequest" -> m.put("requestId", f.get("requestId"));
+            case "nodeInvite" -> m.put("requestId", f.get("requestId"));
+            case "nodeInviteReply" -> {
+                m.put("requestId", f.get("requestId"));
+                m.put("outcome", f.get("outcome"));
+                if (f.get("error") != null) {
+                    m.put("error", field(f.get("error")));
+                }
+            }
+            case "workerStop" -> {
+                m.put("requestId", f.get("requestId"));
+                m.put("agentId", field(f.get("agentId")));
+                m.put("asyncTaskId", field(f.get("asyncTaskId")));
+            }
+            case "workerStopReply" -> {
+                m.put("requestId", f.get("requestId"));
+                m.put("stopped", f.get("stopped"));
+                if (f.get("error") != null) {
+                    m.put("error", field(f.get("error")));
+                }
+            }
+            case "steer" -> {
+                m.put("requestId", f.get("requestId"));
+                m.put("agentId", field(f.get("agentId")));
+            }
+            case "steerReply" -> {
+                m.put("requestId", f.get("requestId"));
+                m.put("injected", f.get("injected"));
+                if (f.get("error") != null) {
+                    m.put("error", field(f.get("error")));
+                }
+            }
             default -> {
                 if (f.get("agentId") != null) {
                     m.put("agentId", field(f.get("agentId")));

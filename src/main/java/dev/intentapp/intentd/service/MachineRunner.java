@@ -46,6 +46,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -156,6 +157,21 @@ final class MachineRunner {
      * none is held.
      */
     private volatile String forgeToken;
+
+    /**
+     * nodeProtocol 24: the backend's GitLab instance root and token for this
+     * credential, in memory only; null when none is held.
+     */
+    private volatile String gitlabForgeRoot;
+
+    private volatile String gitlabForgeToken;
+
+    /** nodeProtocol 25: callback to mint a delegated single-use node invite. */
+    private volatile BiFunction<String, String, Map<String, Object>> nodeInviteCreator;
+
+    void useNodeInviteCreator(BiFunction<String, String, Map<String, Object>> creator) {
+        this.nodeInviteCreator = creator;
+    }
 
     // ---- workspace homes (nodeProtocol 19) ----
     static final int HOMES_PROTOCOL = 19;
@@ -1387,6 +1403,18 @@ final class MachineRunner {
         volatile boolean resumedFromDisk;
 
         /**
+         * nodeProtocol 27: whether this live session advertised {@code
+         * _session/steering}.
+         */
+        volatile boolean steerable;
+
+        /**
+         * nodeProtocol 26: generation of the live provider connection for
+         * background workers.
+         */
+        volatile String workerConnectionGeneration;
+
+        /**
          * A workspace home (nodeProtocol 19): {@code agentId} is the homeId,
          * the checkout is the workspace's.
          */
@@ -1787,10 +1815,16 @@ final class MachineRunner {
         if (protocol < FORGE_TOKEN_PROTOCOL) {
             forgeToken = null;
         }
+        if (protocol < Executor.GITLAB_FORGE_PROTOCOL) {
+            gitlabForgeRoot = null;
+            gitlabForgeToken = null;
+        }
         synchronized (held) {
             if (s == null || !s.equals(headSession)) {
                 held.clear();
                 forgeToken = null;
+                gitlabForgeRoot = null;
+                gitlabForgeToken = null;
             }
             headSession = s;
         }
@@ -1807,6 +1841,8 @@ final class MachineRunner {
     /** The credential became inactive: every secret goes. */
     void dropSecrets() {
         forgeToken = null;
+        gitlabForgeRoot = null;
+        gitlabForgeToken = null;
         synchronized (held) {
             held.clear();
         }
@@ -1829,10 +1865,93 @@ final class MachineRunner {
 
     /**
      * The held forge token for {@code host}, or null (the helper socket's
-     * answer).
+     * answer). Supports {@code github.com} and (nodeProtocol 24) an exact
+     * match against the held GitLab instance root.
      */
     String forgeCredential(String host) {
-        return "github.com".equalsIgnoreCase(host) ? forgeToken : null;
+        if (host == null) {
+            return null;
+        }
+        if ("github.com".equalsIgnoreCase(host)) {
+            return forgeToken;
+        }
+        String root = gitlabForgeRoot;
+        if (root != null && root.equalsIgnoreCase(host)) {
+            return gitlabForgeToken;
+        }
+        return null;
+    }
+
+    /**
+     * nodeProtocol 24: whether {@code root} is a valid GitLab instance root
+     * ({@code gitlab.com} or {@code host[:port][/path]}), not {@code github.com}.
+     */
+    static boolean gitlabRootValid(String root) {
+        if (root == null
+                || root.isEmpty()
+                || root.length() > 2048
+                || root.equalsIgnoreCase("github.com")) {
+            return false;
+        }
+        if (root.contains("://") || root.startsWith("/") || root.endsWith("/")) {
+            return false;
+        }
+        for (int i = 0; i < root.length(); i++) {
+            char c = root.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c) || "@?#%\\".indexOf(c) >= 0) {
+                return false;
+            }
+        }
+        String[] parts = root.split("/", -1);
+        String authority = parts[0];
+        if (authority.isEmpty()) {
+            return false;
+        }
+        int colon = authority.lastIndexOf(':');
+        if (colon >= 0 && !authority.endsWith("]")) {
+            String portStr = authority.substring(colon + 1);
+            try {
+                int port = Integer.parseInt(portStr);
+                if (port < 1 || port > 65535) {
+                    return false;
+                }
+            } catch (NumberFormatException e) {
+                return false;
+            }
+            if (colon == 0) {
+                return false;
+            }
+        }
+        for (int i = 1; i < parts.length; i++) {
+            if (parts[i].isEmpty() || ".".equals(parts[i]) || "..".equals(parts[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether a git credential request's {@code host} and optional {@code path}
+     * belong to the exact GitLab instance {@code gitlabRoot}.
+     */
+    static boolean gitlabRootMatches(String gitlabRoot, String host, String path) {
+        if (!gitlabRootValid(gitlabRoot) || host == null || host.isEmpty()) {
+            return false;
+        }
+        int slash = gitlabRoot.indexOf('/');
+        String rootAuth = slash < 0 ? gitlabRoot : gitlabRoot.substring(0, slash);
+        String rootPath = slash < 0 ? "" : gitlabRoot.substring(slash + 1);
+        if (!host.equalsIgnoreCase(rootAuth)) {
+            return false;
+        }
+        if (rootPath.isEmpty()) {
+            return true;
+        }
+        if (path == null) {
+            return false;
+        }
+        String cleanPath = path.startsWith("/") ? path.substring(1) : path;
+        return cleanPath.equals(rootPath) || cleanPath.startsWith(rootPath + "/");
     }
 
     /**
@@ -1851,13 +1970,31 @@ final class MachineRunner {
         reply.put("type", "forgeTokenReply");
         reply.put("requestId", requestId);
         String token = (String) f.get("token");
-        if (!host.equals("github.com") || token != null && !usableForgeToken(token)) {
+        if (token != null && !usableForgeToken(token)) {
             reply.put("outcome", "failed");
             reply.put("error", FORGE_TOKEN_INVALID);
             return reply;
         }
-        forgeToken = token;
-        reply.put("outcome", "ok");
+        if (host.equals("github.com")) {
+            forgeToken = token;
+            reply.put("outcome", "ok");
+            return reply;
+        }
+        if (protocol() >= Executor.GITLAB_FORGE_PROTOCOL && gitlabRootValid(host)) {
+            if (token == null) {
+                if (host.equalsIgnoreCase(gitlabForgeRoot)) {
+                    gitlabForgeRoot = null;
+                    gitlabForgeToken = null;
+                }
+            } else {
+                gitlabForgeRoot = host.toLowerCase(Locale.ROOT);
+                gitlabForgeToken = token;
+            }
+            reply.put("outcome", "ok");
+            return reply;
+        }
+        reply.put("outcome", "failed");
+        reply.put("error", FORGE_TOKEN_INVALID);
         return reply;
     }
 
@@ -2258,6 +2395,110 @@ final class MachineRunner {
                 }
                 scriptStop(l, frame);
             }
+            case "nodeInvite" -> {
+                if (l.protocol < Executor.NODE_INVITE_PROTOCOL || !(frame.get("requestId") instanceof String requestId)) {
+                    return false;
+                }
+                String label = frame.get("label") instanceof String s ? s : null;
+                var creator = nodeInviteCreator;
+                Thread.ofVirtual()
+                        .name("node-invite-" + requestId)
+                        .start(() -> {
+                            Map<String, Object> reply;
+                            if (creator == null) {
+                                reply = new LinkedHashMap<>();
+                                reply.put("type", "nodeInviteReply");
+                                reply.put("requestId", requestId);
+                                reply.put("outcome", "refused");
+                                reply.put("error", "node-invite-failed");
+                            } else {
+                                reply = creator.apply(requestId, label);
+                            }
+                            l.send(reply);
+                        });
+            }
+            case "workerStop" -> {
+                if (l.protocol < Executor.AGENT_WORKERS_PROTOCOL
+                        || !(frame.get("requestId") instanceof String requestId)
+                        || !(frame.get("agentId") instanceof String target)
+                        || !(frame.get("connectionGeneration") instanceof String gen)
+                        || !(frame.get("sessionId") instanceof String sid)
+                        || !(frame.get("asyncTaskId") instanceof String taskId)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("worker-stop-" + target)
+                        .start(
+                                () -> {
+                                    var reply = new LinkedHashMap<String, Object>();
+                                    reply.put("type", "workerStopReply");
+                                    reply.put("requestId", requestId);
+                                    var hosted = agents.get(target);
+                                    if (hosted == null
+                                            || hosted.conn == null
+                                            || hosted.sessionId == null
+                                            || !hosted.sessionId.equals(sid)
+                                            || (hosted.workerConnectionGeneration != null && !hosted.workerConnectionGeneration.equals(gen))) {
+                                        reply.put("stopped", false);
+                                        reply.put("error", "worker session no longer active");
+                                        l.send(reply);
+                                        return;
+                                    }
+                                    try {
+                                        var params = new LinkedHashMap<String, Object>();
+                                        params.put("sessionId", sid);
+                                        params.put("asyncTaskId", taskId);
+                                        hosted.conn.request(AgentWorkers.STOP_METHOD, params);
+                                        reply.put("stopped", true);
+                                    } catch (Exception e) {
+                                        reply.put("stopped", false);
+                                        reply.put("error", e.getMessage() != null ? e.getMessage() : "worker stop failed");
+                                    }
+                                    l.send(reply);
+                                });
+            }
+            case "steer" -> {
+                if (l.protocol < Executor.STEERING_PROTOCOL
+                        || !(frame.get("requestId") instanceof String requestId)
+                        || !(frame.get("agentId") instanceof String target)
+                        || !(frame.get("prompt") instanceof List<?> prompt)) {
+                    return false;
+                }
+                Thread.ofVirtual()
+                        .name("remote-steer-" + target)
+                        .start(
+                                () -> {
+                                    var reply = new LinkedHashMap<String, Object>();
+                                    reply.put("type", "steerReply");
+                                    reply.put("requestId", requestId);
+                                    var hosted = agents.get(target);
+                                    if (hosted == null
+                                            || hosted.conn == null
+                                            || hosted.sessionId == null
+                                            || !hosted.steerable) {
+                                        reply.put("injected", false);
+                                        reply.put("error", "agent is not steerable");
+                                        l.send(reply);
+                                        return;
+                                    }
+                                    try {
+                                        var params = new LinkedHashMap<String, Object>();
+                                        params.put("sessionId", hosted.sessionId);
+                                        params.put("prompt", prompt);
+                                        params.put("_meta", Map.of("steering", Map.of("idleBehavior", "promptRequired")));
+                                        var res = hosted.conn.request(AgentRuntime.STEERING_METHOD, params);
+                                        boolean injected = res instanceof Map<?, ?> rm && ("injected".equals(rm.get("outcome")) || Boolean.TRUE.equals(rm.get("injected")));
+                                        reply.put("injected", injected);
+                                        if (!injected) {
+                                            reply.put("error", "steering was not injected");
+                                        }
+                                    } catch (Exception e) {
+                                        reply.put("injected", false);
+                                        reply.put("error", e.getMessage() != null ? e.getMessage() : "steer failed");
+                                    }
+                                    l.send(reply);
+                                });
+            }
             default -> {
                 return false;
             }
@@ -2339,12 +2580,25 @@ final class MachineRunner {
         if (f.containsKey("forge")) {
             if (protocol() < FORGE_TOKEN_PROTOCOL
                     || !(f.get("forge") instanceof Map<?, ?> fm)
-                    || fm.size() != 2
                     || !(fm.get("remoteUrl") instanceof String remoteUrl)
                     || !(fm.get("branch") instanceof String branch)) {
                 throw new IllegalArgumentException("node-link-protocol");
             }
-            forge = Map.of("remoteUrl", remoteUrl, "branch", branch);
+            if (fm.containsKey("gitlab")) {
+                if (protocol() < Executor.GITLAB_FORGE_PROTOCOL
+                        || fm.size() != 3
+                        || !(fm.get("gitlab") instanceof String glRoot)
+                        || !gitlabRootValid(glRoot)) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+                forge = Map.of("remoteUrl", remoteUrl, "branch", branch, "gitlab",
+                        glRoot.toLowerCase(Locale.ROOT));
+            } else {
+                if (fm.size() != 2) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+                forge = Map.of("remoteUrl", remoteUrl, "branch", branch);
+            }
         }
         String forgeFetch = null;
         if (f.containsKey("forgeFetch")) {
@@ -2888,14 +3142,34 @@ final class MachineRunner {
         if (token != null) {
             env.put("GH_TOKEN", token);
         }
+        String glToken = gitlabForgeToken;
+        String glRoot = gitlabForgeRoot;
+        if (glToken != null && glRoot != null) {
+            env.put("GITLAB_TOKEN", glToken);
+            env.put("GITLAB_HOST", glRoot);
+        }
         if (a.forge != null && (a.owner == null || a.ownerIsHome)) {
-            String entry = GitCredential.GITHUB_HELPER_KEY
-                    + "=!"
-                    + GitCredential.shQuote(binary)
-                    + " git-credential --node --socket "
-                    + GitCredential.shQuote(gitSocket.toString());
-            env.put(GitCredential.GIT_CONFIG_PARAMETERS,
-                    GitCredential.configParameters(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS), GitCredential.githubHelperEntries(entry, List.of())));
+            String forgeGlRoot = a.forge.get("gitlab");
+            if (forgeGlRoot != null) {
+                String entry = "credential.https://"
+                        + forgeGlRoot
+                        + ".helper=!"
+                        + GitCredential.shQuote(binary)
+                        + " git-credential --node --socket "
+                        + GitCredential.shQuote(gitSocket.toString())
+                        + " --gitlab-root "
+                        + GitCredential.shQuote(forgeGlRoot);
+                env.put(GitCredential.GIT_CONFIG_PARAMETERS,
+                        GitCredential.configParameters(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS), List.of("credential.https://" + forgeGlRoot + ".helper=", entry)));
+            } else {
+                String entry = GitCredential.GITHUB_HELPER_KEY
+                        + "=!"
+                        + GitCredential.shQuote(binary)
+                        + " git-credential --node --socket "
+                        + GitCredential.shQuote(gitSocket.toString());
+                env.put(GitCredential.GIT_CONFIG_PARAMETERS,
+                        GitCredential.configParameters(System.getenv(GitCredential.GIT_CONFIG_PARAMETERS), GitCredential.githubHelperEntries(entry, List.of())));
+            }
         }
         if (a.forgeFetch != null && a.forgeSocketPath != null) {
             // git fetch / push of the GitHub URLs go to the agent's forge remote through its own socket.
@@ -4053,7 +4327,12 @@ final class MachineRunner {
                 }
             }
         }
-        String token = usableForgeToken(forgeToken) ? forgeToken : null;
+        boolean isGitLab = a.forge != null && a.forge.get("gitlab") != null;
+        String forgeName = isGitLab ? "GitLab" : "GitHub";
+        String rawToken = isGitLab ? gitlabForgeToken : forgeToken;
+        String token = rawToken != null && usableForgeToken(rawToken)
+                ? rawToken
+                : null;
         long started = System.nanoTime();
         int failed = 0;
         var fetches = new ArrayList<Future<Boolean>>();
@@ -4076,7 +4355,7 @@ final class MachineRunner {
                     }
                 }
                 if (fetches.isEmpty() && report) {
-                    progress(a, "Fetching from GitHub\u2026");
+                    progress(a, "Fetching from " + forgeName + "\u2026");
                 }
                 fetches.add(pool.submit(() -> seedFetch(cache, w[1], token)));
             }
@@ -4096,7 +4375,7 @@ final class MachineRunner {
                 }
             }
             if (report && fetched > 0) {
-                progress(a, "Fetched from GitHub in " + (System.nanoTime() - started) / 1_000_000_000L + "s");
+                progress(a, "Fetched from " + forgeName + " in " + (System.nanoTime() - started) / 1_000_000_000L + "s");
             }
         }
         if (report && failed > 0) {
@@ -4293,13 +4572,33 @@ final class MachineRunner {
                 List.of());
         a.conn.onNotification(n -> {
             if ("session/update".equals(n.get("method"))) {
+                Object paramsObj = n.get("params");
+                if (protocol() >= Executor.AGENT_WORKERS_PROTOCOL
+                        && paramsObj instanceof Map<?, ?> pm
+                        && pm.get("update") instanceof Map<?, ?> upd
+                        && upd.get("sessionUpdate") instanceof String su
+                        && AgentWorkers.WORKER_UPDATES.contains(su)
+                        && a.workerConnectionGeneration != null) {
+                    var wb = body("workerEvent");
+                    wb.put("connectionGeneration", a.workerConnectionGeneration);
+                    wb.put("sessionId", pm.get("sessionId") instanceof String sid ? sid : a.sessionId);
+                    wb.put("update", upd);
+                    wb.put("receivedAtMs", System.currentTimeMillis());
+                    journal(a, a.turnId, wb);
+                }
                 var b = body("notification");
-                b.put("notification", n.get("params"));
+                b.put("notification", paramsObj);
                 journal(a, a.turnId, b);
             }
         });
         a.conn.onRequest(r -> onRequest(a, r));
-        AgentRuntime.initialize(a.conn);
+        boolean wantWorkers = protocol() >= Executor.AGENT_WORKERS_PROTOCOL;
+        var init = AgentRuntime.initialize(a.conn, wantWorkers);
+        boolean steerSupported = init != null
+                && init.get("_meta") instanceof Map<?, ?> meta
+                && meta.get("steering") instanceof Map<?, ?> st
+                && Boolean.TRUE.equals(st.get("supported"));
+        a.steerable = steerSupported;
         try {
             a.conn.request("authenticate", Map.of("methodId", "none"));
         } catch (AcpConnection.Failure ignored) {
@@ -4307,6 +4606,28 @@ final class MachineRunner {
         }
         var created = AcpSession.newSession(a.conn, a.checkout.toString(), startMcp(a), a.sessionMeta);
         a.sessionId = (String) created.get("sessionId");
+        if (wantWorkers && a.sessionId != null) {
+            String gen = UUID.randomUUID().toString();
+            a.workerConnectionGeneration = gen;
+            var wsBody = body("workerSession");
+            wsBody.put("connectionGeneration", gen);
+            wsBody.put("sessionId", a.sessionId);
+            if (init != null && init.get("agentInfo") instanceof Map<?, ?> info) {
+                if (info.get("name") instanceof String name) {
+                    wsBody.put("adapterName", name);
+                }
+                if (info.get("version") instanceof String ver) {
+                    wsBody.put("adapterVersion", ver);
+                }
+            }
+            wsBody.put("asyncTasksSupported", true);
+            journal(a, null, wsBody);
+        }
+        if (protocol() >= Executor.STEERING_PROTOCOL) {
+            var stBody = body("steering");
+            stBody.put("supported", steerSupported);
+            journal(a, null, stBody);
+        }
         Process p = a.process;
         p.onExit().thenRun(() -> {
             var bridge = a.bridge;

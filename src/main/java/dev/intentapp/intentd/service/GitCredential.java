@@ -349,6 +349,18 @@ public final class GitCredential {
      * otherwise; the token is never logged.
      */
     public static int runNodeHelper(String operation, Path socket) {
+        return runNodeHelper(operation, socket, null);
+    }
+
+    /**
+     * {@code intentd git-credential --node --socket <path> [--gitlab-root
+     * <root>] <op>} (nodeProtocol 15 for GitHub, nodeProtocol 24 for GitLab):
+     * answers {@code get} with the backend's live token from the machine's
+     * intentd at {@code socket}. The machine's answer wins, also "none"; {@code
+     * $GH_TOKEN} / {@code $GITLAB_TOKEN} (when {@code GITLAB_HOST} matches
+     * {@code gitlabRoot}) is used only when the machine cannot be reached.
+     */
+    public static int runNodeHelper(String operation, Path socket, String gitlabRoot) {
         var attrs = new TreeMap<String, String>();
         try {
             var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
@@ -362,18 +374,48 @@ public final class GitCredential {
         } catch (IOException e) {
             return 0;
         }
-        boolean github = operation.equals("get")
-                && attrs.get("protocol") != null
-                && attrs.get("protocol").equalsIgnoreCase("https")
-                && attrs.get("host") != null
+        if (!operation.equals("get")
+                || socket == null
+                || attrs.get("protocol") == null
+                || !attrs.get("protocol").equalsIgnoreCase("https")) {
+            return 0;
+        }
+        if (gitlabRoot != null) {
+            String host = attrs.get("host");
+            String path = attrs.get("path");
+            String user = attrs.get("username");
+            if (host == null
+                    || !MachineRunner.gitlabRootMatches(gitlabRoot, host, path)
+                    || (user != null && !user.equals("oauth2"))) {
+                return 0;
+            }
+            String[] answer;
+            try {
+                answer = CompletableFuture.supplyAsync(() -> machineToken(socket, gitlabRoot)).get(DAEMON_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                answer = null;
+            }
+            String envHost = System.getenv("GITLAB_HOST");
+            String fallback = envHost != null && envHost.equalsIgnoreCase(gitlabRoot)
+                    ? System.getenv("GITLAB_TOKEN")
+                    : null;
+            String token = answer != null ? answer[0] : fallback;
+            if (token == null || !MachineRunner.usableForgeToken(token)) {
+                return 0;
+            }
+            System.out.print("username=oauth2\npassword=" + token + "\n");
+            System.out.flush();
+            return 0;
+        }
+        boolean github = attrs.get("host") != null
                 && attrs.get("host").equalsIgnoreCase("github.com")
                 && (attrs.get("username") == null || attrs.get("username").equals(TOKEN_USERNAME));
-        if (!github || socket == null) {
+        if (!github) {
             return 0;
         }
         String[] answer;
         try {
-            answer = CompletableFuture.supplyAsync(() -> machineToken(socket)).get(DAEMON_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            answer = CompletableFuture.supplyAsync(() -> machineToken(socket, "github.com")).get(DAEMON_RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (Exception e) {
             answer = null;
         }
@@ -390,9 +432,9 @@ public final class GitCredential {
      * The machine's answer: {token} or {null} (it holds none); null when it
      * cannot be reached.
      */
-    private static String[] machineToken(Path socket) {
+    private static String[] machineToken(Path socket, String host) {
         try (var ch = SocketChannel.open(UnixDomainSocketAddress.of(socket))) {
-            ch.write(ByteBuffer.wrap((NodeGit.CREDENTIAL_REQUEST + " github.com\n").getBytes(StandardCharsets.UTF_8)));
+            ch.write(ByteBuffer.wrap((NodeGit.CREDENTIAL_REQUEST + " " + host + "\n").getBytes(StandardCharsets.UTF_8)));
             var in = Channels.newInputStream(ch);
             byte[] reply = in.readNBytes(MAX_NODE_REPLY + 1);
             if (reply.length > 0 && reply[0] == 1) {

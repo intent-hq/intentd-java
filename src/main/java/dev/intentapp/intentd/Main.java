@@ -2,6 +2,8 @@ package dev.intentapp.intentd;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
@@ -149,14 +151,27 @@ public final class Main {
             case "git-remote-intent" -> System.exit(NodeGitHelper.run(Arrays.copyOfRange(args, i + 1, args.length)));
             case "git-credential" -> {
                 if (i + 1 < args.length && args[i + 1].equals("--node")) {
-                    // git-credential --node --socket <path> <op> (a remote agent's helper on its machine).
-                    if (i + 4 >= args.length || !args[i + 2].equals("--socket")) {
+                    // git-credential --node --socket <path> [--gitlab-root <root>] <op>
+                    Path nodeSocket = null;
+                    String gitlabRoot = null;
+                    String op = "";
+                    for (int k = i + 2; k < args.length; k++) {
+                        if ("--socket".equals(args[k]) && k + 1 < args.length) {
+                            nodeSocket = Path.of(args[++k]);
+                        } else if ("--gitlab-root".equals(args[k]) && k + 1 < args.length) {
+                            gitlabRoot = args[++k];
+                        } else if (!args[k].startsWith("-")) {
+                            op = args[k];
+                        }
+                    }
+                    if (nodeSocket == null || op.isEmpty()) {
                         System.exit(0);
                     }
-                    System.exit(GitCredential.runNodeHelper(args[i + 4], Path.of(args[i + 3])));
+                    System.exit(GitCredential.runNodeHelper(op, nodeSocket, gitlabRoot));
                 }
                 System.exit(GitCredential.runHelper(i + 1 < args.length ? args[i + 1] : "", socket));
             }
+            case "machines" -> System.exit(machinesCli(socket, Arrays.copyOfRange(args, i + 1, args.length)));
             case "mcp-bridge" -> {
                 // stdio <-> TCP proxy to an agent's workspace MCP listener (token in INTENTD_MCP_BRIDGE_TOKEN).
                 if (i + 2 >= args.length || !args[i + 1].equals("--connect")) {
@@ -408,9 +423,11 @@ public final class Main {
             executor.register(router);
             var remoteMachines = new RemoteMachines(store, events, secrets, executor);
             remoteMachines.register(router);
-            new SavedHostsService(store, events, secrets, cert::fingerprint).register(router);
+            var savedHosts = new SavedHostsService(store, events, secrets, cert::fingerprint);
+            savedHosts.register(router);
             var remoteAgents = new RemoteAgents(store, events, secrets, remoteMachines, workspaces, agents);
             remoteAgents.useCloudMachines(router);
+            remoteMachines.useTransfer(remoteAgents, savedHosts);
             workspaces.useInitialAgents(agents.initialAgents());
             var linkTraffic = new LinkTraffic();
             linkTraffic.register(router, events);
@@ -593,6 +610,44 @@ public final class Main {
             System.err.println("cannot reach daemon at " + socket + ": " + e.getMessage());
             return 3;
         }
+    }
+
+    private static int machinesCli(Path socket, String[] subArgs) {
+        if (subArgs.length == 0 || "-h".equals(subArgs[0]) || "--help".equals(subArgs[0])) {
+            System.out.println("Usage: intentd-java machines <list|export|import> [options]");
+            return 0;
+        }
+        return switch (subArgs[0]) {
+            case "list" -> call(socket, "remoteMachines.list", "{}");
+            case "export" -> {
+                var params = new LinkedHashMap<String, Object>();
+                for (int k = 1; k < subArgs.length; k++) {
+                    if ("--no-invites".equals(subArgs[k])) {
+                        params.put("includeInvites", false);
+                    } else if ("--target-id".equals(subArgs[k]) && k + 1 < subArgs.length) {
+                        params.put("targetBackendId", subArgs[++k]);
+                    } else if ("--target-name".equals(subArgs[k]) && k + 1 < subArgs.length) {
+                        params.put("targetBackendName", subArgs[++k]);
+                    }
+                }
+                yield call(socket, "remoteMachines.transferExport", Json.write(params));
+            }
+            case "import" -> {
+                try {
+                    String payload = subArgs.length > 1 && !"-".equals(subArgs[1])
+                            ? Files.readString(Path.of(subArgs[1]))
+                            : new String(System.in.readAllBytes(), StandardCharsets.UTF_8);
+                    yield call(socket, "remoteMachines.transferImport", payload);
+                } catch (IOException e) {
+                    System.err.println("failed to read import payload: " + e.getMessage());
+                    yield 2;
+                }
+            }
+            default -> {
+                System.err.println("unknown machines subcommand: " + subArgs[0]);
+                yield 2;
+            }
+        };
     }
 
     private static void fail(String message) {

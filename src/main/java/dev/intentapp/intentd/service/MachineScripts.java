@@ -8,14 +8,17 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.js.JsEngine.HostError;
+import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ScriptMonitors.Options;
 import dev.intentapp.intentd.service.ScriptService.RuntimeState;
+import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.ScriptDef;
 
 /**
@@ -193,6 +196,62 @@ final class MachineScripts {
     }
 
     private final Map<String, Monitor> monitors = new ConcurrentHashMap<>();
+    private final AtomicBoolean shuttingDown = new AtomicBoolean();
+
+    boolean hasActiveRunsOrMonitors() {
+        return !monitors.isEmpty() || !runs.isEmpty();
+    }
+
+    /**
+     * #4198: on graceful daemon shutdown, latch out new monitor registrations
+     * and persist active machine-run monitors as {@code script_notification_job}
+     * rows so they wake their owner after restart.
+     */
+    void shutdownAll(Store store) {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        var active = List.copyOf(monitors.values());
+        monitors.clear();
+        for (var m : active) {
+            synchronized (m) {
+                if (m.ended) {
+                    continue;
+                }
+                m.ended = true;
+            }
+            if (m.timer != null) {
+                m.timer.interrupt();
+            }
+            if (store == null) {
+                continue;
+            }
+            m.row.put("state", "failed");
+            m.row.put("reason", "daemon-restarted");
+            m.row.put("settledAt", Ids.now());
+            var md = ScriptMonitors.wakeMetadata(m.row);
+            md.put("remoteAgentId", m.row.get("remoteAgentId"));
+            md.put("nodeId", m.row.get("nodeId"));
+            String text = ScriptMonitors.wakeText(m.row).replace("Script " + m.row.get("scriptName"), "Script " + m.row.get("scriptName") + " on machine " + m.row.get("nodeId"));
+            String now = Ids.now();
+            try {
+                store.tx(
+                        db -> store.exec(
+                                db,
+                                "INSERT OR IGNORE INTO script_notification_job" + " (id, workspace_id, monitor_id, owner_agent_id, message_text, metadata_json, status, attempts, created_at, updated_at)" + " VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
+                                "snj-" + UUID.randomUUID(),
+                                m.row.get("workspaceId"),
+                                m.row.get("monitorId"),
+                                m.row.get("agentId"),
+                                text,
+                                Json.write(md),
+                                now,
+                                now));
+            } catch (Exception ignored) {
+                // Best-effort persistence during shutdown.
+            }
+        }
+    }
 
     private static String monitorId(Map<?, ?> a) {
         if (a.get("monitorId") instanceof String id && !id.isEmpty()) {

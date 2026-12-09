@@ -49,7 +49,11 @@ public final class Executor implements NodeEndpoints {
     /** The link versions this daemon speaks. */
     static final int PROTOCOL_MIN = 7;
 
-    static final int PROTOCOL_MAX = 23;
+    static final int PROTOCOL_MAX = 27;
+    static final int GITLAB_FORGE_PROTOCOL = 24;
+    static final int NODE_INVITE_PROTOCOL = 25;
+    static final int AGENT_WORKERS_PROTOCOL = 26;
+    static final int STEERING_PROTOCOL = 27;
     static final long DEFAULT_EXPIRES_SECS = 86_400;
     static final long MIN_EXPIRES_SECS = 300;
     static final long MAX_EXPIRES_SECS = 604_800;
@@ -79,12 +83,69 @@ public final class Executor implements NodeEndpoints {
     MachineRunner runner(String credentialId) {
         return runners.computeIfAbsent(credentialId, id -> {
             try {
-                return new MachineRunner(dataDir, id, settings::effective, agents::providerDisabled,
+                var r = new MachineRunner(dataDir, id, settings::effective, agents::providerDisabled,
                         AgentRuntime.bridgeExe(), agents.runtime);
+                r.useNodeInviteCreator(this::createDelegatedInvite);
+                return r;
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         });
+    }
+
+    /**
+     * nodeProtocol 25: mint a short-lived single-use {@code intent://node}
+     * invite on behalf of an authorized backend during machine transfer.
+     */
+    Map<String, Object> createDelegatedInvite(String requestId, String label) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "nodeInviteReply");
+        reply.put("requestId", requestId);
+        if (DaemonMode.orchestrator()) {
+            reply.put("outcome", "refused");
+            reply.put("error", "node-invite-orchestrator-mode");
+            return reply;
+        }
+        try {
+            var routes = routes();
+            @SuppressWarnings("unchecked")
+            List<String> hosts = (List<String>) routes.get("hosts");
+            String tc = (String) routes.get("tcAddress");
+            if (hosts.isEmpty() && tc == null) {
+                reply.put("outcome", "refused");
+                reply.put("error", "node-invite-no-route");
+                return reply;
+            }
+            String secret = randomToken();
+            String id = "ni-" + UUID.randomUUID();
+            String created = Ids.now();
+            String expires = Ids.iso(Instant.now().plusSeconds(MIN_EXPIRES_SECS));
+            store.tx(db -> store.exec(db, "INSERT INTO node_invite (id, secret_hash, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                    id, Sharing.hashSecret(secret), label, created, expires));
+            var link = new StringBuilder("intent://node?v=1&host=");
+            link.append(String.join(",",
+                    hosts.stream()
+                         .map(Executor::encode)
+                         .toList()));
+            link.append("&port=")
+                .append(routes.get("port"))
+                .append("&fp=")
+                .append(encode((String) routes.get("fingerprint")))
+                .append("&invite=")
+                .append(encode(id))
+                .append("&secret=")
+                .append(encode(secret));
+            if (tc != null) {
+                link.append("&tc=").append(encode(tc));
+            }
+            reply.put("outcome", "created");
+            reply.put("uri", link.toString());
+            return reply;
+        } catch (Exception e) {
+            reply.put("outcome", "refused");
+            reply.put("error", "node-invite-failed");
+            return reply;
+        }
     }
 
     public Executor(Store store, AgentService agents, SettingsService settings,

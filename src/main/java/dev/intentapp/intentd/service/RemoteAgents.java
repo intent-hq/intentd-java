@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -1505,7 +1506,7 @@ public final class RemoteAgents implements RemoteHost {
             }
             String confirmed = connector.forgeConfirmed;
             if (confirmed != null && !confirmed.isEmpty()) {
-                var forge = forgeLaunch(s.workspaceId);
+                var forge = forgeLaunch(s.workspaceId, connector.protocol());
                 if (forge != null) {
                     launch.put("forge", forge);
                 }
@@ -1647,6 +1648,20 @@ public final class RemoteAgents implements RemoteHost {
     static final long REDIAL_MAX_MS = 30_000;
 
     /**
+     * nodeProtocol 25: ask a remote machine for a delegated single-use node
+     * invite.
+     */
+    Map<String, Object> nodeInvite(String machineId, String label, long timeoutMs) {
+        return connectors.computeIfAbsent(machineId, Connector::new).requestNodeInvite(label, timeoutMs);
+    }
+
+    /** Negotiated node protocol of a connected machine, or 0 if not connected. */
+    int negotiatedProtocol(String machineId) {
+        var c = connectors.get(machineId);
+        return c == null ? 0 : c.protocol();
+    }
+
+    /**
      * The GitHub token this backend resolves for its own git (by {@code
      * sourceControl.github.tokenSource}), or null when none resolves or {@code
      * exposeGitCredentialToChildren} is off.
@@ -1678,17 +1693,114 @@ public final class RemoteAgents implements RemoteHost {
     }
 
     /**
-     * {@code launch.forge} for a top-level agent of a workspace whose origin is
-     * on GitHub: the HTTPS remote and the workspace branch; null otherwise.
+     * nodeProtocol 24 (#4087): the backend's bound GitLab instance root and
+     * token as {@code [root, token]} when {@code sourceControl.gitlab.shareTokenWithRemoteMachines}
+     * is enabled (default true), or {@code [root, null]} / null when off or unset.
      */
-    private Map<String, Object> forgeLaunch(String ws) {
+    private String[] gitlabForgeNow() {
+        var settings = GitCredential.settings;
+        Object share = settings == null ? null : settings.effective("sourceControl.gitlab.shareTokenWithRemoteMachines");
+        boolean enabled = !(share instanceof Boolean b) || b;
+        String rawHost = settings != null && settings.effective("sourceControl.gitlab.host") instanceof String h && !h.isBlank()
+                ? h.strip()
+                : settings != null && settings.effective("sourceControl.gitlab.instanceBaseUrl") instanceof String u && !u.isBlank()
+                        ? u.strip()
+                        : null;
+        if (rawHost == null) {
+            return null;
+        }
+        String root = normalizeGitlabRoot(rawHost);
+        if (root == null) {
+            return null;
+        }
+        if (!enabled) {
+            return new String[] {root, null};
+        }
+        String token = secrets.load(GitLabAuth.TOKEN_ACCOUNT);
+        if (token == null || !MachineRunner.usableForgeToken(token)) {
+            return new String[] {root, null};
+        }
+        return new String[] {root, token};
+    }
+
+    static String normalizeGitlabRoot(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String s = raw.strip();
+        if (s.startsWith("https://")) {
+            s = s.substring("https://".length());
+        } else if (s.startsWith("http://")) {
+            s = s.substring("http://".length());
+        }
+        while (s.endsWith("/")) {
+            s = s.substring(0, s.length() - 1);
+        }
+        s = s.toLowerCase(Locale.ROOT);
+        return MachineRunner.gitlabRootValid(s) ? s : null;
+    }
+
+    static String gitlabRemoteUrl(String origin, String root) {
+        if (origin == null || root == null || !MachineRunner.gitlabRootValid(root)) {
+            return null;
+        }
+        String s = origin.strip();
+        String lowerRoot = root.toLowerCase(Locale.ROOT);
+        int slash = lowerRoot.indexOf('/');
+        String rootHost = slash < 0 ? lowerRoot : lowerRoot.substring(0, slash);
+        String rootHostNoPort = rootHost.contains(":") && !rootHost.endsWith("]")
+                ? rootHost.substring(0, rootHost.lastIndexOf(':'))
+                : rootHost;
+        String projectPath = null;
+        if (s.startsWith("https://") || s.startsWith("http://")) {
+            String rest = s.substring(s.indexOf("://") + 3);
+            int pSlash = rest.indexOf('/');
+            if (pSlash <= 0) {
+                return null;
+            }
+            String auth = rest.substring(0, pSlash);
+            int at = auth.lastIndexOf('@');
+            if (at >= 0) {
+                auth = auth.substring(at + 1);
+            }
+            String path = rest.substring(pSlash + 1);
+            if (!MachineRunner.gitlabRootMatches(lowerRoot, auth, path)) {
+                return null;
+            }
+            String rootPrefix = slash < 0 ? "" : lowerRoot.substring(slash + 1) + "/";
+            projectPath = rootPrefix.isEmpty() ? path : path.substring(rootPrefix.length());
+        } else if (s.startsWith("git@") && s.contains(":")) {
+            int colon = s.indexOf(':');
+            String host = s.substring("git@".length(), colon);
+            if (!host.equalsIgnoreCase(rootHostNoPort)) {
+                return null;
+            }
+            projectPath = s.substring(colon + 1);
+        }
+        if (projectPath == null || projectPath.isBlank() || !projectPath.contains("/")) {
+            return null;
+        }
+        while (projectPath.startsWith("/")) {
+            projectPath = projectPath.substring(1);
+        }
+        if (!projectPath.endsWith(".git")) {
+            projectPath = projectPath + ".git";
+        }
+        return "https://" + lowerRoot + "/" + projectPath;
+    }
+
+    /**
+     * {@code launch.forge} for a top-level agent of a workspace whose origin is
+     * on GitHub or (nodeProtocol 24) the bound GitLab instance: the HTTPS remote
+     * and the workspace branch; null otherwise.
+     */
+    private Map<String, Object> forgeLaunch(String ws, int protocol) {
         Path repo = workspaces.repositoryPath(ws);
         if (repo == null) {
             return null;
         }
         String origin = git(repo, "config", "--get", "remote.origin.url");
-        var ref = origin == null ? null : GitRemoteUrl.github(origin.strip());
-        if (ref == null) {
+        if (origin == null || origin.isBlank()) {
             return null;
         }
         String branch = store.tx(db -> store.findWorkspace(db, ws))
@@ -1701,14 +1813,31 @@ public final class RemoteAgents implements RemoteHost {
         if (branch == null || branch.isBlank()) {
             return null;
         }
-        var forge = new LinkedHashMap<String, Object>();
-        forge.put("remoteUrl", "https://github.com/"
-                + ref.owner()
-                + "/"
-                + ref.name()
-                + ".git");
-        forge.put("branch", branch);
-        return forge;
+        var ref = GitRemoteUrl.github(origin.strip());
+        if (ref != null) {
+            var forge = new LinkedHashMap<String, Object>();
+            forge.put("remoteUrl", "https://github.com/"
+                    + ref.owner()
+                    + "/"
+                    + ref.name()
+                    + ".git");
+            forge.put("branch", branch);
+            return forge;
+        }
+        if (protocol >= Executor.GITLAB_FORGE_PROTOCOL) {
+            String[] gl = gitlabForgeNow();
+            if (gl != null && gl[0] != null) {
+                String remoteUrl = gitlabRemoteUrl(origin, gl[0]);
+                if (remoteUrl != null) {
+                    var forge = new LinkedHashMap<String, Object>();
+                    forge.put("remoteUrl", remoteUrl);
+                    forge.put("branch", branch);
+                    forge.put("gitlab", gl[0]);
+                    return forge;
+                }
+            }
+        }
+        return null;
     }
 
     // ---- workspace homes (nodeProtocol 19) -------------------------------------------------------------
@@ -3073,8 +3202,20 @@ public final class RemoteAgents implements RemoteHost {
          */
         private volatile String forgeConfirmed;
 
+        private volatile String gitlabForgeConfirmed;
+        private volatile String gitlabForgeHostConfirmed;
+
         /** Done when the bind's forgeTokenReply came (or timed out). */
         private volatile CompletableFuture<Void> forgeBind = CompletableFuture.completedFuture(null);
+
+        private final Map<String, CompletableFuture<Map<String, Object>>> nodeInviteReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> workerStopReplies = new ConcurrentHashMap<>();
+        private final Map<String, CompletableFuture<Map<String, Object>>> steerReplies = new ConcurrentHashMap<>();
+
+        int protocol() {
+            var l = link;
+            return l == null ? 0 : l.protocol;
+        }
 
         /**
          * Sends the current token (or null) on {@code l}; the reply future, or
@@ -3083,11 +3224,15 @@ public final class RemoteAgents implements RemoteHost {
         private CompletableFuture<Map<String, Object>> sendForge(NodeLink l, String[] hash) {
             String token = forgeTokenNow();
             hash[0] = forgeHash(token);
+            return sendForgeForHost(l, "github.com", token);
+        }
+
+        private CompletableFuture<Map<String, Object>> sendForgeForHost(NodeLink l, String host, String token) {
             String requestId = UUID.randomUUID().toString();
             var frame = new LinkedHashMap<String, Object>();
             frame.put("type", "forgeToken");
             frame.put("requestId", requestId);
-            frame.put("host", "github.com");
+            frame.put("host", host);
             frame.put("token", token);
             var reply = new CompletableFuture<Map<String, Object>>();
             forgeReplies.put(requestId, reply);
@@ -3112,14 +3257,136 @@ public final class RemoteAgents implements RemoteHost {
             }
         }
 
-        /** Sends the token again when it differs from the confirmed one. */
-        synchronized void recheckForge(NodeLink l) {
-            String now = forgeHash(forgeTokenNow());
-            if (l.isClosed() || now.equals(forgeConfirmed)) {
+        private void syncGitlabForge(NodeLink l) {
+            if (l.isClosed() || l.protocol < Executor.GITLAB_FORGE_PROTOCOL) {
                 return;
             }
-            String[] hash = new String[1];
-            confirmForge(sendForge(l, hash), hash[0]);
+            String[] gl = gitlabForgeNow();
+            String host = gl != null ? gl[0] : gitlabForgeHostConfirmed;
+            String token = gl != null ? gl[1] : null;
+            if (host == null) {
+                return;
+            }
+            String now = forgeHash(token);
+            if (host.equals(gitlabForgeHostConfirmed) && now.equals(gitlabForgeConfirmed)) {
+                return;
+            }
+            var reply = sendForgeForHost(l, host, token);
+            if (reply == null) {
+                return;
+            }
+            try {
+                var r = reply.get(FORGE_WAIT_MS, TimeUnit.MILLISECONDS);
+                if ("ok".equals(r.get("outcome"))) {
+                    gitlabForgeHostConfirmed = token == null ? null : host;
+                    gitlabForgeConfirmed = now;
+                }
+            } catch (Exception e) {
+                // Unconfirmed: next recheck retries.
+            }
+        }
+
+        /** Sends the token again when it differs from the confirmed one. */
+        synchronized void recheckForge(NodeLink l) {
+            if (l.isClosed()) {
+                return;
+            }
+            String now = forgeHash(forgeTokenNow());
+            if (!now.equals(forgeConfirmed)) {
+                String[] hash = new String[1];
+                confirmForge(sendForge(l, hash), hash[0]);
+            }
+            syncGitlabForge(l);
+        }
+
+        /** nodeProtocol 25: ask the runner for a delegated single-use node invite. */
+        Map<String, Object> requestNodeInvite(String label, long timeoutMs) {
+            ensure();
+            var l = link;
+            if (l == null || l.isClosed()) {
+                throw new RpcException(RpcException.INTERNAL, "runner link is not connected", Map.of("code", "unreachable"));
+            }
+            if (l.protocol < Executor.NODE_INVITE_PROTOCOL) {
+                throw new RpcException(RpcException.INTERNAL, "runner requires update for machine transfer", Map.of("code", "machine-update-required"));
+            }
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "nodeInvite");
+            frame.put("requestId", requestId);
+            if (label != null && !label.isBlank()) {
+                frame.put("label", label);
+            }
+            var reply = new CompletableFuture<Map<String, Object>>();
+            nodeInviteReplies.put(requestId, reply);
+            if (!l.send(frame)) {
+                nodeInviteReplies.remove(requestId);
+                throw new RpcException(RpcException.INTERNAL, "failed to send nodeInvite", Map.of("code", "unreachable"));
+            }
+            try {
+                return reply.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                throw new RpcException(RpcException.INTERNAL, "nodeInvite timed out: " + e.getMessage(), Map.of("code", "unreachable"));
+            } finally {
+                nodeInviteReplies.remove(requestId);
+            }
+        }
+
+        /** nodeProtocol 26: ask the runner to stop a provider background worker. */
+        Map<String, Object> requestWorkerStop(String agentId, String connectionGeneration, String sessionId,
+                String asyncTaskId) {
+            var l = link;
+            if (l == null || l.isClosed() || l.protocol < Executor.AGENT_WORKERS_PROTOCOL) {
+                return Map.of("stopped", false, "error", "remote workerStop unsupported");
+            }
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "workerStop");
+            frame.put("requestId", requestId);
+            frame.put("agentId", agentId);
+            frame.put("connectionGeneration", connectionGeneration);
+            frame.put("sessionId", sessionId);
+            frame.put("asyncTaskId", asyncTaskId);
+            var reply = new CompletableFuture<Map<String, Object>>();
+            workerStopReplies.put(requestId, reply);
+            if (!l.send(frame)) {
+                workerStopReplies.remove(requestId);
+                return Map.of("stopped", false, "error", "link closed");
+            }
+            try {
+                return reply.get(15_000, TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                return Map.of("stopped", false, "error", "workerStop timed out");
+            } finally {
+                workerStopReplies.remove(requestId);
+            }
+        }
+
+        /** nodeProtocol 27: forward a steer prompt to a remote agent's running turn. */
+        boolean requestSteer(String agentId, List<Object> prompt) {
+            var l = link;
+            if (l == null || l.isClosed() || l.protocol < Executor.STEERING_PROTOCOL) {
+                return false;
+            }
+            String requestId = UUID.randomUUID().toString();
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "steer");
+            frame.put("requestId", requestId);
+            frame.put("agentId", agentId);
+            frame.put("prompt", prompt);
+            var reply = new CompletableFuture<Map<String, Object>>();
+            steerReplies.put(requestId, reply);
+            if (!l.send(frame)) {
+                steerReplies.remove(requestId);
+                return false;
+            }
+            try {
+                var r = reply.get(15_000, TimeUnit.MILLISECONDS);
+                return Boolean.TRUE.equals(r.get("injected"));
+            } catch (Exception e) {
+                return false;
+            } finally {
+                steerReplies.remove(requestId);
+            }
         }
 
         private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
@@ -3218,6 +3485,15 @@ public final class RemoteAgents implements RemoteHost {
                                 turnInFlight |= p.pendingPrompt != null;
                             }
                         }
+                        var capturedSteer = agents.runtime.captureRemoteSteerRoutes(machineId);
+                        if (!capturedSteer.isEmpty()) {
+                            for (var entry : capturedSteer.entrySet()) {
+                                var p = proxies.get(entry.getKey());
+                                if (p != null && p.parked) {
+                                    agents.runtime.clearRemoteSteerRoute(p.workspaceId, entry.getKey(), machineId, entry.getValue());
+                                }
+                            }
+                        }
                         if (turnInFlight) {
                             Thread.ofVirtual()
                                     .name("node-relink-" + machineId)
@@ -3260,6 +3536,8 @@ public final class RemoteAgents implements RemoteHost {
             if (l.protocol >= MachineRunner.FORGE_TOKEN_PROTOCOL) {
                 // Right after every bind, before any launch on it: the current token or null.
                 forgeConfirmed = null;
+                gitlabForgeConfirmed = null;
+                gitlabForgeHostConfirmed = null;
                 var bound = new CompletableFuture<Void>();
                 forgeBind = bound;
                 String[] hash = new String[1];
@@ -3268,6 +3546,7 @@ public final class RemoteAgents implements RemoteHost {
                         .name("forge-token-" + machineId)
                         .start(() -> {
                             confirmForge(reply, hash[0]);
+                            syncGitlabForge(l);
                             bound.complete(null);
                             while (!l.isClosed()) {
                                 try {
@@ -3681,6 +3960,36 @@ public final class RemoteAgents implements RemoteHost {
                         return;
                     }
                     var f = forgeReplies.get(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
+                    }
+                }
+                case "nodeInviteReply" -> {
+                    if (l.protocol < Executor.NODE_INVITE_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = nodeInviteReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
+                    }
+                }
+                case "workerStopReply" -> {
+                    if (l.protocol < Executor.AGENT_WORKERS_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = workerStopReplies.remove(String.valueOf(frame.get("requestId")));
+                    if (f != null) {
+                        f.complete(frame);
+                    }
+                }
+                case "steerReply" -> {
+                    if (l.protocol < Executor.STEERING_PROTOCOL) {
+                        l.close(1008, "node-link-protocol");
+                        return;
+                    }
+                    var f = steerReplies.remove(String.valueOf(frame.get("requestId")));
                     if (f != null) {
                         f.complete(frame);
                     }
@@ -4140,7 +4449,20 @@ public final class RemoteAgents implements RemoteHost {
                             body.get("error") instanceof String e ? e : null);
                 }
             }
+            case "steering" -> {
+                boolean supported = Boolean.TRUE.equals(body.get("supported"));
+                var connector = connectors.get(machineId);
+                if (connector != null) {
+                    agents.runtime.setRemoteSteerRoute(ws, agentId, machineId, supported,
+                            supported ? prompt -> connector.requestSteer(agentId, prompt) : null);
+                }
+            }
+            case "workerSession", "workerEvent" -> {
+                // nodeProtocol 26: remote background-worker observations are acknowledged;
+                // agent-level worker projections stay consistent with live session updates.
+            }
             case "exited" -> {
+                agents.runtime.clearRemoteSteerRoute(ws, agentId, machineId, 0L);
                 String error = body.get("error") instanceof String e ? e : null;
                 if (error != null) {
                     int colon = error.indexOf(':');

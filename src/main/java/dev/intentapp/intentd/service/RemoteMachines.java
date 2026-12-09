@@ -63,6 +63,13 @@ public final class RemoteMachines {
     private final Executor executor;
     private final String headSession = UUID.randomUUID().toString();
     private final Map<String, Object> lifecycle = new ConcurrentHashMap<>();
+    private volatile RemoteAgents remoteAgents;
+    private volatile SavedHostsService savedHosts;
+
+    public void useTransfer(RemoteAgents remoteAgents, SavedHostsService savedHosts) {
+        this.remoteAgents = remoteAgents;
+        this.savedHosts = savedHosts;
+    }
 
     public RemoteMachines(Store store, EventBus events, SecretStore secrets,
                           Executor executor) {
@@ -125,6 +132,191 @@ public final class RemoteMachines {
                     Executor.requireOwner(c, "remoteMachines.refresh");
                     return refresh(p.raw());
                 });
+        router.register("remoteMachines.transferExport",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.transferExport");
+                    return transferExport(p.raw());
+                });
+        router.register("remoteMachines.transferImport",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.transferImport");
+                    return transferImport(p.raw());
+                });
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> transferExport(Map<String, Object> params) {
+        String targetId = params.get("targetBackendId") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        String targetName = params.get("targetBackendName") instanceof String s && !s.isBlank()
+                ? s.strip()
+                : null;
+        boolean includeInvites = !(params.get("includeInvites") instanceof Boolean b) || b;
+        var info = (Map<String, Object>) backendInfo();
+        String sourceId = String.valueOf(info.getOrDefault("backendId", ""));
+        String sourceName = String.valueOf(info.getOrDefault("name", "Intent"));
+        String inviteLabel = targetName != null ? "Transferred from " + sourceName + " to " + targetName : "Transferred from " + sourceName;
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " ORDER BY created_at ASC"));
+        var runners = new ArrayList<Map<String, Object>>();
+        var ra = remoteAgents;
+        for (var row : rows) {
+            if (row.get("cloud_json") != null) {
+                continue;
+            }
+            String id = (String) row.get("id");
+            String name = (String) row.get("name");
+            String state = (String) row.get("state");
+            var entry = new LinkedHashMap<String, Object>();
+            entry.put("id", id);
+            entry.put("name", name);
+            entry.put("fingerprint", row.get("fingerprint"));
+            Object hostsJson = row.get("hosts_json");
+            entry.put("hosts",
+                    hostsJson instanceof String hs ? Json.parse(hs) : List.of());
+            entry.put("port", row.get("port"));
+            if (row.get("tc_address") != null) {
+                entry.put("tcAddress", row.get("tc_address"));
+            }
+            if (row.get("node_protocol") != null) {
+                entry.put("nodeProtocol", row.get("node_protocol"));
+            }
+            if (targetId != null && targetId.equals(id)) {
+                entry.put("status", "skipped-self");
+                runners.add(entry);
+                continue;
+            }
+            if (!includeInvites) {
+                entry.put("status", "preview");
+                runners.add(entry);
+                continue;
+            }
+            if ("revoked".equals(state)) {
+                entry.put("status", "revoked");
+                entry.put("error", "This runner revoked access for the source host.");
+                runners.add(entry);
+                continue;
+            }
+            if (ra == null) {
+                entry.put("status", "unreachable");
+                entry.put("error", "Remote runner manager is not available.");
+                runners.add(entry);
+                continue;
+            }
+            try {
+                var reply = ra.nodeInvite(id, inviteLabel, 15_000L);
+                int proto = ra.negotiatedProtocol(id);
+                if (proto > 0) {
+                    entry.put("nodeProtocol", (long) proto);
+                }
+                if ("created".equals(reply.get("outcome")) && reply.get("uri") instanceof String uri && !uri.isBlank()) {
+                    entry.put("status", "ready");
+                    entry.put("inviteUri", uri);
+                } else {
+                    entry.put("status", "failed");
+                    entry.put("error", reply.get("error") instanceof String e ? e : "Runner refused to create a transfer invite.");
+                }
+            } catch (RpcException e) {
+                String code = e.data() instanceof Map<?, ?> dm && dm.get("code") instanceof String cs
+                        ? cs
+                        : null;
+                entry.put("status",
+                        "machine-update-required".equals(code)
+                                ? "update-required"
+                                : "machine-revoked".equals(code) ? "revoked" : "unreachable");
+                entry.put("error", e.getMessage());
+            } catch (Exception e) {
+                entry.put("status", "unreachable");
+                entry.put("error", e.getMessage());
+            }
+            runners.add(entry);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("sourceBackendId", sourceId);
+        out.put("sourceBackendName", sourceName);
+        out.put("runners", runners);
+        out.put("cloudEntries", List.of());
+        synchronized (orderLock) {
+            out.put("order", currentOrder());
+            out.put("strategy", strategy());
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> transferImport(Map<String, Object> params) {
+        var info = (Map<String, Object>) backendInfo();
+        String ownId = String.valueOf(info.getOrDefault("backendId", ""));
+        var existing = new LinkedHashMap<String, String>();
+        for (var row : store.tx(db -> store.rows(db, "SELECT id, state, cloud_json FROM " + NodeLedger.MACHINES))) {
+            if (row.get("cloud_json") == null && row.get("id") instanceof String id) {
+                existing.put(id, String.valueOf(row.get("state")));
+            }
+        }
+        var runnerResults = new ArrayList<Map<String, Object>>();
+        var seen = new HashSet<String>();
+        if (params.get("runners") instanceof List<?> rawRunners) {
+            for (Object item : rawRunners) {
+                if (!(item instanceof Map<?, ?> rm)) {
+                    continue;
+                }
+                String id = rm.get("id") instanceof String s ? s.strip() : "";
+                String name = rm.get("name") instanceof String s && !s.isBlank()
+                        ? s.strip()
+                        : "Runner";
+                if (!id.isEmpty() && !seen.add(id)) {
+                    continue;
+                }
+                if (!id.isEmpty() && id.equals(ownId)) {
+                    runnerResults.add(Map.of("id", id, "name", name, "status", "skipped-self"));
+                    continue;
+                }
+                if (existing.containsKey(id) && !"revoked".equals(existing.get(id))) {
+                    runnerResults.add(Map.of("id", id, "name", name, "status", "already-present"));
+                    continue;
+                }
+                if (!(rm.get("inviteUri") instanceof String uri) || uri.isBlank()) {
+                    var failed = new LinkedHashMap<String, Object>();
+                    failed.put("id", id);
+                    failed.put("name", name);
+                    failed.put("status", "failed");
+                    failed.put("code", "missing-invite");
+                    failed.put("error", "Missing node invite URI.");
+                    runnerResults.add(failed);
+                    continue;
+                }
+                try {
+                    claim(new Params(Map.of("uri", uri)));
+                    runnerResults.add(Map.of("id", id, "name", name, "status", "copied"));
+                } catch (Exception e) {
+                    var failed = new LinkedHashMap<String, Object>();
+                    failed.put("id", id);
+                    failed.put("name", name);
+                    failed.put("status", "failed");
+                    failed.put("error", e.getMessage());
+                    runnerResults.add(failed);
+                }
+            }
+        }
+        if (params.get("order") instanceof List<?> ord && !ord.isEmpty()) {
+            try {
+                setOrder(Map.of("order", ord));
+            } catch (Exception ignored) {
+                // Best-effort order import.
+            }
+        }
+        if (params.get("strategy") instanceof String strat && !strat.isBlank()) {
+            try {
+                setStrategy(Map.of("strategy", strat));
+            } catch (Exception ignored) {
+                // Best-effort strategy import.
+            }
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("runners", runnerResults);
+        out.put("cloudEntries", List.of());
+        out.put("savedHosts", List.of());
+        return out;
     }
 
     // ---- errors ------------------------------------------------------------------------------------
