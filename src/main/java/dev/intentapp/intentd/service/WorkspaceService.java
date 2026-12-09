@@ -3522,12 +3522,12 @@ public final class WorkspaceService {
      * full sweeps every 10th tick).
      */
     void runGitRootMaintenance(boolean fullSweep) {
-        String sql = fullSweep ? "SELECT id, repo_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repo_path IS NOT NULL" : "SELECT id, repo_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repo_path IS NOT NULL AND last_activity >= ?";
+        String sql = fullSweep ? "SELECT id, repository_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repository_path IS NOT NULL" : "SELECT id, repository_path FROM workspace WHERE archived = 0 AND COALESCE(plain_folder, 0) = 0 AND repository_path IS NOT NULL AND last_activity >= ?";
         List<Map<String, Object>> rows = fullSweep ? store.tx(db -> store.rows(db, sql)) : store.tx(db -> store.rows(db, sql,
                 Ids.iso(Instant.now().minus(Duration.ofMinutes(30)))));
         var seen = new HashSet<String>();
         for (var r : rows) {
-            if (!(r.get("repo_path") instanceof String repoPath) || repoPath.isBlank() || !seen.add(repoPath)) {
+            if (!(r.get("repository_path") instanceof String repoPath) || repoPath.isBlank() || !seen.add(repoPath)) {
                 continue;
             }
             Path p = Path.of(repoPath);
