@@ -329,7 +329,7 @@ Open Settings and use these sidebar labels (English labels shown):
 | Machines | Local machine, connected backend and saved remote connections | `/settings?tab=devices#devices` |
 | Mobile | Intent Mobile pairing and Remote Access | `/settings?tab=mobile#mobile` |
 | General | Notifications, updates, external apps, terminal and GitHub link behavior | `/settings?tab=app-behavior#notifications` |
-| Appearance | Theme, colors, language, fonts, and chat display | `/settings?tab=display#theme` |
+| Appearance | Theme, colors, language, fonts, and chat display (such as Collapse intermediate output) | `/settings?tab=display#theme` |
 | Performance | Animations and effects, agent backend | `/settings?tab=performance#agent-backend` |
 | Inputs | Notch, voice dictation, autocomplete, keyboard shortcuts, hardware | `/settings?tab=input#keyboard-shortcuts` |
 | Workspaces | Git, shell, workspace and archiving defaults | `/settings?tab=setup#git-workspace` |
@@ -359,24 +359,20 @@ It uses the full panel width for messages, the composer, and status content and 
 on by default. Turn it off to center that content within an **800 px** limit.
 Narrower panels still use the available width, and aurora still covers the full
 panel. The chat pane's **More** menu also offers **Full width**, **Chat aurora**,
-and **Collapse tool activity** beside **Font**. These shortcuts change the same
-Appearance preferences for all chats on this device. **Collapse tool activity**
-groups back-to-back tool calls and thinking steps into one expandable row. Starting
-with the desktop release that turns it on by default, it is on unless the user turned
-it off; a user who turned it off keeps it off.
+**Collapse tool activity**, and **Collapse intermediate output** beside **Font**.
+These shortcuts change the same Appearance preferences for all chats on this device.
+**Collapse tool activity** groups back-to-back tool calls and thinking steps into one
+expandable row. Starting with the desktop release that turns it on by default, it is
+on unless the user turned it off; a user who turned it off keeps it off.
+**Collapse intermediate output** is off by default. When on, a finished turn's work
+(tool calls, thinking, and the agent's notes between them) folds into one **Worked for**
+row above the final reply, for example **Worked for 3m 12s**. Click the row to show the
+work, and click again to fold it. Turns that are still running, were stopped, or end
+without a written reply stay expanded. Chat search opens the row when a match is inside
+it. Turns from an older daemon show **Worked** with no time. Apps without the setting
+show every step.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns default); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte. Test-build behavior pending its frontend release. -->
-
-In test builds with **Collapse intermediate output**, the setting is in **Settings →
-Appearance** and the chat pane's **More** menu, and it is off by default. When on, a
-finished turn's work (tool calls, thinking, and the agent's notes between them) folds
-into one **Worked for** row above the final reply, for example **Worked for 3m 12s**.
-Click the row to show the work, and click again to fold it. Turns that are still
-running, were stopped, or end without a written reply stay expanded. Chat search opens
-the row when a match is inside it. The time comes from the daemon; turns from an older
-daemon show **Worked** with no time. Apps without the setting show every step.
-
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). Test-build behavior pending its frontend release. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns, collapseIntermediateOutput defaults); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). -->
 
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
@@ -406,7 +402,8 @@ workspace rows when there is room; scroll to reach the rest.
 Starting with the desktop release that enables capture editing by default, stopping
 a screen recording from the Notch dock opens the capture editor. Click a finished
 recording tile in the dock composer to reopen it. Screenshot tiles and their **Edit**
-control open the screenshot editor. **Save changes** keeps edits with the draft;
+control open the screenshot editor, in workspace chats and Assistant chats (older versions
+offer only **Mark up**, without crop, in Assistant chats). **Save changes** keeps edits with the draft;
 **Attach** returns the capture to the composer. Neither sends the message: use the
 composer's send action when ready. Some older recordings can be played in the editor
 but cannot be edited; follow the editor's availability message.
@@ -609,11 +606,15 @@ Manager starts a top-level Developer to implement it (this uses **Top-level agen
 spawning & retirement**, on by default). Maintainer keeps a steady
 pipeline of small maintenance PRs (bugs and issues, dependency and security alerts,
 CI failures and flaky tests), each reviewed and green; it never merges without the
-user's explicit permission. A new harness version
+user's explicit permission. PR Reviewer ends each review with a GitHub review: it
+approves when it finds no high-severity issues, requests changes when it finds one, and
+otherwise comments. It comments instead of approving when asked for comments only or when
+GitHub refuses self-approval. An approval is not merge permission; older versions may only
+comment. A new harness version
 applies to new sessions; existing sessions keep their captured behavior, and
 custom specialist instructions can override the defaults.
 
-<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs}. -->
+<!-- Sources: packages/intentd/crates/intent-services/resources/specialists/{v3.8,v3.9,v3.10,v3.15,v3.23}/; packages/intentd/crates/intent-services/src/{specialists.rs,harness/v3_8.rs,harness/v3_9.rs,harness/v3_10.rs,harness/v3_12.rs,harness/v3_15.rs,harness/v3_23.rs}. -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/agent-feature-definitions.ts; src/lib/components/chat/secrets/SecretRequestCards.svelte; src/routes/(app)/settings/+page.svelte (Agent defaults Advanced disclosure). Daemon: packages/intentd/crates/intent-acp/src/mcp_server/bindings/secret.rs. -->
 
@@ -924,7 +925,16 @@ setup with the host choices (paste a link, enter details, **Install a host**); *
 under Runners offers **Install a runner** and, when cloud runners can be added, the cloud
 providers. Running agents on other machines and cloud machines is available whenever the
 backend supports it, with no Labs switch (older versions had a Labs **Remote agents** switch).
-<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts. -->
+To copy a host's runners (exposed machines, invite-only nodes, cloud entries, and runner
+order/strategy) and saved hosts to another connected host, use **Transfer machines…** under
+Hosts (or **Transfer machines here…** in a host row's **…** menu), or run
+`intentd machines transfer <target>` from the CLI (`intentd machines list` lists saved hosts
+and runners). The transfer is copy-only: nothing is removed from the source host and existing
+entries on the destination are kept. Older desktop apps without transfer controls can run
+`intentd machines transfer <target>` from the CLI instead (saved-host name lookup uses hosts
+registered with the local daemon; an `intent://pair?v=1&...` URI works directly without
+prior registration).
+<!-- Sources: packages/cloudlands-fe/src/lib/components/settings/{DevicesSettings,DeviceRow}.svelte; packages/cloudlands-fe/src/features/remote-machines/{MachineName,MachineOrderPlainRow,TransferMachinesModal}.svelte; packages/cloudlands-fe/src/features/remote-machines/{machine-order,start-on}.ts; packages/intentd/crates/intentd/src/machines_cmd.rs. -->
 <!-- Labs (SSH machine setup, desktop app only): describe only when the user asks about
 installing over SSH, and say it is Labs (turn on **SSH machine setup** in
 Settings → Advanced → Labs). With it on, the install cards also offer
@@ -1327,7 +1337,8 @@ Archived and purged workspaces keep their Home pill; deleted ones are left out.
 when at least one workspace has a parent or children. It draws those workspaces as
 board cards in sideways trees, with each parent to the left of its children;
 workspaces without a parent or children are left out. Filters and search apply, and
-the parent of a matching workspace stays visible but faded. Cards behave as on the
+the ancestors and descendants of a matching workspace stay visible but faded (older
+versions show only ancestors). Cards behave as on the
 board: click to open the preview, double-click to open the workspace. Drag the
 background or a card, or use the arrow keys, to pan.
 
@@ -1432,9 +1443,11 @@ border and tint when a provider with a known cache lifetime has an expired promp
 for a large context (the next message then re-sends the whole context at full price).
 Clicking the ring opens a popover with token usage, remaining capacity, prompt cache
 status (when the provider's cache lifetime is known), and direct **Compact** (disabled
-while a turn is running) and **Hand off** actions. When you send to a large agent whose
-prompt cache has expired, Intent also asks first:
+while a turn is running) and **Hand off** actions. When **Ask before resuming a large
+idle agent** is turned on in **Settings → Large idle agents** (off by default), sending
+to a large agent whose prompt cache has expired also asks first:
 
+- **Send anyway** (the default action) sends the message as is.
 - **Hand off** opens a dialog with a first message for a fresh agent (a summary of the
   conversation, its task, PR monitors and watches, then your draft) that you can edit,
   and a model picker that starts on the agent's current model and machine. The new
@@ -1449,9 +1462,8 @@ prompt cache has expired, Intent also asks first:
 - **Compact first** asks the agent to compact its conversation, then sends your
   message. This saves usage on later messages, not on this one. It appears only for
   providers that can compact.
-- **Send anyway** sends the message as is.
 
-In **Settings → Large idle agents** you can turn the prompt off or change the size it
+In **Settings → Large idle agents** you can turn the prompt on and change the size it
 asks from. You can also have Intent compact large idle agents automatically shortly
 before their cache expires; this is off by default and works only for providers with a
 long prompt cache. Apps without these controls send messages normally. Older versions
@@ -1792,13 +1804,20 @@ hover over the button or press **Up Arrow** while it is focused to choose
 **Window** mode, click a window, or press **Tab** (**Shift-Tab** to go back) to step through
 open windows, including ones behind Intent, then press **Return**. When Intent has
 Accessibility permission, **Command-Tab** also steps through windows. Older versions only
-select the window under the pointer. The
+select the window under the pointer. While a browser tab is showing in the workspace, the
+button's menu also offers **Browser**, on every platform, to capture that page instead of
+the screen; with several shown, it captures the one focused last. Older versions may not
+offer it. On Windows and Linux, the menu offers **Full screen** and **Region** (no
+**Window**): choose **Region**, drag a box over the area to keep, and release; press
+**Escape** or right-click to cancel. Older versions offer full screen only there. The
 screenshot editor opens after capture. Draw boxes, arrows, or freehand marks, add
 text, blur sensitive details, or crop, then choose **Save changes**. Use **Attach**
-to keep the original or the trash button to discard the capture. If macOS denies
+to keep the original or the trash button to discard the capture. To edit an attached
+image again, hover its chip and click the pencil; saving replaces the image in place
+(older versions may not offer it). If macOS denies
 capture, allow screen recording for Intent in System Settings.
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/{SimpleRichInput,ChatScreenshotEditor}.svelte; src/features/hud/components/DockComposerCapturePicker.svelte; src/lib/components/browser/browser-page-capture.ts; src/features/hud/media-editor/screenshot/DockScreenshotEditorWindow.svelte. -->
 
 PNG, JPEG, GIF, and WebP attachments may be resized or re-encoded for provider
 delivery; original attachments and their displayed previews are unchanged. SVG and
@@ -1892,12 +1911,55 @@ message is present, **Up Arrow** in an empty composer edits that message first.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/TipTapEditor.svelte; src/lib/utils/user-message-presentation.ts. -->
 
+<!-- Labs (Condensed conversation): describe only when the user asks about the condensed
+conversation or when developing or testing it, and say it is Labs. It is off by default:
+turn on **Condensed conversation** in Settings → Advanced → Labs, and it shows only while
+**Collapse intermediate output** is also on. With the Labs switch off, Collapse
+intermediate output only folds finished work as described under Appearance.
+
+With both on, your own messages stay as full bubbles. Pending agent questions appear
+under the agent's message instead of above the composer. While the agent works, a
+**Working** row shows the elapsed time and a short preview of its latest activity;
+when it finishes, the work folds behind **Worked for** above the final reply. Select either row to read the full trace. A prompt stays
+pinned at the top while you read its reply.
+
+Automatic updates from hooks, scripts, PRs, and other agents collapse into one
+muted row with the update count and latest title. Select it to list every update,
+and select an update's title to see the original event and the agent's response.
+Each update uses the same icon as its watch tray row; failed runs show an error
+icon. The agent's closing answer to a run of updates, and any reply with images,
+files, or a question for you, appears below the row; short "no change" notes stay
+inside it. Updates never hide the reply to your own request. Pending proposals
+are listed in the watch tray. Search and message links open the rows that
+contain the match.
+
+Above the composer, the watch tray shows one category for each kind that has
+items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
+count and a dot when something needs you. Click a category to open its list;
+click it again or press **Escape** to close it. Use the arrow keys to move between
+categories, **Up** to enter the list, and **Down** to return. In a narrow chat
+the categories scroll sideways. Select a row to open its details card. In a PR or
+MR card, select the title to open it in the app; **Check & send** runs a fresh
+check and sends pending updates, and the eye icon stops watching. The button that
+jumps to the latest message sits at the right end of the tray.
+
+Turn either switch off for the regular transcript. Both choices are saved on this device.
+In the condensed view, the scrollbar covers only loaded history. Initial loading stops
+once the reading area is filled; scroll up for earlier history. Your place stays fixed
+as more messages arrive, without reserving empty space for hidden activity. Browser
+previews also show PNG, JPEG, GIF, and WebP workspace images inline and in the image
+viewer, with retry, copy, and download (not video). -->
+
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/LabsSettings.svelte; src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/features/file/services/read-image.ts; src/lib/actions/browser-workspace-image.ts; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
+
 On desktop, recent conversation messages appear progressively, newest first, while
 older messages in the initial window load. The conversation stays bottom-aligned
 unless you scroll away; older-history loading becomes available when that initial
-window finishes. Older clients may show the initial messages together.
+window finishes. Scroll up to load and read earlier questions and responses;
+your place is kept while older messages load. If loading between two sections
+stops, use **Retry** to try again. Older clients may show the initial messages together.
 
-<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/ChatPanel.svelte; packages/intentd/crates/intent-transport/src/{conn,subscriptions}.rs. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/{ChatPanel,LiveRequestConversation}.svelte; packages/cloudlands-fe/src/lib/components/chat/{chat-viewport-fill,chat-scroll-anchor}.ts; packages/cloudlands-fe/src/lib/utils/smartScroll.ts; packages/intentd/crates/intent-transport/src/{conn,subscriptions}.rs. -->
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/features/home/HomeAssistantThreads.svelte; src/lib/components/layout/sidebar-nav/cards/{ChiefCard.svelte,chief-thread-starter.svelte.ts}; src/lib/components/chat/{AssistantThreadTitle.svelte,agent-pin-menu.ts}; src/store/renderer/slices/agent-session/sagas/agent-mutation-saga.ts. Daemon: agent.update `pinned`, agent.retire, agent.restore, agent.delete. -->
 
@@ -2158,7 +2220,9 @@ For broader temporary-work cleanup and disk pressure monitoring, apps with the
 available disk space (left axis) and consumption rate (right axis), and a prioritized
 list of safe-to-delete Intent-managed directories (stale OS temp files, orphaned
 staging folders, logs, per-repo caches, untracked build artifacts in idle or archived
-workspaces, and clean archived workspaces) that you can delete manually. Each entry
+workspaces, and clean archived workspaces) that you can delete manually. The checkbox
+beside the list's search selects every entry the current filter and search show, and
+**Delete** removes only shown selected entries (older versions may lack it). Each entry
 shows its workspace name and targeted git repository when applicable (older versions may
 omit the repository). Older versions without that tab still apply configured `storage.*`
 settings in `config.toml`.
@@ -2331,8 +2395,16 @@ status alone. Controls depend on the conversation's state and your access.
 For one queued message, use **Edit**, **Send now**, or **Remove** in the queue
 header. While editing, **Save** and **Cancel** stay beside the message. With
 several queued messages, each message has its own controls; the header offers bulk actions.
+The same controls appear on queued messages in a Notch conversation (older versions
+show Notch queued messages read-only). When the prompt input is blank, pressing
+**⌘Enter** (or your force-send shortcut) sends ready queued messages immediately
+in chat and Notch conversations, steering them in order if **⌘Enter steers a running
+agent** is on and the agent supports steering, or interrupting otherwise (older
+versions ignore **⌘Enter** on a blank prompt).
 
-<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/features/hud/components/DockConversationPanel.svelte; src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/QueuedMessageList.svelte; src/lib/components/chat/input/SimpleRichInput.svelte. -->
+
+<!-- Sources: packages/intentd/crates/intent-services/src/agent_manager/steer.rs; packages/intentd/crates/intent-node-connections/src/runtime.rs; packages/intentd/crates/intent-acp/src/steering.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/agent.rs (effective_priority). -->
 
 While an agent is working, **Steer** adds your message to its current response
 without stopping it. The agent reads the message and keeps working; no new
@@ -2342,7 +2414,9 @@ versions may show it above the whole response). **Send
 now** still stops the current response and starts a new one. Steer shows next to
 **Send now** on a queued message and next to the send control while the agent
 works, only for agents that support it: Claude Code, Codex and Google
-Antigravity. Other agents show no Steer. A setting, **⌘Enter steers a running
+Antigravity. Other agents show no Steer. Claude Code and Codex agents on a
+remote machine show Steer too when both daemons are up to date; Antigravity
+agents on a remote machine show no Steer (older versions may differ). A setting, **⌘Enter steers a running
 agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
 agent supports it. If the agent finishes before the steer arrives, the message
 is queued and sent as the next message. Claude Code can move a running command
@@ -2763,6 +2837,17 @@ Clicking an agent or message link opens that agent in its workspace (switching w
 needed) or focuses the thread in Assistant; older versions may differ.
 
 <!-- Sources: packages/cloudlands-fe/src/lib/utils/workspaces-link-handler.ts; packages/intentd/crates/intent-acp/src/mcp_server/bindings/mod.rs; packages/intentd/crates/intent-services/resources/agent-instructions/v3.20/common.md. -->
+
+In agent chat, highlight any snippet in the conversation to open a floating comment box
+anchored to that selection without interrupting copy or search. Start typing or click into
+the box to add a comment, then press **Enter** or click the insert button to place the
+snippet as a Markdown blockquote followed by your comment into the prompt box with focus
+at the end; press **Enter** again to send it. Pressing **Enter** or clicking the insert
+button without typing inserts the quote alone. **Shift+Enter** adds a new line inside the
+comment box, and **Escape** cancels without changing the prompt. Repeating the action
+appends another quoted comment below the existing draft. Older versions may differ.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/chat/{ChatPanel,ChatSelectionQuotePopover}.svelte; packages/cloudlands-fe/src/lib/components/chat/chat-selection-quote.ts; packages/cloudlands-fe/src/lib/components/chat/input/{SimpleRichInput,TipTapEditor}.svelte. -->
 
 <!-- Sources: packages/cloudlands-fe/src/features/layout/tab-types/FileTabType.svelte; packages/cloudlands-fe/src/lib/components/markdown/{MarkdownViewer,MarkdownDiagram,MermaidRenderer}.svelte; packages/cloudlands-fe/src/lib/components/markdown/{mermaid-curved-routing,mermaid-compact-layout,mermaid-shape-geometry}.ts; packages/cloudlands-fe/src/lib/components/file-explorer/file-explorer-layout.svelte; packages/cloudlands-fe/src/store/renderer/slices/files/sagas/files-write-saga.ts; packages/cloudlands-fe/src/lib/client/live/live-files-client.ts; packages/cloudlands-fe/src/features/file/services/download-workspace-file.ts; packages/cloudlands-fe/src/lib/utils/workspace-file-image.ts. -->
 

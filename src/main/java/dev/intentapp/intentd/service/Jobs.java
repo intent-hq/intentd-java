@@ -155,6 +155,20 @@ public final class Jobs {
 
     // ---- the store -------------------------------------------------------------------------------
 
+    /** #4257: concurrency class for job runs. */
+    enum JobClass {
+        UPKEEP,
+        FORGE,
+        HOOK,
+        AGENT
+    }
+
+    /** #4257: where a job kind may run (any runner vs runtime-host only). */
+    enum JobPlacement {
+        ANY,
+        RUNTIME_HOST
+    }
+
     /**
      * {@code JobSeed} / {@code JobSpec}: what to keep scheduled; {@code
      * periodMs} null for a one-shot job.
@@ -165,16 +179,19 @@ public final class Jobs {
             Long periodMs,
             long firstDelayMs,
             Duration leaseTtl,
+            long retryBaseMs,
             int maxAttempts,
-            String payload) {
+            String payload,
+            JobClass jobClass,
+            JobPlacement placement) {
         static Spec periodic(String kind, Duration period) {
             return new Spec(kind, "", period.toMillis(), 0, DEFAULT_LEASE_TTL,
-                    DEFAULT_MAX_ATTEMPTS, null);
+                    RETRY_BASE_MS, DEFAULT_MAX_ATTEMPTS, null, JobClass.UPKEEP, JobPlacement.ANY);
         }
 
         static Spec oneShot(String kind, String key) {
-            return new Spec(kind, key, null, 0, DEFAULT_LEASE_TTL, DEFAULT_MAX_ATTEMPTS,
-                    null);
+            return new Spec(kind, key, null, 0, DEFAULT_LEASE_TTL, RETRY_BASE_MS,
+                    DEFAULT_MAX_ATTEMPTS, null, JobClass.UPKEEP, JobPlacement.ANY);
         }
 
         /**
@@ -182,28 +199,43 @@ public final class Jobs {
          * Jobs#upsertKeyedJob}.
          */
         static Spec keyed(String kind) {
-            return new Spec(kind, null, null, 0, DEFAULT_LEASE_TTL, DEFAULT_MAX_ATTEMPTS,
-                    null);
+            return new Spec(kind, null, null, 0, DEFAULT_LEASE_TTL, RETRY_BASE_MS,
+                    DEFAULT_MAX_ATTEMPTS, null, JobClass.UPKEEP, JobPlacement.ANY);
         }
 
         Spec withFirstDelay(Duration d) {
             return new Spec(kind, key, periodMs, d.toMillis(), leaseTtl,
-                    maxAttempts, payload);
+                    retryBaseMs, maxAttempts, payload, jobClass, placement);
         }
 
         Spec withLeaseTtl(Duration d) {
-            return new Spec(kind, key, periodMs, firstDelayMs, d, maxAttempts,
-                    payload);
+            return new Spec(kind, key, periodMs, firstDelayMs, d, retryBaseMs,
+                    maxAttempts, payload, jobClass, placement);
+        }
+
+        Spec withRetryBase(Duration d) {
+            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl,
+                    Math.max(1L, d.toMillis()), maxAttempts, payload, jobClass, placement);
         }
 
         Spec withMaxAttempts(int n) {
-            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, n,
-                    payload);
+            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, retryBaseMs,
+                    n, payload, jobClass, placement);
         }
 
         Spec withPayload(String p) {
-            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, maxAttempts,
-                    p);
+            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, retryBaseMs,
+                    maxAttempts, p, jobClass, placement);
+        }
+
+        Spec withJobClass(JobClass c) {
+            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, retryBaseMs,
+                    maxAttempts, payload, c, placement);
+        }
+
+        Spec withPlacement(JobPlacement p) {
+            return new Spec(kind, key, periodMs, firstDelayMs, leaseTtl, retryBaseMs,
+                    maxAttempts, payload, jobClass, p);
         }
     }
 
@@ -241,10 +273,13 @@ public final class Jobs {
      */
     void upsertKeyedJob(String kind, String key, Long periodMs,
                         long delayMs, String payload) {
+        if (payload != null) {
+            Json.parse(payload);
+        }
         long now = nowMs();
         long due = now + clampDelay(delayMs);
         Long clampedPeriod = periodMs == null ? null : clampDelay(periodMs);
-        store.tx(db -> store.exec(db, "INSERT INTO job (kind, job_key, state, period_ms, due_at, attempt, payload, created_at) " + "VALUES (?, ?, 'scheduled', ?, ?, 0, ?, ?) " + "ON CONFLICT (kind, job_key) DO UPDATE SET state = 'scheduled', period_ms = excluded.period_ms, due_at = excluded.due_at, payload = excluded.payload",
+        store.tx(db -> store.exec(db, "INSERT INTO job (kind, job_key, state, period_ms, due_at, attempt, last_error, payload, created_at) " + "VALUES (?, ?, 'scheduled', ?, ?, 0, NULL, ?, ?) " + "ON CONFLICT (kind, job_key) DO UPDATE SET state = 'scheduled', period_ms = excluded.period_ms, " + "due_at = excluded.due_at, attempt = CASE WHEN job.state = 'dead' THEN 0 ELSE job.attempt END, " + "last_error = CASE WHEN job.state = 'dead' THEN NULL ELSE job.last_error END, payload = excluded.payload",
                 kind, key, clampedPeriod, due, payload, now));
     }
 
@@ -452,8 +487,17 @@ public final class Jobs {
      * capMs}.
      */
     static long retryDelayMs(int attempt, long capMs) {
+        return retryDelayMs(attempt, RETRY_BASE_MS, capMs);
+    }
+
+    /**
+     * #4257: {@code job_retry_delay_from}: custom base doubling with each
+     * attempt, at most {@code capMs}.
+     */
+    static long retryDelayMs(int attempt, long baseMs, long capMs) {
         int doublings = Math.min(Math.max(0, attempt - 1), 20);
-        return Math.min(RETRY_BASE_MS << doublings, capMs);
+        long shifted = Math.max(1L, baseMs) << doublings;
+        return Math.min(shifted <= 0 ? capMs : shifted, capMs);
     }
 
     /**
@@ -461,7 +505,11 @@ public final class Jobs {
      * cap at an hour.
      */
     static long retryAfterMs(int attempt, Long periodMs) {
-        long base = retryDelayMs(attempt, periodMs == null ? ONE_SHOT_RETRY_CAP_MS : periodMs);
+        return retryAfterMs(attempt, RETRY_BASE_MS, periodMs);
+    }
+
+    static long retryAfterMs(int attempt, long baseMs, Long periodMs) {
+        long base = retryDelayMs(attempt, baseMs, periodMs == null ? ONE_SHOT_RETRY_CAP_MS : periodMs);
         return Math.min((long) (base * (0.9 + 0.2 * ThreadLocalRandom.current().nextDouble())), DELAY_MAX_MS);
     }
 
@@ -612,7 +660,7 @@ public final class Jobs {
             Run run;
             try {
                 run = startJob(lease,
-                        retryAfterMs(job.attempt() + 1, spec.periodMs()));
+                        retryAfterMs(job.attempt() + 1, spec.retryBaseMs(), spec.periodMs()));
             } catch (RuntimeException e) {
                 release(lease);
                 if (!(e instanceof LeaseLost)) {
@@ -680,7 +728,7 @@ public final class Jobs {
                     result = run.periodMs() == null && run.attempt() >= spec.maxAttempts()
                             ? Result.dead(error)
                             : Result.failed(error,
-                                    retryAfterMs(run.attempt(), run.periodMs()));
+                                    retryAfterMs(run.attempt(), spec.retryBaseMs(), run.periodMs()));
                 }
                 if (!held(lease)) {
                     log(Level.INFO, "the lease of job "
