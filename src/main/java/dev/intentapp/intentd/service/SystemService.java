@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger.Level;
+import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -364,7 +365,10 @@ public final class SystemService {
         host.put("os", hostOs());
         host.put("arch", hostArch());
         host.put("hasDisplay", false);
-        host.put("locality", connection != null && connection.isLocal() ? "local" : "remote");
+        host.put("locality",
+                connection != null && connection.isLocal()
+                        ? "local"
+                        : "remote");
         m.put("host", host);
         m.put("pid", ProcessHandle.current().pid());
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
@@ -454,7 +458,7 @@ public final class SystemService {
 
     private static String resolveHostname() {
         try {
-            String name = java.net.InetAddress.getLocalHost().getHostName();
+            String name = InetAddress.getLocalHost().getHostName();
             if (name != null && !name.isBlank()) {
                 return name;
             }
