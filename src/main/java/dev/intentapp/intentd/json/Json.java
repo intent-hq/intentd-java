@@ -3,10 +3,13 @@ package dev.intentapp.intentd.json;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -47,23 +50,222 @@ public final class Json {
 
     private static final String[] ESCAPE = new String[128];
 
+    /**
+     * 0 = plain ASCII byte, >0 = two-byte escape char ('"', '\\', 'b', 'f',
+     * 'n', 'r', 't'), -1 = \\u00xx.
+     */
+    private static final byte[] ESCAPE_TAG = new byte[128];
+
+    private static final byte[] HEX = "0123456789abcdef".getBytes(StandardCharsets.ISO_8859_1);
+    private static final byte[] DIGIT_TENS = new byte[100];
+    private static final byte[] DIGIT_ONES = new byte[100];
+    private static final byte[] MIN_LONG_BYTES = "-9223372036854775808".getBytes(StandardCharsets.ISO_8859_1);
+    private static final byte[] NULL_BYTES = "null".getBytes(StandardCharsets.ISO_8859_1);
+    private static final byte[] TRUE_BYTES = "true".getBytes(StandardCharsets.ISO_8859_1);
+    private static final byte[] FALSE_BYTES = "false".getBytes(StandardCharsets.ISO_8859_1);
+
     static {
         for (int i = 0; i < 0x20; i++) {
             ESCAPE[i] = String.format("\\u%04x", i);
+            ESCAPE_TAG[i] = -1;
         }
         ESCAPE['"'] = "\\\"";
+        ESCAPE_TAG['"'] = '"';
         ESCAPE['\\'] = "\\\\";
+        ESCAPE_TAG['\\'] = '\\';
         ESCAPE['\b'] = "\\b";
+        ESCAPE_TAG['\b'] = 'b';
         ESCAPE['\f'] = "\\f";
+        ESCAPE_TAG['\f'] = 'f';
         ESCAPE['\n'] = "\\n";
+        ESCAPE_TAG['\n'] = 'n';
         ESCAPE['\r'] = "\\r";
+        ESCAPE_TAG['\r'] = 'r';
         ESCAPE['\t'] = "\\t";
+        ESCAPE_TAG['\t'] = 't';
+        for (int i = 0; i < 100; i++) {
+            DIGIT_TENS[i] = (byte) ('0' + (i / 10));
+            DIGIT_ONES[i] = (byte) ('0' + (i % 10));
+        }
     }
 
     private static final int POOL_MAX_BUFFERS = 16;
     private static final int POOL_MAX_CAPACITY = 256 * 1024;
     private static final ConcurrentLinkedQueue<StringBuilder> WRITE_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger WRITE_POOL_SIZE = new AtomicInteger();
+    private static final ConcurrentLinkedQueue<ByteBuf> BYTE_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger BYTE_POOL_SIZE = new AtomicInteger();
+
+    private static final class ByteBuf {
+        byte[] buf = new byte[1024];
+        int pos;
+        boolean asciiOnly = true;
+
+        void reset() {
+            pos = 0;
+            asciiOnly = true;
+        }
+
+        void ensure(int extra) {
+            int need = pos + extra;
+            if (need > buf.length) {
+                int cap = buf.length << 1;
+                if (cap < need) {
+                    cap = need;
+                }
+                buf = Arrays.copyOf(buf, cap);
+            }
+        }
+
+        void writeByte(int b) {
+            ensure(1);
+            buf[pos++] = (byte) b;
+        }
+
+        void writeBytes(byte[] src) {
+            int n = src.length;
+            ensure(n);
+            System.arraycopy(src, 0, buf, pos, n);
+            pos += n;
+        }
+
+        void writeAscii(String s) {
+            int n = s.length();
+            ensure(n);
+            byte[] b = buf;
+            int p = pos;
+            for (int i = 0; i < n; i++) {
+                b[p++] = (byte) s.charAt(i);
+            }
+            pos = p;
+        }
+
+        void writeLong(long v) {
+            if (v == Long.MIN_VALUE) {
+                writeBytes(MIN_LONG_BYTES);
+                return;
+            }
+            ensure(20);
+            byte[] b = buf;
+            int p = pos;
+            if (v < 0) {
+                b[p++] = '-';
+                v = -v;
+            }
+            if (v < 10) {
+                b[p++] = (byte) ('0' + v);
+                pos = p;
+                return;
+            }
+            int digits = longDigits(v);
+            int end = p + digits;
+            pos = end;
+            while (v >= 100) {
+                long q = v / 100;
+                int r = (int) (v - q * 100);
+                v = q;
+                b[--end] = DIGIT_ONES[r];
+                b[--end] = DIGIT_TENS[r];
+            }
+            if (v >= 10) {
+                int r = (int) v;
+                b[--end] = DIGIT_ONES[r];
+                b[--end] = DIGIT_TENS[r];
+            } else {
+                b[--end] = (byte) ('0' + v);
+            }
+        }
+
+        private static int longDigits(long v) {
+            long p = 10;
+            for (int i = 1; i < 19; i++) {
+                if (v < p) {
+                    return i;
+                }
+                p *= 10;
+            }
+            return 19;
+        }
+
+        void writeString(String s) {
+            int len = s.length();
+            ensure(len + 2);
+            byte[] b = buf;
+            int p = pos;
+            b[p++] = '"';
+            for (int i = 0; i < len; i++) {
+                char c = s.charAt(i);
+                if (c < 128) {
+                    byte tag = ESCAPE_TAG[c];
+                    if (tag == 0) {
+                        b[p++] = (byte) c;
+                    } else {
+                        pos = p;
+                        ensure((len - i) + 7);
+                        b = buf;
+                        if (tag > 0) {
+                            b[p++] = '\\';
+                            b[p++] = tag;
+                        } else {
+                            b[p++] = '\\';
+                            b[p++] = 'u';
+                            b[p++] = '0';
+                            b[p++] = '0';
+                            b[p++] = HEX[(c >> 4) & 0xF];
+                            b[p++] = HEX[c & 0xF];
+                        }
+                    }
+                } else {
+                    asciiOnly = false;
+                    pos = p;
+                    ensure((len - i) * 3 + 2);
+                    b = buf;
+                    if (c < 0x800) {
+                        b[p++] = (byte) (0xC0 | (c >> 6));
+                        b[p++] = (byte) (0x80 | (c & 0x3F));
+                    } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                        int cp = Character.toCodePoint(c, s.charAt(++i));
+                        b[p++] = (byte) (0xF0 | (cp >> 18));
+                        b[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
+                        b[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
+                        b[p++] = (byte) (0x80 | (cp & 0x3F));
+                    } else {
+                        b[p++] = (byte) (0xE0 | (c >> 12));
+                        b[p++] = (byte) (0x80 | ((c >> 6) & 0x3F));
+                        b[p++] = (byte) (0x80 | (c & 0x3F));
+                    }
+                }
+            }
+            b[p++] = '"';
+            pos = p;
+        }
+
+        String toStringResult() {
+            return new String(buf, 0, pos, asciiOnly ? StandardCharsets.ISO_8859_1 : StandardCharsets.UTF_8);
+        }
+
+        byte[] toBytesResult() {
+            return Arrays.copyOf(buf, pos);
+        }
+    }
+
+    private static ByteBuf borrowByteBuf() {
+        ByteBuf bb = BYTE_POOL.poll();
+        if (bb != null) {
+            BYTE_POOL_SIZE.decrementAndGet();
+            return bb;
+        }
+        return new ByteBuf();
+    }
+
+    private static void returnByteBuf(ByteBuf bb) {
+        if (bb.buf.length <= POOL_MAX_CAPACITY && BYTE_POOL_SIZE.incrementAndGet() <= POOL_MAX_BUFFERS) {
+            bb.reset();
+            BYTE_POOL.offer(bb);
+        } else if (bb.buf.length <= POOL_MAX_CAPACITY) {
+            BYTE_POOL_SIZE.decrementAndGet();
+        }
+    }
 
     private static StringBuilder borrowBuffer() {
         StringBuilder sb = WRITE_POOL.poll();
@@ -86,12 +288,26 @@ public final class Json {
     }
 
     public static String write(Object value) {
-        StringBuilder out = borrowBuffer();
+        ByteBuf out = borrowByteBuf();
         try {
             write(value, out);
-            return out.toString();
+            return out.toStringResult();
         } finally {
-            returnBuffer(out);
+            returnByteBuf(out);
+        }
+    }
+
+    /**
+     * Encodes {@code value} directly to UTF-8 bytes without an intermediate
+     * {@code String}.
+     */
+    public static byte[] writeUtf8(Object value) {
+        ByteBuf out = borrowByteBuf();
+        try {
+            write(value, out);
+            return out.toBytesResult();
+        } finally {
+            returnByteBuf(out);
         }
     }
 
@@ -151,6 +367,61 @@ public final class Json {
     }
 
     @SuppressWarnings("unchecked")
+    private static void write(Object value, ByteBuf out) {
+        switch (value) {
+            case null -> out.writeBytes(NULL_BYTES);
+            case String s -> out.writeString(s);
+            case Boolean b -> out.writeBytes(b.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
+            case Long l -> out.writeLong(l.longValue());
+            case Integer i -> out.writeLong(i.intValue());
+            case Double d when d.isNaN() || d.isInfinite() -> out.writeBytes(NULL_BYTES);
+            case Float f when f.isNaN() || f.isInfinite() -> out.writeBytes(NULL_BYTES);
+            case Double d -> out.writeAscii(formatDouble(d));
+            case Float f -> out.writeAscii(formatDouble(f.doubleValue()));
+            case Number n -> out.writeAscii(n.toString());
+            case Map<?, ?> map -> {
+                out.writeByte('{');
+                boolean first = true;
+                for (var entry : ((Map<String, Object>) map).entrySet()) {
+                    if (!first) {
+                        out.writeByte(',');
+                    }
+                    first = false;
+                    out.writeString(entry.getKey());
+                    out.writeByte(':');
+                    write(entry.getValue(), out);
+                }
+                out.writeByte('}');
+            }
+            case List<?> list when list instanceof RandomAccess -> {
+                out.writeByte('[');
+                for (int i = 0, n = list.size();
+                     i < n;
+                     i++) {
+                    if (i > 0) {
+                        out.writeByte(',');
+                    }
+                    write(list.get(i), out);
+                }
+                out.writeByte(']');
+            }
+            case Iterable<?> list -> {
+                out.writeByte('[');
+                boolean first = true;
+                for (Object item : list) {
+                    if (!first) {
+                        out.writeByte(',');
+                    }
+                    first = false;
+                    write(item, out);
+                }
+                out.writeByte(']');
+            }
+            default -> out.writeString(value.toString());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     private static void write(Object value, StringBuilder out) {
         switch (value) {
             case null -> out.append("null");
@@ -203,30 +474,65 @@ public final class Json {
 
     /**
      * serde_json's text for a finite double (also its {@code Unexpected::Float}
-     * text).
+     * text), using the JDK's built-in Schubfach {@link Double#toString(double)}
+     * instead of allocating {@link BigDecimal}.
      */
     public static String writeDouble(double d) {
         if (d == 0) {
             return (1 / d < 0) ? "-0.0" : "0.0";
         }
-        var dec = shortest(Math.abs(d));
-        String digits = dec.unscaledValue().toString();
+        double abs = Math.abs(d);
+        if (abs >= 1e-3 && abs < 1e7) {
+            return Double.toString(d);
+        }
+        // Parse Schubfach digits and exponent from Double.toString(abs) without BigDecimal.
+        String raw = Double.toString(abs);
+        int eIdx = raw.indexOf('E');
+        String mantissa = eIdx >= 0 ? raw.substring(0, eIdx) : raw;
+        int exp = eIdx >= 0 ? Integer.parseInt(raw.substring(eIdx + 1)) : 0;
+        int dot = mantissa.indexOf('.');
+        String digits;
+        int fracLen;
+        if (dot >= 0) {
+            digits = mantissa.substring(0, dot) + mantissa.substring(dot + 1);
+            fracLen = mantissa.length() - dot - 1;
+        } else {
+            digits = mantissa;
+            fracLen = 0;
+        }
+        int end = digits.length();
+        while (end > 1 && digits.charAt(end - 1) == '0') {
+            end--;
+            fracLen--;
+        }
+        int start = 0;
+        while (start < end - 1 && digits.charAt(start) == '0') {
+            start++;
+        }
+        digits = digits.substring(start, end);
         int length = digits.length();
-        int k = -dec.scale();
+        int k = exp - fracLen;
         int kk = length + k;
-        var out = new StringBuilder(d < 0 ? "-" : "");
+        var out = new StringBuilder(24);
+        if (d < 0) {
+            out.append('-');
+        }
         if (k >= 0 && kk <= 16) {
-            out.append(digits)
-               .append("0".repeat(k))
-               .append(".0");
+            out.append(digits);
+            for (int i = 0; i < k; i++) {
+                out.append('0');
+            }
+            out.append(".0");
         } else if (kk > 0 && kk <= 16) {
             out.append(digits, 0, kk)
                .append('.')
                .append(digits, kk, length);
         } else if (kk > -5 && kk <= 0) {
-            out.append("0.")
-               .append("0".repeat(-kk))
-               .append(digits);
+            out.append("0.");
+            for (int i = 0; i < -kk; i++) {
+                out.append('0');
+            }
+            out.append(digits);
         } else if (length == 1) {
             out.append(digits)
                .append('e')
