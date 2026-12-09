@@ -3,12 +3,12 @@
   "branch": "main",
   "baselineCommit": "038f9949dd285d32bd19ebf5755d13a3a59a06f8",
   "baselineVersion": "0.11.344",
-  "targetCommit": "923a79e555edd181d42a5c8b569a919ec278ec27",
-  "targetVersion": "0.11.388",
-  "targetPr": 4266,
-  "migrationsCommit": "923a79e555edd181d42a5c8b569a919ec278ec27",
+  "targetCommit": "218b31cf1a48a782f4c10be37688d1122e3c20fa",
+  "targetVersion": "0.11.390",
+  "targetPr": 4268,
+  "migrationsCommit": "218b31cf1a48a782f4c10be37688d1122e3c20fa",
   "migrationsHighest": 220,
-  "updatedAt": "2026-12-09T06:00:00Z",
+  "updatedAt": "2026-12-09T07:00:00Z",
   "portedPrsSinceBaseline": [
     4029, 4033, 4035, 4037, 4039, 4041, 4042, 4045, 4047, 4052,
     4065, 4067, 4068, 4070, 4071, 4074, 4078, 4079, 4083, 4084,
@@ -22,7 +22,7 @@
     4231, 4232, 4233, 4234, 4235, 4236, 4237, 4238, 4239, 4240,
     4241, 4242, 4243, 4244, 4245, 4246, 4247, 4248, 4249, 4250,
     4251, 4252, 4254, 4255, 4256, 4257, 4258, 4259, 4260, 4262,
-    4266
+    4264, 4266, 4267, 4268
   ],
   "pendingDeepFollowUps": [],
   "outOfScope": [
