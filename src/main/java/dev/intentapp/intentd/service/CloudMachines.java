@@ -135,7 +135,7 @@ final class CloudMachines {
     }
 
     static RpcException notConfigured(String entry) {
-        return unavailable("not-configured", false, null, "This E2B entry is not set up on this backend: add one with an E2B API key in Settings → Nodes.", entry);
+        return unavailable("not-configured", false, null, "This cloud machine is not set up on this backend: add one with an API key in Settings → Nodes.", entry);
     }
 
     static RpcException keyRejected(Integer status, String entry) {
@@ -194,7 +194,7 @@ final class CloudMachines {
     }
 
     static RpcException entryNotFound(String id, String what) {
-        return RemoteMachines.coded(false, "not-found", "No E2B entry " + id + what + ".", Map.of());
+        return RemoteMachines.coded(false, "not-found", "No cloud machine entry " + id + what + ".", Map.of());
     }
 
     private static void requireOwner(Connection c, String method) {

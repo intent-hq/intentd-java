@@ -288,6 +288,15 @@ public final class Jobs {
         store.tx(db -> store.exec(db, "DELETE FROM job WHERE kind = ? AND job_key = ?", kind, key));
     }
 
+    /** Returns the stored payload of job {@code (kind, key)}, or null. */
+    String jobPayload(String kind, String key) {
+        var rows = store.tx(db -> store.rows(db, "SELECT payload FROM job WHERE kind = ? AND job_key = ?", kind, key));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        return rows.getFirst().get("payload") instanceof String s ? s : null;
+    }
+
     /**
      * {@code ensure_job}: seed a job, or update only its period so the due
      * time and attempt survive restarts. A (kind, key) keeps its shape:

@@ -48,6 +48,10 @@ public final class SkillService {
     static final int MAX_SCANNED_ENTRIES = 20_000;
     static final long MAX_SKILL_BYTES = 1024 * 1024;
     static final long MAX_TOTAL_SKILL_BYTES = 32 * 1024 * 1024;
+
+    /** Largest SKILL.md {@code skill.read} returns (#4286). */
+    static final int MAX_READ_BYTES = 256 * 1024;
+
     static final String NO_WORKSPACE_CACHE_KEY = "__no_workspace__";
     static final Set<String> NOISE_DIRECTORIES = Set.of(".git", "node_modules", ".hg", ".svn", ".next", "dist",
             "build", "coverage", ".turbo");
@@ -103,6 +107,49 @@ public final class SkillService {
 
     public void register(Router router) {
         router.register("skill.list", (p, c) -> list(p));
+        router.register("skill.read", (p, c) -> read(p));
+    }
+
+    /**
+     * {@code skill.read} (#4286): read-only text of a listed skill's own
+     * {@code SKILL.md}, capped at 256 KiB.
+     */
+    Object read(Params p) {
+        String wsId = p.requireString("workspaceId");
+        String name = p.requireString("name");
+        String path = workspacePath(wsId);
+        List<Meta> skills = discover(path);
+        Meta skill = skills.stream()
+                           .filter(s -> name.equals(s.name()))
+                           .findFirst()
+                           .orElseThrow(() -> RpcException.notFound("Skill not found: " + name));
+        Path location = Path.of(skill.location());
+        byte[] bytes;
+        try (InputStream in = Files.newInputStream(location)) {
+            bytes = in.readNBytes(MAX_READ_BYTES + 1);
+        } catch (IOException e) {
+            throw RpcException.notFound("Skill file not found: " + name);
+        }
+        if (bytes.length > MAX_READ_BYTES) {
+            throw RpcException.invalidParams("Skill " + name + " is larger than " + (MAX_READ_BYTES / 1024) + " KiB");
+        }
+        String content;
+        try {
+            content = StandardCharsets.UTF_8
+                    .newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            throw RpcException.invalidParams("Skill " + name + " is not UTF-8 text");
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("name", skill.name());
+        out.put("location", skill.location());
+        out.put("scope", skill.scope());
+        out.put("content", content);
+        return out;
     }
 
     // ---- skill.list ---------------------------------------------------------------------------

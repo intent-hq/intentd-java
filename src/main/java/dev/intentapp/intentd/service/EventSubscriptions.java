@@ -2,6 +2,7 @@ package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -242,17 +243,20 @@ public final class EventSubscriptions {
         insert(sub);
         if (subscriber != null) {
             try {
-                store.tx(
-                        db -> store.exec(
-                                db,
-                                "INSERT OR REPLACE INTO event_subscription (id, workspace_id, " + "subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at) VALUES " + "(?, ?, ?, ?, ?, ?, ?)",
-                                sub.id,
-                                sub.workspaceId,
-                                sub.subscriber,
-                                Json.write(sub.eventTypes),
-                                sub.excludeSelf ? 1 : 0,
-                                sub.batchWindowMs,
-                                sub.createdAt));
+                store.tx(db -> {
+                    long headSeq = currentEventLogHead(db);
+                    store.exec(
+                            db,
+                            "INSERT INTO event_subscription (id, workspace_id, subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at, delivered_seq) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(id) DO UPDATE SET event_types = excluded.event_types, exclude_self = excluded.exclude_self, " + "batch_window_ms = excluded.batch_window_ms, delivered_seq = MAX(event_subscription.delivered_seq, excluded.delivered_seq)",
+                            sub.id,
+                            sub.workspaceId,
+                            sub.subscriber,
+                            Json.write(sub.eventTypes),
+                            sub.excludeSelf ? 1 : 0,
+                            sub.batchWindowMs,
+                            sub.createdAt,
+                            headSeq);
+                });
             } catch (RuntimeException e) {
                 LOG.log(Level.WARNING, "event_subscription upsert failed " + sub.id + ": " + e.getMessage());
             }
@@ -429,6 +433,105 @@ public final class EventSubscriptions {
         return loaded;
     }
 
+    private long currentEventLogHead(Connection db) {
+        var rows = store.rows(db, "SELECT COALESCE(MAX(rowid), 0) AS seq FROM event");
+        if (rows.isEmpty()) {
+            return 0L;
+        }
+        return rows.getFirst().get("seq") instanceof Number n ? n.longValue() : 0L;
+    }
+
+    /**
+     * Monotonically advances {@code delivered_seq} on {@code event_subscription}
+     * (#4263).
+     */
+    void advanceDeliveredSeq(String subId, long deliveredSeq) {
+        if (deliveredSeq <= 0) {
+            return;
+        }
+        try {
+            store.tx(db -> store.exec(db, "UPDATE event_subscription SET delivered_seq = ? WHERE id = ? AND delivered_seq < ?",
+                    deliveredSeq, subId, deliveredSeq));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "advance delivered_seq failed for " + subId + ": " + e.getMessage());
+        }
+    }
+
+    /**
+     * Seeds one-shot {@code event.subscription.catch-up} jobs for persisted
+     * subscriptions that trail the durable event log (#4263).
+     */
+    int seedCatchUpJobs(Jobs jobs) {
+        int seeded = 0;
+        long head = store.tx(this::currentEventLogHead);
+        if (head <= 0) {
+            return 0;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT id, delivered_seq FROM event_subscription WHERE delivered_seq < ?", head));
+        for (var r : rows) {
+            String id = (String) r.get("id");
+            if (id != null && registry.containsKey(id)) {
+                jobs.upsertKeyedJob("event.subscription.catch-up", id, null, 0L, null);
+                seeded++;
+            }
+        }
+        return seeded;
+    }
+
+    /**
+     * Replays missed durable events for subscription {@code subId} since its
+     * persisted {@code delivered_seq} (#4263).
+     */
+    void runCatchUpJob(String subId) {
+        Sub sub = registry.get(subId);
+        if (sub == null || sub.subscriber == null) {
+            return;
+        }
+        var rowList = store.tx(db -> store.rows(db, "SELECT delivered_seq FROM event_subscription WHERE id = ?", subId));
+        if (rowList.isEmpty()) {
+            return;
+        }
+        long afterSeq = rowList.getFirst().get("delivered_seq") instanceof Number n ? n.longValue() : 0L;
+        var missed = store.tx(db -> store.rows(db, "SELECT rowid AS seq, id, workspace_id, event_type, data, timestamp, actor FROM event WHERE workspace_id = ? AND rowid > ? ORDER BY rowid ASC LIMIT 256",
+                sub.workspaceId, afterSeq));
+        if (missed.isEmpty()) {
+            long head = store.tx(this::currentEventLogHead);
+            if (head > afterSeq) {
+                advanceDeliveredSeq(subId, head);
+            }
+            return;
+        }
+        long maxSeq = afterSeq;
+        var matched = new ArrayList<Map<String, Object>>();
+        for (var r : missed) {
+            long seq = r.get("seq") instanceof Number n ? n.longValue() : 0L;
+            if (seq > maxSeq) {
+                maxSeq = seq;
+            }
+            var ev = new LinkedHashMap<String, Object>();
+            ev.put("id", r.get("id"));
+            ev.put("workspaceId", r.get("workspace_id"));
+            ev.put("type", r.get("event_type"));
+            ev.put("data",
+                    r.get("data") instanceof String s && !s.isEmpty()
+                            ? Json.parse(s)
+                            : null);
+            ev.put("timestamp", r.get("timestamp"));
+            ev.put("actor",
+                    r.get("actor") instanceof String s && !s.isEmpty()
+                            ? Json.parse(s)
+                            : null);
+            ev.put("_seq", seq);
+            if (sub.matches(ev)) {
+                matched.add(ev);
+            }
+        }
+        if (!matched.isEmpty()) {
+            deliver(sub, matched);
+        }
+        advanceDeliveredSeq(subId, maxSeq);
+    }
+
     // ---- delivery -----------------------------------------------------------------------------
 
     private void deliver(Sub sub, List<Map<String, Object>> batch) {
@@ -441,6 +544,20 @@ public final class EventSubscriptions {
         try {
             agents.deliverWake(sub.workspaceId, sub.subscriber, wakeText(refs), notificationMetadata(refs),
                     null);
+            long maxSeq = 0L;
+            for (var e : refs) {
+                if (e.get("_seq") instanceof Number n && n.longValue() > maxSeq) {
+                    maxSeq = n.longValue();
+                }
+            }
+            if (maxSeq > 0) {
+                advanceDeliveredSeq(sub.id, maxSeq);
+            } else if (sub.subscriber != null) {
+                long head = store.tx(this::currentEventLogHead);
+                if (head > 0) {
+                    advanceDeliveredSeq(sub.id, head);
+                }
+            }
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "failed to deliver event-subscription wake to "
                     + sub.subscriber

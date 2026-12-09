@@ -458,7 +458,7 @@ public final class Main {
             workspaces.onRetire(agents::clearWorkspaceSecrets);
             Runtime.getRuntime().addShutdownHook(new Thread(hooks::close));
             Runtime.getRuntime().addShutdownHook(new Thread(agents::shutdown));
-            var backgroundJobs = BackgroundJobs.start(store, workspaces, hooks, agents);
+            var backgroundJobs = BackgroundJobs.start(store, workspaces, hooks, agents, eventSubs);
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
                 try {
                     backgroundJobs.close();

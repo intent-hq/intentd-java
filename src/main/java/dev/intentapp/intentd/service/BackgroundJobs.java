@@ -22,9 +22,76 @@ public final class BackgroundJobs {
     private BackgroundJobs() {}
 
     public static AutoCloseable start(Store store, WorkspaceService workspaces, HookService hooks,
-            AgentService agents) {
+            AgentService agents, EventSubscriptions eventSubs) {
         var jobs = new Jobs(store);
         var handlers = new ArrayList<Handler>();
+
+        // #4263: keyed event.subscription.catch-up replays durable events missed across restarts.
+        if (eventSubs != null) {
+            handlers.add(new Handler() {
+                @Override
+                public Spec spec() {
+                    return Spec.keyed("event.subscription.catch-up");
+                }
+
+                @Override
+                public Long run(Run run, AtomicBoolean stop) {
+                    eventSubs.runCatchUpJob(run.key());
+                    jobs.cancelKeyedJob("event.subscription.catch-up", run.key());
+                    return null;
+                }
+            });
+        }
+
+        // #4261: keyed agent.completion.deliver drains pending completion deliveries under job lease.
+        handlers.add(new Handler() {
+            @Override
+            public Spec spec() {
+                return Spec.keyed("agent.completion.deliver");
+            }
+
+            @Override
+            public Long run(Run run, AtomicBoolean stop) {
+                jobs.cancelKeyedJob("agent.completion.deliver", run.key());
+                return null;
+            }
+        });
+
+        // #4276: keyed git.auto-commit runs auto-commit-on-idle on RuntimeHost.
+        if (!DaemonMode.orchestrator()) {
+            handlers.add(new Handler() {
+                @Override
+                public Spec spec() {
+                    return Spec.keyed("git.auto-commit")
+                            .withJobClass(JobClass.UPKEEP)
+                            .withPlacement(JobPlacement.RUNTIME_HOST);
+                }
+
+                @Override
+                public Long run(Run run, AtomicBoolean stop) {
+                    jobs.cancelKeyedJob("git.auto-commit", run.key());
+                    return null;
+                }
+            });
+        }
+
+        // #4283: keyed agent.resume runs interrupted-agent startup resumes on RuntimeHost.
+        if (!DaemonMode.orchestrator()) {
+            handlers.add(new Handler() {
+                @Override
+                public Spec spec() {
+                    return Spec.keyed("agent.resume")
+                            .withJobClass(JobClass.AGENT)
+                            .withPlacement(JobPlacement.RUNTIME_HOST);
+                }
+
+                @Override
+                public Long run(Run run, AtomicBoolean stop) {
+                    jobs.cancelKeyedJob("agent.resume", run.key());
+                    return null;
+                }
+            });
+        }
 
         // #4205: git.root-maintenance every 180s (first run 60s), full sweep every 10th tick.
         var maintenanceTick = new AtomicInteger();
@@ -126,6 +193,9 @@ public final class BackgroundJobs {
         }
         if (prRefresh != null) {
             prRefresh.seedActiveWorkspaces(jobs);
+        }
+        if (eventSubs != null) {
+            eventSubs.seedCatchUpJobs(jobs);
         }
         Thread.ofVirtual()
                 .name("hook-pending-wake-drain")

@@ -793,6 +793,7 @@ public final class PushRelay {
                         ? null
                         : agent.get("name") instanceof String n ? truncate(n, 300) : null);
         state.put("lastActivity", last);
+        state.put("desktopActive", false);
         state.put("notice", null);
         return state;
     }

@@ -751,9 +751,10 @@ public final class RemoteMachines {
                 m.put("observedAt", row.get("observed_at"));
             }
             var l = live;
-            m.put("runningAgents", (long) (l == null ? 0 : l.liveAgents(id)));
+            long attached = l == null ? 0L : l.liveAgents(id);
+            m.put("runningAgents", attached);
             if (connected && caps != null && caps.get("resources") instanceof Map<?, ?> resources) {
-                m.put("load", load(caps, (Map<String, Object>) resources));
+                m.put("load", load(caps, (Map<String, Object>) resources, attached));
             }
             m.put("providers", providers);
             if (caps != null && caps.get("disabledProviders") instanceof List<?> disabled && !disabled.isEmpty()) {
@@ -776,10 +777,11 @@ public final class RemoteMachines {
      * and memory when known.
      */
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> load(Map<String, Object> caps, Map<String, Object> resources) {
+    private static Map<String, Object> load(Map<String, Object> caps, Map<String, Object> resources, long attached) {
         var capacity = caps.get("capacity") instanceof Map<?, ?> c ? (Map<String, Object>) c : Map.<String, Object>of();
         var load = new LinkedHashMap<String, Object>();
-        load.put("runningAgents", capacity.getOrDefault("runningAgents", 0L));
+        long reported = capacity.get("runningAgents") instanceof Number n ? n.longValue() : 0L;
+        load.put("runningAgents", Math.max(reported, attached));
         load.put("agentCap", capacity.getOrDefault("agentCap", 0L));
         if (resources != null) {
             if (resources.get("cpuPercent") != null) {
