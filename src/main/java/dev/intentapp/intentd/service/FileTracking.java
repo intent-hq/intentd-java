@@ -414,33 +414,14 @@ public final class FileTracking {
     static final long SWEEP_INITIAL_DELAY_MS = 120_000;
     static final long SWEEP_INTERVAL_MS = 30 * 60_000;
 
-    /** Rows judged clean by the previous pass: (id, updated_at). */
-    private Set<String> previouslyClean = new HashSet<>();
-
     /**
-     * {@code spawn_tracked_changes_sweep}: a working-stage row whose path git
-     * reports clean on two consecutive passes (same updated_at) is deleted.
+     * Rows judged clean by a previous pass: (id, updated_at) -> scan completion
+     * timestamp (ms).
      */
-    public void startSweep() {
-        Thread.ofVirtual().start(() -> {
-            try {
-                Thread.sleep(SWEEP_INITIAL_DELAY_MS);
-                while (true) {
-                    try {
-                        sweepOnce();
-                    } catch (RuntimeException e) {
-                        // a failed pass deletes nothing
-                    }
-                    Thread.sleep(SWEEP_INTERVAL_MS);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
-    }
+    private Map<String, Long> cleanSinceMs = new HashMap<>();
 
     synchronized int sweepOnce() {
-        var clean = new HashSet<String>();
+        var nextClean = new HashMap<String, Long>();
         int deleted = 0;
         var byWorkspace = new TreeMap<String, List<Map<String, Object>>>();
         for (var r : store.tx(db -> store.rows(db, "SELECT id, workspace_id, path, stage, updated_at FROM tracked_changes WHERE stage IN ('unstaged', 'staged')"))) {
@@ -459,24 +440,28 @@ public final class FileTracking {
                 continue;
             }
             var dirty = new HashSet<String>(GitService.changedPaths(worktree));
+            long scanDoneMs = System.currentTimeMillis();
+            int wsDeleted = 0;
             for (var r : e.getValue()) {
                 String path = normalizePath((String) r.get("path"));
                 if (dirty.contains(path)) {
                     continue;
                 }
                 String key = r.get("id") + "\0" + r.get("updated_at");
-                if (previouslyClean.contains(key)) {
-                    deleted += store.tx(db -> store.exec(db, "DELETE FROM tracked_changes WHERE id = ? AND updated_at = ? AND stage IN ('unstaged', 'staged')",
+                Long firstSeen = cleanSinceMs.get(key);
+                if (firstSeen != null && scanDoneMs - firstSeen >= SWEEP_INTERVAL_MS) {
+                    wsDeleted += store.tx(db -> store.exec(db, "DELETE FROM tracked_changes WHERE id = ? AND updated_at = ? AND stage IN ('unstaged', 'staged')",
                             r.get("id"), r.get("updated_at")));
                 } else {
-                    clean.add(key);
+                    nextClean.put(key, firstSeen != null ? firstSeen : scanDoneMs);
                 }
             }
-            if (deleted > 0) {
+            if (wsDeleted > 0) {
+                deleted += wsDeleted;
                 recomputeMetrics(e.getKey());
             }
         }
-        previouslyClean = clean;
+        cleanSinceMs = nextClean;
         return deleted;
     }
 

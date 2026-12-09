@@ -6,6 +6,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.intentapp.intentd.service.Jobs.Handler;
+import dev.intentapp.intentd.service.Jobs.JobClass;
+import dev.intentapp.intentd.service.Jobs.JobPlacement;
 import dev.intentapp.intentd.service.Jobs.Limits;
 import dev.intentapp.intentd.service.Jobs.Run;
 import dev.intentapp.intentd.service.Jobs.Spec;
@@ -39,6 +41,26 @@ public final class BackgroundJobs {
                 return null;
             }
         });
+
+        // #4260: git.tracked-changes-sweep as a RuntimeHost periodic job (30m period, 120s first delay).
+        var tracking = agents.runtime.fileTracking;
+        if (tracking != null && !DaemonMode.orchestrator()) {
+            handlers.add(new Handler() {
+                @Override
+                public Spec spec() {
+                    return Spec.periodic("git.tracked-changes-sweep", Duration.ofMillis(FileTracking.SWEEP_INTERVAL_MS))
+                            .withFirstDelay(Duration.ofMillis(FileTracking.SWEEP_INITIAL_DELAY_MS))
+                            .withJobClass(JobClass.UPKEEP)
+                            .withPlacement(JobPlacement.RUNTIME_HOST);
+                }
+
+                @Override
+                public Long run(Run run, AtomicBoolean stop) {
+                    tracking.sweepOnce();
+                    return null;
+                }
+            });
+        }
 
         // #4194: keyed hook.run + hook_pending_wake outbox drain.
         handlers.add(new Handler() {
