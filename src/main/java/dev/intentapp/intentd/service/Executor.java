@@ -80,10 +80,39 @@ public final class Executor implements NodeEndpoints {
         this.dataDir = dataDir;
     }
 
+    /**
+     * #4178: resolves {@code remoteAgents.workDir} (expanding leading {@code ~})
+     * when configured and valid, falling back to {@code dataDir}.
+     */
+    Path resolveWorkDir() {
+        Object configured = settings == null ? null : settings.effective("remoteAgents.workDir");
+        if (configured instanceof String raw && !raw.isBlank()) {
+            String trimmed = raw.strip();
+            if (trimmed.equals("~") || trimmed.startsWith("~/")) {
+                String home = System.getProperty("user.home");
+                if (home != null && !home.isBlank()) {
+                    trimmed = trimmed.equals("~") ? home : home + trimmed.substring(1);
+                }
+            }
+            try {
+                Path p = Path.of(trimmed)
+                        .toAbsolutePath()
+                        .normalize();
+                if (!p.toString().isBlank()) {
+                    return p;
+                }
+            } catch (Exception ignored) {
+                // Fall back to dataDir if invalid path.
+            }
+        }
+        return dataDir;
+    }
+
     MachineRunner runner(String credentialId) {
         return runners.computeIfAbsent(credentialId, id -> {
             try {
-                var r = new MachineRunner(dataDir, id, settings::effective, agents::providerDisabled,
+                Path baseDir = resolveWorkDir();
+                var r = new MachineRunner(baseDir, id, settings::effective, agents::providerDisabled,
                         AgentRuntime.bridgeExe(), agents.runtime);
                 r.useNodeInviteCreator(this::createDelegatedInvite);
                 return r;

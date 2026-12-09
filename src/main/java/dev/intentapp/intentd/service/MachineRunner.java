@@ -1403,6 +1403,12 @@ final class MachineRunner {
         volatile boolean resumedFromDisk;
 
         /**
+         * #4235: explicit flag on {@code LaunchCommand} to reload a recorded
+         * provider session from disk.
+         */
+        volatile boolean reloadSession;
+
+        /**
          * nodeProtocol 27: whether this live session advertised {@code
          * _session/steering}.
          */
@@ -2637,6 +2643,7 @@ final class MachineRunner {
                 ? nm
                 : null;
         a.resumedFromDisk = Boolean.TRUE.equals(f.get("resumedFromDisk"));
+        a.reloadSession = f.containsKey("reloadSession") ? Boolean.TRUE.equals(f.get("reloadSession")) : a.resumedFromDisk;
         if (f.containsKey("sessionMeta")) {
             // nodeProtocol 21: passed unchanged as _meta on session/new.
             if (protocol() < 21
@@ -4604,8 +4611,28 @@ final class MachineRunner {
         } catch (AcpConnection.Failure ignored) {
             // Providers without authenticate.
         }
-        var created = AcpSession.newSession(a.conn, a.checkout.toString(), startMcp(a), a.sessionMeta);
-        a.sessionId = (String) created.get("sessionId");
+        var mcp = startMcp(a);
+        String loadedSession = null;
+        if (a.reloadSession) {
+            String recorded = readRecordedSessionId(a.agentId);
+            if (recorded != null) {
+                try {
+                    AcpSession.loadSession(a.conn, recorded, a.checkout.toString(), mcp, a.sessionMeta);
+                    loadedSession = recorded;
+                } catch (AcpConnection.Failure ignored) {
+                    // Fall back to a fresh session if the recorded session cannot be reloaded.
+                }
+            }
+        }
+        if (loadedSession != null) {
+            a.sessionId = loadedSession;
+        } else {
+            var created = AcpSession.newSession(a.conn, a.checkout.toString(), mcp, a.sessionMeta);
+            a.sessionId = (String) created.get("sessionId");
+        }
+        if (a.sessionId != null) {
+            writeRecordedSessionId(a.agentId, a.sessionId);
+        }
         if (wantWorkers && a.sessionId != null) {
             String gen = UUID.randomUUID().toString();
             a.workerConnectionGeneration = gen;
@@ -5006,6 +5033,36 @@ final class MachineRunner {
     static final int FINAL_STOP_PROTOCOL = 9;
 
     static final long FINAL_PUSH_MS = 60_000;
+    static final long PLAIN_EXIT_PUSH_MS = 20_000;
+
+    private String readRecordedSessionId(String agentId) {
+        try {
+            Path f = dir.resolve("agents")
+                        .resolve(agentId)
+                        .resolve("session.json");
+            if (!Files.isRegularFile(f)) {
+                return null;
+            }
+            if (Json.parse(Files.readString(f)) instanceof Map<?, ?> m && m.get("sessionId") instanceof String sid && !sid.isBlank()) {
+                return sid;
+            }
+        } catch (Exception ignored) {
+            // Unreadable or absent session record.
+        }
+        return null;
+    }
+
+    private void writeRecordedSessionId(String agentId, String sessionId) {
+        try {
+            Path f = dir.resolve("agents")
+                        .resolve(agentId)
+                        .resolve("session.json");
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, Json.write(Map.of("sessionId", sessionId)));
+        } catch (Exception ignored) {
+            // Best-effort session persistence for node restart recovery.
+        }
+    }
 
     private void stop(NodeLink l, Map<String, Object> f) {
         String agentId = String.valueOf(f.get("agentId"));
@@ -5077,6 +5134,25 @@ final class MachineRunner {
                 }
             }
             agents.remove(agentId);
+        } else if (a != null && a.checkout != null) {
+            // #4225: on plain stop, schedule a background home backup for home-sharing agents
+            // without blocking stopAck, and bound standalone plain-stop exit pushes to PLAIN_EXIT_PUSH_MS.
+            if (a.ownerIsHome) {
+                var home = homes.get(a.owner);
+                if (home != null) {
+                    Thread.ofVirtual()
+                            .name("home-backup-" + home.agentId)
+                            .start(() -> push(home));
+                }
+            } else {
+                var pushed = CompletableFuture.supplyAsync(() -> push(a),
+                        r -> Thread.ofVirtual().start(r));
+                try {
+                    pushed.get(PLAIN_EXIT_PUSH_MS, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {
+                    // Bounded plain-stop exit push; never block stopAck beyond PLAIN_EXIT_PUSH_MS.
+                }
+            }
         }
         var ack = new LinkedHashMap<String, Object>();
         ack.put("type", "stopAck");

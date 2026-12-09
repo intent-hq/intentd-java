@@ -106,6 +106,7 @@ public final class RemoteAgents implements RemoteHost {
         this.agents = agents;
         CompleteOnce.machines = this::quickComplete;
         this.homes = new Homes(store, events, this, workspaces);
+        workspaces.onUnarchive(homes::onUnarchive);
         homes.resumeWarnings();
         homes.resumeMoves();
         TransferImport.placeImported = this::placeImportedWorkspace;
@@ -1406,6 +1407,7 @@ public final class RemoteAgents implements RemoteHost {
         boolean resumedFromDisk = diskResumed.remove(s.id) && !launch.containsKey("newMachine");
         if (resumedFromDisk) {
             launch.put("resumedFromDisk", true);
+            launch.put("reloadSession", true);
         }
         var providers = agents.providers;
         if (providers != null) {
@@ -4295,6 +4297,8 @@ public final class RemoteAgents implements RemoteHost {
             l.send(ack);
         }
 
+        static final long STOP_WAIT_SECS = 90;
+
         String stop(String agentId) {
             String stopId = UUID.randomUUID().toString();
             var f = new CompletableFuture<String>();
@@ -4308,7 +4312,14 @@ public final class RemoteAgents implements RemoteHost {
                 return null;
             }
             try {
-                return f.get(30, TimeUnit.SECONDS);
+                return f.get(STOP_WAIT_SECS, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                stopAcks.remove(stopId);
+                var l = link;
+                if (l != null && !l.isClosed()) {
+                    LOG.warning("node-stop-timeout: stopAck timed out after " + STOP_WAIT_SECS + "s while connected for " + agentId);
+                }
+                return null;
             } catch (Exception e) {
                 stopAcks.remove(stopId);
                 return null;

@@ -1866,6 +1866,31 @@ final class Homes {
     // ---- home final stop ------------------------------------------------------------------------------
 
     /**
+     * #4220: restore a workspace's home on unarchive if its retired
+     * {@code home_stop} has not yet been acknowledged by the machine.
+     */
+    void onUnarchive(String ws) {
+        if (get(ws) != null) {
+            return;
+        }
+        var rows = store.tx(db -> store.rows(db, "SELECT home_id, node_id, recorded_at FROM home_stop WHERE workspace_id = ? AND reason = 'retired' ORDER BY recorded_at DESC LIMIT 1", ws));
+        if (rows.isEmpty()) {
+            return;
+        }
+        var row = rows.getFirst();
+        String homeId = (String) row.get("home_id");
+        String nodeId = (String) row.get("node_id");
+        String now = Ids.now();
+        store.tx(db -> {
+            store.exec(db, "DELETE FROM home_stop WHERE workspace_id = ? AND home_id = ? AND reason = 'retired'",
+                    ws, homeId);
+            store.exec(db, "INSERT OR IGNORE INTO workspace_home (workspace_id, home_id, node_id, state, created_at, updated_at) VALUES (?, ?, ?, 'ready', ?, ?)",
+                    ws, homeId, nodeId, now, now);
+            return null;
+        });
+    }
+
+    /**
      * The workspace was archived, retired or deleted: its home gets a durable
      * {@code homeStop} (reason retired), sent now and after every bind until
      * the machine acks it; the workspace no longer has a home.
@@ -1894,7 +1919,21 @@ final class Homes {
                 e.getValue().pty.remoteExit(e.getValue().ptyId, null);
             }
         }
-        Thread.ofVirtual().start(() -> sendStops(h.nodeId()));
+        if (!deleted) {
+            // #4220: defer sending homeStop briefly on archive so a self-archiving agent can finish its turn cleanly.
+            Thread.ofVirtual()
+                    .name("home-stop-defer-" + ws)
+                    .start(() -> {
+                        try {
+                            Thread.sleep(2_000);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        sendStops(h.nodeId());
+                    });
+        } else {
+            Thread.ofVirtual().start(() -> sendStops(h.nodeId()));
+        }
     }
 
     /**
