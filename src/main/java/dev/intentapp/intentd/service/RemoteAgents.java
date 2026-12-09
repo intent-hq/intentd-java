@@ -688,6 +688,18 @@ public final class RemoteAgents implements RemoteHost {
      * machine row it goes to. Checked before anything is created, including
      * the workspace's commit to start from.
      */
+    /**
+     * #4165/#4192/#4231: isolated sub-agent placement never returns "local"
+     * (This computer); it walks eligible remote/cloud machines and returns
+     * null if none can host an isolated checkout.
+     */
+    Map<String, Object> admitIsolated(String ws, Object raw) {
+        if (raw == null) {
+            return walk(ws, null, null, true);
+        }
+        return admit(ws, raw);
+    }
+
     @SuppressWarnings("unchecked")
     Map<String, Object> admit(String ws, Object raw) {
         if (raw == null) {

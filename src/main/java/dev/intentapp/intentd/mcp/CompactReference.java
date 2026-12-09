@@ -38,8 +38,12 @@ final class CompactReference {
             return line;
         }
         at += after.length();
+        String injected = String.valueOf(occ.get(1));
+        if (!line.contains("isolated?") && !injected.contains("isolated?")) {
+            injected = injected + ", placement?, isolated?";
+        }
         return line.substring(0, at)
-                + occ.get(1)
+                + injected
                 + line.substring(at)
                 + occ.get(2);
     }

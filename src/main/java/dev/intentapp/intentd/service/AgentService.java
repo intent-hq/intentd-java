@@ -450,8 +450,11 @@ public final class AgentService {
         if (in.containsKey("greedy")) {
             throw RpcException.invalidParams("invalid params: agent.delegate: greedy was removed; delegate a held task " + "individually to force it past the conflict hold");
         }
-        if (in.get("placement") != null) {
+        if (in.get("placement") != null && remoteAgents == null) {
             throw RpcException.unsupported("agent.delegate placement: remote machines are not available in this daemon");
+        }
+        if (in.containsKey("isolated") && in.get("isolated") != null && !(in.get("isolated") instanceof Boolean)) {
+            throw RpcException.invalidParams("invalid params: isolated must be a boolean");
         }
         if (in.get("tasks") != null) {
             throw RpcException.unsupported("agent.delegate tasks (batch delegation) is not available in this daemon yet");
@@ -565,6 +568,12 @@ public final class AgentService {
         }
         if (in.get("reasoningEffort") instanceof String effort) {
             p.put("reasoningEffort", effort);
+        }
+        if (in.get("placement") != null) {
+            p.put("placement", in.get("placement"));
+        }
+        if (Boolean.TRUE.equals(in.get("isolated"))) {
+            p.put("isolated", true);
         }
         p.put("metadata", extra);
         Boolean skip = Boolean.TRUE.equals(in.get("skipAutoCommit")) ? Boolean.TRUE : null;
@@ -1500,7 +1509,8 @@ public final class AgentService {
             "contextReferences",
             "metadata",
             "skipAutoCommit",
-            "placement");
+            "placement",
+            "isolated");
 
     /**
      * {@code agent_wake_or_create_op}: wake (or queue to) the task's newest
@@ -3987,6 +3997,14 @@ public final class AgentService {
             }
         }
         var remote = remoteAgents;
+        if (p.containsKey("isolated") && p.get("isolated") != null && !(p.get("isolated") instanceof Boolean)) {
+            throw RpcException.invalidParams("invalid params: isolated must be a boolean");
+        }
+        boolean isolated = Boolean.TRUE.equals(p.get("isolated"));
+        if (isolated && p.get("placement") instanceof Map<?, ?> pm && "local".equals(pm.get("target"))) {
+            throw new RpcException(RpcException.INVALID_PARAMS, "isolated-conflict: isolated: true cannot be combined with placement target \"local\"",
+                    Map.of("code", "isolated-conflict"));
+        }
         if (DaemonMode.orchestrator()) {
             // Every agent of an orchestrator runs on another machine.
             if (p.get("placement") instanceof Map<?, ?> pm && "local".equals(pm.get("target"))) {
@@ -3999,8 +4017,9 @@ public final class AgentService {
         // A remote agent's sub-agent with an open placement goes to its parent's machine first.
         // placement.target "e2b": a new sandbox of an E2B entry (nodes.md "Cloud machines").
         Admitted cloudEntry = remote == null ? null : remote.admitCloud(p.get("placement"), effective);
-        // A cloud agent's sub-agent with no placement shares its parent's sandbox.
-        boolean cloudChild = remote != null
+        // A cloud agent's sub-agent with no placement shares its parent's sandbox, unless isolated: true.
+        boolean cloudChild = !isolated
+                && remote != null
                 && cloudEntry == null
                 && parentAgentId != null
                 && p.get("placement") == null
@@ -4014,7 +4033,7 @@ public final class AgentService {
                             ? remote.admitCloudChild(ws, parentAgentId, effective)
                             : parentAgentId != null && remote.placed(parentAgentId)
                                     ? remote.admitChild(ws, p.get("placement"), parentAgentId)
-                                    : remote.admit(ws, p.get("placement"));
+                                    : isolated ? remote.admitIsolated(ws, p.get("placement")) : remote.admit(ws, p.get("placement"));
         } finally {
             RemoteAgents.WALK_PROVIDER.remove();
         }
@@ -4022,6 +4041,10 @@ public final class AgentService {
             // The walk admitted a cloud entry row: a new sandbox there.
             cloudEntry = walked;
             machine = null;
+        }
+        if (isolated && machine == null && cloudEntry == null) {
+            throw new RpcException(RpcException.INTERNAL, "placement-unavailable: no isolated checkout place is available for this agent",
+                    Map.of("code", "placement-unavailable", "reason", "no-isolated-place"));
         }
         if (machine != null && providers != null && !cloudChild) {
             // remote_launch_needs: the launch rules for the selected configuration on a machine.
@@ -4089,7 +4112,8 @@ public final class AgentService {
             stats.recordSessionStarted(s.model, s.provider, derivedDefaultProvider(), s.parentAgentId != null);
         }
         if (machine != null) {
-            remote.place(ws, s.id, machine, p.get("placement"), parentAgentId);
+            remote.place(ws, s.id, machine, p.get("placement"),
+                    isolated ? null : parentAgentId);
             if (cloudChild) {
                 remote.markCloudChild(s.id, parentAgentId);
             }

@@ -324,7 +324,9 @@ public final class SystemService {
         capabilities.put("remoteAgentSkills", 1L);
         capabilities.put("remoteSetupRetry", 1L);
         capabilities.put("machineTransfer", 1L);
+        capabilities.put("isolatedPlacement", 1L);
         if (!DaemonMode.orchestrator()) {
+            capabilities.put("localRunners", 1L);
             capabilities.put("providerAuthFlow", 1L);
         }
         if (DaemonMode.orchestrator()) {
