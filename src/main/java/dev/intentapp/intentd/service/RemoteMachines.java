@@ -768,7 +768,7 @@ public final class RemoteMachines {
         out.put("machines", machines);
         var local = localCapabilities();
         Map<String, Object> resources = local.get("resources") instanceof Map<?, ?> r ? (Map<String, Object>) r : null;
-        out.put("local", load(local, resources));
+        out.put("local", load(local, resources, 0L));
         return out;
     }
 

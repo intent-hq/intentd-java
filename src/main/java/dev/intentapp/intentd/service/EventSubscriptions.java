@@ -245,7 +245,7 @@ public final class EventSubscriptions {
             try {
                 store.tx(db -> {
                     long headSeq = currentEventLogHead(db);
-                    store.exec(
+                    return store.exec(
                             db,
                             "INSERT INTO event_subscription (id, workspace_id, subscriber_agent_id, event_types, exclude_self, batch_window_ms, created_at, delivered_seq) " + "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " + "ON CONFLICT(id) DO UPDATE SET event_types = excluded.event_types, exclude_self = excluded.exclude_self, " + "batch_window_ms = excluded.batch_window_ms, delivered_seq = MAX(event_subscription.delivered_seq, excluded.delivered_seq)",
                             sub.id,

@@ -118,7 +118,7 @@ public final class SkillService {
         String wsId = p.requireString("workspaceId");
         String name = p.requireString("name");
         String path = workspacePath(wsId);
-        List<Meta> skills = discover(path);
+        List<Meta> skills = scan(normalize(path), null);
         Meta skill = skills.stream()
                            .filter(s -> name.equals(s.name()))
                            .findFirst()
