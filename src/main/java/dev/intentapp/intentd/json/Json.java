@@ -7,6 +7,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Reflection-free JSON codec. Objects decode to {@code LinkedHashMap<String,
@@ -58,10 +60,39 @@ public final class Json {
         ESCAPE['\t'] = "\\t";
     }
 
+    private static final int POOL_MAX_BUFFERS = 16;
+    private static final int POOL_MAX_CAPACITY = 256 * 1024;
+    private static final ConcurrentLinkedQueue<StringBuilder> WRITE_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger WRITE_POOL_SIZE = new AtomicInteger();
+
+    private static StringBuilder borrowBuffer() {
+        StringBuilder sb = WRITE_POOL.poll();
+        if (sb != null) {
+            WRITE_POOL_SIZE.decrementAndGet();
+            return sb;
+        }
+        return new StringBuilder(1024);
+    }
+
+    private static void returnBuffer(StringBuilder sb) {
+        if (sb.capacity() <= POOL_MAX_CAPACITY && WRITE_POOL_SIZE.incrementAndGet() <= POOL_MAX_BUFFERS) {
+            sb.setLength(0);
+            WRITE_POOL.offer(sb);
+        } else {
+            if (sb.capacity() <= POOL_MAX_CAPACITY) {
+                WRITE_POOL_SIZE.decrementAndGet();
+            }
+        }
+    }
+
     public static String write(Object value) {
-        var out = new StringBuilder(256);
-        write(value, out);
-        return out.toString();
+        StringBuilder out = borrowBuffer();
+        try {
+            write(value, out);
+            return out.toString();
+        } finally {
+            returnBuffer(out);
+        }
     }
 
     /**
@@ -69,9 +100,13 @@ public final class Json {
      * after keys, {@code {}} and {@code []} for empty containers.
      */
     public static String writePretty(Object value) {
-        var out = new StringBuilder();
-        writePretty(value, out, 0);
-        return out.toString();
+        StringBuilder out = borrowBuffer();
+        try {
+            writePretty(value, out, 0);
+            return out.toString();
+        } finally {
+            returnBuffer(out);
+        }
     }
 
     @SuppressWarnings("unchecked")
