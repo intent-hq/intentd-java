@@ -2472,44 +2472,71 @@ final class MachineRunner {
                 }
                 Thread.ofVirtual()
                         .name("remote-steer-" + target)
-                        .start(
-                                () -> {
-                                    var reply = new LinkedHashMap<String, Object>();
-                                    reply.put("type", "steerReply");
-                                    reply.put("requestId", requestId);
-                                    var hosted = agents.get(target);
-                                    if (hosted == null
-                                            || hosted.conn == null
-                                            || hosted.sessionId == null
-                                            || !hosted.steerable) {
-                                        reply.put("injected", false);
-                                        reply.put("error", "agent is not steerable");
-                                        l.send(reply);
-                                        return;
-                                    }
+                        .start(() -> {
+                            // nodeProtocol 28: cache steer replies by requestId so a resent steer never injects twice.
+                            if (l.protocol >= Executor.STEER_RESEND_PROTOCOL) {
+                                var created = new CompletableFuture<Map<String, Object>>();
+                                var existing = steerReplies.putIfAbsent(requestId, created);
+                                if (existing != null) {
                                     try {
-                                        var params = new LinkedHashMap<String, Object>();
-                                        params.put("sessionId", hosted.sessionId);
-                                        params.put("prompt", prompt);
-                                        params.put("_meta", Map.of("steering", Map.of("idleBehavior", "promptRequired")));
-                                        var res = hosted.conn.request(AgentRuntime.STEERING_METHOD, params);
-                                        boolean injected = res instanceof Map<?, ?> rm && ("injected".equals(rm.get("outcome")) || Boolean.TRUE.equals(rm.get("injected")));
-                                        reply.put("injected", injected);
-                                        if (!injected) {
-                                            reply.put("error", "steering was not injected");
-                                        }
-                                    } catch (Exception e) {
-                                        reply.put("injected", false);
-                                        reply.put("error", e.getMessage() != null ? e.getMessage() : "steer failed");
+                                        l.send(existing.get(20, TimeUnit.SECONDS));
+                                    } catch (Exception ignored) {
+                                        // Original steer timed out or interrupted.
                                     }
-                                    l.send(reply);
-                                });
+                                    return;
+                                }
+                                if (steerReplies.size() > 256) {
+                                    steerReplies.keySet()
+                                                .stream()
+                                                .limit(64)
+                                                .forEach(steerReplies::remove);
+                                }
+                                var reply = executeSteer(requestId, target, prompt);
+                                created.complete(reply);
+                                l.send(reply);
+                                return;
+                            }
+                            l.send(executeSteer(requestId, target, prompt));
+                        });
             }
             default -> {
                 return false;
             }
         }
         return true;
+    }
+
+    private final Map<String, CompletableFuture<Map<String, Object>>> steerReplies = new ConcurrentHashMap<>();
+
+    private Map<String, Object> executeSteer(String requestId, String target, List<?> prompt) {
+        var reply = new LinkedHashMap<String, Object>();
+        reply.put("type", "steerReply");
+        reply.put("requestId", requestId);
+        var hosted = agents.get(target);
+        if (hosted == null
+                || hosted.conn == null
+                || hosted.sessionId == null
+                || !hosted.steerable) {
+            reply.put("injected", false);
+            reply.put("error", "agent is not steerable");
+            return reply;
+        }
+        try {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("sessionId", hosted.sessionId);
+            params.put("prompt", prompt);
+            params.put("_meta", Map.of("steering", Map.of("idleBehavior", "promptRequired")));
+            var res = hosted.conn.request(AgentRuntime.STEERING_METHOD, params);
+            boolean injected = res instanceof Map<?, ?> rm && ("injected".equals(rm.get("outcome")) || Boolean.TRUE.equals(rm.get("injected")));
+            reply.put("injected", injected);
+            if (!injected) {
+                reply.put("error", "steering was not injected");
+            }
+        } catch (Exception e) {
+            reply.put("injected", false);
+            reply.put("error", e.getMessage() != null ? e.getMessage() : "steer failed");
+        }
+        return reply;
     }
 
     private static Map<String, Object> body(String kind) {

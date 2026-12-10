@@ -3225,6 +3225,7 @@ public final class RemoteAgents implements RemoteHost {
         private final Map<String, CompletableFuture<Map<String, Object>>> nodeInviteReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> workerStopReplies = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<Map<String, Object>>> steerReplies = new ConcurrentHashMap<>();
+        private final Map<String, Map<String, Object>> pendingSteers = new ConcurrentHashMap<>();
 
         int protocol() {
             var l = link;
@@ -3389,7 +3390,11 @@ public final class RemoteAgents implements RemoteHost {
             frame.put("prompt", prompt);
             var reply = new CompletableFuture<Map<String, Object>>();
             steerReplies.put(requestId, reply);
-            if (!l.send(frame)) {
+            boolean canResend = l.protocol >= Executor.STEER_RESEND_PROTOCOL;
+            if (canResend) {
+                pendingSteers.put(requestId, frame);
+            }
+            if (!l.send(frame) && !canResend) {
                 steerReplies.remove(requestId);
                 return false;
             }
@@ -3400,6 +3405,7 @@ public final class RemoteAgents implements RemoteHost {
                 return false;
             } finally {
                 steerReplies.remove(requestId);
+                pendingSteers.remove(requestId);
             }
         }
 
@@ -3883,7 +3889,15 @@ public final class RemoteAgents implements RemoteHost {
         private void onFrame(NodeLink l, Map<String, Object> frame) {
             switch ((String) frame.get("type")) {
                 case "journal" -> ingest(l, frame);
-                case "replayComplete", "capabilitiesReply" -> {
+                case "replayComplete" -> {
+                    // nodeProtocol 28: resend any in-flight steer whose answer a link drop lost.
+                    if (l.protocol >= Executor.STEER_RESEND_PROTOCOL) {
+                        for (var steerFrame : pendingSteers.values()) {
+                            l.send(steerFrame);
+                        }
+                    }
+                }
+                case "capabilitiesReply" -> {
                     // Nothing to do on protocol 7.
                 }
                 case "stopAck" -> {
@@ -4003,7 +4017,9 @@ public final class RemoteAgents implements RemoteHost {
                         l.close(1008, "node-link-protocol");
                         return;
                     }
-                    var f = steerReplies.remove(String.valueOf(frame.get("requestId")));
+                    String reqId = String.valueOf(frame.get("requestId"));
+                    pendingSteers.remove(reqId);
+                    var f = steerReplies.remove(reqId);
                     if (f != null) {
                         f.complete(frame);
                     }

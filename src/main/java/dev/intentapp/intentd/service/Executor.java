@@ -52,11 +52,12 @@ public final class Executor implements NodeEndpoints {
     /** The link versions this daemon speaks. */
     static final int PROTOCOL_MIN = 7;
 
-    static final int PROTOCOL_MAX = 27;
+    static final int PROTOCOL_MAX = 28;
     static final int GITLAB_FORGE_PROTOCOL = 24;
     static final int NODE_INVITE_PROTOCOL = 25;
     static final int AGENT_WORKERS_PROTOCOL = 26;
     static final int STEERING_PROTOCOL = 27;
+    static final int STEER_RESEND_PROTOCOL = 28;
     static final long DEFAULT_EXPIRES_SECS = 86_400;
     static final long MIN_EXPIRES_SECS = 300;
     static final long MAX_EXPIRES_SECS = 604_800;
