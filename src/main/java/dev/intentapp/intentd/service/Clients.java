@@ -156,7 +156,7 @@ public final class Clients {
                 frame.put("id", id);
                 frame.put("method", method);
                 frame.put("params", params);
-                connection.send(Json.write(frame));
+                connection.sendUtf8(Json.writeUtf8(frame));
                 return reply.get(timeoutMs, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
                 throw new ReverseError(0, "reverse request timed out: " + method, null, true);

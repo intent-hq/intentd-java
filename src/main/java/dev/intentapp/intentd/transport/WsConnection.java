@@ -125,6 +125,11 @@ final class WsConnection implements Connection {
     }
 
     @Override
+    public void sendUtf8(byte[] utf8) {
+        sendFrame(OP_TEXT, utf8);
+    }
+
+    @Override
     public void onClose(Runnable action) {
         synchronized (closeActions) {
             if (!ended) {
@@ -237,7 +242,7 @@ final class WsConnection implements Connection {
                                 }
                             });
                         } else {
-                            Thread.ofVirtual().start(() -> router.handle(text, this, this::sendText));
+                            Thread.ofVirtual().start(() -> router.handleUtf8(text, this, this::sendUtf8));
                         }
                     }
                 }

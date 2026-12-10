@@ -76,6 +76,14 @@ public final class Router {
         void send(String message);
 
         /**
+         * Writes one pre-encoded UTF-8 JSON frame without an intermediate
+         * {@code String} pass. Thread-safe and best effort.
+         */
+        default void sendUtf8(byte[] utf8) {
+            send(new String(utf8, StandardCharsets.UTF_8));
+        }
+
+        /**
          * Runs {@code action} once when the connection ends, or now if it has
          * already ended.
          */
@@ -218,10 +226,28 @@ public final class Router {
      */
     public void handle(String message, Connection connection, Consumer<String> reply) {
         var after = new ArrayList<Runnable>();
-        String response = ScopedValue.where(AFTER_REPLY, after).call(() -> handle(message, connection));
+        byte[] response = ScopedValue.where(AFTER_REPLY, after).call(() -> handleUtf8Bytes(message, connection));
+        if (response != null) {
+            reply.accept(new String(response, StandardCharsets.UTF_8));
+        }
+        runAfterReply(after);
+    }
+
+    /**
+     * Handles one message and passes pre-encoded UTF-8 JSON bytes to {@code
+     * reply}, avoiding intermediate {@code String} allocation and redundant
+     * UTF-8 encoding.
+     */
+    public void handleUtf8(String message, Connection connection, Consumer<byte[]> reply) {
+        var after = new ArrayList<Runnable>();
+        byte[] response = ScopedValue.where(AFTER_REPLY, after).call(() -> handleUtf8Bytes(message, connection));
         if (response != null) {
             reply.accept(response);
         }
+        runAfterReply(after);
+    }
+
+    private static void runAfterReply(List<Runnable> after) {
         for (Runnable action : after) {
             try {
                 action.run();
@@ -233,14 +259,20 @@ public final class Router {
 
     /** Returns the serialized response, or {@code null} for a notification. */
     String handle(String message, Connection connection) {
+        byte[] utf8 = handleUtf8Bytes(message, connection);
+        return utf8 == null ? null : new String(utf8, StandardCharsets.UTF_8);
+    }
+
+    /** Returns the UTF-8 JSON response bytes, or {@code null} for a notification. */
+    private byte[] handleUtf8Bytes(String message, Connection connection) {
         Object parsed;
         try {
             parsed = Json.parse(message);
         } catch (ParseException e) {
-            return error(null, new RpcException(-32700, "Parse error: " + e.getMessage(), null));
+            return errorUtf8(null, new RpcException(-32700, "Parse error: " + e.getMessage(), null));
         }
         if (!(parsed instanceof Map<?, ?> rawEnvelope)) {
-            return error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: expected an object", null));
+            return errorUtf8(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: expected an object", null));
         }
         @SuppressWarnings("unchecked")
         var envelope = (Map<String, Object>) rawEnvelope;
@@ -255,13 +287,13 @@ public final class Router {
             return null;
         }
         if (id != null && !(id instanceof String) && !(id instanceof Number)) {
-            return error(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: id must be a string, number, or null", null));
+            return errorUtf8(null, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: id must be a string, number, or null", null));
         }
         if (!"2.0".equals(envelope.get("jsonrpc"))) {
-            return isNotification ? null : error(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\"", null));
+            return isNotification ? null : errorUtf8(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\"", null));
         }
         if (!(envelope.get("method") instanceof String method) || method.isEmpty()) {
-            return isNotification ? null : error(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: method must be a non-empty string", null));
+            return isNotification ? null : errorUtf8(id, new RpcException(RpcException.INVALID_REQUEST, "Invalid Request: method must be a non-empty string", null));
         }
         Map<String, Object> params;
         Object rawParams = envelope.get("params");
@@ -272,7 +304,7 @@ public final class Router {
             var named = (Map<String, Object>) map;
             params = named;
         } else {
-            return isNotification ? null : error(id, RpcException.invalidParams("Invalid params: expected an object"));
+            return isNotification ? null : errorUtf8(id, RpcException.invalidParams("Invalid params: expected an object"));
         }
 
         AppGate gate = appGate;
@@ -286,7 +318,7 @@ public final class Router {
         if (gate != null && method.equals("app.session.attach")) {
             if (!first) {
                 afterReplyClose(connection);
-                return isNotification ? null : error(
+                return isNotification ? null : errorUtf8(
                         id,
                         new RpcException(RpcException.INVALID_PARAMS, "app.session.attach must be the first request on the connection", Map.of("code", "attach-not-first")));
             }
@@ -299,22 +331,22 @@ public final class Router {
                 response.put("jsonrpc", "2.0");
                 response.put("id", id);
                 response.put("result", result);
-                return Json.write(response);
+                return Json.writeUtf8(response);
             } catch (RpcException e) {
                 afterReplyClose(connection);
-                return isNotification ? null : error(id, e);
+                return isNotification ? null : errorUtf8(id, e);
             }
         }
         if (gate != null && gate.isApp(connection)) {
             if (!gate.allows(connection, method)) {
-                return isNotification ? null : error(id, new RpcException(-32003, "Forbidden", null));
+                return isNotification ? null : errorUtf8(id, new RpcException(-32003, "Forbidden", null));
             }
             if (method.equals("principal.me")) {
                 var response = new LinkedHashMap<String, Object>();
                 response.put("jsonrpc", "2.0");
                 response.put("id", id);
                 response.put("result", gate.principalMe(connection));
-                return isNotification ? null : Json.write(response);
+                return isNotification ? null : Json.writeUtf8(response);
             }
         }
         String guest = connection == null ? null : connection.principalId();
@@ -322,12 +354,12 @@ public final class Router {
         if (guest != null && access != null) {
             RpcException refused = access.check(connection, method, params);
             if (refused != null) {
-                return isNotification ? null : error(id, refused);
+                return isNotification ? null : errorUtf8(id, refused);
             }
         }
         Handler handler = handlers.get(method);
         if (handler == null) {
-            return isNotification ? null : error(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
+            return isNotification ? null : errorUtf8(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
         }
         try {
             AppGate g = gate;
@@ -346,17 +378,25 @@ public final class Router {
                     result == JSON_NULL
                             ? null
                             : result == null ? Map.of() : result);
-            String serialized = Json.write(response);
-            if (serialized.getBytes(StandardCharsets.UTF_8).length > MAX_MESSAGE_BYTES) {
-                return error(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));
+            byte[] utf8 = Json.writeUtf8(response);
+            if (utf8.length > MAX_MESSAGE_BYTES) {
+                return errorUtf8(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));
             }
-            return serialized;
+            return utf8;
         } catch (RpcException e) {
-            return isNotification ? null : error(id, e);
+            return isNotification ? null : errorUtf8(id, e);
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "handler " + method + " failed", e);
-            return isNotification ? null : error(id, new RpcException(RpcException.INTERNAL, "Internal error: " + e.getMessage(), null));
+            return isNotification ? null : errorUtf8(id, new RpcException(RpcException.INTERNAL, "Internal error: " + e.getMessage(), null));
         }
+    }
+
+    private static byte[] errorUtf8(Object id, RpcException e) {
+        var response = new LinkedHashMap<String, Object>();
+        response.put("jsonrpc", "2.0");
+        response.put("id", id);
+        response.put("error", e.toError());
+        return Json.writeUtf8(response);
     }
 
     private static void afterReplyClose(Connection connection) {

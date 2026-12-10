@@ -118,7 +118,7 @@ public final class UdsServer implements AutoCloseable {
                 if (line.isBlank()) {
                     continue;
                 }
-                Thread.ofVirtual().start(() -> router.handle(line, conn, response -> write(out, writeLock, response)));
+                Thread.ofVirtual().start(() -> router.handleUtf8(line, conn, response -> writeUtf8(out, writeLock, response)));
             }
         } catch (IOException e) {
             if (!closed) {
@@ -133,10 +133,14 @@ public final class UdsServer implements AutoCloseable {
     }
 
     private static void write(OutputStream out, Object lock, String message) {
-        byte[] bytes = (message + "\n").getBytes(StandardCharsets.UTF_8);
+        writeUtf8(out, lock, message.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeUtf8(OutputStream out, Object lock, byte[] utf8) {
         synchronized (lock) {
             try {
-                out.write(bytes);
+                out.write(utf8);
+                out.write('\n');
                 out.flush();
             } catch (IOException e) {
                 LOG.log(Level.DEBUG, "write failed: " + e.getMessage());
@@ -198,6 +202,11 @@ public final class UdsServer implements AutoCloseable {
         @Override
         public void send(String message) {
             write(out, writeLock, message);
+        }
+
+        @Override
+        public void sendUtf8(byte[] utf8) {
+            writeUtf8(out, writeLock, utf8);
         }
 
         @Override
