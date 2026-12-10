@@ -128,9 +128,14 @@ public final class Jobs {
     }
 
     void release(Lease lease) {
+        releaseJobLeaseById(lease.kind(), lease.key(), lease.id());
+    }
+
+    /** #4309: releases a job lease only if its id matches the current holder. */
+    void releaseJobLeaseById(String kind, String key, String leaseId) {
         synchronized (leases) {
-            Slot slot = leases.get(List.of(lease.scope(), lease.key()));
-            if (slot != null && lease.id().equals(slot.leaseId)) {
+            Slot slot = leases.get(List.of(LEASE_SCOPE_PREFIX + kind, key));
+            if (slot != null && leaseId.equals(slot.leaseId)) {
                 slot.leaseId = null;
             }
         }
