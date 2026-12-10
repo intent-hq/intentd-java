@@ -98,12 +98,16 @@ public final class Json {
 
     private static final class ByteBuf {
         byte[] buf = new byte[1024];
+        char[] cbuf = new char[1024];
         int pos;
         boolean asciiOnly = true;
 
         void reset() {
             pos = 0;
             asciiOnly = true;
+            if (cbuf.length > 16 * 1024) {
+                cbuf = new char[1024];
+            }
         }
 
         void ensure(int extra) {
@@ -188,43 +192,69 @@ public final class Json {
         }
 
         void writeString(String s) {
+            writeString(s, false);
+        }
+
+        void writeKey(String s) {
+            writeString(s, true);
+        }
+
+        private void writeString(String s, boolean colon) {
             int len = s.length();
-            ensure(len + 2);
+            ensure(len + 3);
+            if (len > cbuf.length) {
+                cbuf = new char[Math.max(cbuf.length << 1, len)];
+            }
+            s.getChars(0, len, cbuf, 0);
+            char[] cs = cbuf;
             byte[] b = buf;
             int p = pos;
             b[p++] = '"';
             for (int i = 0; i < len; i++) {
-                char c = s.charAt(i);
+                char c = cs[i];
+                if (c >= 128 || ESCAPE_TAG[c] != 0) {
+                    pos = p;
+                    writeStringSlow(cs, i, len, colon);
+                    return;
+                }
+                b[p++] = (byte) c;
+            }
+            b[p++] = '"';
+            if (colon) {
+                b[p++] = ':';
+            }
+            pos = p;
+        }
+
+        private void writeStringSlow(char[] cs, int i, int len,
+                boolean colon) {
+            ensure((len - i) * 6 + 3);
+            byte[] b = buf;
+            int p = pos;
+            for (; i < len; i++) {
+                char c = cs[i];
                 if (c < 128) {
                     byte tag = ESCAPE_TAG[c];
                     if (tag == 0) {
                         b[p++] = (byte) c;
+                    } else if (tag > 0) {
+                        b[p++] = '\\';
+                        b[p++] = tag;
                     } else {
-                        pos = p;
-                        ensure((len - i) + 7);
-                        b = buf;
-                        if (tag > 0) {
-                            b[p++] = '\\';
-                            b[p++] = tag;
-                        } else {
-                            b[p++] = '\\';
-                            b[p++] = 'u';
-                            b[p++] = '0';
-                            b[p++] = '0';
-                            b[p++] = HEX[(c >> 4) & 0xF];
-                            b[p++] = HEX[c & 0xF];
-                        }
+                        b[p++] = '\\';
+                        b[p++] = 'u';
+                        b[p++] = '0';
+                        b[p++] = '0';
+                        b[p++] = HEX[(c >> 4) & 0xF];
+                        b[p++] = HEX[c & 0xF];
                     }
                 } else {
                     asciiOnly = false;
-                    pos = p;
-                    ensure((len - i) * 3 + 2);
-                    b = buf;
                     if (c < 0x800) {
                         b[p++] = (byte) (0xC0 | (c >> 6));
                         b[p++] = (byte) (0x80 | (c & 0x3F));
-                    } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
-                        int cp = Character.toCodePoint(c, s.charAt(++i));
+                    } else if (Character.isHighSurrogate(c) && i + 1 < len && Character.isLowSurrogate(cs[i + 1])) {
+                        int cp = Character.toCodePoint(c, cs[++i]);
                         b[p++] = (byte) (0xF0 | (cp >> 18));
                         b[p++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
                         b[p++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
@@ -237,6 +267,9 @@ public final class Json {
                 }
             }
             b[p++] = '"';
+            if (colon) {
+                b[p++] = ':';
+            }
             pos = p;
         }
 
@@ -387,8 +420,7 @@ public final class Json {
                         out.writeByte(',');
                     }
                     first = false;
-                    out.writeString(entry.getKey());
-                    out.writeByte(':');
+                    out.writeKey(entry.getKey());
                     write(entry.getValue(), out);
                 }
                 out.writeByte('}');
