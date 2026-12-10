@@ -54,9 +54,11 @@ fi
 
 exec "$JAVA" --enable-native-access=ALL-UNNAMED \
   -XX:+UseZGC \
+  -Xmx"${INTENTD_MAX_HEAP:-512m}" \
+  -XX:SoftMaxHeapSize="${INTENTD_SOFT_MAX_HEAP:-128m}" \
   "${AOT_ARGS[@]}" \
   -XX:TrimNativeHeapInterval=60000 \
   -XX:NativeMemoryTracking=summary \
-  -XX:ZUncommitDelay=30 \
+  -XX:ZUncommitDelay=10 \
   -cp "$CP" \
   dev.intentapp.intentd.Main --data-dir "$DATA_DIR" "${@:-serve}"

@@ -353,7 +353,7 @@ public final class SystemService {
         if (tc != null) {
             m.put("tcAddress", tc);
         }
-        m.put("hostname", resolveHostname());
+        m.put("hostname", HOSTNAME);
         m.put("agents", 0);
         m.put("busyAgents", 0);
         m.put("version", Version.DAEMON);
@@ -362,15 +362,15 @@ public final class SystemService {
         m.put("protocolVersion", Version.PROTOCOL);
         m.put("updateSupported", false);
         var host = new LinkedHashMap<String, Object>();
-        host.put("os", hostOs());
-        host.put("arch", hostArch());
+        host.put("os", HOST_OS);
+        host.put("arch", HOST_ARCH);
         host.put("hasDisplay", false);
         host.put("locality",
                 connection != null && connection.isLocal()
                         ? "local"
                         : "remote");
         m.put("host", host);
-        m.put("pid", ProcessHandle.current().pid());
+        m.put("pid", PID);
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
         double[] loadAvg = sampleLoadAverage();
         if (loadAvg != null) {
@@ -434,6 +434,13 @@ public final class SystemService {
                 });
     }
 
+    private static final String HOST_OS = hostOs();
+    private static final String HOST_ARCH = hostArch();
+    private static final String HOSTNAME = resolveHostname();
+    private static final long PID = ProcessHandle.current().pid();
+    private static volatile long cachedLoadAvgNanos;
+    private static volatile double[] cachedLoadAvg;
+
     private static String hostOs() {
         String os = System.getProperty("os.name", "unknown").toLowerCase();
         if (os.startsWith("mac")) {
@@ -486,9 +493,22 @@ public final class SystemService {
 
     /**
      * Host 1-, 5-, and 15-minute load averages, or null when
-     * unavailable/invalid (#4179).
+     * unavailable/invalid (#4179). Cached for 1 second so rapid
+     * {@code system.status} polls avoid per-call {@code /proc/loadavg} reads.
      */
     private static double[] sampleLoadAverage() {
+        long now = System.nanoTime();
+        long prev = cachedLoadAvgNanos;
+        if (prev != 0 && now - prev < 1_000_000_000L) {
+            return cachedLoadAvg;
+        }
+        double[] fresh = readLoadAverage();
+        cachedLoadAvg = fresh;
+        cachedLoadAvgNanos = now;
+        return fresh;
+    }
+
+    private static double[] readLoadAverage() {
         String os = System.getProperty("os.name", "").toLowerCase();
         if (os.startsWith("windows")) {
             return null;
