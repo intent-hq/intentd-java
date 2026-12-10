@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -1859,6 +1860,8 @@ public final class Store implements AutoCloseable {
                 st.execute("PRAGMA auto_vacuum=INCREMENTAL");
             }
             st.execute("PRAGMA journal_mode=WAL");
+            st.execute("PRAGMA synchronous=NORMAL");
+            st.execute("PRAGMA temp_store=MEMORY");
             st.execute("PRAGMA foreign_keys=ON");
             st.execute("PRAGMA busy_timeout=5000");
             // intent-hq/intent#10613: SQLite keeps at most 64 MiB of WAL file after it rewinds the log, and a
@@ -2591,32 +2594,82 @@ public final class Store implements AutoCloseable {
         return tx(read);
     }
 
+    private static final int STMT_CACHE_MAX = 128;
+    private final Map<String, PreparedStatement> stmtCache = new LinkedHashMap<>(STMT_CACHE_MAX, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Entry<String, PreparedStatement> eldest) {
+            if (size() > STMT_CACHE_MAX) {
+                try {
+                    eldest.getValue().close();
+                } catch (SQLException ignored) {
+                }
+                return true;
+            }
+            return false;
+        }
+    };
+
+    private PreparedStatement cachedPrepare(String sql) throws SQLException {
+        PreparedStatement ps = stmtCache.get(sql);
+        if (ps != null && !ps.isClosed()) {
+            return ps;
+        }
+        ps = db.prepareStatement(sql);
+        stmtCache.put(sql, ps);
+        return ps;
+    }
+
     public List<Map<String, Object>> rows(Connection c, String sql, Object... args) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(sql)) {
+        boolean cached = (c == db && lock.isHeldByCurrentThread());
+        PreparedStatement ps = cached ? cachedPrepare(sql) : c.prepareStatement(sql);
+        try {
             for (int i = 0; i < args.length; i++) {
                 ps.setObject(i + 1, args[i]);
             }
             try (ResultSet rs = ps.executeQuery()) {
                 var meta = rs.getMetaData();
+                int cols = meta.getColumnCount();
+                String[] labels = new String[cols];
+                for (int k = 0; k < cols; k++) {
+                    labels[k] = meta.getColumnLabel(k + 1);
+                }
                 var out = new ArrayList<Map<String, Object>>();
                 while (rs.next()) {
-                    var row = new LinkedHashMap<String, Object>();
-                    for (int k = 1; k <= meta.getColumnCount(); k++) {
-                        Object v = rs.getObject(k);
+                    var row = new LinkedHashMap<String, Object>(cols * 2);
+                    for (int k = 0; k < cols; k++) {
+                        Object v = rs.getObject(k + 1);
                         if (v instanceof Integer n) {
                             v = n.longValue();
                         }
-                        row.put(meta.getColumnLabel(k), v);
+                        row.put(labels[k], v);
                     }
                     out.add(row);
                 }
                 return out;
+            }
+        } finally {
+            if (cached) {
+                ps.clearParameters();
+            } else {
+                ps.close();
             }
         }
     }
 
     /** Runs an UPDATE / DELETE; the number of changed rows. */
     public int exec(Connection c, String sql, Object... args) throws SQLException {
+        if (c == db && lock.isHeldByCurrentThread()) {
+            PreparedStatement ps = cachedPrepare(sql);
+            try {
+                for (int i = 0; i < args.length; i++) {
+                    ps.setObject(i + 1,
+                            args[i] instanceof Boolean b ? (b ? 1L : 0L) : args[i]);
+                }
+                return ps.executeUpdate();
+            } finally {
+                ps.clearParameters();
+            }
+        }
         return update(c, sql, args);
     }
 
@@ -4016,6 +4069,18 @@ public final class Store implements AutoCloseable {
 
     @Override
     public void close() throws SQLException {
-        db.close();
+        lock.lock();
+        try {
+            for (PreparedStatement ps : stmtCache.values()) {
+                try {
+                    ps.close();
+                } catch (SQLException ignored) {
+                }
+            }
+            stmtCache.clear();
+            db.close();
+        } finally {
+            lock.unlock();
+        }
     }
 }
