@@ -101,6 +101,7 @@ public final class Json {
         char[] cbuf = new char[1024];
         int pos;
         boolean asciiOnly = true;
+        final Writer writer = new Writer(this);
 
         void reset() {
             pos = 0;
@@ -282,6 +283,97 @@ public final class Json {
         }
     }
 
+    /**
+     * Streaming JSON writer backed by {@link Json}'s pooled UTF-8 byte buffer.
+     * Used by {@link JsonWritable} implementations to serialize fields directly
+     * without allocating intermediate {@code Map}s or {@code String}s.
+     */
+    public static final class Writer {
+        private final ByteBuf out;
+
+        private Writer(ByteBuf out) {
+            this.out = out;
+        }
+
+        public Writer beginObject() {
+            out.writeByte('{');
+            return this;
+        }
+
+        public Writer endObject() {
+            out.writeByte('}');
+            return this;
+        }
+
+        public Writer beginArray() {
+            out.writeByte('[');
+            return this;
+        }
+
+        public Writer endArray() {
+            out.writeByte(']');
+            return this;
+        }
+
+        public Writer comma() {
+            out.writeByte(',');
+            return this;
+        }
+
+        /**
+         * Writes a pre-formatted ASCII JSON fragment (such as constant
+         * keys/prefixes).
+         */
+        public Writer raw(String asciiJson) {
+            out.writeAscii(asciiJson);
+            return this;
+        }
+
+        /** Writes a quoted JSON object key followed by {@code ':'}. */
+        public Writer key(String name) {
+            out.writeKey(name);
+            return this;
+        }
+
+        public Writer string(String value) {
+            if (value == null) {
+                out.writeBytes(NULL_BYTES);
+            } else {
+                out.writeString(value);
+            }
+            return this;
+        }
+
+        public Writer number(long value) {
+            out.writeLong(value);
+            return this;
+        }
+
+        public Writer number(double value) {
+            if (Double.isNaN(value) || Double.isInfinite(value)) {
+                out.writeBytes(NULL_BYTES);
+            } else {
+                out.writeAscii(formatDouble(value));
+            }
+            return this;
+        }
+
+        public Writer bool(boolean value) {
+            out.writeBytes(value ? TRUE_BYTES : FALSE_BYTES);
+            return this;
+        }
+
+        public Writer nullValue() {
+            out.writeBytes(NULL_BYTES);
+            return this;
+        }
+
+        public Writer value(Object value) {
+            Json.write(value, out);
+            return this;
+        }
+    }
+
     private static ByteBuf borrowByteBuf() {
         ByteBuf bb = BYTE_POOL.poll();
         if (bb != null) {
@@ -403,6 +495,7 @@ public final class Json {
     private static void write(Object value, ByteBuf out) {
         switch (value) {
             case null -> out.writeBytes(NULL_BYTES);
+            case JsonWritable w -> w.writeTo(out.writer);
             case String s -> out.writeString(s);
             case Boolean b -> out.writeBytes(b.booleanValue() ? TRUE_BYTES : FALSE_BYTES);
             case Long l -> out.writeLong(l.longValue());
@@ -457,6 +550,7 @@ public final class Json {
     private static void write(Object value, StringBuilder out) {
         switch (value) {
             case null -> out.append("null");
+            case JsonWritable w -> out.append(Json.write(w));
             case String s -> writeString(s, out);
             case Boolean b -> out.append(b.booleanValue());
             case Long l -> out.append(l.longValue());

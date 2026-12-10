@@ -14,6 +14,7 @@ import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.json.Json.ParseException;
+import dev.intentapp.intentd.json.JsonWritable;
 
 /**
  * Transport-agnostic JSON-RPC 2.0 dispatcher implementing the envelope rules of
@@ -327,11 +328,7 @@ public final class Router {
                 if (isNotification) {
                     return null;
                 }
-                var response = new LinkedHashMap<String, Object>();
-                response.put("jsonrpc", "2.0");
-                response.put("id", id);
-                response.put("result", result);
-                return Json.writeUtf8(response);
+                return resultUtf8(id, result);
             } catch (RpcException e) {
                 afterReplyClose(connection);
                 return isNotification ? null : errorUtf8(id, e);
@@ -342,11 +339,7 @@ public final class Router {
                 return isNotification ? null : errorUtf8(id, new RpcException(-32003, "Forbidden", null));
             }
             if (method.equals("principal.me")) {
-                var response = new LinkedHashMap<String, Object>();
-                response.put("jsonrpc", "2.0");
-                response.put("id", id);
-                response.put("result", gate.principalMe(connection));
-                return isNotification ? null : Json.writeUtf8(response);
+                return isNotification ? null : resultUtf8(id, gate.principalMe(connection));
             }
         }
         String guest = connection == null ? null : connection.principalId();
@@ -371,14 +364,10 @@ public final class Router {
             if (isNotification || result == NO_REPLY) {
                 return null;
             }
-            var response = new LinkedHashMap<String, Object>();
-            response.put("jsonrpc", "2.0");
-            response.put("id", id);
-            response.put("result",
-                    result == JSON_NULL
-                            ? null
-                            : result == null ? Map.of() : result);
-            byte[] utf8 = Json.writeUtf8(response);
+            Object payload = result == JSON_NULL
+                    ? null
+                    : result == null ? Map.of() : result;
+            byte[] utf8 = resultUtf8(id, payload);
             if (utf8.length > MAX_MESSAGE_BYTES) {
                 return errorUtf8(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));
             }
@@ -391,12 +380,21 @@ public final class Router {
         }
     }
 
+    private static byte[] resultUtf8(Object id, Object result) {
+        return Json.writeUtf8((JsonWritable) out -> out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+                .value(id)
+                .raw(",\"result\":")
+                .value(result)
+                .endObject());
+    }
+
     private static byte[] errorUtf8(Object id, RpcException e) {
-        var response = new LinkedHashMap<String, Object>();
-        response.put("jsonrpc", "2.0");
-        response.put("id", id);
-        response.put("error", e.toError());
-        return Json.writeUtf8(response);
+        Map<String, Object> err = e.toError();
+        return Json.writeUtf8((JsonWritable) out -> out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+                .value(id)
+                .raw(",\"error\":")
+                .value(err)
+                .endObject());
     }
 
     private static void afterReplyClose(Connection connection) {
@@ -406,10 +404,11 @@ public final class Router {
     }
 
     public static String error(Object id, RpcException e) {
-        var response = new LinkedHashMap<String, Object>();
-        response.put("jsonrpc", "2.0");
-        response.put("id", id);
-        response.put("error", e.toError());
-        return Json.write(response);
+        Map<String, Object> err = e.toError();
+        return Json.write((JsonWritable) out -> out.raw("{\"jsonrpc\":\"2.0\",\"id\":")
+                .value(id)
+                .raw(",\"error\":")
+                .value(err)
+                .endObject());
     }
 }

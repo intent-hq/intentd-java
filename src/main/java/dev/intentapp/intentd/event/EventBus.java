@@ -25,6 +25,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.json.JsonWritable;
 import dev.intentapp.intentd.rpc.Caller;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.service.Ids;
@@ -493,7 +494,7 @@ public final class EventBus {
         private final Subscriber subscriber;
         private final Supplier<String> initial;
         private final Function<Map<String, Object>, String> frameFor;
-        private final List<Supplier<String>> held = new ArrayList<>();
+        private final List<Supplier<Object>> held = new ArrayList<>();
         private boolean started;
 
         /** {@code lossRecovery: 1}: this lease receives {@code events.lost} barriers. */
@@ -560,28 +561,30 @@ public final class EventBus {
          * A frame that is skipped if this subscription was removed before the
          * writer reached it.
          */
-        Supplier<String> live(Supplier<String> frame) {
+        Supplier<Object> live(Supplier<?> frame) {
             return () -> subscriber.subscriptions.contains(this) ? frame.get() : null;
         }
 
         /**
-         * {@code build_event_notification}: the event carries exactly type,
-         * workspaceId, id, timestamp, actor and data (session, correlation
-         * and metadata are not sent).
+         * {@code build_event_notification}: streams {@code events.event}
+         * directly to UTF-8 bytes without allocating outer {@code Map}s.
          */
-        private String eventFrame(Map<String, Object> event) {
-            var wire = new LinkedHashMap<String, Object>();
-            for (String k : List.of("type", "workspaceId", "id", "timestamp", "actor", "data")) {
-                wire.put(k, event.get(k));
-            }
-            var params = new LinkedHashMap<String, Object>();
-            params.put("subscriptionId", id);
-            params.put("event", wire);
-            var frame = new LinkedHashMap<String, Object>();
-            frame.put("jsonrpc", "2.0");
-            frame.put("method", "events.event");
-            frame.put("params", params);
-            return Json.write(frame);
+        private byte[] eventFrameUtf8(Map<String, Object> event) {
+            return Json.writeUtf8((JsonWritable) out -> out.raw("{\"jsonrpc\":\"2.0\",\"method\":\"events.event\",\"params\":{\"subscriptionId\":")
+                    .string(id)
+                    .raw(",\"event\":{\"type\":")
+                    .value(event.get("type"))
+                    .raw(",\"workspaceId\":")
+                    .value(event.get("workspaceId"))
+                    .raw(",\"id\":")
+                    .value(event.get("id"))
+                    .raw(",\"timestamp\":")
+                    .value(event.get("timestamp"))
+                    .raw(",\"actor\":")
+                    .value(event.get("actor"))
+                    .raw(",\"data\":")
+                    .value(event.get("data"))
+                    .raw("}}}"));
         }
 
         boolean matches(Map<String, Object> event) {
@@ -605,7 +608,7 @@ public final class EventBus {
                 tryRecover();
                 return;
             }
-            Supplier<String> frame;
+            Supplier<Object> frame;
             if (frameFor == null) {
                 String key = conflationKey(event);
                 if (key == null) {
@@ -623,8 +626,8 @@ public final class EventBus {
                     }
                     return;
                 }
-                String text = eventFrame(event);
-                frame = live(() -> text);
+                byte[] utf8 = eventFrameUtf8(event);
+                frame = live(() -> utf8);
             } else {
                 frame = live(() -> frameFor.apply(event));
             }
@@ -686,7 +689,7 @@ public final class EventBus {
          * whose adjacent chunks of the same boot are concatenated (up to 256
          * KiB); a non-adjacent chunk starts a new entry. Nothing is dropped.
          */
-        private final class Pending implements Supplier<String> {
+        private final class Pending implements Supplier<Object> {
             static final int TERMINAL_CAP = 256 * 1024;
             private final String key;
             private Map<String, Object> event;
@@ -734,7 +737,7 @@ public final class EventBus {
             }
 
             @Override
-            public String get() {
+            public Object get() {
                 Map<String, Object> e;
                 synchronized (this) {
                     taken = true;
@@ -743,7 +746,7 @@ public final class EventBus {
                 synchronized (Subscription.this) {
                     pending.remove(key, this);
                 }
-                return eventFrame(e);
+                return eventFrameUtf8(e);
             }
         }
     }
@@ -751,7 +754,7 @@ public final class EventBus {
     /** A connection's subscriptions and its single, ordered writer. */
     static final class Subscriber {
         final List<Subscription> subscriptions = new CopyOnWriteArrayList<>();
-        private final LinkedBlockingQueue<Supplier<String>> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
+        private final LinkedBlockingQueue<Supplier<Object>> queue = new LinkedBlockingQueue<>(QUEUE_LIMIT);
         private final Thread writer;
         private boolean warned;
         private final Connection connection;
@@ -765,19 +768,25 @@ public final class EventBus {
                     .start(() -> {
                         try {
                             while (true) {
-                                Supplier<String> next = queue.take();
-                                String frame;
+                                Supplier<Object> next = queue.take();
+                                Object frame;
                                 try {
                                     frame = next.get();
                                 } catch (RuntimeException e) {
                                     LOG.log(Level.WARNING, "dropping a subscription frame: " + e.getMessage());
                                     continue;
                                 }
-                                if (frame != null) {
-                                    // A channel may hand several frames at once, separated by NUL
-                                    // (never present in serialized JSON).
-                                    for (String part : frame.split("\u0000")) {
-                                        connection.send(part);
+                                if (frame instanceof byte[] utf8) {
+                                    connection.sendUtf8(utf8);
+                                } else if (frame instanceof String text) {
+                                    if (text.indexOf('\u0000') < 0) {
+                                        connection.send(text);
+                                    } else {
+                                        // A channel may hand several frames at once, separated by NUL
+                                        // (never present in serialized JSON).
+                                        for (String part : text.split("\u0000")) {
+                                            connection.send(part);
+                                        }
                                     }
                                 }
                                 if (lossPending) {
@@ -808,7 +817,7 @@ public final class EventBus {
          * {@code lossRecovery} subscription of the connection; the {@code
          * events.lost} barriers go out, in order, before the next frame.
          */
-        synchronized boolean enqueue(Supplier<String> frame) {
+        synchronized boolean enqueue(Supplier<Object> frame) {
             if (lossPending && !flushLosses()) {
                 markLoss();
                 return false;
