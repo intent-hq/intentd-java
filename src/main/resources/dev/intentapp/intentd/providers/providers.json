@@ -682,7 +682,7 @@
     ],
     "terminalRequiresShell": false,
     "requestsAgentWorkers": false,
-    "truncatesToolDescriptions": false,
+    "truncatesToolDescriptions": true,
     "remoteLaunchEnv": [],
     "killsChildOnInterrupt": false,
     "supportsTestPrompt": true,

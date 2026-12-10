@@ -3050,7 +3050,11 @@ final class AgentRuntime {
         }
         l.replaying = true;
         try {
-            var res = method.equals("session/load") ? AcpSession.loadSession(l.conn, stored, cwd.toString(), servers, null) : AcpSession.resumeSession(l.conn, stored, cwd.toString(), servers, null);
+            String base = s.provider == null
+                    ? ""
+                    : s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider;
+            var loadMeta = ProviderLaunch.sessionLoadMeta(base);
+            var res = method.equals("session/load") ? AcpSession.loadSession(l.conn, stored, cwd.toString(), servers, loadMeta) : AcpSession.resumeSession(l.conn, stored, cwd.toString(), servers, loadMeta);
             l.acpSessionId = stored;
             return res;
         } catch (AcpConnection.Failure f) {

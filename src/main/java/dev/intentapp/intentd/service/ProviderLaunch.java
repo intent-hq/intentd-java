@@ -380,17 +380,16 @@ final class ProviderLaunch {
                 return meta;
             }
             case "antigravity" -> {
-                if (sessionTitle == null || systemPrompt == null) {
-                    return null;
-                }
-                String p = SkillService.rustTrim(systemPrompt);
-                if (p.isEmpty()) {
-                    return null;
-                }
-                var append = new LinkedHashMap<String, Object>();
-                append.put("append", p);
                 var ag = new LinkedHashMap<String, Object>();
-                ag.put("systemPrompt", append);
+                ag.put("eagerMcpServers", List.of("workspace-mcp"));
+                if (sessionTitle != null && systemPrompt != null) {
+                    String p = SkillService.rustTrim(systemPrompt);
+                    if (!p.isEmpty()) {
+                        var append = new LinkedHashMap<String, Object>();
+                        append.put("append", p);
+                        ag.put("systemPrompt", append);
+                    }
+                }
                 meta.put("antigravity", ag);
                 return meta;
             }
@@ -398,6 +397,21 @@ final class ProviderLaunch {
                 return null;
             }
         }
+    }
+
+    /**
+     * {@code session/load} {@code _meta} (#4278): keep {@code workspace-mcp}
+     * eager on Antigravity.
+     */
+    static Map<String, Object> sessionLoadMeta(String providerId) {
+        if ("antigravity".equals(providerId)) {
+            var ag = new LinkedHashMap<String, Object>();
+            ag.put("eagerMcpServers", List.of("workspace-mcp"));
+            var meta = new LinkedHashMap<String, Object>();
+            meta.put("antigravity", ag);
+            return meta;
+        }
+        return null;
     }
 
     /**
