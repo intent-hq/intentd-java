@@ -173,7 +173,8 @@ public final class SettingsService {
             "sharing.maxGuestsPerWorkspace",
             "sharing.maxGuestConnections",
             "sharing.maxConnectionsPerGuest",
-            "remoteAgents.workDir");
+            "remoteAgents.workDir",
+            "remoteAgents.purgeIdleAfterDays");
     private static final Set<String> IGNORED_PATHS = Set.of(
             "backgroundAgents.defaultModel",
             "backgroundAgents.typeOverrides",
@@ -184,7 +185,7 @@ public final class SettingsService {
             "workspace.autoRetireArchivedAfterDays",
             "agents.flushQueuedMessages",
             "workspace.cowIsolation");
-    private static final Set<String> WHOLE_DAY_PATHS = Set.of("workspace.autoArchiveIdleAfterDays", "workspace.purgeArchivedAfterDays");
+    private static final Set<String> WHOLE_DAY_PATHS = Set.of("workspace.autoArchiveIdleAfterDays", "workspace.purgeArchivedAfterDays", "remoteAgents.purgeIdleAfterDays");
     private static final Set<String> BARE_MODEL_STRING_PATHS = Set.of("model.default", "quickActions.defaultModel");
     private static final Set<String> BARE_MODEL_MAP_PATHS = Set.of("model.providerDefaults", "quickActions.typeOverrides");
     private static final long MIB = 1024L * 1024;

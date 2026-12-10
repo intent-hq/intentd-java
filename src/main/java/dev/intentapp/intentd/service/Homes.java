@@ -1057,6 +1057,16 @@ final class Homes {
         }
     }
 
+    private static boolean isHomeUnknown(Map<String, Object> reply) {
+        if (!(reply.get("error") instanceof Map<?, ?> err)) {
+            return false;
+        }
+        if (err.get("data") instanceof Map<?, ?> data && "node-home-unknown".equals(data.get("code"))) {
+            return true;
+        }
+        return err.get("message") instanceof String msg && msg.startsWith("node-home-unknown");
+    }
+
     /** One home call: the method's own result, or its error unchanged. */
     @SuppressWarnings("unchecked")
     Object call(String ws, String method, Map<String, Object> params) {
@@ -1102,6 +1112,15 @@ final class Homes {
         frame.put("params", sent);
         frame.put("timeoutMs", timeout);
         var reply = remote.homeRequest(h.nodeId(), frame, timeout + 5_000);
+        if (reply != null && !"ok".equals(reply.get("outcome")) && isHomeUnknown(reply)) {
+            try {
+                openOnce(ws);
+                frame.put("requestId", UUID.randomUUID().toString());
+                reply = remote.homeRequest(h.nodeId(), frame, timeout + 5_000);
+            } catch (RuntimeException ignored) {
+                // Keep original node-home-unknown reply if reopen fails.
+            }
+        }
         if (reply == null) {
             var e = homeUnavailable(h.name() + " did not answer; check that it is online");
             if (method.equals("git.agentCommit") && e.data() instanceof Map<?, ?> d) {

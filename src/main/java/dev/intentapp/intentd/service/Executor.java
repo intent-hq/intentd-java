@@ -11,11 +11,14 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -192,6 +195,98 @@ public final class Executor implements NodeEndpoints {
         router.register("executor.revoke", (p, c) -> revoke(p, c));
         router.register("executor.invite.create", (p, c) -> inviteCreate(p, c));
         wss.server().useNodeEndpoints(this);
+        startIdlePurgeLoop();
+    }
+
+    /**
+     * #4301: periodically purges idle remote runner checkouts and workspace homes
+     * older than {@code remoteAgents.purgeIdleAfterDays} (default 7, 0 = off).
+     */
+    private void startIdlePurgeLoop() {
+        Thread.ofVirtual()
+                .name("executor-idle-purge")
+                .start(() -> {
+                    try {
+                        Thread.sleep(5 * 60_000L);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    while (true) {
+                        try {
+                            purgeIdleWorkspaces();
+                        } catch (Exception e) {
+                            System.getLogger(Executor.class.getName()).log(Level.WARNING, "idle runner workspace purge failed: " + e.getMessage());
+                        }
+                        try {
+                            Thread.sleep(60 * 60_000L);
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                });
+    }
+
+    void purgeIdleWorkspaces() {
+        Object raw = settings == null ? null : settings.effective("remoteAgents.purgeIdleAfterDays");
+        long days = raw instanceof Number n ? n.longValue() : 7L;
+        if (days <= 0) {
+            return;
+        }
+        Path base = resolveWorkDir();
+        if (base == null || !Files.isDirectory(base)) {
+            return;
+        }
+        Instant cutoff = Instant.now().minusSeconds(days * 86_400L);
+        var activeHomes = new HashSet<String>();
+        for (var r : runners.values()) {
+            activeHomes.addAll(r.homes.keySet());
+        }
+        try (var creds = Files.list(base)) {
+            for (Path credDir : creds.toList()) {
+                if (!Files.isDirectory(credDir)) {
+                    continue;
+                }
+                purgeStaleChildren(credDir.resolve("checkouts"), cutoff, Set.of());
+                purgeStaleChildren(credDir.resolve("homes"), cutoff, activeHomes);
+            }
+        } catch (IOException ignored) {
+            // Best-effort sweep.
+        }
+    }
+
+    private static void purgeStaleChildren(Path parent, Instant cutoff, Set<String> activeNames) {
+        if (!Files.isDirectory(parent)) {
+            return;
+        }
+        try (var entries = Files.list(parent)) {
+            for (Path entry : entries.toList()) {
+                if (!Files.isDirectory(entry)) {
+                    continue;
+                }
+                String name = entry.getFileName().toString();
+                if (activeNames.contains(name)) {
+                    continue;
+                }
+                try {
+                    if (Files.getLastModifiedTime(entry)
+                            .toInstant()
+                            .isBefore(cutoff)) {
+                        try (var walk = Files.walk(entry)) {
+                            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
+                                try {
+                                    Files.deleteIfExists(p);
+                                } catch (IOException ignored) {
+                                }
+                            });
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort per entry.
+                }
+            }
+        } catch (IOException ignored) {
+            // Best-effort per parent.
+        }
     }
 
     // ---- shared helpers ---------------------------------------------------------------------------

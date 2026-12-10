@@ -1464,6 +1464,16 @@
   "proposable": false
  },
  {
+  "path": "remoteAgents.purgeIdleAfterDays",
+  "label": "Purge idle runner workspaces (days)",
+  "description": "Automatically remove idle remote agent checkouts and workspace homes on this machine after this many days to reclaim disk space; a resuming agent recreates the checkout from saved work, re-runs setup, and is notified (0 = off, default 7)",
+  "category": "remoteAgents",
+  "type": "number",
+  "defaultValue": 7.0,
+  "min": 0.0,
+  "proposable": false
+ },
+ {
   "path": "daemon.mode",
   "label": "Daemon mode",
   "description": "regular runs the full daemon; node turns its own orchestration off (no workspaces, local agents, hooks, scripts or monitors) and serves only the node-mode method list; orchestrator keeps workspaces and the app here but runs every agent on other machines and never starts a provider process here. Changeable only over the local socket; takes effect at the next daemon start. intentd serve --node or --orchestrator selects a mode for one run without changing this",

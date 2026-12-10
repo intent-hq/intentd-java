@@ -1071,12 +1071,13 @@ public final class HookService {
                         LOG.log(Level.WARNING, "cron schedule exhausted; expiring hook " + h.hookId);
                     }
                 }
-                recordRun(h, lastRunAt,
-                        next == null ? null : next.at(), outcome);
+                String nextState = next == null ? EXPIRED : SCHEDULED;
+                String nextAt = next == null ? null : next.at();
+                if (!recordOutcome(h, lastRunAt, nextAt, nextState, outcome, 0,
+                        null, true)) {
+                    return null;
+                }
                 if (next == null) {
-                    update("UPDATE hook SET state = ?, next_run_at = NULL WHERE hook_id = ?", EXPIRED, h.hookId);
-                    h.state = EXPIRED;
-                    h.nextRunAt = null;
                     emit("hook:run-completed", h, null);
                     if (h.runAt != null && !expired) {
                         finishRunAtFire(h);
@@ -1085,18 +1086,13 @@ public final class HookService {
                     }
                     return null;
                 }
-                update("UPDATE hook SET state = ? WHERE hook_id = ?", SCHEDULED, h.hookId);
-                h.state = SCHEDULED;
-                h.nextRunAt = next.at();
                 emit("hook:run-completed", h, next.at());
                 return next.sleepMs();
             }
             case "dispatch" -> {
-                recordRun(h, lastRunAt, null, outcome);
-                h.dispatchCount += 1;
-                update("UPDATE hook SET dispatch_count = ? WHERE hook_id = ?", h.dispatchCount, h.hookId);
+                Fire next = null;
+                String nextState = DISPATCHED;
                 if (h.perpetual) {
-                    Fire next = null;
                     if (!isExpired(h.expiresAt)) {
                         try {
                             next = nextFire(h);
@@ -1104,19 +1100,17 @@ public final class HookService {
                             LOG.log(Level.WARNING, "cron schedule exhausted; expiring hook " + h.hookId);
                         }
                     }
-                    if (next != null) {
-                        update("UPDATE hook SET next_run_at = ?, state = ? WHERE hook_id = ?",
-                                next.at(), SCHEDULED, h.hookId);
-                        h.state = SCHEDULED;
-                        h.nextRunAt = next.at();
-                    } else {
-                        update("UPDATE hook SET state = ?, next_run_at = NULL WHERE hook_id = ?", EXPIRED, h.hookId);
-                        h.state = EXPIRED;
-                        h.nextRunAt = null;
-                    }
-                    emit("hook:run-completed", h, null);
-                    wakeOwner(h, withWakeLogs(outcome.message(), h.lastLogs), "dispatched");
-                    emit("hook:dispatched", h, null);
+                    nextState = next != null ? SCHEDULED : EXPIRED;
+                }
+                String nextAt = next == null ? null : next.at();
+                if (!recordOutcome(h, lastRunAt, nextAt, nextState, outcome,
+                        h.dispatchCount + 1, null, true)) {
+                    return null;
+                }
+                emit("hook:run-completed", h, null);
+                wakeOwner(h, withWakeLogs(outcome.message(), h.lastLogs), "dispatched");
+                emit("hook:dispatched", h, null);
+                if (h.perpetual) {
                     if (next == null) {
                         finishExpiry(h);
                         return null;
@@ -1124,12 +1118,6 @@ public final class HookService {
                     emit("hook:scheduled", h, h.nextRunAt);
                     return next.sleepMs();
                 }
-                update("UPDATE hook SET state = ? WHERE hook_id = ?", DISPATCHED, h.hookId);
-                h.state = DISPATCHED;
-                h.nextRunAt = null;
-                emit("hook:run-completed", h, null);
-                wakeOwner(h, withWakeLogs(outcome.message(), h.lastLogs), "dispatched");
-                emit("hook:dispatched", h, null);
                 return null;
             }
             case "interrupted" -> {
@@ -1145,20 +1133,10 @@ public final class HookService {
                 return f.sleepMs();
             }
             default -> {
-                update("UPDATE hook SET run_count = run_count + 1, last_run_at = ?, next_run_at = NULL WHERE hook_id = ?",
-                        lastRunAt, h.hookId);
-                if (!outcome.logsLost()) {
-                    update("UPDATE hook SET last_logs = ? WHERE hook_id = ?",
-                            outcome.logs(), h.hookId);
-                    h.lastLogs = outcome.logs();
+                if (!recordOutcome(h, lastRunAt, null, EVICTED, outcome, 0,
+                        outcome.message(), !outcome.logsLost())) {
+                    return null;
                 }
-                update("UPDATE hook SET last_error = ?, state = ? WHERE hook_id = ?",
-                        outcome.message(), EVICTED, h.hookId);
-                h.state = EVICTED;
-                h.lastRunAt = lastRunAt;
-                h.nextRunAt = null;
-                h.runCount += 1;
-                h.lastError = outcome.message();
                 emit("hook:evicted", h, null);
                 String notice = "Your background hook \"" + h.name + "\" was evicted after a failed run: " + boundWakeText(outcome.message());
                 if (!outcome.logsLost()) {
@@ -1170,28 +1148,68 @@ public final class HookService {
         }
     }
 
-    /** The common run bookkeeping: run count, times, logs, state and exec error. */
-    private void recordRun(Hook h, String lastRunAt, String nextRunAt,
-                           Outcome outcome) {
-        update("UPDATE hook SET run_count = run_count + 1, last_run_at = ?, next_run_at = ?, last_logs = ? WHERE hook_id = ?",
-                lastRunAt, nextRunAt, outcome.logs(), h.hookId);
-        h.runCount += 1;
+    /**
+     * #4306: records a finished hook run's full outcome (run count, timestamps,
+     * logs, carried state, error, dispatch floor, and next state) in a single
+     * guarded transaction. Returns false if the hook was already cancelled or
+     * reached a terminal state before this write landed.
+     */
+    private boolean recordOutcome(
+            Hook h,
+            String lastRunAt,
+            String nextRunAt,
+            String nextState,
+            Outcome outcome,
+            long dispatchFloor,
+            String errorOverride,
+            boolean updateLogs) {
+        String stateKind = outcome.state().kind();
+        String stateVal = outcome.state().value();
+        String nextError = errorOverride != null ? errorOverride : outcome.execError();
+        long[] updatedCounts = store.tx(
+                db -> {
+                    var rows = store.rows(db, "SELECT state, last_run_at, run_count, dispatch_count FROM hook WHERE hook_id = ?", h.hookId);
+                    if (rows.isEmpty()) {
+                        return null;
+                    }
+                    var row = rows.getFirst();
+                    String currentState = (String) row.get("state");
+                    if (CANCELLED.equals(currentState)
+                            || EVICTED.equals(currentState)
+                            || DISPATCHED.equals(currentState)
+                            || EXPIRED.equals(currentState)) {
+                        return null;
+                    }
+                    long curRuns = row.get("run_count") instanceof Long l ? l : 0L;
+                    long curDispatches = row.get("dispatch_count") instanceof Long l ? l : 0L;
+                    long nextRuns = Objects.equals(row.get("last_run_at"), lastRunAt) ? curRuns : curRuns + 1;
+                    long nextDispatches = Math.max(curDispatches, dispatchFloor);
+                    store.exec(db, "UPDATE hook SET run_count = ?, last_run_at = ?, next_run_at = ?, state = ?, dispatch_count = ?, last_error = ? WHERE hook_id = ?",
+                            nextRuns, lastRunAt, nextRunAt, nextState, nextDispatches, nextError, h.hookId);
+                    if (updateLogs) {
+                        store.exec(db, "UPDATE hook SET last_logs = ? WHERE hook_id = ?", outcome.logs(), h.hookId);
+                    }
+                    if ("clear".equals(stateKind)) {
+                        store.exec(db, "UPDATE hook SET last_state = NULL WHERE hook_id = ?", h.hookId);
+                    } else if ("set".equals(stateKind)) {
+                        store.exec(db, "UPDATE hook SET last_state = ? WHERE hook_id = ?", stateVal, h.hookId);
+                    }
+                    return new long[] {nextRuns, nextDispatches};
+                });
+        if (updatedCounts == null) {
+            return false;
+        }
+        h.runCount = updatedCounts[0];
+        h.dispatchCount = updatedCounts[1];
         h.lastRunAt = lastRunAt;
-        h.lastLogs = outcome.logs();
-        switch (outcome.state().kind()) {
-            case "clear" -> update("UPDATE hook SET last_state = NULL WHERE hook_id = ?", h.hookId);
-            case "set" -> update("UPDATE hook SET last_state = ? WHERE hook_id = ?", outcome.state().value(),
-                    h.hookId);
-            default -> {
-                // keep
-            }
+        h.nextRunAt = nextRunAt;
+        h.state = nextState;
+        h.lastError = nextError;
+        if (updateLogs) {
+            h.lastLogs = outcome.logs();
         }
         outcome.state().apply(h);
-        if (!Objects.equals(h.lastError, outcome.execError())) {
-            update("UPDATE hook SET last_error = ? WHERE hook_id = ?",
-                    outcome.execError(), h.hookId);
-            h.lastError = outcome.execError();
-        }
+        return true;
     }
 
     private void evictAfterStoreError(Hook h, RuntimeException cause) {
