@@ -41,6 +41,7 @@ import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
+import dev.intentapp.intentd.service.Presence.Desk;
 import dev.intentapp.intentd.store.Store;
 
 /**
@@ -67,6 +68,7 @@ public final class PushRelay {
     static final int MAX_WORKSPACES = 500;
     static final Duration DEBOUNCE = Duration.ofSeconds(1);
     static final Duration MAX_BACKOFF = Duration.ofSeconds(300);
+    static final long DESKTOP_GRACE_NANOS = Duration.ofSeconds(120).toNanos();
     static final String HEADER = "{\"alg\":\"EdDSA\",\"typ\":\"intent-daemon+jwt\"}";
 
     private final Store store;
@@ -74,6 +76,8 @@ public final class PushRelay {
     private final SettingsService settings;
     private final WorkspaceService workspaces;
     private final AgentService agents;
+    private Presence presence;
+    private volatile long lastVisibleNanos;
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .followRedirects(Redirect.NEVER)
@@ -96,6 +100,24 @@ public final class PushRelay {
         this.settings = settings;
         this.workspaces = workspaces;
         this.agents = agents;
+    }
+
+    public PushRelay usePresence(Presence presence) {
+        this.presence = presence;
+        return this;
+    }
+
+    boolean desktopActive() {
+        if (presence == null) {
+            return false;
+        }
+        long now = System.nanoTime();
+        if (presence.desk() == Desk.IN_USE) {
+            lastVisibleNanos = now == 0L ? 1L : now;
+            return true;
+        }
+        long last = lastVisibleNanos;
+        return last != 0L && (now - last) < DESKTOP_GRACE_NANOS;
     }
 
     public void register(Router router, EventBus events) {
@@ -749,6 +771,11 @@ public final class PushRelay {
 
     /** {@code build_state}. */
     static Map<String, Object> buildState(Map<String, Object> ws, List<Map<String, Object>> agentRows, String now) {
+        return buildState(ws, agentRows, now, false);
+    }
+
+    static Map<String, Object> buildState(Map<String, Object> ws, List<Map<String, Object>> agentRows, String now,
+            boolean desktopActive) {
         String title = ws.get("title") instanceof String t ? t.strip() : "";
         if (title.isEmpty()) {
             title = ws.get("branch") instanceof String b ? b.strip() : "";
@@ -793,7 +820,7 @@ public final class PushRelay {
                         ? null
                         : agent.get("name") instanceof String n ? truncate(n, 300) : null);
         state.put("lastActivity", last);
-        state.put("desktopActive", false);
+        state.put("desktopActive", desktopActive);
         state.put("notice", null);
         return state;
     }
@@ -824,12 +851,13 @@ public final class PushRelay {
             rows.subList(MAX_WORKSPACES, rows.size()).clear();
         }
         String now = Ids.now();
+        boolean active = desktopActive();
         var states = new TreeMap<String, Object>();
         facts.clear();
         for (var ws : rows) {
             String id = (String) ws.get("id");
             var agentRows = "agent_running".equals(ws.get("activity")) ? agentRows(id) : List.<Map<String, Object>>of();
-            var state = buildState(ws, agentRows, now);
+            var state = buildState(ws, agentRows, now, active);
             state.put(
                     "running",
                     running(settled, id, (Boolean) state.get("running"),
@@ -868,7 +896,7 @@ public final class PushRelay {
         }
         var agentRows = agentRows(ws);
         String now = Ids.now();
-        var next = buildState(row, agentRows, now);
+        var next = buildState(row, agentRows, now, desktopActive());
         String[] nextFacts = {String.valueOf(row.get("attention")), String.valueOf(row.get("displayStatus"))};
         String[] prev = facts.put(ws, nextFacts);
         String transition = null;

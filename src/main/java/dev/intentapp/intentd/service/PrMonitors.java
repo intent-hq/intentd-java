@@ -2214,8 +2214,35 @@ final class PrMonitors {
         try {
             agents.deliverWake(m.workspaceId(), m.agentId(), message, metadata,
                     null);
+            if ("changed".equals(reason)) {
+                recordQueuedWake(m.monitorId(), m.lastSnapshot());
+            } else {
+                clearQueuedWake(m.monitorId());
+            }
         } catch (RuntimeException e) {
             // A deleted owner cannot be woken.
+        }
+    }
+
+    /**
+     * Persists the last queued {@code changed} wake baseline on {@code
+     * pr_monitor} (migration 0222, #4274).
+     */
+    void recordQueuedWake(String monitorId, String baseline) {
+        try {
+            store.tx(db -> store.exec(db, "UPDATE pr_monitor SET queued_wake_baseline = ? WHERE monitor_id = ?", baseline, monitorId));
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /**
+     * Clears persisted queued-wake tracking on terminal/non-changed monitor
+     * wakes (migration 0222, #4274).
+     */
+    void clearQueuedWake(String monitorId) {
+        try {
+            store.tx(db -> store.exec(db, "UPDATE pr_monitor SET queued_wake_message_id = NULL, queued_wake_baseline = NULL WHERE monitor_id = ?", monitorId));
+        } catch (RuntimeException ignored) {
         }
     }
 

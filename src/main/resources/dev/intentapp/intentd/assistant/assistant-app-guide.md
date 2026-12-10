@@ -426,9 +426,11 @@ Check the provider's official setup instructions before choosing a URL or local 
 
 A failed local server start or restart reports `error` with `lastError`. Fix its configuration and retry; the failure remains visible until the server is stopped or another start replaces it.
 
+**Skills in the sidebar.** The workspace sidebar's **Skills** section lists the project's skills first, then two collapsed groups: **Global** (skills the user installed in their home folder) and **Provider** (skills a provider syncs in, such as Claude account skills, plus the skills Intent ships). Clicking a skill opens it. Skills outside the project open read-only; to change one, edit its file in its own folder. Older versions show one flat list and cannot open skills outside the project.
+
 **Skills that need an MCP server.** New agents don't see a skill that names tools from an MCP server that isn't enabled here. They also don't see a skill whose `compatibility` field names other agent products but not Intent or the agent's provider. For Claude Code and Codex, servers set up in the provider's own config also count; for other providers, only Intent's settings do. To bring such a skill back, add or enable its server in **Connections → MCP servers**; the next new agent sees it. Existing agents keep the skills they started with. Long skill lists are shortened: descriptions are trimmed, and the last skills appear by name only. Assistant chat has no project folder, so it gets the user's global skills (`~/.agents/skills`, `~/.claude/skills`, `~/.intent/skills`), plugin skills and the built-in ones; older versions may differ.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs. -->
+<!-- Sources: packages/intentd/crates/intent-services/src/skills.rs; packages/intentd/crates/intent-services/src/harness/v3_10.rs; packages/cloudlands-fe/src/lib/components/workspace/sidebar/SkillsSection.svelte. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/plugins.rs; packages/intentd/crates/intent-services/src/plugins/ops.rs; packages/cloudlands-fe/src/lib/components/settings/{PluginsSettings.svelte,plugins/PluginList.svelte}. -->
 
@@ -1036,7 +1038,7 @@ files, terminals and scripts still work. **Show output** shows the checkout and 
 output, and the X dismisses a failure. When the
 home has been offline for a minute, a banner in the workspace and a **Home unavailable**
 marker on its Home card say so: chats, notes and script logs keep working, and file, diff
-and terminal panels show the reason instead. **Wait** tries to reconnect it. **Move home…**
+and terminal panels show the reason instead until the machine reconnects. **Move home…**
 (owner and managers; also in the workspace header's menu) moves the home to a machine,
 starting from the last backup. The dialog lists each machine once, in the Settings →
 Machines order, with the agents that run on it. A cloud entry starts a new sandbox; an
@@ -2790,6 +2792,16 @@ Mermaid flowcharts keep their authored direction and curved connector style.
 The renderer can reflow shared branches and simple sibling groups to reduce crossings and unnecessary bends, keeping rerouted internal labels within their shared group boundaries.
 Routes and arrowheads follow node outlines, including decisions and databases.
 Wide diagrams scroll horizontally to keep text readable.
+MP4 and WebM files open in a video player. If an MP4 video track cannot be decoded,
+the macOS desktop app tries a temporary compatible preview; the original is unchanged.
+If playback or conversion is unavailable, the panel explains the failure. Use
+**Download file**, when available, to play the original in another app. Video codec
+support varies by device; a file-loading error can instead mean a missing file or
+disconnected workspace.
+Saved MP4 and WebM asset links in chat and rendered Markdown open an in-app video
+preview in their original workspace. Close the preview to return to the link;
+use the video's actions menu to download it. Invalid or unsupported saved-media
+links show an explanation rather than opening an external browser.
 Excel workbooks and other binary files
 without a preview show a binary-file notice; use **Download file** in that panel
 to save the original file on your computer, including from a remote workspace.
@@ -2797,6 +2809,8 @@ Binary files are not editable in the file panel or Files view. Delete is unavail
 when Undo cannot preserve the file's contents; the file stays unchanged.
 A missing-file or access error is different: check the path and access rather than
 assuming the file cannot be previewed.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/editor/{FileViewer,FileVideoPreview}.svelte; packages/cloudlands-fe/src/main/utils/video-preview.ts; packages/cloudlands-fe/src/lib/components/markdown/MarkdownMediaPreview.svelte; packages/cloudlands-fe/src/lib/components/ui/VideoLightbox.svelte; packages/cloudlands-fe/src/features/navigation/link-handler.ts; packages/cloudlands-fe/src/features/file/services/download-workspace-file.ts. -->
 
 In Assistant chat, a short file link (`intent://local/file/{path}`) opens a file from the
 Assistant's own working folder (`chief-cwd` in the daemon's data folder), not from a

@@ -921,6 +921,27 @@ public final class Presence {
         return Map.of("subscriptionId", id[0]);
     }
 
+    public enum Desk {
+        IN_USE,
+        IDLE,
+        AWAY
+    }
+
+    /**
+     * Desk presence for push-relay suppression: IN_USE when any hello'd client
+     * holds focus.
+     */
+    public Desk desk() {
+        synchronized (conns) {
+            for (Conn c : conns.values()) {
+                if (c.hello && !c.focus.isEmpty()) {
+                    return Desk.IN_USE;
+                }
+            }
+            return Desk.AWAY;
+        }
+    }
+
     private Object focusUnsubscribe(Params p, Connection c) {
         if (!(p.raw().get("subscriptionId") instanceof String sid) || sid.isEmpty()) {
             throw RpcException.invalidParams("subscriptionId is required");

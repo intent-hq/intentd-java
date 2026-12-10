@@ -403,7 +403,9 @@ public final class Main {
             agents.useUsageStats(router);
             agents.useAcceptChanges(secrets, router);
             agents.useHostMethods(settings, secrets, router);
-            new PushRelay(store, secrets, settings, workspaces, agents).register(router, events);
+            new PushRelay(store, secrets, settings, workspaces, agents)
+                    .usePresence(presence)
+                    .register(router, events);
             new FileWatchers(store, events).start();
             new EventRetention(store, settings).start();
             agents.startMemorySampler();
