@@ -190,8 +190,9 @@ install_jvm() {
   else
     META_URL="https://api.adoptium.net/v3/assets/latest/${JAVA_VERSION}/hotspot?os=${OS}&architecture=${ARCH}&image_type=${IMAGE_TYPE}&vendor=eclipse"
     META=$(download_text "$META_URL")
-    BIN_URL=$(printf '%s\n' "$META" | tr ',' '\n' | sed -n 's/.*"link"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    EXPECTED_SHA=$(printf '%s\n' "$META" | tr ',' '\n' | sed -n 's/.*"checksum"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1)
+    PKG_META=$(printf '%s\n' "$META" | tr '{},' '\n\n\n' | awk '/"package"[[:space:]]*:/ { p=1; next } p { print }')
+    BIN_URL=$(printf '%s\n' "$PKG_META" | sed -n 's/.*"link"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    EXPECTED_SHA=$(printf '%s\n' "$PKG_META" | sed -n 's/.*"checksum"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1)
     [ -n "$BIN_URL" ] || die "failed to resolve JVM download URL from $META_URL"
     [ -n "$EXPECTED_SHA" ] || die "failed to resolve JVM SHA-256 checksum from $META_URL"
   fi

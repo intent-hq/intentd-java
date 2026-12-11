@@ -200,6 +200,8 @@
                     <argument>${project.basedir}/launcher/stub.sh</argument>
                     <argument>${project.build.directory}/${project.build.finalName}-uber.jar</argument>
                     <argument>${project.build.directory}/intentd-java-portable</argument>
+                    <argument>${project.basedir}/launcher/stub.cmd</argument>
+                    <argument>${project.build.directory}/intentd-java-portable.cmd</argument>
                   </arguments>
                 </configuration>
               </execution>

@@ -1,0 +1,180 @@
+name: Portable Executable
+
+on:
+  push:
+    branches: [main, "feat/portable-jvm-launcher"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-quickjs-linux:
+    name: Build QuickJS (Linux x86_64 & aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Build Linux x86_64 and aarch64 libraries
+        run: |
+          mkdir -p out-root
+          TARGET_OS=linux TARGET_ARCH=x86_64 CC=gcc sh native/build-js.sh out-root
+          TARGET_OS=linux TARGET_ARCH=aarch64 CC=aarch64-linux-gnu-gcc sh native/build-js.sh out-root
+          file out-root/dev/intentapp/intentd/native/libintentjs-linux-*.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickjs-linux
+          path: out-root/dev/intentapp/intentd/native/libintentjs-linux-*.so
+          if-no-files-found: error
+
+  build-quickjs-macos:
+    name: Build QuickJS (macOS arm64 & x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build macOS aarch64 and x86_64 libraries
+        run: |
+          mkdir -p out-root
+          TARGET_OS=macos TARGET_ARCH=aarch64 CC=clang CFLAGS="-arch arm64 -mmacosx-version-min=12.0" sh native/build-js.sh out-root
+          TARGET_OS=macos TARGET_ARCH=x86_64 CC=clang CFLAGS="-arch x86_64 -mmacosx-version-min=12.0" sh native/build-js.sh out-root
+          file out-root/dev/intentapp/intentd/native/libintentjs-macos-*.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quickjs-macos
+          path: out-root/dev/intentapp/intentd/native/libintentjs-macos-*.dylib
+          if-no-files-found: error
+
+  assemble-portable:
+    name: Assemble Portable Executables
+    needs: [build-quickjs-linux, build-quickjs-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download prebuilt QuickJS libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: quickjs-*
+          path: native/prebuilt
+          merge-multiple: true
+
+      - name: List bundled native libraries
+        run: ls -la native/prebuilt
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Build portable executables
+        run: mvn -B -Pportable -Dfmt.skip=true package
+
+      - name: Verify all 4 QuickJS libraries are inside the uber-JAR
+        run: |
+          for lib in \
+            dev/intentapp/intentd/native/libintentjs-linux-x86_64.so \
+            dev/intentapp/intentd/native/libintentjs-linux-aarch64.so \
+            dev/intentapp/intentd/native/libintentjs-macos-x86_64.dylib \
+            dev/intentapp/intentd/native/libintentjs-macos-aarch64.dylib
+          do
+            jar tf target/intentd-java-*-uber.jar | grep -Fx "$lib"
+          done
+
+      - name: Smoke-test Linux portable executables (Unix stub + polyglot .cmd)
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export INTENTD_JAVA_CACHE_DIR="$work/jvm-cache"
+          export INTENTD_WORKSPACES_DIR="$work/workspaces"
+
+          ./target/intentd-java-portable --help >/dev/null
+          sh ./target/intentd-java-portable.cmd --help >/dev/null
+
+          data="$work/data"
+          ./target/intentd-java-portable --data-dir "$data" serve >"$work/serve.out" 2>"$work/serve.err" &
+          srv_pid=$!
+          for _ in $(seq 1 50); do
+            [ -S "$data/intentd.sock" ] && break
+            sleep 0.2
+          done
+          [ -S "$data/intentd.sock" ]
+          ./target/intentd-java-portable --data-dir "$data" call client.hello '{}' | grep -q '"intentd-java"'
+          ./target/intentd-java-portable --data-dir "$data" stop
+          wait "$srv_pid" || true
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd target && sha256sum intentd-java-portable intentd-java-portable.cmd > SHA256SUMS.txt)
+          cat target/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intentd-java-portable
+          path: |
+            target/intentd-java-portable
+            target/intentd-java-portable.cmd
+            target/SHA256SUMS.txt
+          if-no-files-found: error
+
+  verify-macos:
+    name: Verify on macOS (arm64)
+    needs: [assemble-portable]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intentd-java-portable
+          path: dist
+
+      - name: Smoke-test cold start and daemon on macOS
+        run: |
+          chmod +x dist/intentd-java-portable dist/intentd-java-portable.cmd
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          export INTENTD_JAVA_CACHE_DIR="$work/jvm-cache"
+          export INTENTD_WORKSPACES_DIR="$work/workspaces"
+
+          ./dist/intentd-java-portable --help >/dev/null
+          sh ./dist/intentd-java-portable.cmd --help >/dev/null
+
+          data="$work/data"
+          ./dist/intentd-java-portable --data-dir "$data" serve >"$work/serve.out" 2>"$work/serve.err" &
+          srv_pid=$!
+          for _ in $(seq 1 50); do
+            [ -S "$data/intentd.sock" ] && break
+            sleep 0.2
+          done
+          [ -S "$data/intentd.sock" ]
+          ./dist/intentd-java-portable --data-dir "$data" call client.hello '{}' | grep -q '"intentd-java"'
+          ./dist/intentd-java-portable --data-dir "$data" stop
+          wait "$srv_pid" || true
+
+  verify-windows:
+    name: Verify on Windows (x64)
+    needs: [assemble-portable]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intentd-java-portable
+          path: dist
+
+      - name: Smoke-test Windows .cmd launcher (cold + warm start)
+        shell: cmd
+        run: |
+          set "INTENTD_JAVA_CACHE_DIR=%RUNNER_TEMP%\intentd-jvm-cache"
+          dist\intentd-java-portable.cmd --help > "%RUNNER_TEMP%\cold.out" || exit /b 1
+          findstr /C:"usage: intentd-java" "%RUNNER_TEMP%\cold.out" || exit /b 1
+          dist\intentd-java-portable.cmd --help > "%RUNNER_TEMP%\warm.out" 2> "%RUNNER_TEMP%\warm.err" || exit /b 1
+          for %%A in ("%RUNNER_TEMP%\warm.err") do if not %%~zA==0 exit /b 1

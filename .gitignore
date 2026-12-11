@@ -1,4 +1,5 @@
 target/
+native/prebuilt/
 *.db
 *.db-*
 __pycache__/
