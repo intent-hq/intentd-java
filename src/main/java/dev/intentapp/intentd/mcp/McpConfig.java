@@ -89,9 +89,36 @@ public final class McpConfig {
             }
         }
         env.put(McpBridge.BRIDGE_TOKEN_ENV, token);
+        var args = new ArrayList<String>();
+        if (isJvmLauncher(bridgeExe)) {
+            String cp = System.getProperty("java.class.path");
+            if (cp != null && !cp.isEmpty()) {
+                args.add("-XX:TieredStopAtLevel=1");
+                args.add("-Xmx64m");
+                args.add("-cp");
+                args.add(cp);
+                args.add("dev.intentapp.intentd.Main");
+            }
+        }
+        args.add("mcp-bridge");
+        args.add("--connect");
+        args.add(connectAddr);
         var servers = new TreeMap<String, Stdio>();
-        servers.put("workspace-mcp", new Stdio(command, List.of("mcp-bridge", "--connect", connectAddr), env));
+        servers.put("workspace-mcp", new Stdio(command, List.copyOf(args), env));
         return withBaseline(servers);
+    }
+
+    static boolean isJvmLauncher(String exe) {
+        if (exe == null || exe.isEmpty()) {
+            return false;
+        }
+        Path p = Path.of(exe);
+        Path fn = p.getFileName();
+        if (fn == null) {
+            return false;
+        }
+        String name = fn.toString().toLowerCase(Locale.ROOT);
+        return name.equals("java") || name.equals("java.exe");
     }
 
     static TreeMap<String, Stdio> withBaseline(TreeMap<String, Stdio> servers) {
