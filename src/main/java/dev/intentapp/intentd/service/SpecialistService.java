@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -139,13 +140,16 @@ public final class SpecialistService {
         if (env != null) {
             return env;
         }
-        return ProcessHandle.current()
-                .info()
-                .command()
-                .map(Path::of)
-                .map(Path::getParent)
-                .map(d -> d.resolve("resources").resolve("specialists"))
-                .orElse(null);
+        String prop = System.getProperty("intentd.executable");
+        var exe = prop != null && !prop.isEmpty()
+                ? Optional.of(prop)
+                : ProcessHandle.current()
+                        .info()
+                        .command();
+        return exe.map(Path::of)
+                  .map(Path::getParent)
+                  .map(d -> d.resolve("resources").resolve("specialists"))
+                  .orElse(null);
     }
 
     /** Test seam: fixed tiers. */

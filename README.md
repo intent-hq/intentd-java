@@ -58,8 +58,11 @@ Community Edition; the code needs no changes.
 ```sh
 export JAVA_HOME=/path/to/graalvm-jdk-25
 mvn -Pnative package          # → target/intentd-java (native)
+mvn -Pportable package        # → target/intentd-java-portable (shell stub + uber-JAR)
 mvn package                   # → target/intentd-java-0.1.0-SNAPSHOT.jar (JVM)
 ```
+
+`target/intentd-java-portable` is a single POSIX executable (Linux glibc/musl and macOS, `x64`/`aarch64`). On first run it downloads and caches an Adoptium Temurin 25 JRE under `${XDG_CACHE_HOME:-~/.cache}/intentd-java/jvm` (verified by SHA-256), then runs itself via `exec java -jar "$0"`. Override with `INTENTD_JAVA_BIN`, `INTENTD_JAVA_CACHE_DIR`, `INTENTD_JVM_DOWNLOAD_URL`, `INTENTD_JVM_SHA256`, or `INTENTD_JVM_OPTS`. To bundle extra QuickJS native libraries for other platforms into the JAR, place `libintentjs-<os>-<arch>.{so,dylib}` files in `native/prebuilt/`.
 
 Every build first runs `scripts/check-fmt.sh` (`jfmt --check`, the formatter behind `ja fmt`)
 and fails if a Java source is not formatted. Run `ja fmt` to fix it. The check needs

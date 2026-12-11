@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -116,9 +117,12 @@ public final class TailcatSupervisor {
         if (override != null && !override.isEmpty()) {
             return Path.of(override);
         }
-        var exe = ProcessHandle.current()
-                .info()
-                .command();
+        String prop = System.getProperty("intentd.executable");
+        var exe = prop != null && !prop.isEmpty()
+                ? Optional.of(prop)
+                : ProcessHandle.current()
+                        .info()
+                        .command();
         if (exe.isPresent()) {
             Path dir = Path.of(exe.get()).getParent();
             if (dir != null) {

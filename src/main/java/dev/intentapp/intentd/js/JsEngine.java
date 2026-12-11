@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -110,20 +111,34 @@ public final class JsEngine {
             MethodHandle nextCall) {}
 
     static String libraryResource() {
+        String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String os;
+        String ext;
+        if (osName.contains("mac") || osName.contains("darwin")) {
+            os = "macos";
+            ext = "dylib";
+        } else if (osName.contains("win")) {
+            os = "windows";
+            ext = "dll";
+        } else {
+            os = "linux";
+            ext = "so";
+        }
         String arch = System.getProperty("os.arch", "");
         arch = switch (arch) {
                     case "amd64", "x86_64" -> "x86_64";
                     case "aarch64", "arm64" -> "aarch64";
                     default -> arch;
                 };
-        return "/dev/intentapp/intentd/native/libintentjs-linux-" + arch + ".so";
+        return "/dev/intentapp/intentd/native/libintentjs-" + os + "-" + arch + "." + ext;
     }
 
     private static Path extract() throws IOException {
+        String resource = libraryResource();
         byte[] bytes;
-        try (InputStream in = JsEngine.class.getResourceAsStream(libraryResource())) {
+        try (InputStream in = JsEngine.class.getResourceAsStream(resource)) {
             if (in == null) {
-                throw new IOException("missing " + libraryResource());
+                throw new IOException("missing " + resource);
             }
             bytes = in.readAllBytes();
         }
@@ -134,8 +149,9 @@ public final class JsEngine {
         } catch (NoSuchAlgorithmException e) {
             throw new IOException(e);
         }
+        String ext = resource.substring(resource.lastIndexOf('.'));
         Path dir = Path.of(System.getProperty("java.io.tmpdir"));
-        Path target = dir.resolve("intentd-java-js-" + hash + ".so");
+        Path target = dir.resolve("intentd-java-js-" + hash + ext);
         if (!Files.isRegularFile(target) || Files.size(target) != bytes.length) {
             Path tmp = Files.createTempFile(dir, "intentd-java-js-", ".tmp");
             Files.write(tmp, bytes);

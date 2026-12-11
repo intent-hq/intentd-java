@@ -2850,6 +2850,10 @@ final class AgentRuntime {
         if (env != null && !env.isEmpty()) {
             return env;
         }
+        String prop = System.getProperty("intentd.executable");
+        if (prop != null && !prop.isEmpty()) {
+            return prop;
+        }
         return ProcessHandle.current()
                 .info()
                 .command()

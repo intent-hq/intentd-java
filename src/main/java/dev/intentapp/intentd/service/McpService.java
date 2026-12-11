@@ -545,10 +545,13 @@ public final class McpService {
 
     /** {@code normalize_spaced_bridge_command} + {@code mcp_configs}. */
     static Map<String, Object> pluginConfigs(List<Loaded> plugins) {
-        String exe = ProcessHandle.current()
-                .info()
-                .command()
-                .orElse("intentd");
+        String prop = System.getProperty("intentd.executable");
+        String exe = prop != null && !prop.isEmpty()
+                ? prop
+                : ProcessHandle.current()
+                        .info()
+                        .command()
+                        .orElse("intentd");
         String launcher = exe;
         var launcherEnv = new TreeMap<String, String>(Plugins::byteOrder);
         Path exePath = Path.of(exe);
