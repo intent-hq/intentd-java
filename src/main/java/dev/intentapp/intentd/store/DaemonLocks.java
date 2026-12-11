@@ -88,10 +88,10 @@ public final class DaemonLocks {
      * (intentd or intentd-java) holds the data directory.
      */
     public static void lockDataDir(Path dataDir) throws IOException {
+        Files.createDirectories(dataDir);
         if (!linux()) {
             return;
         }
-        Files.createDirectories(dataDir);
         Path lock = dataDir.resolve("intentd.lock");
         int errno = flock(lock);
         if (errno == 0) {
@@ -149,6 +149,7 @@ public final class DaemonLocks {
      * lock is already held, so a pid there is stale) and removes it on exit.
      */
     public static void writePidFile(Path dataDir) throws IOException {
+        Files.createDirectories(dataDir);
         Path pidFile = dataDir.resolve("intentd.pid");
         String pid = Long.toString(ProcessHandle.current().pid());
         Files.writeString(pidFile, pid);

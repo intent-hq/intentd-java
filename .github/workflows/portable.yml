@@ -108,7 +108,12 @@ jobs:
             [ -S "$data/intentd.sock" ] && break
             sleep 0.2
           done
-          [ -S "$data/intentd.sock" ]
+          if [ ! -S "$data/intentd.sock" ]; then
+            echo "daemon socket did not appear" >&2
+            cat "$work/serve.out" "$work/serve.err" >&2 || true
+            kill "$srv_pid" 2>/dev/null || true
+            exit 1
+          fi
           ./target/intentd-java-portable --data-dir "$data" call client.hello '{}' | grep -q '"intentd-java"'
           ./target/intentd-java-portable --data-dir "$data" stop
           wait "$srv_pid" || true
@@ -155,7 +160,12 @@ jobs:
             [ -S "$data/intentd.sock" ] && break
             sleep 0.2
           done
-          [ -S "$data/intentd.sock" ]
+          if [ ! -S "$data/intentd.sock" ]; then
+            echo "daemon socket did not appear" >&2
+            cat "$work/serve.out" "$work/serve.err" >&2 || true
+            kill "$srv_pid" 2>/dev/null || true
+            exit 1
+          fi
           ./dist/intentd-java-portable --data-dir "$data" call client.hello '{}' | grep -q '"intentd-java"'
           ./dist/intentd-java-portable --data-dir "$data" stop
           wait "$srv_pid" || true
