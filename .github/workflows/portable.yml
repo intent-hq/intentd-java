@@ -2,7 +2,7 @@ name: Portable Executable
 
 on:
   push:
-    branches: [main, "feat/portable-jvm-launcher"]
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
       - name: Install aarch64 cross-compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Build Linux x86_64 and aarch64 libraries
         run: |
