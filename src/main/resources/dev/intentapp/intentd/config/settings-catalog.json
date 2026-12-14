@@ -16,6 +16,15 @@
   "proposable": true
  },
  {
+  "path": "providers.order",
+  "label": "Provider order",
+  "description": "Display order for enabled providers in settings and model pickers",
+  "category": "providers",
+  "type": "array",
+  "defaultValue": [],
+  "proposable": false
+ },
+ {
   "path": "providers.fastMode",
   "label": "Fast mode",
   "description": "Per-provider Fast mode preference, applied before the next turn when supported by the selected model and account",
@@ -1471,6 +1480,24 @@
   "type": "number",
   "defaultValue": 7.0,
   "min": 0.0,
+  "proposable": false
+ },
+ {
+  "path": "labs.intentApps",
+  "label": "Intent apps (Labs)",
+  "description": "Mirror of the desktop app's Intent apps Labs switch, written by the app: while on, the daemon installs and lists the bundled intent-app skill",
+  "category": "labs",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": false
+ },
+ {
+  "path": "voice.whisper.allowOnOrchestrator",
+  "label": "Local Whisper on an orchestrator",
+  "description": "Allow local Whisper voice transcription when running in orchestrator mode",
+  "category": "voice",
+  "type": "boolean",
+  "defaultValue": true,
   "proposable": false
  },
  {

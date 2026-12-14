@@ -108,6 +108,7 @@ public final class SettingsService {
             "voice.openai.model",
             "voice.fal.model",
             "voice.whisper.model",
+            "voice.whisper.allowOnOrchestrator",
             "voice.workspaceVocabulary.maxTerms",
             "autocomplete.enabled",
             "autocomplete.service",
@@ -174,7 +175,9 @@ public final class SettingsService {
             "sharing.maxGuestConnections",
             "sharing.maxConnectionsPerGuest",
             "remoteAgents.workDir",
-            "remoteAgents.purgeIdleAfterDays");
+            "remoteAgents.purgeIdleAfterDays",
+            "labs.intentApps",
+            "providers.order");
     private static final Set<String> IGNORED_PATHS = Set.of(
             "backgroundAgents.defaultModel",
             "backgroundAgents.typeOverrides",

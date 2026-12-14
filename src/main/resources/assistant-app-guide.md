@@ -78,6 +78,23 @@ saved scripts. They cannot edit script commands, control raw terminals, run host
 commands, change credentials, or manage sharing. Host membership retains its existing
 authority. Role downgrades apply to subsequent operations on open connections.
 
+Guests (Participant or Manager) can open browsers in a shared workspace: the **Browsers**
+sidebar section, the new-browser button and **Open URL** in the command palette. Their
+recent URLs are their own. Guests also see the workspace's shared browser tabs (the
+owner's and agents') and can navigate them to public websites and the workspace's
+running services; other pages, such as `file:` links or addresses on the owner's local
+network, are refused with a notice in the tab. Closing a shared tab hides it only for
+the guest. Agents never drive a guest's browser. Guests can also open previews of the
+workspace's running service scripts: a `daemon.localhost` or loopback link to a port that a running service script
+of that workspace listens on opens in the workspace browser. Other ports, and ports of
+stopped services, are refused, and an open preview closes when its service stops or
+stops serving the port. A service that bridges to the daemon itself, such as an app or
+stack dev sandbox, is never shared with guests. Workspace owners and host members keep full reach to the host's
+local ports. Older versions may differ: there, browsers and port forwarding need the workspace
+owner or a host member.
+
+<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/multi-select-sidebar-tabs.ts; packages/cloudlands-fe/src/lib/components/CommandPalette.svelte; packages/cloudlands-fe/src/store/renderer/slices/panel-layout/sagas/browser-tab-registry-saga.ts; packages/intentd/crates/intent-svc-runtime/src/browser_tabs.rs; packages/intentd/crates/intent-transport/src/{ws,tunnel}.rs; packages/intentd/crates/intent-svc-runtime/src/served_ports.rs; packages/intentd/crates/intent-svc-runtime/src/script_ops.rs. -->
+
 A guest who joined a workspace by invite can leave it from the workspace sidebar's
 **…** menu → **Leave…** (at the bottom of the menu), or from **Settings →
 Collaboration** → **Leave** beside that workspace. Both ask for confirmation, remove
@@ -239,7 +256,8 @@ Older versions may differ.
 
 <!-- Labs (Intent apps): describe only when the user asks about Intent apps or the app
 library, and say it is a Labs feature. An agent can build a small web app in a workspace
-(every agent has the intent-app skill and can start from a template with
+(while Intent apps are on in Labs, every agent has the intent-app skill; an older desktop app does not
+pass the Labs switch to the backend, so its agents may lack the skill until the app updates; any agent can start from a template with
 `ws.appLibrary.scaffold`) and install it with `ws.appLibrary.install` (agents cannot
 approve or open apps). The user
 approves each version (bundle hash) in the app library; any change to the app's files
@@ -329,7 +347,7 @@ Open Settings and use these sidebar labels (English labels shown):
 | Machines | Local machine, connected backend and saved remote connections | `/settings?tab=devices#devices` |
 | Mobile | Intent Mobile pairing and Remote Access | `/settings?tab=mobile#mobile` |
 | General | Notifications, updates, external apps, terminal and GitHub link behavior | `/settings?tab=app-behavior#notifications` |
-| Appearance | Theme, colors, language, fonts, and chat display (such as Collapse intermediate output) | `/settings?tab=display#theme` |
+| Appearance | Theme, colors, language, fonts, and chat display (such as Full width) | `/settings?tab=display#theme` |
 | Performance | Animations and effects, agent backend | `/settings?tab=performance#agent-backend` |
 | Inputs | Notch, voice dictation, autocomplete, keyboard shortcuts, hardware | `/settings?tab=input#keyboard-shortcuts` |
 | Workspaces | Git, shell, workspace and archiving defaults | `/settings?tab=setup#git-workspace` |
@@ -358,21 +376,15 @@ In test builds with **Full width**, open **Settings → Appearance → Full widt
 It uses the full panel width for messages, the composer, and status content and is
 on by default. Turn it off to center that content within an **800 px** limit.
 Narrower panels still use the available width, and aurora still covers the full
-panel. The chat pane's **More** menu also offers **Full width**, **Chat aurora**,
-**Collapse tool activity**, and **Collapse intermediate output** beside **Font**.
-These shortcuts change the same Appearance preferences for all chats on this device.
-**Collapse tool activity** groups back-to-back tool calls and thinking steps into one
-expandable row. Starting with the desktop release that turns it on by default, it is
-on unless the user turned it off; a user who turned it off keeps it off.
-**Collapse intermediate output** is off by default. When on, a finished turn's work
-(tool calls, thinking, and the agent's notes between them) folds into one **Worked for**
-row above the final reply, for example **Worked for 3m 12s**. Click the row to show the
-work, and click again to fold it. Turns that are still running, were stopped, or end
-without a written reply stay expanded. Chat search opens the row when a match is inside
-it. Turns from an older daemon show **Worked** with no time. Apps without the setting
-show every step.
+panel. App-wide chat appearance settings (**Font**, **Full width**, and **Chat
+aurora**) live in **Settings → Appearance** (older versions may also show them in
+the chat pane's **More** menu). There are no switches for collapsing tool activity
+or intermediate output: every chat folds each request's work behind one **Worked
+for** row and groups automatic updates below it (older versions may differ: they
+offered **Collapse tool activity** and **Collapse intermediate output** here and in
+Appearance).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte (collapse-intermediate-output); src/store/renderer/slices/user-preferences/user-preferences-slice.ts (collapseToolRuns, collapseIntermediateOutput defaults); src/lib/components/chat/ChatContentLane.svelte; src/features/layout/tab-types/AgentViewSettingsDropdown.svelte; src/lib/components/chat/StreamingMessageContent.svelte (turn fold). Daemon: packages/intentd/crates/intent-services/src/agent_session.rs (turn_timing_metadata). -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/ChatAppearanceSettings.svelte; src/lib/components/chat/ChatContentLane.svelte. -->
 
 When asked about **Collapse tool activity** on iOS, describe it as test-build
 behavior pending its mobile release. In an agent chat, use **More (…) → Collapse
@@ -414,9 +426,20 @@ When the user asks the Assistant to change a setting, `ws.app.settings.propose` 
 change card the user applies or discards; the card can be undone. It accepts only
 settings whose definition has `proposable: true`. Credentials, remote access and
 sharing, forge connections, executable and folder paths, command permissions, and
-global or workspace instructions are refused: send the user to the matching Settings section above instead.
+legacy `userRules` / `workspaceRules` keys are refused: send the user to the matching Settings section above instead.
 
-<!-- Sources: packages/intentd/crates/intent-services/src/settings.rs (PROPOSAL_EXCLUDED_*); packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/settings.rs; packages/cloudlands-fe/src/lib/components/chat/proposals/{settings-proposal-actions,settings-proposal-definitions}.ts. -->
+To inspect or edit the custom global instructions in **Settings → Instructions**, use
+`ws.rpc`: read the current text with
+`ws.rpc.call("rules.get", { workspaceId: "global", ruleType: "base-system-prompt" })`,
+then propose the full updated text with
+`ws.rpc.call("rules.update", { workspaceId: "global", ruleType: "base-system-prompt", content, enabled: true }, { title: "Update global instructions" })`
+(pass `content: ""` to clear them; max 50,000 characters). The user reviews a diff card
+and approves or rejects it (older desktop versions show the raw RPC parameters instead).
+End your turn after proposing; the daemon runs the update on approval and reports the
+result in `proposal_resolved`. Only propose an edit when the user asks to change their
+instructions, and preserve existing lines they did not ask to change.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/settings.rs (PROPOSAL_EXCLUDED_*); packages/intentd/crates/intent-services/src/{rules,agent_rpc}.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/settings.rs; packages/cloudlands-fe/src/lib/components/chat/proposals/{settings-proposal-actions,settings-proposal-definitions}.ts; packages/cloudlands-fe/src/lib/components/chat/proposals/RpcCallProposalCard.svelte; packages/cloudlands-fe/src/features/settings/settings-hydration-service.ts. -->
 
 <!-- Sources: packages/intentd/crates/intent-services/src/mcp_servers.rs; packages/intentd/crates/intent-acp/src/mcp_server/bindings/app/mcp.rs; packages/cloudlands-fe/src/lib/components/settings/McpServersSettings.svelte; packages/cloudlands-fe/src/lib/components/settings/mcp/mcp-options.ts; packages/cloudlands-fe/src/features/mcp/main/mcp-oauth.ts. -->
 
@@ -438,20 +461,30 @@ Plugins follow the [Agent Plugins](https://agent-plugins.org/specification) form
 
 ## Local Whisper dictation
 
-<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/VoiceSettings.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
+<!-- Sources: packages/intentd/crates/intent-voice/src/whisper/{models,store,engine}.rs; packages/intentd/crates/intent-services/src/voice_ops.rs; packages/cloudlands-fe/src/lib/components/settings/{VoiceSettings,VoiceProviderList,VoiceProviderDialog,VoiceWhisperProvider}.svelte; packages/cloudlands-fe/src/features/voice/voice-settings-service.ts. -->
 
-**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) offers
-**Local Whisper** next to the ElevenLabs, OpenAI, and fal.ai providers. It transcribes on the
+**Settings → Inputs → Voice Dictation** (`/settings?tab=input#voice`) lists the
+dictation providers you have added. **Add provider** offers the ones not added yet
+(ElevenLabs, OpenAI, fal.ai, and **Local Whisper**) and opens a dialog for the API key
+and model. Each provider's **⋯** menu has **Set as default**, **Edit**, and **Remove**;
+removing a cloud provider deletes its key, and removing Local Whisper deletes its
+downloaded models. On macOS, **OS dictation** is listed too, with **Set as default** only, when it can run on that Mac; if it cannot, it is hidden and dictation uses the default provider.
+Local Whisper transcribes on the
 computer running Intent's background service, with no API key, and the audio never
-leaves that computer. Pick a model and select **Download** first: **Base** (148 MB)
+leaves that computer. In its dialog, pick a model and select **Download** first: **Base** (148 MB)
 is the default; **Tiny** is fastest, **Small** and **Large v3 Turbo** (574 MB) are
 more accurate but slower, and models marked English only ignore the language
 setting. Progress shows while the model downloads; **Delete** removes it. Dictation
 with Local Whisper fails with a prompt to download the model until the selected one
 is ready. The first dictation after a restart takes a moment longer while the model
 loads. Local Whisper is available when Intent's background service runs on macOS,
-Linux, or Windows; it is not offered on an orchestrator or with an older background
-service. Older versions may differ (earlier Windows services did not offer it).
+Linux, or Windows. On an orchestrator (experimental), it is on by default:
+the host owner can turn it off or back on from the orchestrator machine over
+its local socket (`intentd settings voice.whisper.allowOnOrchestrator false`
+or `config.toml`), and the app updates after reconnecting (older orchestrators
+did not offer it or required opting in, and hosted multi-tenant orchestrators
+keep it off). It is not offered with an older background service, and older
+versions may differ (earlier Windows services did not offer it).
 
 ## Suggest as you type
 
@@ -584,6 +617,16 @@ in the Settings sidebar's Agents group. Create one at
 existing specialist to edit its behavior. Global defaults and a specialist's
 instructions are different scopes. Some agent feature changes apply only to newly
 created sessions; do not promise they alter running conversations.
+
+<!-- Sources: packages/intentd/crates/intent-services/src/{model_catalog.rs,provider_models/mod.rs,provider_models/parse.rs}; packages/cloudlands-fe/src/lib/components/chat/input/{ModelPicker.svelte,ModelPickerEmptyState.svelte,model-picker-provider-errors.ts}; packages/cloudlands-fe/src/store/renderer/slices/provider-models/sagas/provider-models-saga.ts. -->
+
+When a provider's model list fails because its sign-in expired or is missing, the model
+picker shows **Sign-in required** with a **Log in** button for host owners (opening
+**Settings → Providers** for named profiles) and keeps the raw diagnostic under
+**Details**. Retryable empty warning-only model lists retry once after the daemon's
+one-minute failure cache, and reopening the picker after a minute asks again so an
+external sign-in or renewed Codex token loads models without clicking Refresh; older
+versions may show only the raw error and stay empty until refreshed manually.
 
 Quick action models live under **Settings → Providers → Quick Actions**
 (`/settings?tab=providers#utility-default-model`). **Commit message** and **PR
@@ -896,13 +939,20 @@ is the first item of a menu next to **Add cloud**; the machine rail's **Add mach
 it too), which offers **Paste an intent:// link**, **Enter connection details** (host, port and access
 token), **Install an Intent server** (a complete, independent Intent) and, when the backend can run agents on other machines,
 **Install a node**. The install cards show one command to copy and run on the other
-computer (macOS / Linux, or Windows); it installs intentd as a service and ends by printing
-an intent:// link to paste back. Run by hand in a terminal, the installer first asks how the
-computer will be used: **Run Intent here**, **Node only**, or **Orchestrator**
+computer (macOS / Linux, or Windows); the copied command preselects that card's role (host or
+runner), installs intentd as a service, and ends by printing an intent:// link to paste back.
+Run by hand in a terminal (without a preselected role), the installer first asks how the
+computer will be used: **Run Intent here** (host), **Node only** (runner), or **Orchestrator**
 (experimental, like orchestrator mode below: holds the workspaces and sends agents to
-other machines; no agents run here). Orchestrator is set
-only on a fresh install: re-installing never switches a computer to or from Orchestrator
-(it keeps its current role and says so). A
+other machines; no agents run here). Mode switches follow a one-way upgrade path
+(runner → orchestrator → host): a runner can be upgraded to an orchestrator or a host, and
+an orchestrator can be upgraded to a host; switching a host or orchestrator to runner mode
+(which would lose access to workspaces) and switching a host to orchestrator mode (which
+could strand in-flight local agents) are rejected (older versions may differ). To uninstall
+`intentd` (stopping and removing its login service, data directory, and standalone binary),
+run `intentd uninstall` (`--yes` skips confirmation, `--keep-data` preserves the data
+directory, `--dry-run` previews changes); workspaces on disk are always kept and their
+location is printed. A
 remote machine's actions include **Edit** and **Connect**, with **Test connection** inside
 its editing panel.
 Pending frontend release (not in current builds): the page stays **Settings → Machines**
@@ -976,12 +1026,17 @@ otherwise it goes to the first row that can take it, by the order or by **Least 
 Naming a machine always starts it there. Older versions may differ: they kept a remote agent's
 sub-agents on its machine even when it was full. An agent can ask for an **isolated** sub-agent when
 parallel sub-agents would edit the same files or run colliding builds: it gets
-its own checkout, started from a copy of the parent's work, on the parent's machine or sandbox
-or the first other row that can take it, and its commits come back on its own refs. Only the
-files are separate: agents on the same computer still share its ports and dev servers. On **This
-computer** it runs in a second Intent process that the app starts and adds to the machine list
-as **This computer (isolated)**; it uses the same sign-ins. Removing that row is safe: the next
-isolated sub-agent adds it again. Older versions may differ. Pending frontend release (not in
+its own checkout, started from the parent's commits, on the parent's machine or sandbox or the
+first other row that can take it, and its commits come back on its own refs. The parent's
+uncommitted changes are not copied, so it commits what the sub-agent needs first; older versions
+may differ (they copied them too). Only the files are separate: agents on the same computer still share its ports and dev servers. On **This
+computer** it runs in a second Intent process that the app starts; it uses the same sign-ins.
+It is part of **This computer**: it has no row in the runner list, **Start on** does not offer
+it, and to the host's owner its agents and script runs are named after the host itself. Those
+agents' rows show no machine badge unless that process cannot be reached or refused access.
+Other members see **This computer (isolated)** as those agents' machine. Older versions may
+differ: they show that name to everyone, list it as a row or offer it in **Start on**, and
+removing that row is safe (the next isolated sub-agent adds it again). Pending frontend release (not in
 current builds): below the list, the owner can turn **Use runner order** off to prefer the
 least busy runner. Reordering controls are hidden while the switch is off. An agent started without a **Start on**
 choice tries the rows from the least loaded: connected machines and the host itself are compared by
@@ -993,7 +1048,12 @@ checked as before, so a row that can't take the agent is skipped. With **Least b
 Workspace **Runner** picker lists **Auto (least busy)** first and preselects it, unless a runner was
 chosen there before. **Start on** for a proposed workspace lists it too, but keeps the proposing
 agent's own place preselected when the proposal names one. Picking a specific runner always starts
-the agent there. Older versions may differ. A backend started as an
+the agent there. Each runner row's menu also sets its **Runner role**: **Automatic** (default for
+machines and the host itself), **Overflow** (default for cloud entries — bursts when automatic
+runners are busy under **Least busy**, and follows list order under **Use runner order**), or **On
+request** (skipped by general automatic placement, while still matching platform-constrained or
+explicit requests). Members can open a row's menu to see its role read-only; older apps without role
+controls keep the daemon's defaults. Older versions may differ. A backend started as an
 orchestrator (`intentd serve --orchestrator`, experimental) runs every agent on those
 machines: its list has no **This computer** row, and **Settings → Providers** shows only
 the enable switches and profiles, with no **Test** button and no sign-in status. On an
@@ -1069,8 +1129,10 @@ them; to give it a skill, add the skill there. A **/name** it lacks still sends,
 notice in the chat.
 When the workspace has a setup script, it runs in the agent's own checkout on its machine
 before the agent starts. While an agent starts on another machine or a cloud machine, a bar
-at the top of its chat shows **Starting on <machine>…** or **Starting cloud machine…** with
-the current step, and **Show output** opens the checkout and setup output in the bar. The
+above the panel header of its chat (at the top of the chat on Home and in a popped-out
+window; older versions always show it there) shows **Starting on <machine>…** or
+**Starting cloud machine…** with the current step, and **Show output** opens the checkout
+and setup output in the bar. The
 bar stays hidden while the workspace's home banner already shows that machine starting. If
 setup fails, the bar shows **Setup script failed on <machine>** with the exit code or
 timeout, and the agent starts anyway; the X dismisses it. The agent can run the script
@@ -1395,9 +1457,10 @@ agent menu above the chat; Home remembers that choice for the workspace until th
 restarts, the account or connection changes, or Home is reset.
 
 The conversation header's **More** menu groups **Rename**, **Copy conversation**,
-**Tasks**, and **Prompts** under **Conversation**. **Settings** contains **Font**
-and per-agent **Notifications**; lifecycle actions appear under **Agent** when
-available. The footer shows specialist and harness metadata when present; select
+**Tasks**, and **Prompts** under **Conversation**. **Settings** contains per-agent
+controls (**Ask before using tools**, **Desktop control** when available, and
+**Notifications**; older versions may also show app-wide **Font**, **Full width**,
+and **Chat aurora** here); lifecycle actions appear under **Agent** when available. The footer shows specialist and harness metadata when present; select
 the harness version for details. **Move Panel** opens the pane movement submenu.
 In companion test builds with direct movement controls, the **Move Panel** arrows
 appear directly in panel menus; choose an available arrow to move the panel.
@@ -1492,7 +1555,7 @@ watches, its last update on GitHub as of the watch's latest check). Home's short
 keeps unfinished PRs ahead of merged or closed ones; the **+N** count in list view
 includes the other linked PRs, even when their details are not loaded.
 
-<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/messages/en.json. -->
+<!-- Sources: packages/cloudlands-fe/src/lib/components/workspace/{CompactWorkspaceInitializer,MultiSelectTabbedSidebar,CreateAgentSection}.svelte; packages/cloudlands-fe/src/lib/components/workspace/initializer/{InitialAgentPicker,RepoSelector,BranchSelector,SetupScriptPicker,SetupScriptEditor,StartOnPicker,WorkspaceCreateButton,CreateButtonProgress}.svelte; packages/cloudlands-fe/src/lib/components/modals/SetupScriptModal.svelte; packages/cloudlands-fe/src/store/renderer/slices/workspace-initializer/utils/agent-settings-repo-key.ts; packages/cloudlands-fe/src/features/onboarding/messages/ProjectPickerMessage.svelte; packages/cloudlands-fe/src/features/hardware-console/voice/transcription-service.ts; packages/cloudlands-fe/src/features/voice/components/{DictationStopButton,DictationMeter}.svelte; packages/cloudlands-fe/src/features/voice/dictation-test.ts; packages/cloudlands-fe/src/lib/components/settings/VoiceDictationTest.svelte; packages/cloudlands-fe/messages/en.json. -->
 
 Open **New workspace** (`/workspace/new`), describe the work in the prompt, and
 choose **Create workspace**. During creation, the button shows the current step
@@ -1520,6 +1583,13 @@ controls and continue using their selected provider.
 **Transcribing…** stays visible while dictation is transcribed. If transcription
 fails, Intent retries up to three times and shows a toast for each retry before
 it reports the failure; a missing or rejected provider key fails right away.
+If the provider returns no text, a **No speech detected.** toast with **Open Settings**
+appears instead of inserting anything. To check a microphone and provider without
+touching a draft, use **Test dictation** in **Settings → Inputs → Voice dictation**
+(`/settings?tab=input#voice`): **Start test** records with the selected microphone and
+shows a live waveform (with a hint when no sound arrives), and **Stop** shows the
+transcript, "No speech detected", or an error with what to fix. Empty results and errors
+show a request ID that also appears in the app and daemon logs for that attempt.
 These controls open a picker or editor and preserve your prompt draft. **Codebase** lists
 your repositories once each, most recently used first, with search at the top;
 the selected codebase is included even if it has not reached your history yet.
@@ -1925,17 +1995,16 @@ message is present, **Up Arrow** in an empty composer edits that message first.
 
 <!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/ChatPanel.svelte; src/lib/components/chat/input/TipTapEditor.svelte; src/lib/utils/user-message-presentation.ts. -->
 
-<!-- Labs (Condensed conversation): describe only when the user asks about the condensed
-conversation or when developing or testing it, and say it is Labs. It is off by default:
-turn on **Condensed conversation** in Settings → Advanced → Labs, and it shows only while
-**Collapse intermediate output** is also on. With the Labs switch off, Collapse
-intermediate output only folds finished work as described under Appearance.
-
-With both on, your own messages stay as full bubbles. Pending agent questions appear
+Agent chats use a condensed view (older versions may differ: they showed every
+step, and the condensed view was a Labs setting). Your own messages stay as full bubbles. Pending agent questions appear
 under the agent's message instead of above the composer. While the agent works, a
 **Working** row shows the elapsed time and a short preview of its latest activity;
-when it finishes, the work folds behind **Worked for** above the final reply. Select either row to read the full trace. A prompt stays
-pinned at the top while you read its reply.
+when it finishes, the work folds behind **Worked for** above the final reply, for example
+**Worked for 3m 12s**. Select either row to read the full trace. Turns from an older
+daemon show **Worked** with no time. A prompt stays
+pinned at the top while you read its reply. To see every step instead, turn off
+**Settings → Appearance → Condensed conversation** (older versions may differ: they have
+no such switch).
 
 Automatic updates from hooks, scripts, PRs, and other agents collapse into one
 muted row with the update count and latest title. Select it to list every update,
@@ -1943,28 +2012,31 @@ and select an update's title to see the original event and the agent's response.
 Each update uses the same icon as its watch tray row; failed runs show an error
 icon. The agent's closing answer to a run of updates, and any reply with images,
 files, or a question for you, appears below the row; short "no change" notes stay
-inside it. Updates never hide the reply to your own request. Pending proposals
-are listed in the watch tray. Search and message links open the rows that
-contain the match.
+inside it. Updates never hide the reply to your own request. Pending questions
+and proposals are listed in the watch tray (older versions may differ: they list
+only proposals). Search and message links open the rows that contain the match.
 
 Above the composer, the watch tray shows one category for each kind that has
-items: PRs, Hooks, Scripts, Agents, Proposals, Updates, and Events, each with a
-count and a dot when something needs you. Click a category to open its list;
-click it again or press **Escape** to close it. Use the arrow keys to move between
-categories, **Up** to enter the list, and **Down** to return. In a narrow chat
-the categories scroll sideways. Select a row to open its details card. In a PR or
+items: Questions, Proposals, PRs, Hooks, Scripts, Agents, Updates, and Events, each with a
+count and a dot when something needs you. Rest the pointer on a category, or click
+it, to open its list; while a list is open, pointing at another category switches to
+it. A list opened by pointing closes when the pointer leaves the tray. Click a
+category to keep its list open, then click it again or press **Escape** to close it
+(older versions may differ: they open a list only on click). Use the arrow keys to
+move between categories, **Up** to enter the list, and **Down** to return. In a narrow chat
+the categories scroll sideways. Select a question or proposal row to scroll to it;
+any other row opens its details card. In a PR or
 MR card, select the title to open it in the app; **Check & send** runs a fresh
 check and sends pending updates, and the eye icon stops watching. The button that
 jumps to the latest message sits at the right end of the tray.
 
-Turn either switch off for the regular transcript. Both choices are saved on this device.
-In the condensed view, the scrollbar covers only loaded history. Initial loading stops
+The scrollbar covers only loaded history. Initial loading stops
 once the reading area is filled; scroll up for earlier history. Your place stays fixed
 as more messages arrive, without reserving empty space for hidden activity. Browser
 previews also show PNG, JPEG, GIF, and WebP workspace images inline and in the image
-viewer, with retry, copy, and download (not video). -->
+viewer, with retry, copy, and download (not video).
 
-<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/settings/LabsSettings.svelte; src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/features/file/services/read-image.ts; src/lib/actions/browser-workspace-image.ts; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
+<!-- Sources (paths relative to packages/cloudlands-fe): src/lib/components/chat/{ChatPanel,LiveRequestConversation,RequestBackgroundGroup,RequestReply,ConversationResponse,ConversationResponseSegment,WorkActivitySummary,LiveWorkClip,CylinderScroller,AutomaticEventDetail,AutomaticInputDetails,TaskEventDetail,AutomatedWakeCardHeader,ChatMessage,MessageContent,StreamingMessageContent,InterruptionNotice,ResponseGroup,StreamingStatus,ChatFileChangesSummary,AutoCommitStatus,NewMessagesDivider,EventSubscriptionsCard,AgentSubscriptions,AgentWorkersRow,WatchTray,WatchPill,WatchDetailsCard,MonitoredPrsRow,PrWatchDetails,MonitoredScriptsRow,BackgroundHooksRow,ScrollToBottomButton}.svelte; src/lib/components/ui/scroll-area/scroll-area.svelte; src/lib/components/chat/questions/QuestionWizard.svelte; src/features/file/services/read-image.ts; src/lib/actions/browser-workspace-image.ts; src/lib/components/chat/{live-request-timeline,event-wake-summary,conversation-turns,response-activity,response-activity-context,answer-selection,automated-wake-presentation,chat-search,subscription-disclosure,watch-tray-context,operational-run-collapse,operational-window-items}.ts; src/lib/utils/review-monitor-presentation.ts; src/lib/components/chat/operational-panel.svelte.ts; src/lib/utils/{pr-monitor-wake-summary,script-monitor-wake-attribution,smartScroll}.ts; src/shared/i18n/formatters.ts; src/routes/(app)/settings/+page.svelte; src/store/renderer/slices/user-preferences/{user-preferences-slice,user-preferences-selectors}.ts; src/store/renderer/slices/user-preferences/sagas/user-preferences-persistence-saga.ts; messages/en.json. -->
 
 On desktop, recent conversation messages appear progressively, newest first, while
 older messages in the initial window load. The conversation stays bottom-aligned
@@ -2441,9 +2513,9 @@ versions may show it above the whole response). **Send
 now** still stops the current response and starts a new one. Steer shows next to
 **Send now** on a queued message and next to the send control while the agent
 works, only for agents that support it: Claude Code, Codex and Google
-Antigravity. Other agents show no Steer. Claude Code and Codex agents on a
-remote machine show Steer too when both daemons are up to date; Antigravity
-agents on a remote machine show no Steer (older versions may differ). A setting, **⌘Enter steers a running
+Antigravity. Other agents show no Steer. Claude Code, Codex and Antigravity
+agents on a remote machine show Steer too when both daemons are up to date
+(older runners show no Steer for Antigravity). A setting, **⌘Enter steers a running
 agent** (off by default), makes **⌘Enter** steer instead of interrupt when the
 agent supports it. If the agent finishes before the steer arrives, the message
 is queued and sent as the next message. Claude Code can move a running command
@@ -2799,9 +2871,12 @@ secondary git roots. While checking for changes, the clicked link shows an
 inline loading indicator until the target opens. Unchanged files,
 binary/media/PDF files, plain-folder workspaces, links to a specific line, and
 explicit file-editor actions open a file panel instead. HTML files (`.html` and
-`.htm`) opened in a file panel use a read-only preview with their inline styles
-and embedded images and fonts. The preview blocks scripts and external
-resources. Turn off **HTML preview** in the panel menu to view or edit the
+`.htm`) opened in a file panel use a read-only preview that runs the page's
+scripts in an isolated frame. A previewed page can load scripts, styles,
+images, fonts and data from `https` servers, and can send data to them. Plain
+`http` and `ws` addresses and files next to the HTML (such as `./app.js`) do
+not load. Forms, popups, dialogs, downloads, links to other pages, cookies and
+local storage do not work. Turn off **HTML preview** in the panel menu to view or edit the
 source. Links to a specific line open the source directly. Files that exceed
 the preview limits open in source view. Older versions may differ.
 

@@ -52,6 +52,8 @@ final class AgentModel {
         Object metadata;
         String stopReason;
         String stopReasonTimestamp;
+        String stopReasonErrorCode;
+        String stopReasonProviderId;
         boolean sessionCorrupted;
         String pendingDeleteAt;
         String retiredAt;
@@ -114,6 +116,8 @@ final class AgentModel {
         opt(m, "metadata", s.metadata);
         opt(m, "stopReason", s.stopReason);
         opt(m, "stopReasonTimestamp", s.stopReasonTimestamp);
+        opt(m, "stopReasonErrorCode", s.stopReasonErrorCode);
+        opt(m, "stopReasonProviderId", s.stopReasonProviderId);
         flag(m, "sessionCorrupted", s.sessionCorrupted);
         opt(m, "pendingDeleteAt", s.pendingDeleteAt);
         opt(m, "retiredAt", s.retiredAt);
@@ -262,6 +266,8 @@ final class AgentModel {
         opt(m, "fileBlocks", s.fileBlocks);
         opt(m, "stopReason", s.stopReason);
         opt(m, "stopReasonTimestamp", s.stopReasonTimestamp);
+        opt(m, "stopReasonErrorCode", s.stopReasonErrorCode);
+        opt(m, "stopReasonProviderId", s.stopReasonProviderId);
         flag(m, "sessionCorrupted", s.sessionCorrupted);
         opt(m, "pendingDeleteAt", s.pendingDeleteAt);
         opt(m, "retiredAt", s.retiredAt);

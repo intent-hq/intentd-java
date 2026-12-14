@@ -2922,6 +2922,16 @@ public final class AgentService {
                     String id = requireAgentId(p.raw());
                     return new Conversation(store, runtime).get(p.raw(), load(id), id);
                 });
+        router.register("agent.getCondensedTimeline",
+                (p, c) -> {
+                    String id = requireAgentId(p.raw());
+                    return getCondensedTimeline(p.raw(), load(id), id);
+                });
+        router.register("agent.getCondensedGroup",
+                (p, c) -> {
+                    String id = requireAgentId(p.raw());
+                    return getCondensedGroup(p.raw(), load(id), id);
+                });
         router.register("agent.getMessageBlock",
                 (p, c) -> {
                     String id = requireAgentId(p.raw());
@@ -4291,6 +4301,8 @@ public final class AgentService {
         r.put("metadata", s.metadata == null ? null : Json.write(s.metadata));
         r.put("stop_reason", s.stopReason);
         r.put("stop_reason_timestamp", s.stopReasonTimestamp);
+        r.put("stop_reason_error_code", s.stopReasonErrorCode);
+        r.put("stop_reason_provider_id", s.stopReasonProviderId);
         r.put("reasoning_effort", s.reasoningEffort);
         r.put("effort_levels", s.effortLevels == null ? null : Json.write(s.effortLevels));
         r.put("task_graph_enabled", taskGraph ? 1L : 0L);
@@ -4307,6 +4319,87 @@ public final class AgentService {
 
     private static Object json(Object raw) {
         return raw instanceof String s ? Json.parse(s) : null;
+    }
+
+    /**
+     * #4390: {@code agent.getCondensedTimeline} paginated condensed timeline
+     * read.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> getCondensedTimeline(Map<String, Object> raw, Session s, String id) {
+        if (raw.containsKey("limit") && raw.get("limit") != null && !(raw.get("limit") instanceof Long)) {
+            throw RpcException.invalidParams("limit must be an integer");
+        }
+        if (raw.containsKey("aroundSeq")
+                && raw.get("aroundSeq") != null
+                && (!(raw.get("aroundSeq") instanceof Long seq) || seq < 0)) {
+            throw RpcException.invalidParams("aroundSeq must be a non-negative integer");
+        }
+        if (raw.containsKey("includeInProgress") && raw.get("includeInProgress") != null && !(raw.get("includeInProgress") instanceof Boolean)) {
+            throw RpcException.invalidParams("includeInProgress must be a boolean");
+        }
+        var conv = (Map<String, Object>) new Conversation(store, runtime).get(raw, s, id);
+        var messages = conv.get("messages") instanceof List<?> l ? l : List.of();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", id);
+        out.put("items", messages);
+        out.put("hasMore", Boolean.TRUE.equals(conv.get("hasMore")));
+        if (conv.get("nextToken") != null) {
+            out.put("nextToken", conv.get("nextToken"));
+        }
+        out.put("totalMessages", conv.getOrDefault("totalMessages", (long) messages.size()));
+        return out;
+    }
+
+    /**
+     * #4390: {@code agent.getCondensedGroup} lazy expansion of one condensed
+     * group range.
+     */
+    private Map<String, Object> getCondensedGroup(Map<String, Object> raw, Session s, String id) {
+        if (!(raw.get("startSeq") instanceof Long startSeq) || startSeq < 0) {
+            throw RpcException.invalidParams("startSeq must be a non-negative integer");
+        }
+        if (!(raw.get("endSeq") instanceof Long endSeq) || endSeq < startSeq) {
+            throw RpcException.invalidParams("endSeq must be an integer >= startSeq");
+        }
+        String detail = "headers";
+        if (raw.get("detail") != null) {
+            if (!(raw.get("detail") instanceof String d) || (!"headers".equals(d) && !"messages".equals(d))) {
+                throw RpcException.invalidParams("detail must be \"headers\" or \"messages\"");
+            }
+            detail = d;
+        }
+        long limit = raw.get("limit") instanceof Long l && l > 0
+                ? Math.min(l, 200L)
+                : 50L;
+        var rows = store.tx(db -> store.rows(db, "SELECT id, seq, role, content, metadata, created_at FROM agent_message WHERE agent_id = ? AND seq >= ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
+                id, startSeq, endSeq, limit + 1));
+        boolean hasMore = rows.size() > limit;
+        if (hasMore) {
+            rows = rows.subList(0, (int) limit);
+        }
+        var messages = new ArrayList<Map<String, Object>>();
+        for (var r : rows) {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("id", r.get("id"));
+            m.put("seq", r.get("seq"));
+            m.put("role", r.get("role"));
+            m.put("content", r.get("content"));
+            m.put("timestamp", r.get("created_at"));
+            if (r.get("metadata") instanceof String ms && !ms.isEmpty()) {
+                m.put("metadata", Json.parse(ms));
+            }
+            messages.add(m);
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("agentId", id);
+        out.put("startSeq", startSeq);
+        out.put("endSeq", endSeq);
+        out.put("detail", detail);
+        out.put("items", messages);
+        out.put("messages", messages);
+        out.put("hasMore", hasMore);
+        return out;
     }
 
     private static boolean bool(Object v) {
@@ -4362,6 +4455,8 @@ public final class AgentService {
                 : null;
         s.stopReason = (String) r.get("stop_reason");
         s.stopReasonTimestamp = (String) r.get("stop_reason_timestamp");
+        s.stopReasonErrorCode = (String) r.get("stop_reason_error_code");
+        s.stopReasonProviderId = (String) r.get("stop_reason_provider_id");
         s.retiredAt = (String) r.get("retired_at");
         s.notificationsMuted = bool(r.get("notifications_muted"));
         s.pinned = bool(r.get("pinned"));

@@ -122,6 +122,11 @@ public final class RemoteMachines {
                     Executor.requireOwner(c, "remoteMachines.setOrder");
                     return setOrder(p.raw());
                 });
+        router.register("remoteMachines.setRole",
+                (p, c) -> {
+                    Executor.requireOwner(c, "remoteMachines.setRole");
+                    return setRole(p.raw());
+                });
         router.register("remoteMachines.setStrategy",
                 (p, c) -> {
                     Executor.requireOwner(c, "remoteMachines.setStrategy");
@@ -495,6 +500,8 @@ public final class RemoteMachines {
     /** The settings-table key holding the saved order (a JSON array of keys). */
     static final String ORDER_KEY = "remoteMachines.order";
 
+    static final String ROLES_KEY = "remoteMachines.roles";
+
     /**
      * The settings-table key holding the saved strategy ({@code order} or
      * {@code leastBusy}, bare).
@@ -591,7 +598,30 @@ public final class RemoteMachines {
     private static Map<String, Object> keyOf(Map<String, Object> row) {
         var key = new LinkedHashMap<String, Object>(row);
         key.remove("name");
+        key.remove("role");
         return key;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, String> savedRoles() {
+        var out = new LinkedHashMap<String, String>();
+        String raw = setting(ROLES_KEY);
+        try {
+            if (raw != null && Json.parse(raw) instanceof Map<?, ?> m) {
+                for (var e : m.entrySet()) {
+                    if (e.getKey() instanceof String k && e.getValue() instanceof String v) {
+                        out.put(k, v);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to default roles.
+        }
+        return out;
+    }
+
+    private static String roleKeyId(Map<String, Object> key) {
+        return Json.write(key);
     }
 
     /**
@@ -640,6 +670,11 @@ public final class RemoteMachines {
             }
         }
         out.addAll(pending);
+        var roles = savedRoles();
+        for (var row : out) {
+            String role = roles.getOrDefault(roleKeyId(keyOf(row)), "auto");
+            row.put("role", role);
+        }
         return out;
     }
 
@@ -856,6 +891,42 @@ public final class RemoteMachines {
                         Map.of("order", now));
             }
             saveSetting(ORDER_KEY, Json.write(order));
+            var out = orderResult(currentOrder(), strategy());
+            publish(out);
+            return out;
+        }
+    }
+
+    /**
+     * #4432: {@code remoteMachines.setRole} saves auto, overflow, or onRequest
+     * for one row.
+     */
+    private Map<String, Object> setRole(Map<String, Object> p) {
+        if (!(p.get("row") instanceof Map<?, ?> rawRow)) {
+            throw RpcException.invalidParams("row is required and must be an object");
+        }
+        var key = orderKey(rawRow);
+        if (key == null) {
+            throw RpcException.invalidParams("row: must be {kind: \"local\"}, {kind: \"machine\", nodeId} or {kind: \"cloud\", cloudMachineId}");
+        }
+        if (!(p.get("role") instanceof String role)
+                || (!"auto".equals(role) && !"overflow".equals(role) && !"onRequest".equals(role))) {
+            throw RpcException.invalidParams("role must be \"auto\", \"overflow\", or \"onRequest\"");
+        }
+        synchronized (orderLock) {
+            var now = currentOrder();
+            boolean present = now.stream().anyMatch(item -> keyOf(item).equals(key));
+            if (!present) {
+                throw coded(false, "order-stale", "The machine list changed; reload it and try again.",
+                        Map.of("order", now));
+            }
+            var roles = savedRoles();
+            if ("auto".equals(role)) {
+                roles.remove(roleKeyId(key));
+            } else {
+                roles.put(roleKeyId(key), role);
+            }
+            saveSetting(ROLES_KEY, Json.write(roles));
             var out = orderResult(currentOrder(), strategy());
             publish(out);
             return out;

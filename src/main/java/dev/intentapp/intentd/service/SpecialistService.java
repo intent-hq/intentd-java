@@ -1178,14 +1178,28 @@ public final class SpecialistService {
         if (raw.containsKey("includeProject") && raw.get("includeProject") != null && !(raw.get("includeProject") instanceof Boolean)) {
             throw RpcException.invalidParams("includeProject must be a boolean");
         }
-        if (Boolean.TRUE.equals(raw.get("includeProject"))) {
+        if (raw.containsKey("projectOnly") && raw.get("projectOnly") != null && !(raw.get("projectOnly") instanceof Boolean)) {
+            throw RpcException.invalidParams("projectOnly must be a boolean");
+        }
+        boolean projectOnly = Boolean.TRUE.equals(raw.get("projectOnly"));
+        if (Boolean.TRUE.equals(raw.get("includeProject")) || projectOnly) {
             if (!(raw.get("workspaceId") instanceof String id) || id.isEmpty()) {
                 throw RpcException.invalidParams("Missing required parameter: workspaceId");
             }
             ws = workspacePathOf(id);
         }
         providerParam(raw);
-        return page(listRaw(ws), raw);
+        var listed = listRaw(ws);
+        if (projectOnly && listed.get("specialists") instanceof List<?> specs) {
+            var filtered = new ArrayList<Object>();
+            for (Object item : specs) {
+                if (item instanceof Map<?, ?> m && "project".equals(m.get("source"))) {
+                    filtered.add(item);
+                }
+            }
+            listed.put("specialists", filtered);
+        }
+        return page(listed, raw);
     }
 
     /** The unpaged {@code specialist.list} result. */
