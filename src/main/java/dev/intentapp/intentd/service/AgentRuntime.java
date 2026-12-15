@@ -2833,7 +2833,8 @@ final class AgentRuntime {
                 "3.20",
                 "3.21",
                 "3.22",
-                "3.23")
+                "3.23",
+                "3.24")
                 .contains(harnessVersion);
     }
 
@@ -2842,7 +2843,7 @@ final class AgentRuntime {
      * cannot change (sessions stamped 3.20 and older keep the old text).
      */
     static boolean renamableSpecHelp(String harnessVersion) {
-        return List.of("3.21", "3.22", "3.23").contains(harnessVersion);
+        return List.of("3.21", "3.22", "3.23", "3.24").contains(harnessVersion);
     }
 
     static String bridgeExe() {

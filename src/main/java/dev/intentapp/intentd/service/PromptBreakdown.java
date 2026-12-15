@@ -31,7 +31,8 @@ final class PromptBreakdown {
                 "3.20",
                 "3.21",
                 "3.22",
-                "3.23")
+                "3.23",
+                "3.24")
                 .contains(harnessVersion);
     }
 

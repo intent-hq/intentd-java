@@ -85,7 +85,7 @@ public final class AgentService {
         AgentRuntime.useChiefCwd(dir);
     }
 
-    static final String HARNESS_VERSION = "3.23";
+    static final String HARNESS_VERSION = "3.24";
     static final List<String> FEATURE_KEYS = List.of(
             "backgroundHooks",
             "hostExec",
@@ -4512,7 +4512,8 @@ public final class AgentService {
                 "3.20",
                 "3.21",
                 "3.22",
-                "3.23")
+                "3.23",
+                "3.24")
                 .contains(s.harnessVersion)) {
             var m = new LinkedHashMap<String, Object>();
             m.put("available", false);
