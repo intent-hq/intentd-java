@@ -222,3 +222,4 @@
 0222_pr_monitor_queued_wake.sql
 0223_agent_message_timeline_meta.sql
 0224_agent_session_stop_reason_error.sql
+0225_perf_indexes.sql
