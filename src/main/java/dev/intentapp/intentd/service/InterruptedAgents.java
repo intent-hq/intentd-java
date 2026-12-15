@@ -194,15 +194,37 @@ public final class InterruptedAgents {
                 .name("resume-interrupted")
                 .start(() -> {
                     for (var r : pending) {
+                        String agentId = (String) r.get("agent_id");
                         try {
-                            resume((String) r.get("agent_id"));
+                            awaitRemoteResumeReady(agentId);
+                            resume(agentId);
                         } catch (RuntimeException e) {
-                            LOG.log(Level.WARNING, "resume-on-start failed for " + r.get("agent_id") + ": " + e.getMessage());
+                            LOG.log(Level.WARNING, "resume-on-start failed for " + agentId + ": " + e.getMessage());
                         } finally {
-                            reserved.remove((String) r.get("agent_id"));
+                            reserved.remove(agentId);
                         }
                     }
                 });
+    }
+
+    /**
+     * #4477: wait briefly for a remote runner link to reconnect and replay
+     * before resuming.
+     */
+    private void awaitRemoteResumeReady(String agentId) {
+        var remote = agents.remoteAgents;
+        if (remote == null) {
+            return;
+        }
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (!remote.isRemoteResumeReady(agentId) && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     // ---- list / resolve ------------------------------------------------------------------------

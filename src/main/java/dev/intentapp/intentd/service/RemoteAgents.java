@@ -1211,6 +1211,46 @@ public final class RemoteAgents implements RemoteHost {
         return !store.tx(db -> store.rows(db, "SELECT 1 FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId)).isEmpty();
     }
 
+    /**
+     * #4477: Returns true once a startup resume for {@code agentId} can proceed
+     * (either not a remote agent, its machine is revoked/update_required/stopped,
+     * its lease changed, or the node-link has reconnected and completed journal
+     * replay).
+     */
+    boolean isRemoteResumeReady(String agentId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT node_id, lease_id FROM " + RemoteLedger.AGENTS + " AS remote_agent WHERE agent_id = ?", agentId));
+        if (rows.isEmpty()) {
+            return true;
+        }
+        String nodeId = (String) rows.getFirst().get("node_id");
+        String recordLease = (String) rows.getFirst().get("lease_id");
+        var mRows = store.tx(db -> store.rows(db, "SELECT state, cloud_json FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ?", nodeId));
+        if (mRows.isEmpty()) {
+            return true;
+        }
+        var mRow = mRows.getFirst();
+        String state = (String) mRow.get("state");
+        if ("revoked".equals(state) || "update_required".equals(state)) {
+            return true;
+        }
+        if (mRow.get("cloud_json") instanceof String cj && Json.parse(cj) instanceof Map<?, ?> cm) {
+            if (!"running".equals(cm.get("state"))) {
+                return true;
+            }
+        }
+        var c = connectors.computeIfAbsent(nodeId, Connector::new);
+        if (c.lease != null && recordLease != null && !c.lease.equals(recordLease)) {
+            return true;
+        }
+        if (c.linkReplayed) {
+            return true;
+        }
+        if (c.link == null || c.link.isClosed()) {
+            c.startRedial();
+        }
+        return false;
+    }
+
     @Override
     public boolean worksInWorkspaceHome(String workspaceId, String agentId) {
         var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, r.checkout_of, h.home_id, h.node_id AS home_node_id, h.state AS home_state " + "FROM " + RemoteLedger.AGENTS + " r " + "LEFT JOIN workspace_home h ON h.workspace_id = r.workspace_id " + "WHERE r.agent_id = ? AND r.workspace_id = ?",
@@ -3411,6 +3451,7 @@ public final class RemoteAgents implements RemoteHost {
 
         private final Map<String, CompletableFuture<List<?>>> skillQueries = new ConcurrentHashMap<>();
         private final Map<String, CompletableFuture<String>> stopAcks = new ConcurrentHashMap<>();
+        private volatile boolean linkReplayed;
 
         Connector(String machineId) {
             this.machineId = machineId;
@@ -3487,6 +3528,7 @@ public final class RemoteAgents implements RemoteHost {
                         synchronized (Connector.this) {
                             if (link == l) {
                                 link = null;
+                                linkReplayed = false;
                             }
                         }
                         homes.scriptsLinkLost(machineId);
@@ -3535,6 +3577,7 @@ public final class RemoteAgents implements RemoteHost {
                     });
             link = l;
             lease = leaseId;
+            linkReplayed = false;
             l.start();
             var runningNow = welcome.get("runningAgents") instanceof List<?> ra ? ra : List.of();
             for (var p : List.copyOf(proxies.values())) {
@@ -3890,6 +3933,7 @@ public final class RemoteAgents implements RemoteHost {
             switch ((String) frame.get("type")) {
                 case "journal" -> ingest(l, frame);
                 case "replayComplete" -> {
+                    linkReplayed = true;
                     // nodeProtocol 28: resend any in-flight steer whose answer a link drop lost.
                     if (l.protocol >= Executor.STEER_RESEND_PROTOCOL) {
                         for (var steerFrame : pendingSteers.values()) {
