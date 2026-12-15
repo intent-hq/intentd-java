@@ -1060,6 +1060,10 @@ public final class Executor implements NodeEndpoints {
             row.put("visible", !Boolean.FALSE.equals(p.get("visible")));
             row.put("status", "unknown");
             row.put("models", List.of());
+            var effortLevels = extractModelEffortLevels(p);
+            if (!effortLevels.isEmpty()) {
+                row.put("modelEffortLevels", effortLevels);
+            }
             row.put("modelsStale", true);
             providers.add(row);
         }
@@ -1071,6 +1075,43 @@ public final class Executor implements NodeEndpoints {
         }
         caps.put("observedAt", Ids.now());
         return caps;
+    }
+
+    /**
+     * #4463: extracts non-empty, trimmed, unique effortLevels per model
+     * id/modelId.
+     */
+    static Map<String, List<String>> extractModelEffortLevels(Map<String, Object> source) {
+        var out = new LinkedHashMap<String, List<String>>();
+        if (source == null || !(source.get("models") instanceof List<?> models)) {
+            return out;
+        }
+        for (Object item : models) {
+            if (!(item instanceof Map<?, ?> m)) {
+                continue;
+            }
+            String modelId = m.get("id") instanceof String s && !s.isBlank()
+                    ? s.strip()
+                    : m.get("modelId") instanceof String s2 && !s2.isBlank()
+                            ? s2.strip()
+                            : null;
+            if (modelId == null || !(m.get("effortLevels") instanceof List<?> rawLevels)) {
+                continue;
+            }
+            var levels = new ArrayList<String>();
+            for (Object lv : rawLevels) {
+                if (lv instanceof String s) {
+                    String t = s.strip();
+                    if (!t.isEmpty() && !levels.contains(t)) {
+                        levels.add(t);
+                    }
+                }
+            }
+            if (!levels.isEmpty()) {
+                out.put(modelId, levels);
+            }
+        }
+        return out;
     }
 
     /** {@code resources} from {@code /proc} (Linux); null elsewhere. */
