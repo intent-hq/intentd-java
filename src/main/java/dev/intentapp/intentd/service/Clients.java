@@ -974,9 +974,14 @@ public final class Clients {
         if (!conn.epoch().equals(params.get("connectionEpoch")) || !conn.principalId().equals(params.get("principalId"))) {
             throw new Failure("forbidden", "Desktop dispatch binding mismatch");
         }
-        boolean executing = "execute".equals(params.get("operation"));
+        Object op = params.get("operation");
+        boolean executing = "execute".equals(op) || "executeCommand".equals(op);
+        long timeoutMs = 10_000;
+        if ("executeCommand".equals(op) && params.get("ttlMs") instanceof Number n) {
+            timeoutMs = Math.max(1_000L, Math.min(30_000L, n.longValue()));
+        }
         try {
-            return channel.request("desktop.control", params, 10_000);
+            return channel.request("desktop.control", params, timeoutMs);
         } catch (ReverseError e) {
             Failure failure = Failure.fromData(e.data);
             if (failure == null) {

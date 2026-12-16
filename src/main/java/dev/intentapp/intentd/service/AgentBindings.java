@@ -151,20 +151,74 @@ final class AgentBindings implements Bindings {
      */
     private Object desktop(String method, Object args) {
         var d = runtime.desktop;
-        if (d == null || !List.of("startControl", "endControl", "listDisplay", "screenshot", "move", "click",
-                "type", "keypress", "scroll", "drag", "focusWindow")
+        if (d == null || !List.of(
+                "startControl",
+                "endControl",
+                "listDisplay",
+                "screenshot",
+                "move",
+                "click",
+                "type",
+                "keypress",
+                "scroll",
+                "drag",
+                "focusWindow",
+                "batch",
+                "uiTree",
+                "clickElement",
+                "setValue",
+                "pressMenu")
                 .contains(method)) {
             throw new HostError("Unknown desktop method: " + method);
         }
         try {
             DesktopControl.validateAction(method, args);
-            return d.agentOp(session.workspaceId, session.id, method, args,
+            Object res = d.agentOp(session.workspaceId, session.id, method, args,
                     features == null || features.desktopControl());
+            return attachDesktopInlineImage(method, res);
         } catch (Failure e) {
             throw new HostError(e.text());
         } catch (RpcException e) {
             throw new HostError(errorText(e));
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object attachDesktopInlineImage(String method, Object res) {
+        if (!(res instanceof Map<?, ?> rawMap)) {
+            return res;
+        }
+        Map<String, Object> map = (Map<String, Object>) rawMap;
+        Map<String, Object> shot = "screenshot".equals(method)
+                ? map
+                : ("batch".equals(method) && map.get("screenshot") instanceof Map<?, ?> sm
+                        ? (Map<String, Object>) sm
+                        : null);
+        if (shot == null || !(shot.get("displays") instanceof List<?> displays) || displays.isEmpty()) {
+            return res;
+        }
+        if (!(displays.getFirst() instanceof Map<?, ?> d0Raw)) {
+            return res;
+        }
+        Map<String, Object> d0 = (Map<String, Object>) d0Raw;
+        Object mimeObj = d0.get("mimeType");
+        if (!("image/jpeg".equals(mimeObj) || "image/png".equals(mimeObj))) {
+            return res;
+        }
+        if (!(d0.get("data") instanceof String data) || data.isEmpty()) {
+            return res;
+        }
+        d0.remove("data");
+        String metaText = Json.write(map);
+        var textItem = new LinkedHashMap<String, Object>();
+        textItem.put("type", "text");
+        textItem.put("text", metaText);
+        var imgItem = new LinkedHashMap<String, Object>();
+        imgItem.put("type", "image");
+        imgItem.put("mimeType", mimeObj);
+        imgItem.put("data", data);
+        map.put("__mcpContentItems", List.of(textItem, imgItem));
+        return map;
     }
 
     /**

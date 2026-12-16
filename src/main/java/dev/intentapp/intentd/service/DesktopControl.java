@@ -529,22 +529,117 @@ public final class DesktopControl {
      * request.
      */
     static Map<String, Object> validateAction(String kind, Object args) {
+        return validateActionInner(kind, args, false, null);
+    }
+
+    private static void validateCoordScaling(Map<?, ?> object, Failure invalid) {
+        Predicate<Object> posFinite = v ->
+                v instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() > 0;
+        Predicate<Object> nonnegFinite = v ->
+                v instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() >= 0;
+        boolean hasImgW = object.containsKey("imageWidth");
+        boolean hasImgH = object.containsKey("imageHeight");
+        if (hasImgW != hasImgH
+                || (hasImgW && (!posFinite.test(object.get("imageWidth")) || !posFinite.test(object.get("imageHeight"))))) {
+            throw invalid;
+        }
+        boolean hasCropW = object.containsKey("cropWidth");
+        boolean hasCropH = object.containsKey("cropHeight");
+        if (hasCropW != hasCropH
+                || (hasCropW && (!posFinite.test(object.get("cropWidth")) || !posFinite.test(object.get("cropHeight"))))) {
+            throw invalid;
+        }
+        boolean hasOffset = object.containsKey("cropOffset");
+        if ((hasCropW && !hasOffset)
+                || (hasOffset && hasImgW && !hasCropW)) {
+            throw invalid;
+        }
+        if (hasOffset) {
+            if (!(object.get("cropOffset") instanceof Map<?, ?> map)
+                    || map.size() != 2
+                    || !nonnegFinite.test(map.get("x"))
+                    || !nonnegFinite.test(map.get("y"))) {
+                throw invalid;
+            }
+        }
+    }
+
+    private static Map<String, Object> validateActionInner(String kind, Object args, boolean inBatch,
+            String inheritedLayoutId) {
         Failure invalid = error("invalid-params", "Invalid desktop action arguments");
         if (!(args instanceof Map<?, ?> object)) {
             throw invalid;
         }
         List<String> allowed = switch (kind) {
-            case "startControl", "endControl", "listDisplay" -> List.of();
-            case "screenshot" -> List.of("displayId", "layoutId");
-            case "move" -> List.of("displayId", "layoutId", "x", "y", "windowId");
-            case "click" -> List.of("displayId", "layoutId", "x", "y", "button", "clickCount",
-                    "windowId");
+            case "startControl", "endControl", "listDisplay" -> {
+                if (inBatch) {
+                    throw invalid;
+                }
+                yield List.of();
+            }
+            case "screenshot" -> List.of("displayId", "layoutId", "maxEdge", "format", "quality", "inline",
+                    "saveAsset", "cropWindowId", "region");
+            case "move" -> List.of("displayId", "layoutId", "x", "y", "windowId", "imageWidth",
+                    "imageHeight", "cropOffset", "cropWidth", "cropHeight");
+            case "click" -> List.of(
+                    "displayId",
+                    "layoutId",
+                    "x",
+                    "y",
+                    "button",
+                    "clickCount",
+                    "windowId",
+                    "imageWidth",
+                    "imageHeight",
+                    "cropOffset",
+                    "cropWidth",
+                    "cropHeight");
             case "type" -> List.of("text", "windowId");
             case "keypress" -> List.of("key", "modifiers", "windowId");
-            case "scroll" -> List.of("displayId", "layoutId", "x", "y", "deltaX", "deltaY",
-                    "windowId");
-            case "drag" -> List.of("displayId", "layoutId", "from", "to", "windowId");
+            case "scroll" -> List.of(
+                    "displayId",
+                    "layoutId",
+                    "x",
+                    "y",
+                    "deltaX",
+                    "deltaY",
+                    "windowId",
+                    "imageWidth",
+                    "imageHeight",
+                    "cropOffset",
+                    "cropWidth",
+                    "cropHeight");
+            case "drag" -> List.of("displayId", "layoutId", "from", "to", "windowId", "imageWidth",
+                    "imageHeight", "cropOffset", "cropWidth", "cropHeight");
             case "focusWindow" -> List.of("windowId");
+            case "batch" -> {
+                if (inBatch) {
+                    throw invalid;
+                }
+                yield List.of("steps", "layoutId", "displayId", "windowId", "captureAfter", "settleMs",
+                        "captureOptions");
+            }
+            case "wait" -> {
+                if (!inBatch) {
+                    throw invalid;
+                }
+                yield List.of("ms");
+            }
+            case "waitForChange" -> {
+                if (!inBatch) {
+                    throw invalid;
+                }
+                yield List.of("timeoutMs", "settleMs", "displayId", "layoutId", "windowId");
+            }
+            case "uiTree" -> {
+                if (inBatch) {
+                    throw invalid;
+                }
+                yield List.of("windowId", "maxDepth", "maxNodes", "interactiveOnly", "query");
+            }
+            case "clickElement" -> List.of("elementId", "windowId");
+            case "setValue" -> List.of("elementId", "value", "windowId");
+            case "pressMenu" -> List.of("path", "windowId");
             default -> throw invalid;
         };
         for (Object k : object.keySet()) {
@@ -555,14 +650,48 @@ public final class DesktopControl {
         Predicate<String> nonempty = k -> object.get(k) instanceof String s && !s.isEmpty();
         Predicate<Object> coordinate = v ->
                 v instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() >= 0;
+        String effectiveLayout = object.get("layoutId") instanceof String ls ? ls : inheritedLayoutId;
         if (object.containsKey("displayId") && !nonempty.test("displayId")
                 || object.containsKey("layoutId") && !nonempty.test("layoutId")
+                || object.containsKey("cropWindowId") && !nonempty.test("cropWindowId")
                 || (object.containsKey("windowId") || kind.equals("focusWindow")) && !nonempty.test("windowId")
-                || List.of("move", "click", "scroll", "drag").contains(kind) && !nonempty.test("layoutId")
+                || List.of("move", "click", "scroll", "drag").contains(kind) && (effectiveLayout == null || effectiveLayout.isEmpty())
                 || List.of("move", "click", "scroll").contains(kind) && (!coordinate.test(object.get("x")) || !coordinate.test(object.get("y")))) {
             throw invalid;
         }
+        if (List.of("move", "click", "scroll", "drag").contains(kind)) {
+            validateCoordScaling(object, invalid);
+        }
         switch (kind) {
+            case "screenshot" -> {
+                if (object.containsKey("maxEdge") && !(object.get("maxEdge") instanceof Long l && l >= 0 && l <= 8192)) {
+                    throw invalid;
+                }
+                if (object.containsKey("format") && !("jpeg".equals(object.get("format")) || "png".equals(object.get("format")))) {
+                    throw invalid;
+                }
+                if (object.containsKey("quality") && !(object.get("quality") instanceof Long l && l >= 1 && l <= 100)) {
+                    throw invalid;
+                }
+                if (object.containsKey("inline") && !(object.get("inline") instanceof Boolean)) {
+                    throw invalid;
+                }
+                if (object.containsKey("saveAsset") && !(object.get("saveAsset") instanceof Boolean)) {
+                    throw invalid;
+                }
+                if (object.containsKey("region")) {
+                    Predicate<Object> pos = v ->
+                            v instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() > 0;
+                    if (!(object.get("region") instanceof Map<?, ?> map)
+                            || map.size() != 4
+                            || !coordinate.test(map.get("x"))
+                            || !coordinate.test(map.get("y"))
+                            || !pos.test(map.get("width"))
+                            || !pos.test(map.get("height"))) {
+                        throw invalid;
+                    }
+                }
+            }
             case "click" -> {
                 if (object.containsKey("button") && !("left".equals(object.get("button")) || "right".equals(object.get("button")))
                         || object.containsKey("clickCount") && !(object.get("clickCount") instanceof Long c && (c == 1 || c == 2))) {
@@ -624,6 +753,79 @@ public final class DesktopControl {
                             || point.size() != 2
                             || !coordinate.test(point.get("x"))
                             || !coordinate.test(point.get("y"))) {
+                        throw invalid;
+                    }
+                }
+            }
+            case "wait" -> {
+                if (!(object.get("ms") instanceof Long ms) || ms < 10 || ms > 5_000) {
+                    throw invalid;
+                }
+            }
+            case "waitForChange" -> {
+                if (object.containsKey("timeoutMs") && !(object.get("timeoutMs") instanceof Long ms && ms >= 50 && ms <= 5_000)) {
+                    throw invalid;
+                }
+                if (object.containsKey("settleMs") && !(object.get("settleMs") instanceof Long ms && ms >= 0 && ms <= 2_000)) {
+                    throw invalid;
+                }
+            }
+            case "batch" -> {
+                if (!(object.get("steps") instanceof List<?> steps) || steps.isEmpty() || steps.size() > 32) {
+                    throw invalid;
+                }
+                if (object.containsKey("captureAfter") && !(object.get("captureAfter") instanceof Boolean)) {
+                    throw invalid;
+                }
+                if (object.containsKey("settleMs") && !(object.get("settleMs") instanceof Long ms && ms >= 0 && ms <= 2_000)) {
+                    throw invalid;
+                }
+                if (object.containsKey("captureOptions")) {
+                    validateActionInner("screenshot", object.get("captureOptions"), true, effectiveLayout);
+                }
+                for (Object stepObj : steps) {
+                    if (!(stepObj instanceof Map<?, ?> step) || !(step.get("kind") instanceof String stepKind)) {
+                        throw invalid;
+                    }
+                    var stepArgs = new LinkedHashMap<String, Object>();
+                    for (var e : step.entrySet()) {
+                        if (!"kind".equals(e.getKey()) && e.getKey() instanceof String sk) {
+                            stepArgs.put(sk, e.getValue());
+                        }
+                    }
+                    validateActionInner(stepKind, stepArgs, true, effectiveLayout);
+                }
+            }
+            case "uiTree" -> {
+                if (object.containsKey("maxDepth") && !(object.get("maxDepth") instanceof Long l && l >= 1 && l <= 20)) {
+                    throw invalid;
+                }
+                if (object.containsKey("maxNodes") && !(object.get("maxNodes") instanceof Long l && l >= 1 && l <= 1000)) {
+                    throw invalid;
+                }
+                if (object.containsKey("interactiveOnly") && !(object.get("interactiveOnly") instanceof Boolean)) {
+                    throw invalid;
+                }
+                if (object.containsKey("query") && !(object.get("query") instanceof String)) {
+                    throw invalid;
+                }
+            }
+            case "clickElement" -> {
+                if (!nonempty.test("elementId")) {
+                    throw invalid;
+                }
+            }
+            case "setValue" -> {
+                if (!nonempty.test("elementId") || !(object.get("value") instanceof String)) {
+                    throw invalid;
+                }
+            }
+            case "pressMenu" -> {
+                if (!(object.get("path") instanceof List<?> path) || path.isEmpty() || path.size() > 8) {
+                    throw invalid;
+                }
+                for (Object seg : path) {
+                    if (!(seg instanceof String s) || s.isEmpty()) {
                         throw invalid;
                     }
                 }
