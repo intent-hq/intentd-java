@@ -1914,6 +1914,7 @@ final class AgentBindings implements Bindings {
             case "edit" -> boundMutationEcho(noteEdit(a));
             case "editLines" -> boundMutationEcho(noteEditLines(a));
             case "updateMetadata" -> noteUpdateMetadata(a);
+            case "move" -> noteMove(a);
             case "saveAsset" -> saveAsset(a);
             case "readAsset" -> readAsset(a);
             case "delete" -> {
@@ -2037,6 +2038,7 @@ final class AgentBindings implements Bindings {
         out.put("id", note.get("id"));
         out.put("title", note.get("title"));
         out.put("tags", note.get("tags"));
+        out.put("parentId", note.get("parentId"));
         out.put("content", rendered.toString());
         out.put("rawContent", raw);
         out.put("totalLines", (long) total);
@@ -2068,6 +2070,10 @@ final class AgentBindings implements Bindings {
         List<String> tags = optVecStr(a, "tags");
         if (tags != null) {
             p.put("tags", new ArrayList<Object>(tags));
+        }
+        String parentId = optStr(a, "parentId");
+        if (parentId != null && !SkillService.rustTrim(parentId).isEmpty()) {
+            p.put("parentId", parentId);
         }
         String key = optStr(a, "idempotencyKey");
         p.put("idempotencyKey",
@@ -2249,6 +2255,21 @@ final class AgentBindings implements Bindings {
             p.put("tags", new ArrayList<Object>(tags));
         }
         return noteRpc("note.updateMetadata", p);
+    }
+
+    private Object noteMove(Map<?, ?> a) {
+        String id = reqStr(a, "id", "Note ID is required");
+        if (!a.containsKey("parentId")) {
+            throw new HostError("parentId is required (note ID or null)");
+        }
+        Object rawParent = a.get("parentId");
+        if (rawParent != null && (!(rawParent instanceof String s) || SkillService.rustTrim(s).isEmpty())) {
+            throw new HostError("parentId must be a non-empty note ID or null");
+        }
+        var p = wsParams();
+        p.put("noteId", id);
+        p.put("parentId", rawParent);
+        return noteRpc("note.move", p);
     }
 
     // ---- ws.task.* (bindings/task.rs) ------------------------------------------------------------

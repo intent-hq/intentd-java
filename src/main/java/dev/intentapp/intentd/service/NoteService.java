@@ -5,13 +5,17 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.AbstractMap.SimpleEntry;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -91,6 +95,7 @@ public final class NoteService {
         router.register("note.edit", (p, c) -> edit(p));
         router.register("note.editLines", (p, c) -> editLines(p));
         router.register("note.updateMetadata", (p, c) -> updateMetadata(p));
+        router.register("note.move", (p, c) -> moveNote(p));
         router.register("note.listTasks", (p, c) -> listTasks(p));
         router.register("note.subscribe", this::subscribe);
         router.register("note.unsubscribe", this::unsubscribe);
@@ -907,6 +912,144 @@ public final class NoteService {
         result.put("updatedAt", written.updatedAt());
         result.put("rev", written.rev());
         return result;
+    }
+
+    /**
+     * {@code note.move} (#4516): reparent a note under another same-workspace
+     * note (or top-level when {@code parentId} is null), validating acyclicity
+     * and task {@code dependsOn} ancestor/descendant invariants atomically.
+     */
+    private Map<String, Object> moveNote(Params p) {
+        String workspaceId = requireWorkspace(p);
+        String noteId = requireStr(p, "noteId");
+        if (!p.raw().containsKey("parentId")) {
+            throw RpcException.invalidParams("Missing required parameter: parentId");
+        }
+        Object rawParent = p.raw().get("parentId");
+        String targetParent;
+        if (rawParent == null) {
+            targetParent = null;
+        } else if (rawParent instanceof String s && !s.trim().isEmpty()) {
+            targetParent = s;
+        } else {
+            throw RpcException.invalidParams("parentId must be a non-empty note ID or null");
+        }
+        Long expected = lenientInt(p.raw().get("expectedVersion"));
+        record MoveOutcome(NoteRow row, String previousParentId, boolean changed) {}
+        MoveOutcome outcome = store.tx(
+                db -> {
+                    List<NoteRow> notes = store.listNotes(db, workspaceId);
+                    NoteRow cur = null;
+                    for (NoteRow n : notes) {
+                        if (noteId.equals(n.id())) {
+                            cur = n;
+                            break;
+                        }
+                    }
+                    if (cur == null) {
+                        throw RpcException.notFound("Note not found: " + noteId);
+                    }
+                    if (targetParent != null) {
+                        validateNoteMoveInvariants(noteId, targetParent, notes);
+                    }
+                    if (expected != null && expected != cur.rev()) {
+                        throw RpcException.conflict(toWire(cur));
+                    }
+                    String prevParent = cur.parentId();
+                    if (Objects.equals(prevParent, targetParent)) {
+                        return new MoveOutcome(cur, prevParent, false);
+                    }
+                    var next = new NoteRow(
+                            cur.id(),
+                            cur.workspaceId(),
+                            cur.title(),
+                            cur.content(),
+                            cur.contentType(),
+                            cur.tags(),
+                            cur.isPinned(),
+                            cur.isArchived(),
+                            cur.isDefault(),
+                            targetParent,
+                            cur.visibility(),
+                            cur.taskJson(),
+                            cur.rev() + 1,
+                            cur.createdAt(),
+                            Ids.now());
+                    store.updateNote(db, next);
+                    return new MoveOutcome(next, prevParent, true);
+                });
+        if (outcome.changed()) {
+            publishChange("note:updated", outcome.row(), "update");
+        }
+        var result = new LinkedHashMap<String, Object>();
+        result.put("ok", true);
+        result.put("noteId", outcome.row().id());
+        result.put("parentId", outcome.row().parentId());
+        result.put("previousParentId", outcome.previousParentId());
+        result.put("updatedAt", outcome.row().updatedAt());
+        result.put("rev", outcome.row().rev());
+        return result;
+    }
+
+    private static void validateNoteMoveInvariants(String noteId, String targetParent, List<NoteRow> notes) {
+        boolean foundTarget = false;
+        var parentOf = new HashMap<String, String>();
+        var childrenOf = new HashMap<String, List<String>>();
+        for (NoteRow n : notes) {
+            if (targetParent.equals(n.id())) {
+                foundTarget = true;
+            }
+            if (n.parentId() != null) {
+                parentOf.put(n.id(), n.parentId());
+                childrenOf.computeIfAbsent(n.parentId(), k -> new ArrayList<>()).add(n.id());
+            }
+        }
+        if (!foundTarget) {
+            throw RpcException.invalidParams("Parent note not found: " + targetParent);
+        }
+        Set<String> newAncestors = new HashSet<>();
+        String cur = targetParent;
+        while (cur != null && newAncestors.add(cur)) {
+            if (cur.equals(noteId)) {
+                throw RpcException.invalidParams("Cannot move note " + noteId + " under its own descendant " + targetParent + ": would create a cycle");
+            }
+            cur = parentOf.get(cur);
+        }
+        Set<String> movedSubtree = new HashSet<>();
+        var stack = new ArrayDeque<String>();
+        stack.push(noteId);
+        while (!stack.isEmpty()) {
+            String id = stack.pop();
+            if (movedSubtree.add(id)) {
+                var kids = childrenOf.get(id);
+                if (kids != null) {
+                    kids.forEach(stack::push);
+                }
+            }
+        }
+        for (NoteRow n : notes) {
+            if (n.taskJson() == null) {
+                continue;
+            }
+            TaskMeta task = TaskMeta.parse(n.taskJson());
+            if (task == null || task.dependsOn().isEmpty()) {
+                continue;
+            }
+            if (movedSubtree.contains(n.id())) {
+                for (String dep : task.dependsOn()) {
+                    if (newAncestors.contains(dep)) {
+                        throw RpcException.invalidParams("Cannot move note: task " + n.id() + " dependsOn new ancestor " + dep);
+                    }
+                }
+            }
+            if (newAncestors.contains(n.id())) {
+                for (String dep : task.dependsOn()) {
+                    if (movedSubtree.contains(dep)) {
+                        throw RpcException.invalidParams("Cannot move note: ancestor task " + n.id() + " dependsOn moved note " + dep);
+                    }
+                }
+            }
+        }
     }
 
     /**

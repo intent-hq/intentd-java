@@ -1616,6 +1616,11 @@
    "reason": "Updates note title and tags."
   },
   {
+   "method": "note.move",
+   "class": "mutation",
+   "reason": "Moves a note under a parent note or to the top level."
+  },
+  {
    "method": "pairing.getInfo",
    "class": "read",
    "reason": "Pairing info."
