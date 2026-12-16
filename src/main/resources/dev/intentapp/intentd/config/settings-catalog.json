@@ -1031,6 +1031,17 @@
   "proposable": true
  },
  {
+  "path": "agents.maxDelegationDepth",
+  "label": "Max delegation depth",
+  "description": "Maximum sub-agent delegation depth (0 disables sub-agent delegation, 1 allows children only, 2 allows grandchildren; range 0-10; applies live, no restart required)",
+  "category": "agents",
+  "type": "number",
+  "min": 0.0,
+  "max": 10.0,
+  "defaultValue": 2.0,
+  "proposable": true
+ },
+ {
   "path": "agents.idleReapMinutes",
   "label": "Idle reap minutes",
   "description": "Minutes before an idle agent is reaped (0 disables idle reaping)",
@@ -1342,6 +1353,16 @@
   "defaultValue": true,
   "proposable": true,
   "tokenImpact": "~170 tokens/session"
+ },
+ {
+  "path": "agentFeatures.crossWorkspaceSearch",
+  "label": "Cross-workspace search",
+  "description": "Allow agents to search and read notes and conversations across all workspaces (read-only), and hint them to look across workspaces for relevant information",
+  "category": "agentFeatures",
+  "type": "boolean",
+  "defaultValue": false,
+  "proposable": true,
+  "tokenImpact": "~100 tokens/session"
  },
  {
   "path": "prMonitor.maxPerAgent",

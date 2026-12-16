@@ -25,9 +25,15 @@ public final class CrossWorkspace {
     static final int NOTE_READ_BUDGET_BYTES = 480_000;
 
     private final Store store;
+    private final boolean allowAllWorkspaces;
 
     public CrossWorkspace(Store store) {
+        this(store, false);
+    }
+
+    public CrossWorkspace(Store store, boolean allowAllWorkspaces) {
         this.store = store;
+        this.allowAllWorkspaces = allowAllWorkspaces;
     }
 
     public void register(Router router) {
@@ -142,6 +148,9 @@ public final class CrossWorkspace {
         var t = wsRow(target);
         if (t == null) {
             throw RpcException.internal("Target workspace not found: " + target);
+        }
+        if (allowAllWorkspaces && !WorkspaceService.CHIEF_ID.equals(target) && !"Deleted".equals(t.get("status"))) {
+            return t;
         }
         boolean same = hasRepositoryIdentity(current) && shareRepository(current, t);
         if (!same && (areRelatives(current, t) || visibleSiblings(current, t))) {
@@ -463,11 +472,23 @@ public final class CrossWorkspace {
         return new Search(query, selector, includeRetired, limit);
     }
 
-    /** {@code cross_workspace_search_op}: the repository's sibling set. */
+    /**
+     * {@code cross_workspace_search_op}: the repository's sibling set (or all
+     * workspaces when {@code allowAllWorkspaces} is set).
+     */
     Map<String, Object> searchSiblings(String ws, Search search) {
         var current = wsRow(ws);
         if (current == null) {
             throw RpcException.internal("Current workspace not found");
+        }
+        if (allowAllWorkspaces) {
+            var candidates = new ArrayList<Map<String, Object>>();
+            for (var w : allRows(search.includeRetired())) {
+                if (!ws.equals(w.get("id")) && !"Deleted".equals(w.get("status"))) {
+                    candidates.add(w);
+                }
+            }
+            return searchWorkspaces(candidates, search, true);
         }
         if (!hasRepositoryIdentity(current)) {
             throw RpcException.internal("Current workspace is not associated with a repository");

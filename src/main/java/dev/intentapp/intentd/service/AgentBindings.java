@@ -595,8 +595,9 @@ final class AgentBindings implements Bindings {
         long depth = me != null && me.delegationDepth != null
                 ? me.delegationDepth
                 : 0;
-        if (depth >= AgentService.MAX_DELEGATION_DEPTH) {
-            throw new HostError("Cannot create sub-agent: maximum delegation depth (" + AgentService.MAX_DELEGATION_DEPTH + ") reached. You are at depth " + depth + ". Please complete this task directly instead of delegating further.");
+        long maxDepth = svc.maxDelegationDepth();
+        if (depth >= maxDepth) {
+            throw new HostError("Cannot create sub-agent: maximum delegation depth (" + maxDepth + ") reached. You are at depth " + depth + ". Please complete this task directly instead of delegating further.");
         }
         String taskNoteId = createStr(a, "taskNoteId");
         boolean background = !(a.get("isBackground") instanceof Boolean b) || b;
@@ -797,6 +798,14 @@ final class AgentBindings implements Bindings {
         return new CrossWorkspace(runtime.store).visibleSiblings(a, b);
     }
 
+    private boolean crossWorkspaceSearchEnabled() {
+        if (!Boolean.TRUE.equals(runtime.setting.apply("agentFeatures.crossWorkspaceSearch"))) {
+            return false;
+        }
+        var guests = runtime.store.tx(db -> runtime.store.rows(db, "SELECT 1 FROM workspace_member WHERE workspace_id = ? AND role <> 'owner' LIMIT 1", session.workspaceId));
+        return guests.isEmpty();
+    }
+
     /** {@code lineage_relative_op}. */
     private Map<String, Object> lineageTarget(String target, boolean allowSelf) {
         var current = wsRow(session.workspaceId);
@@ -808,7 +817,7 @@ final class AgentBindings implements Bindings {
         if (t == null) {
             throw new HostError(refusal);
         }
-        if (allowSelf && current.get("id").equals(t.get("id"))) {
+        if (allowSelf && (current.get("id").equals(t.get("id")) || crossWorkspaceSearchEnabled())) {
             return t;
         }
         if (!(areRelatives(current, t) || (allowSelf && visibleSiblings(current, t)))) {
@@ -839,7 +848,7 @@ final class AgentBindings implements Bindings {
             case "send" -> cwSend(a);
             case "search" -> {
                 try {
-                    var result = new CrossWorkspace(runtime.store).searchSiblings(session.workspaceId, CrossWorkspace.parseSearch(a));
+                    var result = new CrossWorkspace(runtime.store, crossWorkspaceSearchEnabled()).searchSiblings(session.workspaceId, CrossWorkspace.parseSearch(a));
                     insertWorkspaceLinks(result);
                     yield result;
                 } catch (RpcException e) {
@@ -875,7 +884,7 @@ final class AgentBindings implements Bindings {
         String target = reqStr(a, "targetWorkspaceId", "workspaceId is required");
         List<Map<String, Object>> rows;
         try {
-            rows = new CrossWorkspace(runtime.store).listNotes(session.workspaceId, target);
+            rows = new CrossWorkspace(runtime.store, crossWorkspaceSearchEnabled()).listNotes(session.workspaceId, target);
         } catch (RpcException e) {
             throw new HostError(errorText(e));
         }
@@ -899,7 +908,7 @@ final class AgentBindings implements Bindings {
         Long maxLines = optPositiveLine(a, "maxLines");
         Long startOffset = optPositiveLine(a, "startOffset");
         try {
-            return new CrossWorkspace(runtime.store).readNote(session.workspaceId, target, noteId, startLine, maxLines, startOffset);
+            return new CrossWorkspace(runtime.store, crossWorkspaceSearchEnabled()).readNote(session.workspaceId, target, noteId, startLine, maxLines, startOffset);
         } catch (RpcException e) {
             throw new HostError(errorText(e));
         }

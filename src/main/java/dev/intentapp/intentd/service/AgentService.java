@@ -375,6 +375,17 @@ public final class AgentService {
     // ---- agent.delegate (agent_ops.rs agent_delegate_op) -------------------------------------
 
     static final long MAX_DELEGATION_DEPTH = 2;
+    static final long MAX_DELEGATION_DEPTH_LIMIT = 10;
+
+    /** Live {@code agents.maxDelegationDepth} setting (0..=10, default 2). */
+    long maxDelegationDepth() {
+        Object raw = runtime.setting.apply("agents.maxDelegationDepth");
+        if (raw instanceof Number n) {
+            long v = n.longValue();
+            return Math.max(0L, Math.min(MAX_DELEGATION_DEPTH_LIMIT, v));
+        }
+        return MAX_DELEGATION_DEPTH;
+    }
 
     private static String firstNonEmpty(Object v) {
         if (!(v instanceof String s)) {
@@ -507,8 +518,9 @@ public final class AgentService {
         long parentDepth = parentRow != null && parentRow.get("delegation_depth") instanceof Number d
                 ? d.longValue()
                 : 0;
-        if (parent != null && parentDepth >= MAX_DELEGATION_DEPTH) {
-            throw RpcException.invalidParams("invalid params: Cannot delegate task: maximum delegation depth (" + MAX_DELEGATION_DEPTH + ") reached. You are at depth " + parentDepth + ". Please complete this task directly instead of delegating further.");
+        long maxDepth = maxDelegationDepth();
+        if (parent != null && parentDepth >= maxDepth) {
+            throw RpcException.invalidParams("invalid params: Cannot delegate task: maximum delegation depth (" + maxDepth + ") reached. You are at depth " + parentDepth + ". Please complete this task directly instead of delegating further.");
         }
         boolean parentDeleted = parentRow != null && "deleted".equals(parentRow.get("status"));
         if (parentRow != null && !parentDeleted) {
@@ -1545,8 +1557,9 @@ public final class AgentService {
                         : 0L;
             }
         }
-        if (parentDepth != null && parentDepth >= MAX_DELEGATION_DEPTH) {
-            throw RpcException.invalidParams("invalid params: agent.wakeOrCreate: delegation depth " + parentDepth + " exceeds MAX_DELEGATION_DEPTH (" + MAX_DELEGATION_DEPTH + ")");
+        long maxDepth = maxDelegationDepth();
+        if (parentDepth != null && parentDepth >= maxDepth) {
+            throw RpcException.invalidParams("invalid params: agent.wakeOrCreate: delegation depth " + parentDepth + " exceeds MAX_DELEGATION_DEPTH (" + maxDepth + ")");
         }
         boolean callerDeleted = callerRow != null && "deleted".equals(callerRow.get("status"));
         if (callerRow != null && !callerDeleted) {
