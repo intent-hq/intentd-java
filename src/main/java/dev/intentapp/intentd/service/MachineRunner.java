@@ -180,6 +180,12 @@ final class MachineRunner {
     /** The homes this machine holds, by homeId. */
     final Map<String, Hosted> homes = new ConcurrentHashMap<>();
 
+    /**
+     * #4510: home-sharing agents kept across plain stops so scriptStart
+     * resolves their home checkout.
+     */
+    final Map<String, String> agentHomes = new ConcurrentHashMap<>();
+
     /** The homes of the newest bound hello's {@code leaseHomes}. */
     private final Set<String> leaseHomes = ConcurrentHashMap.newKeySet();
 
@@ -712,6 +718,7 @@ final class MachineRunner {
                 }
             }
             homes.remove(homeId);
+            agentHomes.values().removeIf(homeId::equals);
             if (h.cache != null && h.checkout != null) {
                 try {
                     git(h.cache, "worktree", "remove", "--force", h.checkout.toString());
@@ -2763,6 +2770,7 @@ final class MachineRunner {
             a.owner = homeId;
             a.ownerIsHome = true;
             a.checkout = home.checkout;
+            agentHomes.put(agentId, homeId);
             Thread.ofVirtual()
                     .name("machine-launch-" + agentId)
                     .start(
@@ -5099,6 +5107,7 @@ final class MachineRunner {
             throw new IllegalArgumentException("node-link-protocol");
         }
         if (fin) {
+            agentHomes.remove(agentId);
             endSecrets(agentId);
             var gone = agents.get(agentId);
             if (gone != null) {
@@ -5350,6 +5359,15 @@ final class MachineRunner {
         String agentId = owner;
         var a = homeRun ? homes.get((String) f.get("homeId")) : agents.get(agentId);
         Path checkout = a == null ? null : a.checkout;
+        if (!homeRun && (checkout == null || !Files.isDirectory(checkout))) {
+            String mappedHome = agentHomes.get(agentId);
+            if (mappedHome != null) {
+                var h = homes.get(mappedHome);
+                if (h != null) {
+                    checkout = h.checkout;
+                }
+            }
+        }
         if (checkout == null || !Files.isDirectory(checkout)) {
             scriptRefused(l, agentId, scriptId, spawnId,
                     homeRun ? "node-script-agent-unknown: the home has no checkout on this machine" : "node-script-agent-unknown: the agent has no checkout on this machine");
