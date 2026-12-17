@@ -201,6 +201,9 @@ final class AgentBindings implements Bindings {
             return res;
         }
         Map<String, Object> d0 = (Map<String, Object>) d0Raw;
+        if (Boolean.TRUE.equals(d0.get("unchanged"))) {
+            return res;
+        }
         Object mimeObj = d0.get("mimeType");
         if (!("image/jpeg".equals(mimeObj) || "image/png".equals(mimeObj))) {
             return res;

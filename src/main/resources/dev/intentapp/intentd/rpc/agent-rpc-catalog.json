@@ -631,6 +631,11 @@
    "reason": "Desktop control state."
   },
   {
+   "method": "desktop.pushFrame",
+   "class": "mutation",
+   "reason": "Pushes a live desktop frame into volatile session cache."
+  },
+  {
    "method": "desktop.respondPermission",
    "class": "mutation",
    "reason": "Answers a desktop-control consent prompt."
@@ -2762,6 +2767,7 @@
   "browser.upsertTab": "Owner browser surface; agents use ws.browser.",
   "cloudMachines.configure": "Stores a provider API key.",
   "desktop.getState": "Owner desktop-control surface; agents use ws.desktop.",
+  "desktop.pushFrame": "Owner desktop-control surface; agents use ws.desktop.",
   "desktop.respondPermission": "Answers a desktop-control consent prompt.",
   "desktop.revoke": "Owner desktop-control surface; agents use ws.desktop.",
   "desktop.setPermission": "Grants desktop-control consent.",

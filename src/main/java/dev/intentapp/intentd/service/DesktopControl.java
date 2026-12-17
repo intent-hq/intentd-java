@@ -55,6 +55,9 @@ public final class DesktopControl {
     static final String RELEASE_HINT = "You are controlling the workspace primary desktop. Call ws.desktop.endControl() as soon as your desktop work is finished.";
     static final String PENDING_HINT = "End this turn and wait for the desktop control permission outcome.";
     static final String STOP_HINT = "Desktop control permission was rescinded by the user. Respect the interruption; do not automatically restart or retry desktop control.";
+    private static final int MAX_PUSHED_FRAME_DATA_BYTES = 524_288;
+    private static final int MAX_PUSHED_FRAME_JSON_BYTES = 700_000;
+    private static final long DEFAULT_STREAM_MAX_AGE_MS = 500L;
     private static final List<String> REASONS = List.of(
             "user_stop",
             "screen_locked",
@@ -84,6 +87,8 @@ public final class DesktopControl {
         DesktopConn conn;
         String computerId = "";
         String computerName = "";
+        boolean frameDiff;
+        boolean frameStream;
 
         Binding copy() {
             var b = new Binding();
@@ -93,6 +98,8 @@ public final class DesktopControl {
             b.conn = conn;
             b.computerId = computerId;
             b.computerName = computerName;
+            b.frameDiff = frameDiff;
+            b.frameStream = frameStream;
             return b;
         }
 
@@ -153,6 +160,7 @@ public final class DesktopControl {
         // Active
         String sessionId;
         long sequence;
+        long lastMutatingSequence;
 
         boolean pending() {
             return requestId != null;
@@ -172,6 +180,7 @@ public final class DesktopControl {
             l.claimGeneration = claimGeneration;
             l.sessionId = sessionId;
             l.sequence = sequence;
+            l.lastMutatingSequence = lastMutatingSequence;
             return l;
         }
 
@@ -226,7 +235,19 @@ public final class DesktopControl {
         return m;
     }
 
+    private record CachedStreamFrame(
+            String sessionId,
+            long afterSequence,
+            String layoutId,
+            String displayId,
+            String frameId,
+            long receivedNanos,
+            Map<String, Object> result) {}
+
     private final Map<String, Live> live = new HashMap<>();
+    private final Map<String, CachedStreamFrame> frameCache = new HashMap<>();
+    private final Map<String, String> lastObservedFrame = new HashMap<>();
+    private final Map<String, String> singleDisplayLayout = new HashMap<>();
     private final Map<String, List<Binding>> candidates = new HashMap<>();
     private final Map<String, List<Binding>> originalCandidates = new HashMap<>();
     private final Map<String, String> generations = new HashMap<>();
@@ -352,12 +373,19 @@ public final class DesktopControl {
         }
     }
 
+    private void clearFrameCacheLocked(String agent) {
+        frameCache.remove(agent);
+        lastObservedFrame.remove(agent);
+        singleDisplayLayout.remove(agent);
+    }
+
     private void put(Live l) {
         if (!l.pending()) {
             assignmentChanged(l.binding.workspaceId);
         }
         synchronized (live) {
             live.put(l.binding.agentId, l.copy());
+            clearFrameCacheLocked(l.binding.agentId);
         }
     }
 
@@ -365,6 +393,7 @@ public final class DesktopControl {
         Live l;
         synchronized (live) {
             l = live.remove(agent);
+            clearFrameCacheLocked(agent);
         }
         if (l != null && !l.pending()) {
             assignmentChanged(l.binding.workspaceId);
@@ -513,6 +542,10 @@ public final class DesktopControl {
         }
         b.computerId = string(prepared, "computerId");
         b.computerName = string(prepared, "computerName");
+        if (p.get("capabilities") instanceof Map<?, ?> caps) {
+            b.frameDiff = Boolean.TRUE.equals(caps.get("frameDiff"));
+            b.frameStream = Boolean.TRUE.equals(caps.get("frameStream"));
+        }
         validate(b);
         return b;
     }
@@ -577,8 +610,19 @@ public final class DesktopControl {
                 }
                 yield List.of();
             }
-            case "screenshot" -> List.of("displayId", "layoutId", "maxEdge", "format", "quality", "inline",
-                    "saveAsset", "cropWindowId", "region");
+            case "screenshot" -> List.of(
+                    "displayId",
+                    "layoutId",
+                    "maxEdge",
+                    "format",
+                    "quality",
+                    "inline",
+                    "saveAsset",
+                    "cropWindowId",
+                    "region",
+                    "diffFrom",
+                    "diffMode",
+                    "maxAgeMs");
             case "move" -> List.of("displayId", "layoutId", "x", "y", "windowId", "imageWidth",
                     "imageHeight", "cropOffset", "cropWidth", "cropHeight");
             case "click" -> List.of(
@@ -690,6 +734,15 @@ public final class DesktopControl {
                             || !pos.test(map.get("height"))) {
                         throw invalid;
                     }
+                }
+                if (object.containsKey("diffFrom") && !(object.get("diffFrom") instanceof String s && !s.isEmpty() && s.length() <= 128)) {
+                    throw invalid;
+                }
+                if (object.containsKey("diffMode") && !("auto".equals(object.get("diffMode")) || "crop".equals(object.get("diffMode")) || "skip".equals(object.get("diffMode")))) {
+                    throw invalid;
+                }
+                if (object.containsKey("maxAgeMs") && !(object.get("maxAgeMs") instanceof Long l && l >= 0 && l <= 10_000)) {
+                    throw invalid;
                 }
             }
             case "click" -> {
@@ -1013,6 +1066,9 @@ public final class DesktopControl {
         params.put("agentName", b.agentName);
         params.put("leaseMs", 15000L);
         params.put("stopReportToken", token);
+        if (b.frameStream) {
+            params.put("frameStream", true);
+        }
         Failure failure = null;
         try {
             Object ready = reverse(b, params);
@@ -1090,7 +1146,7 @@ public final class DesktopControl {
     }
 
     /** {@code reserve_command}: the next sequence of the current session. */
-    private long reserve(Live observed) {
+    private long reserve(Live observed, boolean mutating) {
         Failure inactive = error("desktop-not-active", "Desktop control is not active");
         if (observed.pending()) {
             throw inactive;
@@ -1110,8 +1166,157 @@ public final class DesktopControl {
                 throw error("desktop-stale-command", "Desktop sequence exhausted; end control");
             }
             current.sequence++;
+            if (mutating) {
+                current.lastMutatingSequence = current.sequence;
+            }
             return current.sequence;
         }
+    }
+
+    private long activeLastMutatingSequence(Live observed) {
+        Failure inactive = error("desktop-not-active", "Desktop control is not active");
+        if (observed.pending()) {
+            throw inactive;
+        }
+        synchronized (live) {
+            if (revoked.contains(observed.sessionId)) {
+                throw inactive;
+            }
+            Live current = live.get(observed.binding.agentId);
+            if (current == null
+                    || !current.binding.conn.equals(observed.binding.conn)
+                    || current.pending()
+                    || !current.sessionId.equals(observed.sessionId)) {
+                throw inactive;
+            }
+            return current.lastMutatingSequence;
+        }
+    }
+
+    private static boolean usesFrameDiff(Map<?, ?> obj) {
+        return obj.containsKey("diffFrom") || obj.containsKey("diffMode");
+    }
+
+    private static boolean actionUsesFrameDiff(Map<String, Object> action) {
+        Object kind = action.get("kind");
+        if ("screenshot".equals(kind)) {
+            return usesFrameDiff(action);
+        }
+        if ("batch".equals(kind)) {
+            if (action.get("captureOptions") instanceof Map<?, ?> opts && usesFrameDiff(opts)) {
+                return true;
+            }
+            if (action.get("steps") instanceof List<?> steps) {
+                for (Object step : steps) {
+                    if (step instanceof Map<?, ?> sm && "screenshot".equals(sm.get("kind")) && usesFrameDiff(sm)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void rewriteShotOpts(Map<String, Object> obj, String observedFrame) {
+        obj.remove("maxAgeMs");
+        if (observedFrame != null && "latest".equals(obj.get("diffFrom"))) {
+            obj.put("diffFrom", observedFrame);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> tryServeCachedScreenshot(Live l, String agent, Map<String, Object> action) {
+        long lastMutating = activeLastMutatingSequence(l);
+        long maxAgeMs = action.get("maxAgeMs") instanceof Long m ? m : DEFAULT_STREAM_MAX_AGE_MS;
+        if (maxAgeMs == 0) {
+            return null;
+        }
+        boolean defaultProfile = !Boolean.TRUE.equals(action.get("saveAsset"))
+                && !Boolean.FALSE.equals(action.get("inline"))
+                && (!action.containsKey("format") || "jpeg".equals(action.get("format")))
+                && !action.containsKey("cropWindowId")
+                && !action.containsKey("region")
+                && (!action.containsKey("maxEdge") || Long.valueOf(1280L).equals(action.get("maxEdge")))
+                && (!action.containsKey("quality") || Long.valueOf(78L).equals(action.get("quality")));
+        if (!defaultProfile) {
+            return null;
+        }
+        CachedStreamFrame cached;
+        String singleLayout;
+        String observed;
+        synchronized (live) {
+            cached = frameCache.get(agent);
+            singleLayout = singleDisplayLayout.get(agent);
+            observed = lastObservedFrame.get(agent);
+        }
+        if (cached == null
+                || !cached.sessionId().equals(l.sessionId)
+                || cached.afterSequence() < lastMutating
+                || System.nanoTime() - cached.receivedNanos() > TimeUnit.MILLISECONDS.toNanos(maxAgeMs)) {
+            return null;
+        }
+        if (action.get("layoutId") instanceof String reqLayout && !reqLayout.equals(cached.layoutId())) {
+            return null;
+        }
+        if (action.get("displayId") instanceof String reqDisplay) {
+            if (!reqDisplay.equals(cached.displayId())) {
+                return null;
+            }
+        } else if (!cached.layoutId().equals(singleLayout)) {
+            return null;
+        }
+        if (action.get("diffFrom") instanceof String reqBase) {
+            String effectiveBase = "latest".equals(reqBase) ? observed : reqBase;
+            if (effectiveBase != null && effectiveBase.equals(cached.frameId())) {
+                var out = (Map<String, Object>) Json.parse(Json.write(cached.result()));
+                if (out.get("displays") instanceof List<?> dl && !dl.isEmpty() && dl.getFirst() instanceof Map<?, ?> rawD) {
+                    var dobj = (Map<String, Object>) rawD;
+                    for (String k : List.of(
+                            "data",
+                            "mimeType",
+                            "assetId",
+                            "url",
+                            "imageWidth",
+                            "imageHeight",
+                            "cropOffset",
+                            "cropWidth",
+                            "cropHeight",
+                            "changedRect",
+                            "changedRatio",
+                            "diffFallback")) {
+                        dobj.remove(k);
+                    }
+                    dobj.put("unchanged", true);
+                    dobj.put("diffOf", effectiveBase);
+                    dobj.put("changedRatio", 0.0);
+                }
+                out.put("telemetry", Map.of("totalMs", 0L, "validateMs", 0L, "rpcMs", 0L));
+                return out;
+            }
+            return null;
+        }
+        boolean isFullImage = cached.result().get("displays") instanceof List<?> dl
+                && !dl.isEmpty()
+                && dl.getFirst() instanceof Map<?, ?> d0
+                && d0.containsKey("data")
+                && !d0.containsKey("cropOffset");
+        if (!isFullImage) {
+            return null;
+        }
+        if (cached.frameId() != null && !cached.frameId().isEmpty()) {
+            synchronized (live) {
+                lastObservedFrame.put(agent, cached.frameId());
+            }
+        }
+        var out = (Map<String, Object>) Json.parse(Json.write(cached.result()));
+        if (out.get("displays") instanceof List<?> dl && !dl.isEmpty() && dl.getFirst() instanceof Map<?, ?> rawD) {
+            var dobj = (Map<String, Object>) rawD;
+            dobj.remove("changedRect");
+            dobj.remove("changedRatio");
+        }
+        out.put("telemetry", Map.of("totalMs", 0L, "validateMs", 0L, "rpcMs", 0L));
+        return out;
     }
 
     private boolean activeSession(String agent, String sessionId) {
@@ -1119,13 +1324,43 @@ public final class DesktopControl {
         return l != null && !l.pending() && l.sessionId.equals(sessionId);
     }
 
+    @SuppressWarnings("unchecked")
     private Object action(String agent, Map<String, Object> action) {
         Live l = get(agent);
         if (l == null) {
             throw error("desktop-not-active", "Desktop control is not active");
         }
         validate(l.binding);
-        long sequence = reserve(l);
+        if (!l.binding.frameDiff && actionUsesFrameDiff(action)) {
+            throw error("desktop-unsupported", "Diff-only screenshots are unavailable on this client");
+        }
+        if ("screenshot".equals(action.get("kind")) && l.binding.frameStream) {
+            var cached = tryServeCachedScreenshot(l, agent, action);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        String observedForDiff;
+        synchronized (live) {
+            observedForDiff = lastObservedFrame.get(agent);
+        }
+        if ("screenshot".equals(action.get("kind"))) {
+            rewriteShotOpts(action, observedForDiff);
+        } else if ("batch".equals(action.get("kind"))) {
+            if (action.get("captureOptions") instanceof Map<?, ?> opts) {
+                rewriteShotOpts((Map<String, Object>) opts, observedForDiff);
+            }
+            if (action.get("steps") instanceof List<?> steps) {
+                for (Object step : steps) {
+                    if (step instanceof Map<?, ?> sm && "screenshot".equals(sm.get("kind"))) {
+                        rewriteShotOpts((Map<String, Object>) sm, observedForDiff);
+                    }
+                }
+            }
+        }
+        boolean isBatch = "batch".equals(action.get("kind"));
+        boolean isMutating = !List.of("listDisplay", "screenshot", "uiTree").contains(String.valueOf(action.get("kind")));
+        long sequence = reserve(l, isMutating);
         String sessionId = l.sessionId;
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         String commandId = id();
@@ -1206,6 +1441,37 @@ public final class DesktopControl {
             e.execution = "unknown";
             throw e;
         }
+        if (result instanceof Map<?, ?> resMap) {
+            if ("listDisplay".equals(action.get("kind"))) {
+                String singleLayout = resMap.get("displays") instanceof List<?> dl && dl.size() == 1 && resMap.get("layoutId") instanceof String lid
+                        ? lid
+                        : null;
+                synchronized (live) {
+                    if (singleLayout != null) {
+                        singleDisplayLayout.put(agent, singleLayout);
+                    } else {
+                        singleDisplayLayout.remove(agent);
+                    }
+                }
+            } else if ("screenshot".equals(action.get("kind")) && !action.containsKey("displayId") && resMap.get("layoutId") instanceof String lid) {
+                synchronized (live) {
+                    singleDisplayLayout.put(agent, lid);
+                }
+            }
+            Object shotObj = isBatch
+                    ? resMap.get("screenshot")
+                    : ("screenshot".equals(action.get("kind")) ? resMap : null);
+            if (shotObj instanceof Map<?, ?> shotMap
+                    && shotMap.get("displays") instanceof List<?> dl
+                    && !dl.isEmpty()
+                    && dl.getFirst() instanceof Map<?, ?> d0
+                    && d0.get("frameId") instanceof String fid
+                    && !fid.isEmpty()) {
+                synchronized (live) {
+                    lastObservedFrame.put(agent, fid);
+                }
+            }
+        }
         return result;
     }
 
@@ -1278,6 +1544,7 @@ public final class DesktopControl {
                 return endResult(false, false);
             }
             live.remove(l.binding.agentId);
+            clearFrameCacheLocked(l.binding.agentId);
         }
         if (!l.pending()) {
             assignmentChanged(l.binding.workspaceId);
@@ -1322,10 +1589,10 @@ public final class DesktopControl {
 
     /**
      * Registers {@code desktop.getState / setPermission / respondPermission /
-     * revoke}.
+     * revoke / pushFrame}.
      */
     public void register(Router router) {
-        for (String m : List.of("getState", "setPermission", "respondPermission", "revoke")) {
+        for (String m : List.of("getState", "setPermission", "respondPermission", "revoke", "pushFrame")) {
             router.register("desktop." + m, (p, c) -> clientCall(m, p, c));
         }
     }
@@ -1353,6 +1620,7 @@ public final class DesktopControl {
             case "setPermission" -> List.of("workspaceId", "agentId", "computerId", "allowed");
             case "respondPermission" -> List.of("workspaceId", "requestId", "decision");
             case "revoke" -> List.of("workspaceId", "sessionId", "reason", "stopReport");
+            case "pushFrame" -> List.of("workspaceId", "sessionId", "frame");
             default -> throw error("invalid-params", "Unknown desktop control method");
         };
         if (!allowed.containsAll(args.keySet())) {
@@ -1360,6 +1628,9 @@ public final class DesktopControl {
         }
         if (method.equals("revoke")) {
             return revoke(workspace, args, conn);
+        }
+        if (method.equals("pushFrame")) {
+            return pushFrame(workspace, args, conn);
         }
         Target target = driving(workspace);
         boolean unassigned = target.kind().equals("Default");
@@ -1632,6 +1903,7 @@ public final class DesktopControl {
             active = l != null && !l.pending() && l.sessionId.equals(session);
             if (active) {
                 live.remove(binding.agentId);
+                clearFrameCacheLocked(binding.agentId);
             }
         }
         Live now = get(binding.agentId);
@@ -1681,6 +1953,81 @@ public final class DesktopControl {
         out.put("revoked", active && changedRecord);
         out.put("reported", report != null && changedRecord);
         return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> pushFrame(String workspace, Map<String, Object> args, DesktopConn conn) {
+        String session = string(args, "sessionId");
+        if (!(args.get("frame") instanceof Map<?, ?> rawFrame)) {
+            throw error("invalid-params", "Invalid desktop frame");
+        }
+        var frameObj = new LinkedHashMap<String, Object>();
+        rawFrame.forEach((k, v) -> frameObj.put(String.valueOf(k), v));
+        Object seqObj = frameObj.remove("afterSequence");
+        if (!(seqObj instanceof Long afterSequence) || afterSequence < 0) {
+            throw error("invalid-params", "Missing afterSequence");
+        }
+        Live observed = null;
+        synchronized (live) {
+            for (Live l : live.values()) {
+                if (workspace.equals(l.binding.workspaceId) && !l.pending() && session.equals(l.sessionId)) {
+                    observed = l.copy();
+                    break;
+                }
+            }
+        }
+        if (observed == null || !observed.binding.conn.equals(conn) || !observed.binding.frameStream) {
+            return Map.of("accepted", false);
+        }
+        try {
+            validate(observed.binding);
+        } catch (Failure e) {
+            return Map.of("accepted", false);
+        }
+        if (Json.write(frameObj).getBytes(StandardCharsets.UTF_8).length > MAX_PUSHED_FRAME_JSON_BYTES) {
+            throw error("invalid-params", "Desktop frame exceeds size limit");
+        }
+        if (!(frameObj.get("displays") instanceof List<?> displays) || displays.isEmpty() || !(displays.getFirst() instanceof Map<?, ?> firstDisplay)) {
+            throw error("invalid-params", "Invalid desktop frame");
+        }
+        if (Boolean.TRUE.equals(firstDisplay.get("unchanged")) || firstDisplay.containsKey("cropOffset") || !"image/jpeg".equals(firstDisplay.get("mimeType"))) {
+            throw error("invalid-params", "Streamed desktop frames must be full uncropped JPEG images");
+        }
+        if (!(firstDisplay.get("data") instanceof String dataStr)) {
+            throw error("invalid-params", "Desktop frame missing image data");
+        }
+        if (dataStr.isEmpty() || dataStr.length() > MAX_PUSHED_FRAME_DATA_BYTES) {
+            throw error("invalid-params", "Desktop frame image exceeds 512 KiB limit");
+        }
+        var dummyAction = new LinkedHashMap<String, Object>();
+        dummyAction.put("kind", "screenshot");
+        dummyAction.put("inline", true);
+        dummyAction.put("saveAsset", false);
+        try {
+            validateResult(frameObj, dummyAction, workspace);
+        } catch (Failure e) {
+            throw error("invalid-params", "Invalid desktop frame");
+        }
+        String layoutId = frameObj.get("layoutId") instanceof String s ? s : "";
+        String displayId = firstDisplay.get("displayId") instanceof String s ? s : "";
+        String frameId = firstDisplay.get("frameId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        var cached = new CachedStreamFrame(session, afterSequence, layoutId, displayId, frameId,
+                System.nanoTime(), frameObj);
+        boolean accepted;
+        synchronized (live) {
+            Live current = live.get(observed.binding.agentId);
+            accepted = !revoked.contains(session)
+                       && current != null
+                       && !current.pending()
+                       && session.equals(current.sessionId)
+                       && current.binding.conn.equals(observed.binding.conn);
+            if (accepted) {
+                frameCache.put(observed.binding.agentId, cached);
+            }
+        }
+        return Map.of("accepted", accepted);
     }
 
     /** {@code uuid::Uuid::parse_str}: hyphenated, simple, braced or urn forms. */
@@ -2033,9 +2380,32 @@ public final class DesktopControl {
             throw invalidResult();
         }
         var ids = new HashSet<Object>();
+        var allowedDisplay = screenshot ? Set.of(
+                "displayId",
+                "width",
+                "height",
+                "originX",
+                "originY",
+                "scaleFactor",
+                "mimeType",
+                "assetId",
+                "url",
+                "data",
+                "imageWidth",
+                "imageHeight",
+                "cropOffset",
+                "cropWidth",
+                "cropHeight",
+                "frameId",
+                "unchanged",
+                "diffOf",
+                "changedRect",
+                "changedRatio",
+                "diffFallback")
+                : Set.of("displayId", "width", "height", "originX", "originY", "scaleFactor");
         for (Object d : displays) {
             if (!(d instanceof Map<?, ?> m)
-                    || m.size() != (screenshot ? 9 : 6)
+                    || !allowedDisplay.containsAll(m.keySet())
                     || !nonEmpty(m, "displayId")
                     || !ids.add(m.get("displayId"))) {
                 throw invalidResult();
@@ -2055,7 +2425,68 @@ public final class DesktopControl {
                 throw invalidResult();
             }
             if (screenshot) {
-                if (!"image/png".equals(m.get("mimeType")) || !nonEmpty(m, "assetId") || !("workspace-asset://" + workspace + "/" + m.get("assetId")).equals(m.get("url"))) {
+                boolean unchanged = false;
+                if (m.containsKey("unchanged")) {
+                    if (!(m.get("unchanged") instanceof Boolean u)) {
+                        throw invalidResult();
+                    }
+                    unchanged = u;
+                }
+                if (m.containsKey("frameId") && !nonEmpty(m, "frameId")
+                        || m.containsKey("diffOf") && !nonEmpty(m, "diffOf")) {
+                    throw invalidResult();
+                }
+                if (m.containsKey("changedRatio") && !(m.get("changedRatio") instanceof Number cr
+                        && Double.isFinite(cr.doubleValue())
+                        && cr.doubleValue() >= 0.0
+                        && cr.doubleValue() <= 1.0)) {
+                    throw invalidResult();
+                }
+                if (m.containsKey("diffFallback") && !("full".equals(m.get("diffFallback")) || "stale_base".equals(m.get("diffFallback")) || "area_threshold".equals(m.get("diffFallback")))) {
+                    throw invalidResult();
+                }
+                boolean hasAsset = m.containsKey("assetId") || m.containsKey("url");
+                boolean hasData = m.containsKey("data");
+                if (unchanged) {
+                    if (hasAsset || hasData || m.containsKey("mimeType")) {
+                        throw invalidResult();
+                    }
+                } else {
+                    if (!("image/png".equals(m.get("mimeType")) || "image/jpeg".equals(m.get("mimeType"))) || (!hasAsset && !hasData)) {
+                        throw invalidResult();
+                    }
+                }
+                if (m.containsKey("changedRect")) {
+                    if (!(m.get("changedRect") instanceof Map<?, ?> rmap) || rmap.size() != 4) {
+                        throw invalidResult();
+                    }
+                    Long dw = integer(m.get("width"));
+                    Long dh = integer(m.get("height"));
+                    Long rx = integer(rmap.get("x"));
+                    Long ry = integer(rmap.get("y"));
+                    Long rw = integer(rmap.get("width"));
+                    Long rh = integer(rmap.get("height"));
+                    if (dw == null
+                            || dh == null
+                            || rx == null
+                            || ry == null
+                            || rw == null
+                            || rh == null
+                            || rx < 0
+                            || ry < 0
+                            || rw <= 0
+                            || rh <= 0
+                            || saturatingAdd(rx, rw) > dw
+                            || saturatingAdd(ry, rh) > dh) {
+                        throw invalidResult();
+                    }
+                }
+                if (hasAsset) {
+                    if (!nonEmpty(m, "assetId") || !("workspace-asset://" + workspace + "/" + m.get("assetId")).equals(m.get("url"))) {
+                        throw invalidResult();
+                    }
+                }
+                if (hasData && !nonEmpty(m, "data")) {
                     throw invalidResult();
                 }
             }
