@@ -688,6 +688,15 @@ public final class Clients {
             if (e.identity.name() != null) {
                 out.put("name", e.identity.name());
             }
+            if (e.identity.hostname() != null) {
+                out.put("hostname", e.identity.hostname());
+            }
+            if (e.identity.prettyHostname() != null) {
+                out.put("prettyHostname", e.identity.prettyHostname());
+            }
+            if (e.identity.deviceKind() != null) {
+                out.put("deviceKind", e.identity.deviceKind());
+            }
             return out;
         }
     }

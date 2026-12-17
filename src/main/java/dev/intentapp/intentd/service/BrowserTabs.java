@@ -1158,6 +1158,16 @@ public final class BrowserTabs {
         } catch (DispatchError e) {
             resolved = null;
         }
+        if (resolved != null
+                && resolved.get("hostname") == null
+                && resolved.get("prettyHostname") == null
+                && resolved.get("deviceKind") == null
+                && resolved.get("clientId") instanceof String resolvedId) {
+            var persisted = persistedClientIdentity(resolvedId);
+            if (persisted != null) {
+                copyHostFields(persisted, resolved);
+            }
+        }
         String focused = target.kind().equals("Preferred") && resolved != null && target.preferred().contains(resolved.get("clientId"))
                 ? (String) resolved.get("clientId")
                 : null;
@@ -1165,6 +1175,7 @@ public final class BrowserTabs {
         if (target.kind().equals("Pinned")) {
             out.put("clientId", target.clientId());
             out.put("source", "workspace");
+            insertClientIdentity(out, resolved, target.clientId());
         } else {
             out.put("source", "default");
         }
@@ -1174,9 +1185,62 @@ public final class BrowserTabs {
             var t = new LinkedHashMap<String, Object>();
             t.put("clientId", routed);
             t.put("via", route[1]);
+            insertClientIdentity(t, resolved, routed);
             out.put("target", t);
         }
         return out;
+    }
+
+    private void insertClientIdentity(Map<String, Object> dst, Map<String, Object> resolved, String clientId) {
+        if (resolved != null && clientId.equals(resolved.get("clientId"))) {
+            copyIdentityFields(resolved, dst);
+            return;
+        }
+        var persisted = persistedClientIdentity(clientId);
+        if (persisted != null) {
+            copyIdentityFields(persisted, dst);
+        }
+    }
+
+    private Map<String, Object> persistedClientIdentity(String clientId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT name, hostname, pretty_hostname, device_kind FROM client WHERE id = ?", clientId));
+        if (rows.isEmpty()) {
+            return null;
+        }
+        var r = rows.getFirst();
+        var m = new LinkedHashMap<String, Object>();
+        if (r.get("name") instanceof String s) {
+            m.put("name", s);
+        }
+        if (r.get("hostname") instanceof String s) {
+            m.put("hostname", s);
+        }
+        if (r.get("pretty_hostname") instanceof String s) {
+            m.put("prettyHostname", s);
+        }
+        if (r.get("device_kind") instanceof String s) {
+            m.put("deviceKind", s);
+        }
+        return m;
+    }
+
+    private static void copyIdentityFields(Map<String, Object> src, Map<String, Object> dst) {
+        if (src.get("name") instanceof String s) {
+            dst.put("name", s);
+        }
+        copyHostFields(src, dst);
+    }
+
+    private static void copyHostFields(Map<String, Object> src, Map<String, Object> dst) {
+        if (src.get("hostname") instanceof String s) {
+            dst.put("hostname", s);
+        }
+        if (src.get("prettyHostname") instanceof String s) {
+            dst.put("prettyHostname", s);
+        }
+        if (src.get("deviceKind") instanceof String s) {
+            dst.put("deviceKind", s);
+        }
     }
 
     private Map<String, Object> setBrowserClient(Params p) {
