@@ -372,6 +372,15 @@ public final class WorkspaceApiDocs {
         return out.toString();
     }
 
+    private static boolean docLineMatchesGate(String line, String gate) {
+        if (gate.endsWith(".")) {
+            return line.startsWith(gate);
+        }
+        return line.startsWith(gate)
+                && line.length() > gate.length()
+                && (line.charAt(gate.length()) == '(' || line.charAt(gate.length()) == ' ');
+    }
+
     /** {@code workspace_api_description}. */
     public static String description(boolean isChief, Features f) {
         String base = isChief ? s("tools.WORKSPACE_API_DESCRIPTION_CHIEF") : s("tools.WORKSPACE_API_DESCRIPTION");
@@ -380,7 +389,7 @@ public final class WorkspaceApiDocs {
             return base;
         }
         String out = pruneDocLines(base,
-                line -> gated.stream().anyMatch(g -> line.startsWith(g[0])));
+                line -> gated.stream().anyMatch(g -> docLineMatchesGate(line, g[0])));
         if (!f.attentionRequests()) {
             out = replacen(out, s("tools.REPORT_TO_PARENT_ATTENTION_XREF"), "");
         }

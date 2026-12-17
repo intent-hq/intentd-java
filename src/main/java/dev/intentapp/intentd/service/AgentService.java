@@ -1856,6 +1856,68 @@ public final class AgentService {
         return endResult(delete, target, ended, failed);
     }
 
+    Map<String, Object> retireChild(String caller, String target, String reason) {
+        if (caller.equals(target)) {
+            throw RpcException.invalidParams("invalid params: cannot retireChild yourself: ws.agent.retireChild acts on your sub-agents; use ws.agent.retire(reason?) to retire yourself");
+        }
+        var s = load(target);
+        if (s == null) {
+            throw RpcException.notFound("not found: agent session " + target);
+        }
+        if (!isAncestor(caller, s)) {
+            throw RpcException.invalidParams("invalid params: cannot retireChild " + target + ": it is not one of your sub-agents. You can retireChild only agents you created (and their sub-agents).");
+        }
+        var subtree = new ArrayList<Session>();
+        subtree.add(s);
+        subtree.addAll(descendants(target));
+        var active = new ArrayList<String>();
+        for (var member : subtree) {
+            if (member.retiredAt != null) {
+                continue;
+            }
+            boolean runningTurn = "running".equals(member.status) || "starting".equals(member.status);
+            boolean queued = !Set.of("complete", "completed", "cancelled", "deleted").contains(member.status) && !store.tx(db -> store.rows(db, "SELECT 1 FROM agent_message_queue WHERE agent_id = ? LIMIT 1", member.id)).isEmpty();
+            if (runningTurn || queued) {
+                active.add(member.id);
+            }
+        }
+        if (!active.isEmpty()) {
+            throw RpcException.invalidParams("cannot retireChild "
+                    + target
+                    + ": "
+                    + active.size()
+                    + " agent(s) still running a turn: "
+                    + String.join(", ", active)
+                    + ". Wait for them to finish, or use ws.agent.stop(\""
+                    + target
+                    + "\", { reason? }) to force-stop and retire a running sub-agent.");
+        }
+        if (s.retiredAt != null) {
+            var res = new LinkedHashMap<String, Object>();
+            res.put("success", true);
+            res.put("retiredAt", s.retiredAt);
+            res.put("alreadyRetired", true);
+            return res;
+        }
+        String why = reason != null ? reason : "retired by parent agent " + caller;
+        var children = new ArrayList<>(descendants(target));
+        Collections.reverse(children);
+        for (var child : children) {
+            if (child.retiredAt == null) {
+                var rp = new LinkedHashMap<String, Object>();
+                rp.put("agentId", child.id);
+                rp.put("workspaceId", child.workspaceId);
+                rp.put("reason", why);
+                retire(rp);
+            }
+        }
+        var tp = new LinkedHashMap<String, Object>();
+        tp.put("agentId", target);
+        tp.put("workspaceId", s.workspaceId);
+        tp.put("reason", why);
+        return retire(tp);
+    }
+
     private static Map<String, Object> endResult(boolean delete, String target, List<Object> ended,
             List<Object> failed) {
         var out = new LinkedHashMap<String, Object>();

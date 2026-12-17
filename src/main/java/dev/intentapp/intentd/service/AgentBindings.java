@@ -3406,7 +3406,24 @@ final class AgentBindings implements Bindings {
                 return v;
             }
             case "retire" -> {
-                String reason = optStr(a, "reason");
+                for (Object k : a.keySet()) {
+                    if (!"reason".equals(k)) {
+                        throw new HostError("ws.agent.retire: unknown option `" + k + "`");
+                    }
+                }
+                Object rawReason = a.get("reason");
+                if (rawReason != null && !(rawReason instanceof String)) {
+                    throw new HostError("ws.agent.retire: reason must be a string");
+                }
+                String reason = rawReason instanceof String s && !s.isEmpty()
+                        ? s
+                        : null;
+                String trimmed = reason == null ? null : reason.trim();
+                if (trimmed != null && !trimmed.isEmpty()) {
+                    if (looksLikeAgentId(trimmed) || trimmed.equals(session.id) || agentExistsInWorkspace(trimmed)) {
+                        throw new HostError(retireAgentIdReasonError(trimmed));
+                    }
+                }
                 var p = wsParams();
                 p.put("agentId", session.id);
                 if (reason != null) {
@@ -3416,6 +3433,38 @@ final class AgentBindings implements Bindings {
                 var out = new LinkedHashMap<String, Object>(v);
                 out.putIfAbsent("ok", true);
                 out.put("agentId", session.id);
+                out.put("retired", true);
+                if (reason != null) {
+                    out.put("reason", reason);
+                }
+                return out;
+            }
+            case "retireChild" -> {
+                for (Object k : a.keySet()) {
+                    if (!"agentId".equals(k) && !"reason".equals(k)) {
+                        throw new HostError("ws.agent.retireChild: unknown option `" + k + "`");
+                    }
+                }
+                String target = reqStr(a, "agentId", "agentId is required");
+                if (target.trim().isEmpty()) {
+                    throw new HostError("agentId is required");
+                }
+                Object rawReason = a.get("reason");
+                if (rawReason != null && !(rawReason instanceof String)) {
+                    throw new HostError("ws.agent.retireChild: reason must be a string");
+                }
+                String reason = rawReason instanceof String s && !s.isEmpty()
+                        ? s
+                        : null;
+                Map<String, Object> v;
+                try {
+                    v = CallerAgent.runAs(session.id, () -> runtime.service.retireChild(session.id, target, reason));
+                } catch (RpcException e) {
+                    throw new HostError(errorText(e));
+                }
+                var out = new LinkedHashMap<String, Object>(v);
+                out.putIfAbsent("ok", true);
+                out.put("agentId", target);
                 out.put("retired", true);
                 if (reason != null) {
                     out.put("reason", reason);
@@ -4196,6 +4245,33 @@ final class AgentBindings implements Bindings {
         } catch (IOException e) {
             throw new HostError("file.publish failed: " + e.getMessage());
         }
+    }
+
+    private static boolean looksLikeAgentId(String trimmed) {
+        if (trimmed.length() < 38 || !trimmed.regionMatches(true, 0, "agent-", 0, 6)) {
+            return false;
+        }
+        try {
+            UUID.fromString(trimmed.substring(6));
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static String retireAgentIdReasonError(String reason) {
+        return "cannot retire: reason \""
+                + reason
+                + "\" looks like an agent ID. ws.agent.retire(reason?) only retires the calling agent itself "
+                + "(its argument is a reason string, not a target agent ID). "
+                + "To retire a finished/idle sub-agent, use ws.agent.retireChild(agentId, reason?) "
+                + "(or ws.agent.stop(agentId, { reason? }) to force-stop and retire a running one; "
+                + "use ws.agent.delete(agentId) only to remove it).";
+    }
+
+    private boolean agentExistsInWorkspace(String candidateId) {
+        var rows = runtime.store.tx(db -> runtime.store.rows(db, "SELECT 1 FROM agent_session WHERE id = ? AND workspace_id = ?", candidateId, session.workspaceId));
+        return !rows.isEmpty();
     }
 
     @Override
