@@ -920,6 +920,7 @@ final class GitLabCheckout {
                         "protocol.file.allow=always"));
         cmd.addAll(List.of(args));
         var pb = new ProcessBuilder(cmd);
+        GitCli.applyEnhancedGitPath(pb);
         pb.environment().put("LC_ALL", "C");
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().remove("GIT_ASKPASS");

@@ -334,6 +334,7 @@ public final class PluginService {
     private static void cloneInto(String url, Path dir) {
         var pb = new ProcessBuilder("git", "clone", "--depth", "1", "--quiet", "--",
                 url, dir.toString());
+        GitCli.applyEnhancedGitPath(pb);
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.redirectInput(Redirect.from(new File("/dev/null")));
         pb.redirectOutput(Redirect.DISCARD);

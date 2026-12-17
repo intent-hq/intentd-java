@@ -3571,14 +3571,12 @@ public final class WorkspaceService {
                 continue;
             }
             try {
-                new ProcessBuilder("git", "-C", repoPath, "worktree", "prune")
-                        .redirectErrorStream(true)
-                        .start()
-                        .waitFor(10, TimeUnit.SECONDS);
-                new ProcessBuilder("git", "-C", repoPath, "gc", "--auto")
-                        .redirectErrorStream(true)
-                        .start()
-                        .waitFor(30, TimeUnit.SECONDS);
+                var prunePb = new ProcessBuilder("git", "-C", repoPath, "worktree", "prune").redirectErrorStream(true);
+                GitCli.applyEnhancedGitPath(prunePb);
+                prunePb.start().waitFor(10, TimeUnit.SECONDS);
+                var gcPb = new ProcessBuilder("git", "-C", repoPath, "gc", "--auto").redirectErrorStream(true);
+                GitCli.applyEnhancedGitPath(gcPb);
+                gcPb.start().waitFor(30, TimeUnit.SECONDS);
             } catch (Exception ignored) {
                 // Best-effort periodic git maintenance.
             }

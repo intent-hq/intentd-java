@@ -423,6 +423,7 @@ final class NodeGit {
                             }
                             Path repo = access.repository(remote, s);
                             var pb = new ProcessBuilder(command(s, repo, remote));
+                            GitCli.applyEnhancedGitPath(pb);
                             pb.environment()
                               .keySet()
                               .removeIf(k -> k.startsWith("GIT_"));
@@ -560,6 +561,7 @@ final class NodeGit {
             var open = access.forge(remote, service);
             warning = open.warning();
             var pb = new ProcessBuilder(forgeCommand(open.repository()));
+            GitCli.applyEnhancedGitPath(pb);
             pb.environment()
               .keySet()
               .removeIf(k -> k.startsWith("GIT_"));

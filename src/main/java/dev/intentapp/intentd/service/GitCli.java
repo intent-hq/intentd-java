@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.ProcessBuilder.Redirect;
@@ -37,6 +38,33 @@ final class GitCli {
 
     static final Duration FETCH_TIMEOUT = Duration.ofSeconds(100);
 
+    static String enhancedGitPath() {
+        var dirs = PathUtils.enhancedPathDirs();
+        if (dirs.isEmpty()) {
+            return null;
+        }
+        String sep = File.pathSeparator;
+        var joined = new StringBuilder();
+        for (Path dir : dirs) {
+            String s = dir.toString();
+            if (s.isEmpty() || s.contains(sep)) {
+                continue;
+            }
+            if (!joined.isEmpty()) {
+                joined.append(sep);
+            }
+            joined.append(s);
+        }
+        return joined.isEmpty() ? null : joined.toString();
+    }
+
+    static void applyEnhancedGitPath(ProcessBuilder pb) {
+        String path = enhancedGitPath();
+        if (path != null) {
+            pb.environment().put("PATH", path);
+        }
+    }
+
     /** A finished git process. */
     record Result(int exit, String out, String err) {
         boolean ok() {
@@ -71,6 +99,7 @@ final class GitCli {
         cmd.add("git");
         cmd.addAll(List.of(args));
         var pb = new ProcessBuilder(cmd).directory(dir.toFile());
+        applyEnhancedGitPath(pb);
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("LC_ALL", "C");
         pb.environment().putAll(env);
@@ -128,6 +157,7 @@ final class GitCli {
         var pb = new ProcessBuilder(cmd)
                 .directory(dir.toFile())
                 .redirectError(Redirect.DISCARD);
+        applyEnhancedGitPath(pb);
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("LC_ALL", "C");
         try {

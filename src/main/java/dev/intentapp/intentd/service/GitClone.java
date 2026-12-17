@@ -65,9 +65,17 @@ final class GitClone {
         return Path.of(parent).resolve(name);
     }
 
+    private static boolean isLocalCheckoutOrFilterFailure(String m) {
+        return m.contains("clone succeeded, but checkout failed")
+                || m.contains("filter-process")
+                || m.contains("external filter")
+                || (m.contains("git-lfs") && anyOf(m, "command not found", "not found", "is not recognized", "no such file or directory"));
+    }
+
     /** {@code classify_clone_error}: the category's wire code. */
     static String classify(String detail) {
         String m = SearchService.lower(detail);
+        boolean localCheckoutOrFilter = isLocalCheckoutOrFilterFailure(m);
         if (m.contains("already exists and is not an empty directory")) {
             return "destination-exists-non-empty";
         }
@@ -93,17 +101,13 @@ final class GitClone {
         if (anyOf(m, "returned error: 403", "access denied")) {
             return "access-denied";
         }
-        if (anyOf(
-                m,
-                "could not resolve host",
-                "network is unreachable",
-                "connection refused",
-                "connection reset",
-                "timed out",
-                "could not connect to",
-                "early eof",
-                "remote end hung up unexpectedly")) {
+        if (anyOf(m, "could not resolve host", "network is unreachable", "connection refused", "connection reset", "timed out",
+                "could not connect to")
+                || (!localCheckoutOrFilter && anyOf(m, "early eof", "remote end hung up unexpectedly"))) {
             return "network";
+        }
+        if (localCheckoutOrFilter) {
+            return "clone-failed";
         }
         if (anyOf(
                 m,
@@ -537,6 +541,7 @@ final class GitClone {
         cmd.add(url);
         cmd.add(target.toString());
         var pb = new ProcessBuilder(cmd).redirectOutput(Redirect.DISCARD);
+        GitCli.applyEnhancedGitPath(pb);
         pb.environment().put("GIT_LFS_SKIP_SMUDGE", "1");
         pb.environment().put("GIT_TERMINAL_PROMPT", "0");
         pb.environment().put("LC_ALL", "C");

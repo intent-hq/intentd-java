@@ -136,6 +136,7 @@ public final class GitCredential {
                 "config",
                 "--list",
                 "-z");
+        GitCli.applyEnhancedGitPath(pb);
         if (inherited != null && !inherited.trim().isEmpty()) {
             pb.environment().put(GIT_CONFIG_PARAMETERS, inherited);
         } else {
