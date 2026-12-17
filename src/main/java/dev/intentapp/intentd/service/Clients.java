@@ -679,6 +679,21 @@ public final class Clients {
         return rows;
     }
 
+    /** Whether {@code clientId} currently has any non-UDS (remote) connection. */
+    boolean isRemoteTransport(String clientId) {
+        if (clientId == null) {
+            return false;
+        }
+        synchronized (entries) {
+            for (Entry e : entries) {
+                if (e.identity != null && clientId.equals(e.identity.clientId()) && !"uds".equals(e.transport)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     /** {@code ResolvedClient}: the client a target reaches now ({@code resolve}). */
     Map<String, Object> resolve(Target target) {
         synchronized (entries) {

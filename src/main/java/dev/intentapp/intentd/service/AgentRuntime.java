@@ -1615,7 +1615,8 @@ final class AgentRuntime {
         // Quota failover mid-turn (§5.54): when the failed attempt already persisted work after the
         // current user row, the backup continues that turn instead of getting the message again.
         boolean failoverReplay = failoverReplays.contains(s.id);
-        if (recreated.remove(s.id)) {
+        boolean wasRecreated = recreated.remove(s.id);
+        if (wasRecreated) {
             String cut = failoverReplay ? HistoryXml.cutShortPrompt(store, s.id, replayToolChars.getAsInt()) : null;
             body = cut != null ? cut : HistoryXml.replayPrompt(store, s.id, body, replayToolChars.getAsInt());
         } else if (failoverReplay && assistantAfterLastUser(s.id)) {
@@ -1642,6 +1643,11 @@ final class AgentRuntime {
         String setup = setupNotice(cur);
         String naming = namingNudge(cur);
         String lineage = lineageNote(cur);
+        String pendingClient = pendingSenderClient.remove(s.id);
+        Clients clientReg = browserTabs != null ? browserTabs.clients() : null;
+        var host = remoteHost;
+        boolean isRemoteAgent = host != null && host.placed(cur.id);
+        String senderHint = SenderMachineHint.prepareAndCommit(store, clientReg, isRemoteAgent, cur, pendingClient, wasRecreated);
         String goal = cur.goal == null ? null : h.conversationGoalBlock(cur.goal);
         String stdin = TurnContext.stdinContext(cur.workspaceId, pendingTurnOptions.remove(s.id));
         // agent_role_reminder: rebuilt every turn for a specialist agent from its frozen identity (a frozen
@@ -1654,7 +1660,7 @@ final class AgentRuntime {
             reminder = h.roleReminderPrefix(specialistName, roleReminder);
         }
         return h.composeTurnPrompt(new TurnEnvelope(prepend, state, setup, stdin, naming, lineage,
-                reminder, goal, body));
+                senderHint, reminder, goal, body));
     }
 
     /**
@@ -1925,6 +1931,8 @@ final class AgentRuntime {
      * contextReferences}).
      */
     final Map<String, Map<String, Object>> pendingTurnOptions = new ConcurrentHashMap<>();
+
+    final Map<String, String> pendingSenderClient = new ConcurrentHashMap<>();
 
     /**
      * Unarchives a turn's archived workspace (set by the agent service); true

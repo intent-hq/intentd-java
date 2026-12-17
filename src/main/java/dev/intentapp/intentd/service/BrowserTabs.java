@@ -60,6 +60,10 @@ public final class BrowserTabs {
         this.clients = clients;
     }
 
+    Clients clients() {
+        return clients;
+    }
+
     public void register(Router router) {
         router.register("browser.exec", (p, c) -> exec(p, c));
         router.register("browser.listTabs", (p, c) -> listTabs(p.raw(), c));

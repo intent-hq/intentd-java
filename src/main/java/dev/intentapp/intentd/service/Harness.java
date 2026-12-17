@@ -405,6 +405,22 @@ final class Harness {
         return "[System: workspace lineage. This workspace was started from workspace " + parentId + " \"" + title + "\" (its parent). If it helps this task, read its spec, notes and agent conversations with ws.crossWorkspace.* (readNote, listNotes, listAgents, readConversation) or message its agents with ws.crossWorkspace.send; ws.workspace.details() lists the parent and any child workspaces. Not shown to the user.]";
     }
 
+    /** {@code sender_machine_hint}: from 3.17 on. */
+    String senderMachineHint(String currentDevice, String previousDevice) {
+        if (impl != Impl.V3_17) {
+            return null;
+        }
+        String current = singleLineName(currentDevice);
+        if (current == null) {
+            return null;
+        }
+        String previous = singleLineName(previousDevice);
+        if (previous != null) {
+            return "[System: The user switched devices and is now messaging from " + current + " (previously " + previous + ").]";
+        }
+        return "[System: The user is messaging from " + current + ".]";
+    }
+
     String setupInProgressNotice(String terminalName) {
         return "[System: workspace setup is still running — the setup script is executing in the \"" + terminalName + "\" terminal. Worktree contents (submodules, tooling, generated files) are provisional while ws.workspace.details().setupStatus.state is \"pending\" or \"running\". Do not diagnose missing files or tools as bugs yet: wait with a self-checking background hook (ws.hook.schedule) that reads ws.workspace.details().setupStatus and dispatches as soon as state is anything other than \"pending\" or \"running\" (\"completed\", \"failed\", \"skipped\", or \"unknown\"), then re-check the worktree.]";
     }
@@ -422,6 +438,7 @@ final class Harness {
             String stdinContext,
             String namingNudge,
             String lineageNote,
+            String senderMachineHint,
             String roleReminder,
             String conversationGoal,
             String body) {}
@@ -429,8 +446,18 @@ final class Harness {
     /** {@code compose_turn_prompt}: inside-out layering joined by blank lines. */
     String composeTurnPrompt(TurnEnvelope p) {
         if (impl == Impl.V3_17) {
-            if (p.lineageNote() != null) {
-                String merged = p.namingNudge() != null ? p.lineageNote() + "\n\n" + p.namingNudge() : p.lineageNote();
+            if (p.lineageNote() != null || p.senderMachineHint() != null) {
+                var parts = new ArrayList<String>(3);
+                if (p.lineageNote() != null) {
+                    parts.add(p.lineageNote());
+                }
+                if (p.senderMachineHint() != null) {
+                    parts.add(p.senderMachineHint());
+                }
+                if (p.namingNudge() != null) {
+                    parts.add(p.namingNudge());
+                }
+                String merged = String.join("\n\n", parts);
                 return composeTurnPrompt(
                         new TurnEnvelope(
                                 p.firstTurnPrepend(),
@@ -438,6 +465,7 @@ final class Harness {
                                 p.setupNotice(),
                                 p.stdinContext(),
                                 merged,
+                                null,
                                 null,
                                 p.roleReminder(),
                                 p.conversationGoal(),
@@ -450,6 +478,7 @@ final class Harness {
                         p.setupNotice(),
                         p.stdinContext(),
                         p.namingNudge(),
+                        null,
                         null,
                         p.roleReminder(),
                         null,

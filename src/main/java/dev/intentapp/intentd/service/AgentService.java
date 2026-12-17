@@ -2901,11 +2901,19 @@ public final class AgentService {
         router.register("agent.list", (p, c) -> list(p.raw()));
         router.register("unsloth.status", (p, c) -> unslothStatus());
         router.register("unsloth.stop", (p, c) -> unslothStop(p.raw()));
-        router.register("agent.sendMessage",
+        router.register(
+                "agent.sendMessage",
                 (p, c) -> {
                     refuseLocalAgent(p.raw().get("agentId"), "agent.sendMessage");
+                    boolean human = SenderMachineHint.isHumanAuthoredMetadata(p.raw().get("messageMetadata"));
+                    if (human
+                            && c != null
+                            && c.clientId() != null
+                            && p.raw().get("agentId") instanceof String agentId) {
+                        runtime.pendingSenderClient.put(agentId, c.clientId());
+                    }
                     var result = sendMessage(p.raw());
-                    if (c != null && p.raw().get("agentId") instanceof String agentId) {
+                    if (human && c != null && p.raw().get("agentId") instanceof String agentId) {
                         recordBrowserSender(agentId, result, c.clientId());
                     }
                     return result;
@@ -6203,7 +6211,7 @@ public final class AgentService {
     static String steerPrompt(String workspaceId, String content, Map<String, Object> hints) {
         String ctx = TurnContext.stdinContext(workspaceId, hints);
         return Harness.latest().composeTurnPrompt(new TurnEnvelope(null, null, null, ctx, null, null,
-                null, null, content));
+                null, null, null, content));
     }
 
     /**
