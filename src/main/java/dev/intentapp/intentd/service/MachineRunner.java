@@ -1343,6 +1343,7 @@ final class MachineRunner {
         volatile String sessionId;
         volatile Path checkout;
         volatile boolean turnRunning;
+        long cancelSeq;
         volatile boolean stopping;
         volatile String turnId;
 
@@ -2254,8 +2255,13 @@ final class MachineRunner {
             }
             case "cancel" -> {
                 var a = agents.get(String.valueOf(frame.get("agentId")));
-                if (a != null && a.conn != null && a.sessionId != null) {
-                    AcpSession.cancel(a.conn, a.sessionId);
+                if (a != null) {
+                    synchronized (a) {
+                        a.cancelSeq++;
+                    }
+                    if (a.conn != null && a.sessionId != null) {
+                        AcpSession.cancel(a.conn, a.sessionId);
+                    }
                 }
             }
             case "stop" -> stop(l, frame);
@@ -4868,6 +4874,7 @@ final class MachineRunner {
             }
             return;
         }
+        long acceptedCancel;
         synchronized (a) {
             if (a.turnRunning) {
                 var b = body("turnEnded");
@@ -4878,6 +4885,7 @@ final class MachineRunner {
             }
             a.turnRunning = true;
             a.turnId = turnId;
+            acceptedCancel = a.cancelSeq;
         }
         @SuppressWarnings("unchecked")
         var prompt = (List<Object>) blocks;
@@ -4886,25 +4894,33 @@ final class MachineRunner {
                 .start(() -> {
                     var b = body("turnEnded");
                     try {
-                        List<Object> turnBlocks = prompt;
-                        String catalog = a.skillCatalog;
-                        String forgeNote = a.forgeNote;
-                        if (catalog != null || forgeNote != null) {
-                            // The machine's skills catalog and the GitHub branch note ride the first prompt of each
-                            // provider session.
-                            a.skillCatalog = null;
-                            a.forgeNote = null;
-                            turnBlocks = new ArrayList<Object>();
-                            if (forgeNote != null) {
-                                turnBlocks.add(Map.of("type", "text", "text", forgeNote));
-                            }
-                            if (catalog != null) {
-                                turnBlocks.add(Map.of("type", "text", "text", catalog));
-                            }
-                            turnBlocks.addAll(prompt);
+                        boolean cancelledBeforeProvider;
+                        synchronized (a) {
+                            cancelledBeforeProvider = a.cancelSeq != acceptedCancel;
                         }
-                        var outcome = AcpSession.prompt(a.conn, a.sessionId, turnBlocks, new Activity());
-                        b.put("stopReason", outcome.stopReason());
+                        if (cancelledBeforeProvider) {
+                            b.put("stopReason", "cancelled");
+                        } else {
+                            List<Object> turnBlocks = prompt;
+                            String catalog = a.skillCatalog;
+                            String forgeNote = a.forgeNote;
+                            if (catalog != null || forgeNote != null) {
+                                // The machine's skills catalog and the GitHub branch note ride the first prompt of each
+                                // provider session.
+                                a.skillCatalog = null;
+                                a.forgeNote = null;
+                                turnBlocks = new ArrayList<Object>();
+                                if (forgeNote != null) {
+                                    turnBlocks.add(Map.of("type", "text", "text", forgeNote));
+                                }
+                                if (catalog != null) {
+                                    turnBlocks.add(Map.of("type", "text", "text", catalog));
+                                }
+                                turnBlocks.addAll(prompt);
+                            }
+                            var outcome = AcpSession.prompt(a.conn, a.sessionId, turnBlocks, new Activity());
+                            b.put("stopReason", outcome.stopReason());
+                        }
                     } catch (AcpConnection.Failure e) {
                         b.put("stopReason", "error");
                         b.put("error", "node-turn-failed: " + e.getMessage());
