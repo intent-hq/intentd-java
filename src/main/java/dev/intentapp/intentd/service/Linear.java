@@ -23,9 +23,12 @@ import dev.intentapp.intentd.rpc.RpcException;
  * The Linear integration ({@code intent-linear}, {@code linear_ops.rs} and
  * the {@code linear_*} service functions): one GraphQL endpoint, the API key
  * from the stored {@code linear.token} secret or {@code LINEAR_API_KEY}.
- * Every engine failure answers {@code Error::Internal} with the engine's
- * display text. Java-only test seam: {@code INTENTD_TEST_LINEAR_API_URL} (https
- * or loopback http) replaces the API URL.
+ * Typed engine failures map to structured {@code error.data.code} values
+ * ({@code not-configured}, {@code rate-limited}, {@code unauthorized} on
+ * {@code -32603}; {@code not-found} on {@code -32602}); other failures answer
+ * {@code Error::Internal} with the engine's display text. Java-only test seam:
+ * {@code INTENTD_TEST_LINEAR_API_URL} (https or loopback http) replaces the API
+ * URL.
  */
 final class Linear {
     static final String API_URL = "https://api.linear.app/graphql";
@@ -62,10 +65,32 @@ final class Linear {
         this.secrets = secrets;
     }
 
-    /** An engine failure with its display text. */
+    /** Typed Linear failure categories mapped to {@code error.data.code}. */
+    enum Kind {
+        NOT_CONFIGURED("not-configured"),
+        RATE_LIMITED("rate-limited"),
+        UNAUTHORIZED("unauthorized"),
+        NOT_FOUND("not-found"),
+        INTERNAL(null);
+
+        final String code;
+
+        Kind(String code) {
+            this.code = code;
+        }
+    }
+
+    /** An engine failure with its kind and display text. */
     static final class Failure extends RuntimeException {
+        final Kind kind;
+
         Failure(String message) {
+            this(Kind.INTERNAL, message);
+        }
+
+        Failure(Kind kind, String message) {
             super(message);
+            this.kind = kind;
         }
     }
 
@@ -121,7 +146,7 @@ final class Linear {
                             Object data = graphql("query { viewer { id name displayName email avatarUrl } }", Map.of());
                             Object node = GitHub.at(data, "viewer");
                             if (node == null) {
-                                throw new Failure("not found: viewer not found");
+                                throw new Failure(Kind.NOT_FOUND, "not found: viewer not found");
                             }
                             var m = new LinkedHashMap<String, Object>();
                             m.put("id", str(node, "id", ""));
@@ -278,7 +303,11 @@ final class Linear {
         try {
             return body.get();
         } catch (Failure e) {
-            throw RpcException.internal(e.getMessage());
+            throw switch (e.kind) {
+                case NOT_CONFIGURED, RATE_LIMITED, UNAUTHORIZED -> new RpcException(RpcException.INTERNAL, e.getMessage(), Map.of("code", e.kind.code));
+                case NOT_FOUND -> RpcException.notFound(e.getMessage());
+                case INTERNAL -> RpcException.internal(e.getMessage());
+            };
         }
     }
 
@@ -292,7 +321,7 @@ final class Linear {
         if (env != null && !env.trim().isEmpty()) {
             return env.trim();
         }
-        throw new Failure("linear not configured: linear: no API key found (set linear.token or LINEAR_API_KEY)");
+        throw new Failure(Kind.NOT_CONFIGURED, "linear not configured: linear: no API key found (set linear.token or LINEAR_API_KEY)");
     }
 
     static String apiUrl() {
@@ -317,10 +346,10 @@ final class Linear {
             var resp = CLIENT.send(req, BodyHandlers.ofByteArray());
             int status = resp.statusCode();
             if (status == 401 || status == 403) {
-                throw new Failure("linear auth error: linear returned " + statusText(status));
+                throw new Failure(Kind.UNAUTHORIZED, "linear auth error: linear returned " + statusText(status));
             }
             if (status == 429) {
-                throw new Failure("linear rate limited: linear returned " + statusText(status));
+                throw new Failure(Kind.RATE_LIMITED, "linear rate limited: linear returned " + statusText(status));
             }
             Object envelope;
             try {
@@ -329,7 +358,26 @@ final class Linear {
                 throw new Failure("linear decode error: error decoding response body");
             }
             if (GitHub.at(envelope, "errors") instanceof List<?> errors && !errors.isEmpty()) {
-                String msg = GitHub.at(errors.getFirst(), "message") instanceof String s ? s : "unknown GraphQL error";
+                Object first = errors.getFirst();
+                String msg = GitHub.at(first, "message") instanceof String s ? s : "unknown GraphQL error";
+                Object ext = GitHub.at(first, "extensions");
+                String extCode = GitHub.at(ext, "code") instanceof String s ? s : null;
+                String extType = GitHub.at(ext, "type") instanceof String s ? s : null;
+                if ("RATELIMITED".equals(extCode)
+                        || "RATE_LIMITED".equals(extCode)
+                        || "RATE_LIMIT".equals(extCode)
+                        || "Ratelimited".equals(extType)) {
+                    throw new Failure(Kind.RATE_LIMITED, "linear rate limited: graphql error: " + msg);
+                }
+                if ("AUTHENTICATION_ERROR".equals(extCode)
+                        || "UNAUTHENTICATED".equals(extCode)
+                        || "AuthenticationError".equals(extCode)
+                        || "AuthenticationError".equals(extType)) {
+                    throw new Failure(Kind.UNAUTHORIZED, "linear auth error: graphql error: " + msg);
+                }
+                if ("ENTITY_NOT_FOUND".equals(extCode) || "EntityNotFound".equals(extType)) {
+                    throw new Failure(Kind.NOT_FOUND, "not found: graphql error: " + msg);
+                }
                 throw new Failure("linear api error: graphql error: " + msg);
             }
             Object data = GitHub.at(envelope, "data");
@@ -446,7 +494,7 @@ final class Linear {
             node = GitHub.at(data, "issue");
         }
         if (node == null) {
-            throw new Failure("not found: issue " + id + " not found");
+            throw new Failure(Kind.NOT_FOUND, "not found: issue " + id + " not found");
         }
         return issue(node);
     }
@@ -501,7 +549,7 @@ final class Linear {
         try {
             data = graphql("query { viewer { id name email } }", Map.of());
         } catch (Failure e) {
-            if (e.getMessage().startsWith("linear auth error: ")) {
+            if (e.kind == Kind.UNAUTHORIZED) {
                 var m = new LinkedHashMap<String, Object>();
                 m.put("authenticated", false);
                 m.put("login", null);
