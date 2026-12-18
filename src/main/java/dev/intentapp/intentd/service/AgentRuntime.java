@@ -2464,6 +2464,11 @@ final class AgentRuntime {
             l.cleanup.run();
             publishWorkers(workers.release(s.id));
             throw new Failure(f.getMessage());
+        } catch (RuntimeException | Error e) {
+            McpService.reapProcess(p);
+            l.cleanup.run();
+            publishWorkers(workers.release(s.id));
+            throw e;
         }
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);
@@ -2582,6 +2587,9 @@ final class AgentRuntime {
         } catch (AcpConnection.Failure f) {
             p.destroy();
             throw new Failure(f.getMessage());
+        } catch (RuntimeException | Error e) {
+            p.destroy();
+            throw e;
         }
         live.put(s.id, l);
         return l;
@@ -2788,6 +2796,11 @@ final class AgentRuntime {
             l.cleanup.run();
             publishWorkers(workers.release(s.id));
             throw new Failure(f.getMessage());
+        } catch (RuntimeException | Error e) {
+            McpService.reapProcess(p);
+            l.cleanup.run();
+            publishWorkers(workers.release(s.id));
+            throw e;
         }
         store.tx(db -> store.exec(db, "UPDATE agent_session SET acp_session_id = ? WHERE id = ?", l.acpSessionId, s.id));
         live.put(s.id, l);

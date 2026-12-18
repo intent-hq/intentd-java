@@ -660,8 +660,8 @@ final class ProviderDiscovery {
             if (builtFor == null || compare(builtFor, new long[] {0, 0, 0}) <= 0) {
                 return null;
             }
-            long[] minimum = {builtFor[0], builtFor[1], 0};
-            return new Requirement(command, ">=" + fmt(minimum), minimum, fmt(builtFor));
+            String exact = fmt(builtFor);
+            return new Requirement(command, ">=" + exact, builtFor, exact);
         }
         String cliPackage = (String) mapping.get("cliPackage");
         var declarations = new ArrayList<String>();
