@@ -17,6 +17,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
@@ -579,16 +580,10 @@ public final class SkillService {
                     byName.putIfAbsent(name, new Found(parsed.with(name, parsed.scope()), 0));
                 }
             }
-            Path dir = pluginPaths.bundledSkillsDir().resolve(IntentAppKit.SKILL_NAME);
-            try {
-                writeBundledSkill(dir);
-            } catch (IOException | RuntimeException e) {
-                // intentd logs a warning and lists whatever is there.
-            }
-            Meta parsed = parseSkillFile(dir.resolve(SKILL_FILENAME), state);
-            if (parsed != null) {
-                byName.putIfAbsent(parsed.name(), new Found(parsed.with(parsed.name(), "user"), 0));
-            }
+            addBundledSkill(pluginPaths.bundledSkillsDir().resolve(IntentViewKit.SKILL_NAME),
+                    IntentViewKit.skillVersion(), IntentViewKit.skillFiles(), byName, state);
+            addBundledSkill(pluginPaths.bundledSkillsDir().resolve(IntentAppKit.SKILL_NAME),
+                    IntentAppKit.skillVersion(), IntentAppKit.skillFiles(), byName, state);
         }
         var out = new ArrayList<Meta>();
         for (Found f : byName.values()) {
@@ -674,12 +669,28 @@ public final class SkillService {
 
     private static final Object BUNDLED_WRITE = new Object();
 
+    private static void addBundledSkill(Path dir, String version, List<Entry<String, byte[]>> files,
+            Map<String, Found> byName, ScanState state) {
+        try {
+            writeBundle(dir, version, files);
+        } catch (IOException | RuntimeException e) {
+            // intentd logs a warning and lists whatever is there.
+        }
+        Meta parsed = parseSkillFile(dir.resolve(SKILL_FILENAME), state);
+        if (parsed != null) {
+            byName.putIfAbsent(parsed.name(), new Found(parsed.with(parsed.name(), "user"), 0));
+        }
+    }
+
     /**
      * {@code write_bundled_skill}: rewrite the kit unless its marker names this
      * build's kit.
      */
     static void writeBundledSkill(Path dir) throws IOException {
-        String version = IntentAppKit.skillVersion();
+        writeBundle(dir, IntentAppKit.skillVersion(), IntentAppKit.skillFiles());
+    }
+
+    static void writeBundle(Path dir, String version, List<Entry<String, byte[]>> files) throws IOException {
         if (current(dir, version)) {
             return;
         }
@@ -689,9 +700,10 @@ public final class SkillService {
             }
             Path parent = dir.getParent();
             Files.createDirectories(parent);
-            Path staging = parent.resolve("." + IntentAppKit.SKILL_NAME + ".tmp-" + ProcessHandle.current().pid());
+            String name = dir.getFileName() != null ? dir.getFileName().toString() : IntentAppKit.SKILL_NAME;
+            Path staging = parent.resolve("." + name + ".tmp-" + ProcessHandle.current().pid());
             Plugins.removeQuietly(staging);
-            for (var e : IntentAppKit.skillFiles()) {
+            for (var e : files) {
                 Path file = staging.resolve(e.getKey());
                 Files.createDirectories(file.getParent());
                 Files.write(file, e.getValue());
