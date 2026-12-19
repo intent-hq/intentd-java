@@ -72,9 +72,12 @@ public final class BrowserTabs {
         router.register("browser.syncTabs", (p, c) -> syncTabs(p.raw(), c));
         router.register("browser.navigateTab", (p, c) -> navigateTab(p.raw()));
         router.register("browser.closeTab", (p, c) -> closeTab(p.raw()));
+        router.register("workspace.getPrimaryClient",
+                (p, c) -> Map.of("primaryClient", getBrowserClient(WorkspaceService.workspaceIdParam(p))));
+        router.register("workspace.setPrimaryClient", (p, c) -> Map.of("primaryClient", setBrowserClient(p)));
         router.register("workspace.getBrowserClient",
                 (p, c) -> Map.of("browserClient", getBrowserClient(WorkspaceService.workspaceIdParam(p))));
-        router.register("workspace.setBrowserClient", (p, c) -> setBrowserClient(p));
+        router.register("workspace.setBrowserClient", (p, c) -> Map.of("browserClient", setBrowserClient(p)));
     }
 
     // ---- errors ----
@@ -1263,7 +1266,7 @@ public final class BrowserTabs {
             throw RpcException.invalidParams("Invalid parameter: clientId must be a non-empty string or null");
         }
         if (WorkspaceService.CHIEF_ID.equals(workspaceId)) {
-            throw RpcException.invalidParams("invalid params: cannot set browserClient on chief workspace");
+            throw RpcException.invalidParams("invalid params: cannot set primaryClient on chief workspace");
         }
         if (clientId != null) {
             var rows = store.tx(db -> store.rows(db, "SELECT last_hello_at FROM client WHERE id = ?", clientId));
@@ -1291,7 +1294,7 @@ public final class BrowserTabs {
             if (committed != null) {
                 migrateClaimed(workspaceId, committed);
             }
-            return Map.of("browserClient", getBrowserClient(workspaceId));
+            return getBrowserClient(workspaceId);
         } finally {
             pinGate.unlock();
         }

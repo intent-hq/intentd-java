@@ -2551,9 +2551,9 @@
    "reason": "Auto-commit setting."
   },
   {
-   "method": "workspace.getBrowserClient",
+   "method": "workspace.getPrimaryClient",
    "class": "read",
-   "reason": "Pinned browser client."
+   "reason": "Pinned primary client."
   },
   {
    "method": "workspace.getContext",
@@ -2716,9 +2716,9 @@
    "reason": "Sets auto-commit."
   },
   {
-   "method": "workspace.setBrowserClient",
+   "method": "workspace.setPrimaryClient",
    "class": "mutation",
-   "reason": "Pins the browser client."
+   "reason": "Pins the primary client."
   },
   {
    "method": "workspace.setHome",

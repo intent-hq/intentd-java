@@ -384,7 +384,7 @@
   "workspace.export.start",
   "workspace.findRepositories",
   "workspace.generateSetupScript",
-  "workspace.getBrowserClient",
+  "workspace.getPrimaryClient",
   "workspace.getSetupScript",
   "workspace.import.abort",
   "workspace.import.begin",
@@ -400,7 +400,7 @@
   "workspace.retire",
   "workspace.saveSetupScript",
   "workspace.setAutoCommit",
-  "workspace.setBrowserClient",
+  "workspace.setPrimaryClient",
   "workspace.setHome",
   "workspace.transfer.plan",
   "workspace.unarchive"

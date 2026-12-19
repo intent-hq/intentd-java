@@ -741,24 +741,40 @@ public final class Clients {
             }
             for (var g : groups.entrySet()) {
                 var conns = new ArrayList<Map<String, Object>>();
-                boolean any = false;
+                boolean anyBrowser = false;
+                boolean anyDesktop = false;
                 for (Entry e : g.getValue()) {
                     var c = new LinkedHashMap<String, Object>();
+                    boolean canHostBrowser = e.eligible();
+                    boolean canHostDesktop = canHostBrowser && desktopCapable(e);
                     c.put("connectionId", e.id);
                     c.put("transport", e.transport);
                     c.put("connectedAt", e.connectedAt);
-                    c.put("canHostBrowser", e.eligible());
-                    any |= e.eligible();
+                    c.put("canHostBrowser", canHostBrowser);
+                    c.put("canHostDesktop", canHostDesktop);
+                    anyBrowser |= canHostBrowser;
+                    anyDesktop |= canHostDesktop;
                     conns.add(c);
                 }
                 var row = new LinkedHashMap<String, Object>();
                 row.put("clientId", g.getKey());
-                String name = newest.get(g.getKey()).identity.name();
+                Identity newestId = newest.get(g.getKey()).identity;
+                String name = newestId.name();
                 names.put(g.getKey(), name);
                 if (name != null) {
                     row.put("name", name);
                 }
-                row.put("canHostBrowser", any);
+                if (newestId.hostname() != null) {
+                    row.put("hostname", newestId.hostname());
+                }
+                if (newestId.prettyHostname() != null) {
+                    row.put("prettyHostname", newestId.prettyHostname());
+                }
+                if (newestId.deviceKind() != null) {
+                    row.put("deviceKind", newestId.deviceKind());
+                }
+                row.put("canHostBrowser", anyBrowser);
+                row.put("canHostDesktop", anyDesktop);
                 row.put("connections", conns);
                 clientsOut.add(row);
             }

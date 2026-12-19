@@ -352,7 +352,12 @@ public final class Sharing {
         if (role.equals("owner")) {
             return null;
         }
-        if (!access.collaboratorMethods().contains(method) && !(role.equals("member") && access.memberMethods().contains(method))) {
+        String canonical = switch (method) {
+            case "workspace.getBrowserClient" -> "workspace.getPrimaryClient";
+            case "workspace.setBrowserClient" -> "workspace.setPrimaryClient";
+            default -> method;
+        };
+        if (!access.collaboratorMethods().contains(canonical) && !(role.equals("member") && access.memberMethods().contains(canonical))) {
             return new RpcException(-32003, "Forbidden", null);
         }
         if (params.get("workspaceId") instanceof String ws && !ws.isEmpty() && !visible(principal, role, ws)) {

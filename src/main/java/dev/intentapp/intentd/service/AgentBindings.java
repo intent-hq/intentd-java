@@ -3876,6 +3876,29 @@ final class AgentBindings implements Bindings {
                 p.put("skipIfExplicitlySet", true);
                 return agentRpc("agent.rename", p, session.id);
             }
+            case "getPrimaryClient" -> {
+                var r = (Map<String, Object>) rpc("workspace.getPrimaryClient", wsParams());
+                return r.get("primaryClient");
+            }
+            case "setPrimaryClient" -> {
+                chiefGuard("setPrimaryClient");
+                if (!a.containsKey("clientId")) {
+                    throw new HostError("clientId is required: pass a non-empty clientId string to pin or null to clear");
+                }
+                Object raw = a.get("clientId");
+                String clientId;
+                if (raw == null) {
+                    clientId = null;
+                } else if (raw instanceof String s && !s.trim().isEmpty()) {
+                    clientId = s;
+                } else {
+                    throw new HostError("clientId must be a non-empty string or null");
+                }
+                var p = wsParams();
+                p.put("clientId", clientId);
+                var r = (Map<String, Object>) rpc("workspace.setPrimaryClient", p);
+                return r.get("primaryClient");
+            }
             case "archive" -> {
                 chiefGuard("archive");
                 var r = (Map<String, Object>) rpc("agent.list", wsParams());

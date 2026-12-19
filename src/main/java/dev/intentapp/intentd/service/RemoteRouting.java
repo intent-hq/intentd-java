@@ -81,6 +81,8 @@ final class RemoteRouting {
             "workspace.setStatusMessage",
             "workspace.setStatusImage",
             "workspace.setAgentName",
+            "workspace.getPrimaryClient",
+            "workspace.setPrimaryClient",
             "workspace.proposeSibling",
             "workspace.applyProposal",
             "workspace.archive",

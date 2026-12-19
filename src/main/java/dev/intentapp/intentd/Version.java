@@ -12,7 +12,7 @@ public final class Version {
     public static final String DAEMON = INTENTD_COMPAT;
 
     /** Envelope version this slice follows; see README for the unported surface. */
-    public static final String PROTOCOL = "18.1";
+    public static final String PROTOCOL = "18.2";
 
     private Version() {}
 }
