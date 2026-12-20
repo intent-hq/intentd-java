@@ -54,6 +54,23 @@ final class ToolBlocks {
         return obj;
     }
 
+    /** {@code mcp_identity_value}: normalized {@code {server, tool}} or null. */
+    static Map<String, Object> mcpIdentityValue(Object value) {
+        if (!(value instanceof Map<?, ?> obj)) {
+            return null;
+        }
+        if (!(obj.get("server") instanceof String server)
+                || server.isEmpty()
+                || !(obj.get("tool") instanceof String tool)
+                || tool.isEmpty()) {
+            return null;
+        }
+        var out = new LinkedHashMap<String, Object>();
+        out.put("server", server);
+        out.put("tool", tool);
+        return out;
+    }
+
     /** {@code build_tool_use_block}. */
     static Map<String, Object> toolUseBlock(
             String blockId,
@@ -62,7 +79,8 @@ final class ToolBlocks {
             Object input,
             String toolCallId,
             String toolKind,
-            String status) {
+            String status,
+            Object mcp) {
         var block = new LinkedHashMap<String, Object>();
         block.put("type", "tool_use");
         block.put("id", blockId);
@@ -72,6 +90,10 @@ final class ToolBlocks {
         var meta = new LinkedHashMap<String, Object>();
         meta.put("toolKind", toolKind);
         meta.put("status", status);
+        Map<String, Object> cleanMcp = mcpIdentityValue(mcp);
+        if (cleanMcp != null) {
+            meta.put("mcp", cleanMcp);
+        }
         block.put("metadata", meta);
         return block;
     }

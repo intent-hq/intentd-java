@@ -25,10 +25,77 @@ final class AcpMapping {
      */
     record Chunk(Object content, String text, boolean thought) implements Mapped {}
 
+    /** The MCP server and tool a tool call invoked (§7.1 {@code mcp}). */
+    record McpIdentity(String server, String tool) {
+        static McpIdentity of(String server, String tool) {
+            return server != null
+                            && !server.isEmpty()
+                            && tool != null
+                            && !tool.isEmpty()
+                    ? new McpIdentity(server, tool)
+                    : null;
+        }
+
+        /**
+         * Claude Code's SDK tool name {@code mcp__<server>__<tool>}, split the
+         * way {@code claude-agent-acp}'s {@code mcpToolName} splits it.
+         */
+        static McpIdentity fromClaudeToolName(String name) {
+            if (name == null || !name.startsWith("mcp__")) {
+                return null;
+            }
+            String rest = name.substring("mcp__".length());
+            int sep = rest.indexOf("__");
+            if (sep < 0) {
+                return null;
+            }
+            return of(rest.substring(0, sep), rest.substring(sep + 2));
+        }
+
+        /**
+         * The identity carried in adapter metadata: Claude Code's
+         * {@code _meta.claudeCode.toolName} or Antigravity's {@code _meta.mcp}.
+         */
+        static McpIdentity fromMeta(Map<String, Object> meta) {
+            if (meta == null) {
+                return null;
+            }
+            if (meta.get("claudeCode") instanceof Map<?, ?> cc && cc.get("toolName") instanceof String name) {
+                return fromClaudeToolName(name);
+            }
+            if (!Boolean.TRUE.equals(meta.get("is_mcp_tool_call"))) {
+                return null;
+            }
+            if (meta.get("mcp") instanceof Map<?, ?> m && m.get("server") instanceof String server && m.get("tool") instanceof String tool) {
+                return of(server, tool);
+            }
+            return null;
+        }
+
+        static McpIdentity fromMap(Object raw) {
+            if (raw instanceof Map<?, ?> m && m.get("server") instanceof String server && m.get("tool") instanceof String tool) {
+                return of(server, tool);
+            }
+            return null;
+        }
+
+        String toolName() {
+            return stripAffix(server + "_" + tool);
+        }
+
+        Map<String, Object> toMap() {
+            var m = new LinkedHashMap<String, Object>();
+            m.put("server", server);
+            m.put("tool", tool);
+            return m;
+        }
+    }
+
     record ToolCall(
             String toolCallId,
             String toolName,
             boolean nameAuthoritative,
+            McpIdentity mcp,
             String title,
             String toolKind,
             Object input,
@@ -245,6 +312,7 @@ final class AcpMapping {
                 id,
                 name,
                 (Boolean) resolved[2],
+                (McpIdentity) resolved[3],
                 title,
                 toolKindWord(kindOf(u.get("kind")), name),
                 resolved[0],
@@ -273,6 +341,7 @@ final class AcpMapping {
                 id,
                 name,
                 (Boolean) resolved[2],
+                (McpIdentity) resolved[3],
                 title,
                 toolKindWord(kindOf(u.get("kind")), name),
                 resolved[0],
@@ -403,19 +472,15 @@ final class AcpMapping {
         return 0;
     }
 
-    /** {@code resolve_input_and_name}: [input, name, authoritative]. */
+    /** {@code resolve_input_and_name}: [input, name, authoritative, mcp]. */
     @SuppressWarnings("unchecked")
     static Object[] resolveInputAndName(String title, Object rawInput, Map<String, Object> meta) {
-        if (meta != null
-                && Boolean.TRUE.equals(meta.get("is_mcp_tool_call"))
-                && meta.get("mcp") instanceof Map<?, ?> mcp
-                && mcp.get("server") instanceof String server
-                && mcp.get("tool") instanceof String tool) {
-            String rewritten = server + "_" + tool;
-            boolean isLegacyTitle = title.equals(rewritten);
-            String unwrapped = stripRunMcpTitleWrapper(title);
-            boolean isFlatMcpTitle = unwrapped.startsWith("mcp_") && unwrapped.substring("mcp_".length()).equals(rewritten);
-            if (isLegacyTitle
+        McpIdentity mcp = McpIdentity.fromMeta(meta);
+        if (mcp != null) {
+            String name = mcp.toolName();
+            boolean isAntigravity = meta != null && meta.containsKey("is_mcp_tool_call");
+            if (isAntigravity
+                    && title.equals(mcp.server() + "_" + mcp.tool())
                     && rawInput instanceof Map<?, ?> ri
                     && ri.get("arguments") instanceof Map<?, ?> args
                     && ri.keySet()
@@ -425,18 +490,16 @@ final class AcpMapping {
                 if (ri.containsKey("_acpTitle")) {
                     input.put("_acpTitle", ri.get("_acpTitle"));
                 }
-                return new Object[] {input, stripAffix(rewritten), true};
+                return new Object[] {input, name, true, mcp};
             }
-            if (isLegacyTitle || isFlatMcpTitle) {
-                return new Object[] {rawInput, stripAffix(rewritten), true};
-            }
+            return new Object[] {rawInput, name, true, mcp};
         }
         Object[] codex = unwrapCodex(rawInput);
         if (codex != null) {
-            return new Object[] {codex[0], deriveInner((String) codex[1], codex[0], false)[0], true};
+            return new Object[] {codex[0], deriveInner((String) codex[1], codex[0], false)[0], true, codex[2]};
         }
         Object[] d = deriveInner(title, rawInput, true);
-        return new Object[] {rawInput, d[0], d[1]};
+        return new Object[] {rawInput, d[0], d[1], null};
     }
 
     @SuppressWarnings("unchecked")
@@ -451,7 +514,7 @@ final class AcpMapping {
         if (obj.get("_acpTitle") != null) {
             unwrapped.put("_acpTitle", obj.get("_acpTitle"));
         }
-        return new Object[] {unwrapped, server + "_" + tool};
+        return new Object[] {unwrapped, server + "_" + tool, McpIdentity.of(server, tool)};
     }
 
     static boolean isWorkspaceApiInput(Object input) {

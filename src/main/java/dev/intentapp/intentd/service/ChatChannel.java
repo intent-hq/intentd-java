@@ -795,8 +795,15 @@ public final class ChatChannel {
             }
             messageId = mid;
             String status = data.get("status") instanceof String st ? st : "started";
-            Map<String, Object> use = ToolBlocks.toolUseBlock(blockId, str(data.get("toolName")), str(data.get("title")),
-                    data.get("input"), callId, str(data.get("toolKind")), status);
+            Map<String, Object> use = ToolBlocks.toolUseBlock(
+                    blockId,
+                    str(data.get("toolName")),
+                    str(data.get("title")),
+                    data.get("input"),
+                    callId,
+                    str(data.get("toolKind")),
+                    status,
+                    data.get("mcp"));
             ToolBlocks.slimToolBlock(use);
             boolean useAdded = note(blockId);
             remember(blockId, use);

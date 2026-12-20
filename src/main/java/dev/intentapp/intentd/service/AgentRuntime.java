@@ -60,6 +60,7 @@ import dev.intentapp.intentd.service.AcpConnection.Incoming;
 import dev.intentapp.intentd.service.AcpMapping.AvailableCommands;
 import dev.intentapp.intentd.service.AcpMapping.Chunk;
 import dev.intentapp.intentd.service.AcpMapping.Mapped;
+import dev.intentapp.intentd.service.AcpMapping.McpIdentity;
 import dev.intentapp.intentd.service.AcpMapping.Notice;
 import dev.intentapp.intentd.service.AcpMapping.ToolCall;
 import dev.intentapp.intentd.service.AcpMapping.Usage;
@@ -3613,10 +3614,18 @@ final class AgentRuntime {
             Integer useIndex = toolUse.get(tc.toolCallId());
             if (useIndex != null) {
                 var block = blocks.get(useIndex);
-                if (!tc.title().isEmpty() && !tc.toolName()
-                        .strip()
-                        .isEmpty()) {
-                    block.put("name", tc.toolName());
+                McpIdentity mcp = tc.mcp() != null
+                        ? tc.mcp()
+                        : (block.get("metadata") instanceof Map<?, ?> md ? McpIdentity.fromMap(md.get("mcp")) : null);
+                String name = mcp != null
+                        ? mcp.toolName()
+                        : (!tc.title().isEmpty() && !tc.toolName()
+                                                       .strip()
+                                                       .isEmpty()
+                                ? tc.toolName()
+                                : null);
+                if (name != null) {
+                    block.put("name", name);
                 }
                 if (tc.input() != null) {
                     String title = tc.title();
@@ -3638,6 +3647,9 @@ final class AgentRuntime {
                 if (block.get("metadata") instanceof Map<?, ?> md) {
                     var copy = new LinkedHashMap<>((Map<String, Object>) md);
                     copy.put("status", tc.status());
+                    if (tc.mcp() != null) {
+                        copy.put("mcp", tc.mcp().toMap());
+                    }
                     block.put("metadata", copy);
                 }
             } else if (tc.toolName()
@@ -3655,7 +3667,8 @@ final class AgentRuntime {
                                 tc.input(),
                                 tc.toolCallId(),
                                 tc.toolKind(),
-                                tc.status()));
+                                tc.status(),
+                                tc.mcp() != null ? tc.mcp().toMap() : null));
                 toolUse.put(tc.toolCallId(), useIndex);
             }
             if (tc.nameAuthoritative()) {
@@ -3853,6 +3866,7 @@ final class AgentRuntime {
                                 call.toolCallId(),
                                 call.toolName(),
                                 call.nameAuthoritative(),
+                                call.mcp(),
                                 call.title(),
                                 call.toolKind(),
                                 call.input(),
@@ -4222,6 +4236,7 @@ final class AgentRuntime {
                         tc.toolCallId(),
                         tc.toolName(),
                         tc.nameAuthoritative(),
+                        tc.mcp(),
                         tc.title(),
                         tc.toolKind(),
                         tc.input(),
@@ -4241,6 +4256,7 @@ final class AgentRuntime {
         String title = tc.title();
         String toolKind = tc.toolKind();
         Object input = tc.input();
+        Object mcp = tc.mcp() != null ? tc.mcp().toMap() : null;
         if (known) {
             var block = t.blocks.get(use);
             if (block.get("name") instanceof String n) {
@@ -4249,8 +4265,11 @@ final class AgentRuntime {
             if (block.get("input") instanceof Map<?, ?> in && in.get("_acpTitle") instanceof String at) {
                 title = at;
             }
-            if (block.get("metadata") instanceof Map<?, ?> md && md.get("toolKind") instanceof String k) {
-                toolKind = k;
+            if (block.get("metadata") instanceof Map<?, ?> md) {
+                if (md.get("toolKind") instanceof String k) {
+                    toolKind = k;
+                }
+                mcp = md.get("mcp");
             }
             input = block.get("input");
         }
@@ -4265,6 +4284,9 @@ final class AgentRuntime {
         data.put("messageId", t.messageId);
         data.put("blockIndex", (long) use);
         data.put("blockId", t.blockId(use));
+        if (mcp != null) {
+            data.put("mcp", mcp);
+        }
         if (tc.output() != null) {
             data.put("output", tc.output());
         }
