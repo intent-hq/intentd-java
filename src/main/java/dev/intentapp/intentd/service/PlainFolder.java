@@ -115,6 +115,30 @@ final class PlainFolder {
     }
 
     /**
+     * Whether a {@code .} / {@code ..} segment of {@code path}, as written,
+     * follows a prefix that is not a directory. macOS {@code realpath} accepts
+     * {@code <file>/.}, where Linux fails with {@code ENOTDIR}.
+     */
+    private static boolean dotSegmentAfterNonDir(Path path) {
+        String text = path.toString();
+        int end = 0;
+        int len = text.length();
+        while (end <= len) {
+            int next = text.indexOf('/', end);
+            int sep = next < 0 ? len : next;
+            String segment = text.substring(end, sep);
+            if ((segment.equals(".") || segment.equals("..")) && !Files.isDirectory(Path.of(text.substring(0, end)))) {
+                return true;
+            }
+            if (next < 0) {
+                break;
+            }
+            end = next + 1;
+        }
+        return false;
+    }
+
+    /**
      * {@code resolved}: the longest existing prefix canonicalized, the missing
      * tail appended; null when uncertain (relative, a dangling symlink, a
      * {@code .}/{@code ..} in the missing tail, or another I/O error).
@@ -128,6 +152,9 @@ final class PlainFolder {
         while (true) {
             try {
                 Path out = existing.toRealPath();
+                if (dotSegmentAfterNonDir(existing)) {
+                    return null;
+                }
                 for (int i = missing.size() - 1; i >= 0; i--) {
                     out = out.resolve(missing.get(i));
                 }
