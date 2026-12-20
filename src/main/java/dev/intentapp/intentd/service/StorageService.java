@@ -217,7 +217,10 @@ public final class StorageService {
         }
     }
 
-    /** The cached inventory ({@code StorageInventorySnapshot} plus the by-id map). */
+    /**
+     * The cached inventory ({@code StorageInventorySnapshot} plus full items
+     * and by-id map).
+     */
     private static final class Inventory {
         String scannedAt;
         Long scanDurationMs;
@@ -226,6 +229,7 @@ public final class StorageService {
         long protectedDirty;
         long protectedTracked;
         List<Map<String, Object>> byCategory = List.of();
+        List<Item> allItems = List.of();
         List<Item> items = List.of();
         Map<String, Item> byId = Map.of();
     }
@@ -255,7 +259,8 @@ public final class StorageService {
     }
 
     public void register(Router router) {
-        router.register("storage.status",
+        router.register(
+                "storage.status",
                 (p, c) -> {
                     Object raw = p.raw().get("rangeHours");
                     Long hours = null;
@@ -268,7 +273,29 @@ public final class StorageService {
                         }
                         hours = n.longValue();
                     }
-                    return status(hours);
+                    Object rawCategory = p.raw().get("category");
+                    String category = null;
+                    if (rawCategory != null) {
+                        if (!(rawCategory instanceof String s)) {
+                            throw RpcException.invalidParams("category must be a string");
+                        }
+                        String trimmed = s.trim();
+                        if (!trimmed.isEmpty() && !trimmed.equals("all")) {
+                            category = trimmed;
+                        }
+                    }
+                    Object rawLimit = p.raw().get("limit");
+                    Long limit = null;
+                    if (rawLimit != null) {
+                        if (!(rawLimit instanceof Number n)
+                                || n.doubleValue() != Math.rint(n.doubleValue())
+                                || n.doubleValue() < 0
+                                || n.doubleValue() > 0xFFFF_FFFFL) {
+                            throw RpcException.invalidParams("limit must be a positive integer");
+                        }
+                        limit = n.longValue();
+                    }
+                    return status(hours, category, limit);
                 });
         router.register("storage.scan",
                 (p, c) -> {
@@ -1123,9 +1150,7 @@ public final class StorageService {
             }
         }
 
-        items.sort(Comparator.comparingInt(Item::tier)
-                .thenComparing(Comparator.comparingLong(Item::bytes).reversed())
-                .thenComparing(Item::path));
+        sortItems(items);
         var inv = new Inventory();
         inv.scannedAt = Ids.now();
         inv.scanDurationMs = (System.nanoTime() - started) / 1_000_000;
@@ -1137,9 +1162,97 @@ public final class StorageService {
             byId.put(i.id(), i);
         }
         inv.byId = byId;
-        inv.items = List.copyOf(items.subList(0, Math.min(items.size(), MAX_INVENTORY_ITEMS)));
+        inv.allItems = List.copyOf(items);
+        inv.items = selectWireItems(inv.allItems, null, MAX_INVENTORY_ITEMS);
         recount(inv);
         return inv;
+    }
+
+    private static final Comparator<Item> ITEM_ORDER = Comparator.comparingInt(Item::tier)
+            .thenComparing(Comparator.comparingLong(Item::bytes).reversed())
+            .thenComparing(Item::path);
+
+    private static void sortItems(List<Item> items) {
+        items.sort(ITEM_ORDER);
+    }
+
+    static List<Item> selectWireItems(List<Item> allItems, String category, int limit) {
+        if (limit <= 0 || allItems.isEmpty()) {
+            return List.of();
+        }
+        if (category != null) {
+            var out = new ArrayList<Item>();
+            for (Item item : allItems) {
+                if (category.equals(item.category())) {
+                    out.add(item);
+                    if (out.size() == limit) {
+                        break;
+                    }
+                }
+            }
+            return List.copyOf(out);
+        }
+        if (allItems.size() <= limit) {
+            return List.copyOf(allItems);
+        }
+        var byCat = new TreeMap<String, long[]>();
+        var catIndices = new TreeMap<String, List<Integer>>();
+        for (int idx = 0; idx < allItems.size(); idx++) {
+            Item item = allItems.get(idx);
+            long[] bytesRef = byCat.computeIfAbsent(item.category(), k -> new long[1]);
+            bytesRef[0] = Long.MAX_VALUE - bytesRef[0] < item.bytes() ? Long.MAX_VALUE : bytesRef[0] + item.bytes();
+            catIndices.computeIfAbsent(item.category(), k -> new ArrayList<>()).add(idx);
+        }
+        record Bucket(String category, long bytes, List<Integer> indices) {}
+        var buckets = new ArrayList<Bucket>(byCat.size());
+        for (var e : byCat.entrySet()) {
+            buckets.add(new Bucket(e.getKey(), e.getValue()[0], catIndices.get(e.getKey())));
+        }
+        buckets.sort(Comparator.comparingLong(Bucket::bytes)
+                .reversed()
+                .thenComparing(Bucket::category));
+
+        int[] allocations = new int[buckets.size()];
+        int remaining = limit;
+        var active = new ArrayList<Integer>(buckets.size());
+        for (int i = 0; i < buckets.size(); i++) {
+            active.add(i);
+        }
+        while (remaining > 0 && !active.isEmpty()) {
+            int share = remaining / active.size();
+            if (share == 0) {
+                for (int i = 0;
+                     i < remaining && i < active.size();
+                     i++) {
+                    allocations[active.get(i)]++;
+                }
+                break;
+            }
+            var nextActive = new ArrayList<Integer>(active.size());
+            for (int bucketIdx : active) {
+                int cap = buckets.get(bucketIdx)
+                                 .indices()
+                                 .size();
+                int want = Math.max(0, cap - allocations[bucketIdx]);
+                int take = Math.min(want, share);
+                allocations[bucketIdx] += take;
+                remaining -= take;
+                if (allocations[bucketIdx] < cap) {
+                    nextActive.add(bucketIdx);
+                }
+            }
+            active = nextActive;
+        }
+        var selected = new ArrayList<Item>(limit);
+        for (int bucketIdx = 0; bucketIdx < allocations.length; bucketIdx++) {
+            int count = allocations[bucketIdx];
+            var indices = buckets.get(bucketIdx).indices();
+            for (int i = 0; i < count; i++) {
+                selected.add(allItems.get(indices.get(i)));
+            }
+        }
+        sortItems(selected);
+        return List.copyOf(selected);
     }
 
     private static String stripGitSuffix(String name) {
@@ -1413,18 +1526,32 @@ public final class StorageService {
 
     // ---- storage.status --------------------------------------------------------------------------
 
-    Map<String, Object> status(Long rangeHours) {
+    Map<String, Object> status(Long rangeHours, String category, Long limit) {
         long hours = rangeHours == null ? 24 : rangeHours;
         if (hours < 1 || hours > 720) {
             throw RpcException.invalidParams("rangeHours must be between 1 and 720 (got " + hours + ")");
+        }
+        int effectiveLimit;
+        if (limit == null) {
+            effectiveLimit = MAX_INVENTORY_ITEMS;
+        } else if (limit >= 1 && limit <= MAX_INVENTORY_ITEMS) {
+            effectiveLimit = limit.intValue();
+        } else {
+            throw RpcException.invalidParams("limit must be between 1 and " + MAX_INVENTORY_ITEMS + " (got " + limit + ")");
+        }
+        String normalizedCategory = category == null ? null : category.trim();
+        if (normalizedCategory != null && (normalizedCategory.isEmpty() || normalizedCategory.equals("all"))) {
+            normalizedCategory = null;
         }
         var samples = samplesSince(isoAgo(Duration.ofHours(hours)), 10_000);
         var cleanups = store.tx(db -> store.rows(db, "SELECT id, deleted_at, path, category, tier, bytes_freed, trigger FROM storage_cleanup_log " + "ORDER BY deleted_at DESC LIMIT ?", MAX_RECENT_CLEANUPS));
         Volume volume;
         Inventory inv;
+        List<Item> selectedItems;
         synchronized (lock) {
             volume = latestVolume;
             inv = inventory;
+            selectedItems = selectWireItems(inv.allItems, normalizedCategory, effectiveLimit);
         }
         boolean needsScan = stale();
         if (volume == null && !samples.isEmpty()) {
@@ -1434,8 +1561,8 @@ public final class StorageService {
         }
         boolean nowScanning = needsScan ? (Boolean) scanBackground(false).get("scanning") : scanning.get();
         boolean includeArchived = policy().includeArchived();
-        var items = new ArrayList<Map<String, Object>>();
-        for (Item i : inv.items) {
+        var items = new ArrayList<Map<String, Object>>(selectedItems.size());
+        for (Item i : selectedItems) {
             items.add((i.tier() == 5 ? i.withAutoEligible(includeArchived) : i).wire());
         }
         var invWire = new LinkedHashMap<String, Object>();
@@ -1675,9 +1802,10 @@ public final class StorageService {
                 var byId = new LinkedHashMap<>(inv.byId);
                 deletedIds.forEach(byId::remove);
                 inv.byId = byId;
-                inv.items = inv.items.stream()
-                               .filter(i -> !deletedIds.contains(i.id()))
-                               .toList();
+                inv.allItems = inv.allItems.stream()
+                                  .filter(i -> !deletedIds.contains(i.id()))
+                                  .toList();
+                inv.items = selectWireItems(inv.allItems, null, MAX_INVENTORY_ITEMS);
                 recount(inv);
                 if (volume != null) {
                     latestVolume = volume;
@@ -1771,7 +1899,7 @@ public final class StorageService {
         }
         List<Item> candidates;
         synchronized (lock) {
-            candidates = inventory.items.stream()
+            candidates = inventory.allItems.stream()
                                   .filter(i -> i.tier() < 5 || includeArchived)
                                   .toList();
         }
@@ -1877,7 +2005,7 @@ public final class StorageService {
         runScanNow();
         List<String> candidates;
         synchronized (lock) {
-            candidates = inventory.items.stream()
+            candidates = inventory.allItems.stream()
                                   .filter(i -> i.tier() < 5 || policy.includeArchived())
                                   .limit(MAX_DELETE_BATCH)
                                   .map(Item::id)
