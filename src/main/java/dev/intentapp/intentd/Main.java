@@ -486,7 +486,8 @@ public final class Main {
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
             }
-            wss.useTunnel(new TailcatSupervisor(TailcatSupervisor.resolveBin(), dataDir.resolve("tunnel")));
+            var tunnel = new TailcatSupervisor(TailcatSupervisor.resolveBin(), dataDir.resolve("tunnel"));
+            wss.useTunnel(tunnel);
             Sharing.useTunnelRoute(wss::tcAddress);
             if (config.wsEnabled()) {
                 try {
@@ -503,6 +504,9 @@ public final class Main {
                     }
                 }
             }
+            Thread.ofVirtual()
+                    .name("tailcat-leftovers")
+                    .start(tunnel::stopLeftovers);
             uds.start();
             mcp.startBackground();
             Runtime.getRuntime().addShutdownHook(new Thread(stopped::countDown));

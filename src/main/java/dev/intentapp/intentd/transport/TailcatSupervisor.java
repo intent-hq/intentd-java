@@ -18,7 +18,9 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -170,6 +172,7 @@ public final class TailcatSupervisor {
         }
         Path key = keyPath(relay);
         ensureKey(key, relay);
+        stopLeftoversIn(stateDir);
         var spawned = spawnAndReadAddress(key, wsPort, relay);
         var r = new Running(spawned.address(), spawned.child());
         r.task = Thread.ofVirtual()
@@ -199,6 +202,18 @@ public final class TailcatSupervisor {
             r.task.join(Duration.ofSeconds(5));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Stop tailcat processes an earlier daemon left running with a key in this
+     * daemon's tunnel folder (intent-hq/intent#11804). Run once at daemon
+     * startup, so a leftover is stopped even when the tunnel stays off. No-op
+     * once the tunnel runs: its start already swept.
+     */
+    public synchronized void stopLeftovers() {
+        if (running == null) {
+            stopLeftoversIn(stateDir);
         }
     }
 
@@ -362,6 +377,89 @@ public final class TailcatSupervisor {
             p.waitFor(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private static final Duration LEFTOVER_GRACE = Duration.ofSeconds(3);
+
+    private record Leftover(ProcessHandle handle, Optional<Instant> started) {}
+
+    private static boolean namesKeyIn(String arg, Path dir) {
+        if (!arg.startsWith("--key=")) {
+            return false;
+        }
+        try {
+            Path parent = Path.of(arg.substring("--key=".length())).getParent();
+            return dir.equals(parent);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static boolean isLeftover(ProcessHandle p, long ownPid, Path dir) {
+        if (p.pid() == ownPid || !p.isAlive()) {
+            return false;
+        }
+        var info = p.info();
+        List<String> args = info.arguments()
+                                .map(Arrays::asList)
+                                .orElseGet(() -> info.commandLine()
+                                                     .map(line -> Arrays.asList(line.split("\\s+")))
+                                                     .orElse(List.of()));
+        boolean hasServe = false;
+        boolean hasKey = false;
+        for (String arg : args) {
+            if ("serve".equals(arg)) {
+                hasServe = true;
+            } else if (namesKeyIn(arg, dir)) {
+                hasKey = true;
+            }
+        }
+        return hasServe && hasKey;
+    }
+
+    static void stopLeftoversIn(Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return;
+        }
+        long ownPid = ProcessHandle.current().pid();
+        var found = new ArrayList<Leftover>();
+        try (var stream = ProcessHandle.allProcesses()) {
+            stream.filter(p -> isLeftover(p, ownPid, dir)).forEach(p -> found.add(new Leftover(p, p.info().startInstant())));
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (found.isEmpty()) {
+            return;
+        }
+        var pids = found.stream()
+                        .map(f -> f.handle().pid())
+                        .toList();
+        LOG.log(Level.WARNING, "stopping tailcat tunnel sidecars an earlier daemon left running: pids=" + pids + " dir=" + dir);
+        for (var f : found) {
+            f.handle().destroy();
+        }
+        long deadline = System.nanoTime() + LEFTOVER_GRACE.toNanos();
+        var still = new ArrayList<>(found);
+        while (!still.isEmpty() && System.nanoTime() < deadline) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            still.removeIf(f -> !f.handle().isAlive() || !f.handle()
+                    .info()
+                    .startInstant()
+                    .equals(f.started()));
+        }
+        for (var f : still) {
+            if (f.handle().isAlive() && f.handle()
+                    .info()
+                    .startInstant()
+                    .equals(f.started())) {
+                f.handle().destroyForcibly();
+            }
         }
     }
 
