@@ -1274,7 +1274,10 @@ final class CloudStarts {
             return;
         }
         for (var sb : listed) {
-            if (known.contains(sb.id()) || sb.metadata().get("agentId") instanceof String agent && starts.containsKey(agent)) {
+            boolean ownedByStart = sb.metadata().get("agentId") instanceof String agent
+                    ? starts.containsKey(agent)
+                    : sb.metadata().get("intentEntryId") instanceof String entryId && entryStarts(entryId) > 0;
+            if (known.contains(sb.id()) || ownedByStart) {
                 continue;
             }
             long ageMs;

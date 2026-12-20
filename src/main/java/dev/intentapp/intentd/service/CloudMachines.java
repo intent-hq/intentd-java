@@ -54,7 +54,8 @@ final class CloudMachines {
     static final String E2B_NAME = "E2B";
     static final String DEFAULT_TEMPLATE_PROJECT = "intent";
     static final List<String> E2B_SIZES = List.of("2x4", "4x8", "8x16", "16x32");
-    static final List<String> ALL_SIZES = List.of("2x4", "4x8", "8x16", "16x32", "4x16", "4x32");
+    static final List<String> ALL_SIZES = List.of("2x4", "4x8", "8x16", "16x32", "4x16", "4x32",
+            "6x10");
     static final String DEFAULT_SIZE = "4x8";
     static final int MAX_ENTRIES = 16;
     static final int MAX_ENTRY_NAME_BYTES = 64;
@@ -148,6 +149,7 @@ final class CloudMachines {
             case "northflank" -> "Northflank rejected the saved API token: save a working token for this Northflank entry in Settings → Nodes.";
             case "agent37" -> "Agent37 rejected the saved API key: save a working key for this Agent37 entry in Settings → Nodes.";
             case "vercel" -> "Vercel rejected the saved access token: save a working token for this Vercel entry in Settings → Nodes.";
+            case "nomac" -> "NoMac rejected the saved API key: save a working key for this NoMac entry in Settings → Nodes.";
             default -> "E2B rejected the saved API key: save a working key for this E2B entry in Settings → Nodes.";
         };
         return unavailable("key-rejected", false, status, message, entry, provider);
@@ -168,6 +170,7 @@ final class CloudMachines {
         String message = switch (provider) {
             case "agent37" -> "Agent37 refused " + action + " for the saved key: its IP allowlist does not include this backend's address. Allow it at Agent37, or save another key in Settings → Nodes.";
             case "vercel" -> "Vercel refused " + action + " for the saved token: give it access to the entry's team and the sandboxes of its project, then save it in Settings → Nodes.";
+            case "nomac" -> "NoMac refused " + action + " for the saved key: give the key access to Macs and drives, then save it in Settings → Nodes.";
             default -> "The Northflank token lacks the permission for " + action + ": give it access to the project's services, volumes, tags and command execution, then save it in Settings → Nodes.";
         };
         var e = unavailable("permission-denied", false, status, message, entry, provider);
@@ -184,6 +187,7 @@ final class CloudMachines {
             case "vercel" -> "Vercel";
             case "northflank" -> "Northflank";
             case "agent37" -> "Agent37";
+            case "nomac" -> "NoMac";
             default -> "E2B";
         };
     }
@@ -422,6 +426,9 @@ final class CloudMachines {
      */
     @SuppressWarnings("unchecked")
     static String wireTemplate(Map<String, Object> entry, String size) {
+        if (NomacClient.KIND.equals(entry.get("provider"))) {
+            return Version.DAEMON;
+        }
         if (entry.get("northflank") instanceof Map<?, ?> nf) {
             return nf.get("image") + ":" + Version.DAEMON;
         }
@@ -433,6 +440,9 @@ final class CloudMachines {
 
     /** The cloud API of entry {@code entry} with {@code key}. */
     static CloudApi client(Map<String, Object> entry, String key, String id) {
+        if (entry != null && NomacClient.KIND.equals(entry.get("provider"))) {
+            return new NomacClient(key, id);
+        }
         if (entry != null && entry.get("northflank") instanceof Map<?, ?>) {
             return northflankClient(entry, key, id);
         }
@@ -443,6 +453,19 @@ final class CloudMachines {
         return entry != null && entry.get("vercel") instanceof Map<?, ?>
                 ? vercelClient(entry, key, id)
                 : new E2bClient(key, id);
+    }
+
+    /**
+     * {@code check_nomac}: the key, the drive list the reaper needs, then the
+     * macOS intentd release for this backend's version.
+     */
+    private static void checkNomac(String key, String id) {
+        var client = new NomacClient(key, id);
+        client.checkKey();
+        if (!client.imageReady(Version.DAEMON)) {
+            throw unavailable("template-missing", false, null, "intentd " + Version.DAEMON + " has no macOS release for a NoMac Mac to install; no Mac was started. Update Intent.", id,
+                    NomacClient.KIND);
+        }
     }
 
     /**
@@ -554,11 +577,15 @@ final class CloudMachines {
         var vercel = entry.get("vercel") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
         var nf = entry.get("northflank") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
         var a37 = entry.get("agent37") instanceof Map<?, ?> v ? (Map<String, Object>) v : null;
+        boolean nomac = NomacClient.KIND.equals(entry.get("provider"));
         m.put("template", wireTemplate(entry, size));
         m.put("agentProviders", agentProviders());
         var sizes = new ArrayList<Object>();
         for (Object s : (List<Object>) entry.getOrDefault("sizes", E2B_SIZES)) {
-            if (vercel != null || nf != null || a37 != null) {
+            if (vercel != null
+                    || nf != null
+                    || a37 != null
+                    || nomac) {
                 var info = new LinkedHashMap<String, Object>();
                 info.put("id", s);
                 info.put("vcpu", (long) vcpu((String) s));
@@ -605,6 +632,8 @@ final class CloudMachines {
             settings.put("projectId", vercel.get("projectId"));
             settings.put("image", vercel.get("image"));
             m.put("vercel", settings);
+        } else if (nomac) {
+            // No provider-specific settings.
         } else {
             m.put("templateProject", entry.getOrDefault("templateProject", DEFAULT_TEMPLATE_PROJECT));
         }
@@ -680,8 +709,8 @@ final class CloudMachines {
         if (provider != null && !(provider instanceof String)) {
             throw RpcException.invalidParams("provider must be a string");
         }
-        if (provider != null && !List.of(E2B, "northflank", "agent37", VercelClient.KIND).contains(provider)) {
-            throw RpcException.invalidParams("provider must be \"e2b\", \"northflank\", \"agent37\" or \"vercel\"");
+        if (provider != null && !List.of(E2B, "northflank", "agent37", VercelClient.KIND, NomacClient.KIND).contains(provider)) {
+            throw RpcException.invalidParams("provider must be \"e2b\", \"northflank\", \"agent37\", \"vercel\" or \"nomac\"");
         }
         String instanceType = pick(p, "instanceType", Agent37Client.INSTANCE_TYPES);
         String a37Region = pick(p, "region", Agent37Client.REGIONS);
@@ -701,7 +730,7 @@ final class CloudMachines {
                 throw RpcException.invalidParams("size must be a string");
             }
             if (!ALL_SIZES.contains(s)) {
-                throw RpcException.invalidParams("size must be one of \"2x4\", \"4x8\", \"8x16\", \"16x32\", \"4x16\", \"4x32\"");
+                throw RpcException.invalidParams("size must be one of \"2x4\", \"4x8\", \"8x16\", \"16x32\", \"4x16\", \"4x32\", \"6x10\"");
             }
             size = s;
         }
@@ -765,6 +794,7 @@ final class CloudMachines {
         boolean vercel = kind.equals(VercelClient.KIND);
         boolean northflank = kind.equals(NorthflankClient.KIND);
         boolean agent37 = kind.equals(Agent37Client.KIND);
+        boolean nomac = kind.equals(NomacClient.KIND);
         String providerLabel = providerName(kind);
         String teamId = null;
         String projectId = null;
@@ -834,7 +864,9 @@ final class CloudMachines {
         }
         List<String> offered = vercel
                 ? VercelClient.SIZES
-                : northflank ? NorthflankClient.SIZES : agent37 ? Agent37Client.SIZES : E2B_SIZES;
+                : northflank
+                        ? NorthflankClient.SIZES
+                        : agent37 ? Agent37Client.SIZES : nomac ? NomacClient.SIZES : E2B_SIZES;
         if (size != null && !offered.contains(size)) {
             throw RpcException.invalidParams(providerLabel
                     + " entries offer the sizes "
@@ -900,12 +932,17 @@ final class CloudMachines {
         var next = saved == null ? new LinkedHashMap<String, Object>() : new LinkedHashMap<>(saved);
         next.put("provider", kind);
         next.put("name", name);
-        next.putIfAbsent("size", DEFAULT_SIZE);
+        next.putIfAbsent("size", nomac ? NomacClient.DEFAULT_SIZE : DEFAULT_SIZE);
         next.putIfAbsent("idlePauseMinutes", 10L);
         next.putIfAbsent("pausedDeleteDays", 7L);
-        next.putIfAbsent("templateProject", vercel || northflank || agent37
-                ? ""
-                : DEFAULT_TEMPLATE_PROJECT);
+        next.putIfAbsent("templateProject",
+                vercel || northflank || agent37 || nomac
+                        ? ""
+                        : DEFAULT_TEMPLATE_PROJECT);
+        if (nomac && creating) {
+            next.put("sizes", NomacClient.SIZES);
+            next.put("sizesVerified", true);
+        }
         if (agent37) {
             var old = next.get("agent37") instanceof Map<?, ?> v ? (Map<String, Object>) v : Map.<String, Object>of();
             if (creating) {
@@ -1021,6 +1058,11 @@ final class CloudMachines {
                 checkVercel(next, key, id);
                 next.put("checkedAt", Ids.now());
             }
+        } else if (nomac) {
+            if (creating || validateOnly || given != null) {
+                checkNomac(key, id);
+                next.put("checkedAt", Ids.now());
+            }
         } else if (given != null || validateOnly) {
             checkKey(key, id);
             next.put("checkedAt", Ids.now());
@@ -1053,7 +1095,7 @@ final class CloudMachines {
         }
         String newId = id != null
                 ? id
-                : vercel || northflank || agent37
+                : vercel || northflank || agent37 || nomac
                         ? kind + "-" + UUID.randomUUID()
                                            .toString()
                                            .replace("-", "")
@@ -1099,7 +1141,7 @@ final class CloudMachines {
             machines.add(RemoteMachines.machineJson(row));
         }
         out.put("machines", machines);
-        out.put("providerKinds", List.of(E2B, NorthflankClient.KIND, Agent37Client.KIND, VercelClient.KIND));
+        out.put("providerKinds", List.of(E2B, NorthflankClient.KIND, Agent37Client.KIND, VercelClient.KIND, NomacClient.KIND));
         var disk = new LinkedHashMap<String, Object>();
         disk.put("minGiB", (long) NorthflankClient.MIN_DISK_GIB);
         disk.put("maxGiB", (long) NorthflankClient.MAX_DISK_GIB);
