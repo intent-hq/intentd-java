@@ -224,3 +224,4 @@
 0224_agent_session_stop_reason_error.sql
 0225_perf_indexes.sql
 0226_drop_redundant_indexes.sql
+0227_host_member_role.sql

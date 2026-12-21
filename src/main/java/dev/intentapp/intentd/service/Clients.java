@@ -628,13 +628,20 @@ public final class Clients {
         }
     }
 
-    /** owner (the primary principal), member (a host member) or guest. */
+    /**
+     * owner (the primary principal or admin host member), member (a host
+     * member) or guest.
+     */
     private String hostRole(Map<String, Object> principalRow) {
         if (principalRow.get("is_primary") instanceof Long l && l == 1) {
             return "owner";
         }
         Object id = principalRow.get("id");
-        return store.tx(db -> store.rows(db, "SELECT 1 FROM host_member WHERE principal_id = ?", id)).isEmpty() ? "guest" : "member";
+        var rows = store.tx(db -> store.rows(db, "SELECT role FROM host_member WHERE principal_id = ?", id));
+        if (rows.isEmpty()) {
+            return "guest";
+        }
+        return "admin".equals(rows.getFirst().get("role")) ? "owner" : "member";
     }
 
     /**

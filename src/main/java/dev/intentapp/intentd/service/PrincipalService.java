@@ -30,9 +30,17 @@ public final class PrincipalService {
             throw RpcException.notFound("not found: principal " + (bound == null ? "primary" : bound));
         }
         var r = rows.getFirst();
-        boolean owner = r.get("is_primary") instanceof Long l && l == 1;
+        boolean primary = r.get("is_primary") instanceof Long l && l == 1;
         String id = (String) r.get("id");
-        boolean member = !owner && !store.tx(db -> store.rows(db, "SELECT 1 FROM host_member WHERE principal_id = ?", id)).isEmpty();
+        Object memberRole = null;
+        if (!primary) {
+            var memberRows = store.tx(db -> store.rows(db, "SELECT role FROM host_member WHERE principal_id = ?", id));
+            if (!memberRows.isEmpty()) {
+                memberRole = memberRows.getFirst().get("role");
+            }
+        }
+        boolean isOwner = primary || "admin".equals(memberRole);
+        String hostRole = isOwner ? "owner" : memberRole != null ? "member" : "guest";
         var state = store.tx(db -> store.rows(db, "SELECT revision FROM host_membership_state WHERE id = 1"));
         long revision = state.isEmpty() ? 0L : (Long) state.getFirst().get("revision");
         var out = new LinkedHashMap<String, Object>();
@@ -40,8 +48,8 @@ public final class PrincipalService {
         out.put("login", r.get("login"));
         out.put("displayName", r.get("display_name"));
         out.put("avatarUrl", r.get("avatar_url"));
-        out.put("isAdministrator", owner);
-        out.put("hostRole", owner ? "owner" : member ? "member" : "guest");
+        out.put("isAdministrator", isOwner);
+        out.put("hostRole", hostRole);
         out.put("hostMembershipRevision", revision);
         var identity = Principals.identity(r);
         if (identity != null) {

@@ -619,21 +619,25 @@ public final class Sharing {
         return bound != null ? bound : (String) primary().get("id");
     }
 
+    private static String hostRoleOf(boolean primary, Object memberRole) {
+        if (primary || "admin".equals(memberRole)) {
+            return "owner";
+        }
+        return memberRole != null ? "member" : "guest";
+    }
+
     /**
-     * {@code get_host_role}: owner (primary), member (host_member) or guest;
-     * unknown → not found.
+     * {@code get_host_role}: owner (primary or admin host_member), member
+     * (host_member) or guest; unknown → not found.
      */
     String hostRole(String principalId) {
-        var r = rows("SELECT is_primary, EXISTS(SELECT 1 FROM host_member h WHERE h.principal_id = p.id) AS member FROM principal p WHERE id = ?", principalId);
+        var r = rows("SELECT is_primary, (SELECT h.role FROM host_member h WHERE h.principal_id = p.id) AS member_role FROM principal p WHERE id = ?", principalId);
         if (r.isEmpty()) {
             throw Fail.notFound("principal " + principalId);
         }
-        if (r.getFirst().get("is_primary") instanceof Long l && l == 1) {
-            return "owner";
-        }
-        return r.getFirst().get("member") instanceof Long m && m == 1
-                ? "member"
-                : "guest";
+        var row = r.getFirst();
+        boolean primary = row.get("is_primary") instanceof Long l && l == 1;
+        return hostRoleOf(primary, row.get("member_role"));
     }
 
     /**
@@ -787,7 +791,7 @@ public final class Sharing {
     List<Map<String, Object>> effectiveMembers(String ws) {
         return rows("WITH people AS (SELECT principal_id FROM workspace_member WHERE workspace_id = ? "
                 + "UNION SELECT principal_id FROM host_member WHERE ? <> ?) "
-                + "SELECT p.*, m.role AS direct_role, h.principal_id IS NOT NULL AS is_host_member, "
+                + "SELECT p.*, m.role AS direct_role, h.principal_id IS NOT NULL AS is_host_member, h.role AS member_role, "
                 + "CASE WHEN h.principal_id IS NOT NULL AND w.id <> ? THEN h.added_at ELSE m.added_at END AS member_added_at "
                 + "FROM people x JOIN principal p ON p.id = x.principal_id JOIN workspace w ON w.id = ? "
                 + "LEFT JOIN workspace_member m ON m.workspace_id = w.id AND m.principal_id = p.id "
@@ -820,17 +824,14 @@ public final class Sharing {
     Object principalList() {
         requireHostExecution("principal.list");
         var out = new ArrayList<Object>();
-        for (var p : rows("SELECT p.*, h.principal_id IS NOT NULL AS is_host_member FROM principal p " + "LEFT JOIN host_member h ON h.principal_id = p.id WHERE p.is_primary = 0 AND EXISTS " + "(SELECT 1 FROM principal_credential c WHERE c.principal_id = p.id AND c.revoked_at IS NULL) " + "ORDER BY p.created_at, p.id")) {
+        for (var p : rows("SELECT p.*, h.role AS member_role FROM principal p " + "LEFT JOIN host_member h ON h.principal_id = p.id WHERE p.is_primary = 0 AND EXISTS " + "(SELECT 1 FROM principal_credential c WHERE c.principal_id = p.id AND c.revoked_at IS NULL) " + "ORDER BY p.created_at, p.id")) {
             var row = new LinkedHashMap<String, Object>();
             row.put("principalId", p.get("id"));
             row.put("login", p.get("login"));
             row.put("displayName", p.get("display_name"));
             row.put("avatarUrl", p.get("avatar_url"));
             row.put("githubUserId", p.get("github_user_id"));
-            row.put("hostRole",
-                    p.get("is_host_member") instanceof Long l && l == 1
-                            ? "member"
-                            : "guest");
+            row.put("hostRole", hostRoleOf(false, p.get("member_role")));
             out.add(withIdentity(row, p));
         }
         return Map.of("principals", out);
@@ -953,7 +954,7 @@ public final class Sharing {
             row.put("avatarUrl", m.get("avatar_url"));
             row.put("role",
                     primary ? "owner" : hostMember ? "collaborator" : m.get("direct_role"));
-            row.put("hostRole", primary ? "owner" : hostMember ? "member" : "guest");
+            row.put("hostRole", hostRoleOf(primary, m.get("member_role")));
             row.put("addedAt", m.get("member_added_at"));
             out.add(withIdentity(row, m));
         }
