@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -24,7 +25,20 @@ public final class Router {
     public static final int MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
     public static final int RESPONSE_TOO_LARGE = -32010;
     private static final Logger LOG = System.getLogger("intentd.rpc");
+    private static final Logger PROFILE_LOG = System.getLogger("intentd.rpc_profile");
+    private static final long DEFAULT_SLOW_MS = 250L;
+    private static final long NETWORK_SLOW_MS = 2_000L;
+    private static final int RESPONSE_SIZE_WARN_BYTES = 1024 * 1024;
+    private static final AtomicLong NEXT_CONN_ID = new AtomicLong(1L);
     private static final ScopedValue<List<Runnable>> AFTER_REPLY = ScopedValue.newInstance();
+
+    /**
+     * Allocates a process-wide connection id for {@code rpc_profile} warnings
+     * (#4638).
+     */
+    public static long nextConnectionId() {
+        return NEXT_CONN_ID.getAndIncrement();
+    }
 
     /**
      * A handler result that is sent as JSON {@code null} (a plain {@code null}
@@ -62,6 +76,22 @@ public final class Router {
         boolean isLocal();
 
         String clientId();
+
+        /**
+         * Process-wide connection id (0 when unknown), for {@code rpc_profile}
+         * warnings (#4638).
+         */
+        default long connectionId() {
+            return 0L;
+        }
+
+        /**
+         * Transport label ({@code uds}, {@code wss}, or {@code forwarded}) for
+         * {@code rpc_profile} warnings (#4638).
+         */
+        default String transport() {
+            return isLocal() ? "uds" : "wss";
+        }
 
         /** When the connection was accepted (ISO-8601), or null when unknown. */
         default String connectedAt() {
@@ -354,6 +384,8 @@ public final class Router {
         if (handler == null) {
             return isNotification ? null : errorUtf8(id, new RpcException(RpcException.METHOD_NOT_FOUND, "Method not found: " + method, null));
         }
+        long startNanos = System.nanoTime();
+        int responseBytes = 0;
         try {
             AppGate g = gate;
             Object[] request = {!isNotification, id};
@@ -368,6 +400,7 @@ public final class Router {
                     ? null
                     : result == null ? Map.of() : result;
             byte[] utf8 = resultUtf8(id, payload);
+            responseBytes = utf8.length;
             if (utf8.length > MAX_MESSAGE_BYTES) {
                 return errorUtf8(id, new RpcException(RESPONSE_TOO_LARGE, "Response exceeds the 40 MiB message limit", null));
             }
@@ -377,7 +410,51 @@ public final class Router {
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "handler " + method + " failed", e);
             return isNotification ? null : errorUtf8(id, new RpcException(RpcException.INTERNAL, "Internal error: " + e.getMessage(), null));
+        } finally {
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            long thresholdMs = isNetworkTierMethod(method) ? NETWORK_SLOW_MS : DEFAULT_SLOW_MS;
+            if (elapsedMs > thresholdMs) {
+                PROFILE_LOG.log(Level.WARNING, formatSlowCall("slow rpc dispatch", method, connection, elapsedMs, thresholdMs, responseBytes));
+            } else if (responseBytes > RESPONSE_SIZE_WARN_BYTES) {
+                PROFILE_LOG.log(Level.WARNING, formatSlowCall("large rpc response", method, connection, elapsedMs, RESPONSE_SIZE_WARN_BYTES, responseBytes));
+            }
         }
+    }
+
+    private static boolean isNetworkTierMethod(String method) {
+        return method.startsWith("github.")
+                || method.startsWith("linear.")
+                || method.startsWith("sentry.")
+                || method.equals("pr.refresh")
+                || method.equals("pr.state")
+                || method.equals("workspace.create");
+    }
+
+    private static String formatSlowCall(String label, String method, Connection connection,
+            long elapsedMs, long threshold, int responseBytes) {
+        var sb = new StringBuilder(label)
+                .append(": method=")
+                .append(method);
+        if (connection != null) {
+            String transport = connection.transport();
+            if (transport != null && !transport.isEmpty()) {
+                sb.append(" transport=").append(transport);
+            }
+            long connId = connection.connectionId();
+            if (connId > 0) {
+                sb.append(" conn_id=").append(connId);
+            }
+            String cid = connection.clientId();
+            if (cid != null && !cid.isEmpty()) {
+                sb.append(" client_id=").append(cid);
+            }
+        }
+        sb.append(" elapsed_ms=").append(elapsedMs);
+        sb.append(" threshold=").append(threshold);
+        if (responseBytes > 0) {
+            sb.append(" response_bytes=").append(responseBytes);
+        }
+        return sb.toString();
     }
 
     private static byte[] resultUtf8(Object id, Object result) {

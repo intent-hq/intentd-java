@@ -74,7 +74,18 @@ final class WsConnection implements Connection {
         this.bearerToken = token;
     }
 
+    private final long connId = Router.nextConnectionId();
     private final String connectedAt = Ids.now();
+
+    @Override
+    public long connectionId() {
+        return connId;
+    }
+
+    @Override
+    public String transport() {
+        return "wss";
+    }
 
     @Override
     public String connectedAt() {

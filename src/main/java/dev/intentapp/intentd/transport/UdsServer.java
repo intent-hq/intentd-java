@@ -172,7 +172,18 @@ public final class UdsServer implements AutoCloseable {
         private final List<Runnable> closeActions = new ArrayList<>();
         private boolean ended;
         private volatile String clientId;
+        private final long connId = Router.nextConnectionId();
         private final String connectedAt = Ids.now();
+
+        @Override
+        public long connectionId() {
+            return connId;
+        }
+
+        @Override
+        public String transport() {
+            return "uds";
+        }
 
         @Override
         public String connectedAt() {
