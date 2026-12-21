@@ -225,3 +225,4 @@
 0225_perf_indexes.sql
 0226_drop_redundant_indexes.sql
 0227_host_member_role.sql
+0228_host_member_directory_generation.sql
