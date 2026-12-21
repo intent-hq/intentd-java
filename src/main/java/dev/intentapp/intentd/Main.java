@@ -418,12 +418,18 @@ public final class Main {
                 tracker.onResume(len -> wss.recycleTunnel());
             }
             agents.startIdleReaper();
-            system.useStatusExtras(agents::memoryStatus);
             // Workspaces-root disk fields of system.status, from a 30 s sampler (root resolved at boot).
             system.useWorkspacesRoot(workspaces.provisioningParent());
             var executor = new Executor(store, agents, settings, cert, wss);
             executor.useDataDir(dataDir.toAbsolutePath());
             executor.register(router);
+            system.useStatusExtras(m -> {
+                agents.memoryStatus(m);
+                var waits = executor.runnerWaits();
+                if (waits != null) {
+                    m.put("runnerWaits", waits);
+                }
+            });
             var remoteMachines = new RemoteMachines(store, events, secrets, executor);
             remoteMachines.register(router);
             var savedHosts = new SavedHostsService(store, events, secrets, cert::fingerprint);

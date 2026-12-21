@@ -74,6 +74,12 @@ public final class Executor implements NodeEndpoints {
     /** The agents each credential's backend runs here. */
     private final Map<String, MachineRunner> runners = new ConcurrentHashMap<>();
 
+    /**
+     * Cached backend names by credential id for {@code
+     * system.status.runnerWaits}.
+     */
+    private final Map<String, String> backendNames = new ConcurrentHashMap<>();
+
     /** The binding each live link was accepted under. */
     private final Map<String, Map<String, Object>> bindings = new ConcurrentHashMap<>();
 
@@ -1148,5 +1154,36 @@ public final class Executor implements NodeEndpoints {
     boolean connected(String credentialId) {
         var link = links.get(credentialId);
         return link != null && !link.isClosed();
+    }
+
+    private String backendName(String credentialId) {
+        return backendNames.computeIfAbsent(credentialId, id -> {
+            try {
+                var rows = store.tx(db -> store.rows(db, "SELECT backend_name FROM executor_credential WHERE id = ?", id));
+                if (!rows.isEmpty() && rows.getFirst().get("backend_name") instanceof String name && !name.isBlank()) {
+                    return name;
+                }
+            } catch (RuntimeException ignored) {
+                // Fall back to credential id.
+            }
+            return id;
+        });
+    }
+
+    /**
+     * What each backend's runner waits on now ({@code
+     * system.status.runnerWaits}, #4631). Returns null in orchestrator mode (no
+     * backend agents run here).
+     */
+    public List<Map<String, Object>> runnerWaits() {
+        if (DaemonMode.orchestrator()) {
+            return null;
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        for (var e : runners.entrySet()) {
+            out.add(e.getValue().waits(backendName(e.getKey())));
+        }
+        out.sort(Comparator.comparing(m -> String.valueOf(m.get("backend"))));
+        return out;
     }
 }

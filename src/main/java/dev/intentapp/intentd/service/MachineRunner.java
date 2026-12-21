@@ -45,6 +45,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
@@ -189,6 +191,137 @@ final class MachineRunner {
     /** The homes of the newest bound hello's {@code leaseHomes}. */
     private final Set<String> leaseHomes = ConcurrentHashMap.newKeySet();
 
+    /**
+     * Per-home open/push/stop locks and stop locks, plus the bare-cache lock
+     * (#4631).
+     */
+    private final TrackedLocks homeOpenLocks = new TrackedLocks();
+
+    private final TrackedLocks homeStopLocks = new TrackedLocks();
+    private final TrackedLock cacheLock = new TrackedLock();
+
+    /**
+     * Lock with tracked holder and waiters for {@code
+     * system.status.runnerWaits} (#4631).
+     */
+    static final class TrackedLock {
+        private static final AtomicLong NEXT_WAITER = new AtomicLong();
+
+        record Entry(String op, long sinceNanos) {}
+
+        private final ReentrantLock mutex = new ReentrantLock();
+        private volatile Entry holder;
+        private final Map<Long, Entry> waiters = new ConcurrentHashMap<>();
+
+        AutoCloseable lock(String op) {
+            if (mutex.isHeldByCurrentThread()) {
+                return () -> {};
+            }
+            if (!mutex.tryLock()) {
+                long id = NEXT_WAITER.incrementAndGet();
+                waiters.put(id, new Entry(op, System.nanoTime()));
+                try {
+                    mutex.lock();
+                } finally {
+                    waiters.remove(id);
+                }
+            }
+            holder = new Entry(op, System.nanoTime());
+            return () -> {
+                holder = null;
+                mutex.unlock();
+            };
+        }
+
+        boolean isIdle() {
+            return holder == null && waiters.isEmpty() && !mutex.isLocked();
+        }
+
+        Map<String, Object> snapshot(long nowNanos) {
+            Entry h = holder;
+            var wList = new ArrayList<Map<String, Object>>();
+            for (Entry w : waiters.values()) {
+                var wm = new LinkedHashMap<String, Object>();
+                wm.put("op", w.op());
+                wm.put("waitedMs", Math.max(0L, (nowNanos - w.sinceNanos()) / 1_000_000L));
+                wList.add(wm);
+            }
+            if (h == null && wList.isEmpty()) {
+                return null;
+            }
+            wList.sort(Comparator.comparingLong((Map<String, Object> m) -> (Long) m.get("waitedMs"))
+                    .reversed());
+            var out = new LinkedHashMap<String, Object>();
+            if (h != null) {
+                var hm = new LinkedHashMap<String, Object>();
+                hm.put("op", h.op());
+                hm.put("heldMs", Math.max(0L, (nowNanos - h.sinceNanos()) / 1_000_000L));
+                out.put("holder", hm);
+            }
+            out.put("waiters", wList);
+            return out;
+        }
+    }
+
+    static final class TrackedLocks {
+        private final Map<String, TrackedLock> locks = new ConcurrentHashMap<>();
+
+        AutoCloseable lock(String homeId, String op) {
+            locks.entrySet().removeIf(e -> !e.getKey().equals(homeId) && e.getValue().isIdle());
+            return locks.computeIfAbsent(homeId, k -> new TrackedLock()).lock(op);
+        }
+
+        List<Map<String, Object>> snapshot(String kind, long nowNanos) {
+            var out = new ArrayList<Map<String, Object>>();
+            for (var e : locks.entrySet()) {
+                var state = e.getValue().snapshot(nowNanos);
+                if (state != null) {
+                    var row = new LinkedHashMap<String, Object>();
+                    row.put("homeId", e.getKey());
+                    row.put("lock", kind);
+                    row.putAll(state);
+                    out.add(row);
+                }
+            }
+            out.sort(Comparator.comparing(m -> String.valueOf(m.get("homeId"))));
+            return out;
+        }
+    }
+
+    /** What this runner waits on now ({@code system.status.runnerWaits}, #4631). */
+    Map<String, Object> waits(String backend) {
+        long now = System.nanoTime();
+        var launches = new ArrayList<Map<String, Object>>();
+        for (Hosted a : agents.values()) {
+            if (a.isHome || a.launchReady || a.launchStage == null) {
+                continue;
+            }
+            var row = new LinkedHashMap<String, Object>();
+            row.put("agentId", a.agentId);
+            row.put("workspaceId", a.workspaceId);
+            row.put("stage", a.launchStage);
+            if (a.ownerIsHome && a.owner != null) {
+                row.put("homeId", a.owner);
+            }
+            row.put("waitedMs", Math.max(0L, (now - a.launchSinceNanos) / 1_000_000L));
+            row.put("stageMs", Math.max(0L, (now - a.launchStageSinceNanos) / 1_000_000L));
+            launches.add(row);
+        }
+        launches.sort(Comparator.comparingLong((Map<String, Object> m) -> (Long) m.get("waitedMs"))
+                .reversed());
+        var homeLocks = new ArrayList<Map<String, Object>>(homeOpenLocks.snapshot("home", now));
+        homeLocks.addAll(homeStopLocks.snapshot("stop", now));
+        var out = new LinkedHashMap<String, Object>();
+        out.put("backend", backend);
+        out.put("launches", launches);
+        out.put("homeLocks", homeLocks);
+        var cache = cacheLock.snapshot(now);
+        if (cache != null) {
+            out.put("cacheLock", cache);
+        }
+        return out;
+    }
+
     void adoptLeaseHomes(Object lease) {
         leaseHomes.clear();
         if (lease instanceof List<?> rows) {
@@ -247,52 +380,50 @@ final class MachineRunner {
             return;
         }
         leaseHomes.add(homeId);
-        var held = homes.get(homeId);
-        if (held != null && held.checkout != null && Files.isDirectory(held.checkout)) {
-            reply.put("outcome", "ready");
-            l.send(reply);
-            return;
-        }
-        var h = new Hosted(homeId, ws);
-        h.isHome = true;
-        Path checkout;
-        try {
-            checkout = checkoutHome(ws, homeId, (String) f.get("baseCommit"),
-                    (String) f.get("repoKey"), h);
-            if (f.get("restore") instanceof Map<?, ?> restore && restore.get("wip") instanceof String wip) {
-                restoreHomeWip(ws, homeId, h, checkout, wip);
+        try (var ignored = homeOpenLocks.lock(homeId, "open")) {
+            var held = homes.get(homeId);
+            if (held != null && held.checkout != null && Files.isDirectory(held.checkout)) {
+                reply.put("outcome", "ready");
+                l.send(reply);
+                return;
             }
-        } catch (IOException | RuntimeException e) {
-            reply.put("outcome", "failed");
-            reply.put("error", CHECKOUT + ": " + e.getMessage());
-            l.send(reply);
-            return;
+            var h = new Hosted(homeId, ws);
+            h.isHome = true;
+            Path checkout;
+            try {
+                checkout = checkoutHome(ws, homeId, (String) f.get("baseCommit"),
+                        (String) f.get("repoKey"), h);
+                if (f.get("restore") instanceof Map<?, ?> restore && restore.get("wip") instanceof String wip) {
+                    restoreHomeWip(ws, homeId, h, checkout, wip);
+                }
+            } catch (IOException | RuntimeException e) {
+                reply.put("outcome", "failed");
+                reply.put("error", CHECKOUT + ": " + e.getMessage());
+                l.send(reply);
+                return;
+            }
+            h.checkout = checkout;
+            homes.put(homeId, h);
+            startHomeEvents();
+            var spec = (Map<String, Object>) f.get("checkout");
+            var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
+            Path state = checkout.getParent().resolve("setup.state");
+            if (setup == null) {
+                finishSetup(h, state, "skipped", null, null);
+                reply.put("outcome", "ready");
+                l.send(reply);
+            } else {
+                runSetup(h, setup, state,
+                        () -> {
+                            reply.put("outcome", "ready");
+                            l.send(reply);
+                        });
+            }
+            watchHome(h);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
-        h.checkout = checkout;
-        homes.put(homeId, h);
-        startHomeEvents();
-        var spec = (Map<String, Object>) f.get("checkout");
-        var setup = spec.get("setup") instanceof Map<?, ?> sm ? (Map<String, Object>) sm : null;
-        Path state = checkout.getParent().resolve("setup.state");
-        if (setup == null) {
-            finishSetup(h, state, "skipped", null, null);
-            reply.put("outcome", "ready");
-            l.send(reply);
-        } else {
-            runSetup(h, setup, state,
-                    () -> {
-                        reply.put("outcome", "ready");
-                        l.send(reply);
-                    });
-        }
-        watchHome(h);
     }
-
-    /**
-     * The home checkout at {@code homes/<homeId>/checkout}, from {@code
-     * home/head} in the repository's cache.
-     */
-    private final Map<Path, Object> bareLocks = new ConcurrentHashMap<>();
 
     /**
      * Make the bare repository cache {@code cache} unless it exists; concurrent
@@ -300,12 +431,16 @@ final class MachineRunner {
      * opens) make it once.
      */
     private void ensureBare(Path cache) throws IOException {
-        synchronized (bareLocks.computeIfAbsent(cache, k -> new Object())) {
+        try (var ignored = cacheLock.lock("init")) {
             if (!Files.isDirectory(cache)) {
                 Files.createDirectories(cache.getParent());
                 git(cache.getParent(), "init", "-q", "--bare",
                         cache.toString());
             }
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IOException(e);
         }
     }
 
@@ -654,93 +789,98 @@ final class MachineRunner {
         ack.put("stopId", f.get("stopId"));
         ack.put("workspaceId", f.get("workspaceId"));
         ack.put("homeId", homeId);
-        var h = homes.get(homeId);
-        if (h != null) {
-            for (var e : ptyHomes.entrySet()) {
-                if (e.getValue().equals(homeId)) {
-                    var state = homePtys.get(e.getKey());
-                    if (state != null) {
-                        try {
-                            ptys().signal(state.ptyId, "kill");
-                        } catch (RuntimeException ignored) {
-                            // already ending
+        try (var stopGuard = homeStopLocks.lock(homeId, "stop");
+             var openGuard = homeOpenLocks.lock(homeId, "stop")) {
+            var h = homes.get(homeId);
+            if (h != null) {
+                for (var e : ptyHomes.entrySet()) {
+                    if (e.getValue().equals(homeId)) {
+                        var state = homePtys.get(e.getKey());
+                        if (state != null) {
+                            try {
+                                ptys().signal(state.ptyId, "kill");
+                            } catch (RuntimeException ignored) {
+                                // already ending
+                            }
                         }
                     }
                 }
-            }
-            for (var sharer : List.copyOf(agents.values())) {
-                if (sharer.ownerIsHome
-                        && homeId.equals(sharer.owner)
-                        && sharer.process != null
-                        && sharer.process.isAlive()) {
-                    sharer.stopping = true;
-                    killScript(sharer.process);
-                    exited(sharer, sharer.process.isAlive() ? null : sharer.process.exitValue(),
-                            null);
-                }
-            }
-            // The home's script runs end with it.
-            String runOwner = homeOwner(h.workspaceId, homeId);
-            for (var run : List.copyOf(scripts.values())) {
-                if (run.agentId().equals(runOwner) && scripts.remove(run.key(), run)) {
-                    killScript(run.process());
-                }
-            }
-            if (!"moved".equals(f.get("reason"))) {
-                push(h);
-            } else if (f.get("orphanedAt") instanceof String at && at.matches("[A-Za-z0-9_-]{1,64}") && h.checkout != null) {
-                // A moved home pushes its leftover checkout once to home/orphaned/<at>/{head,wip}.
-                try {
-                    String head = headOf(h.checkout);
-                    String wip;
-                    synchronized (h.pushLock) {
-                        wip = pushRepoTo(
-                                h.checkout,
-                                Remote.home(h.workspaceId, homeId, null),
-                                h.checkout.getParent().resolve("wip.index"),
-                                Map.of(),
-                                "orphaned/" + at + "/head",
-                                "orphaned/" + at + "/wip");
+                for (var sharer : List.copyOf(agents.values())) {
+                    if (sharer.ownerIsHome
+                            && homeId.equals(sharer.owner)
+                            && sharer.process != null
+                            && sharer.process.isAlive()) {
+                        sharer.stopping = true;
+                        killScript(sharer.process);
+                        exited(sharer, sharer.process.isAlive() ? null : sharer.process.exitValue(),
+                                null);
                     }
-                    var orphaned = new LinkedHashMap<String, Object>();
-                    if (head != null) {
-                        orphaned.put("head", head);
+                }
+                // The home's script runs end with it.
+                String runOwner = homeOwner(h.workspaceId, homeId);
+                for (var run : List.copyOf(scripts.values())) {
+                    if (run.agentId().equals(runOwner) && scripts.remove(run.key(), run)) {
+                        killScript(run.process());
                     }
-                    if (wip != null) {
-                        orphaned.put("wip", wip);
+                }
+                if (!"moved".equals(f.get("reason"))) {
+                    push(h);
+                } else if (f.get("orphanedAt") instanceof String at && at.matches("[A-Za-z0-9_-]{1,64}") && h.checkout != null) {
+                    // A moved home pushes its leftover checkout once to home/orphaned/<at>/{head,wip}.
+                    try {
+                        String head = headOf(h.checkout);
+                        String wip;
+                        synchronized (h.pushLock) {
+                            wip = pushRepoTo(
+                                    h.checkout,
+                                    Remote.home(h.workspaceId, homeId, null),
+                                    h.checkout.getParent().resolve("wip.index"),
+                                    Map.of(),
+                                    "orphaned/" + at + "/head",
+                                    "orphaned/" + at + "/wip");
+                        }
+                        var orphaned = new LinkedHashMap<String, Object>();
+                        if (head != null) {
+                            orphaned.put("head", head);
+                        }
+                        if (wip != null) {
+                            orphaned.put("wip", wip);
+                        }
+                        ack.put("orphaned", orphaned);
+                    } catch (IOException e) {
+                        // The checkout stays: the next resend tries again.
+                        ack.put("outcome", "failed");
+                        l.send(ack);
+                        return;
                     }
-                    ack.put("orphaned", orphaned);
-                } catch (IOException e) {
-                    // The checkout stays: the next resend tries again.
-                    ack.put("outcome", "failed");
-                    l.send(ack);
-                    return;
                 }
-            }
-            homes.remove(homeId);
-            agentHomes.values().removeIf(homeId::equals);
-            if (h.cache != null && h.checkout != null) {
-                try {
-                    git(h.cache, "worktree", "remove", "--force", h.checkout.toString());
-                } catch (IOException ignored) {
-                    // deleted below
+                homes.remove(homeId);
+                agentHomes.values().removeIf(homeId::equals);
+                if (h.cache != null && h.checkout != null) {
+                    try {
+                        git(h.cache, "worktree", "remove", "--force", h.checkout.toString());
+                    } catch (IOException ignored) {
+                        // deleted below
+                    }
                 }
-            }
-            if (h.cache != null && run(h.cache, gitEnv(), "git", "rev-parse", "--verify",
-                    "-q", "refs/heads/intent/home/" + homeId)
-                    != null) {
-                // The home's GitHub branch goes with its checkout (nodeProtocol 23).
-                try {
-                    git(h.cache, "branch", "-D", "intent/home/" + homeId);
-                } catch (IOException ignored) {
-                    // a stale branch stays in the cache
+                if (h.cache != null && run(h.cache, gitEnv(), "git", "rev-parse", "--verify",
+                        "-q", "refs/heads/intent/home/" + homeId)
+                        != null) {
+                    // The home's GitHub branch goes with its checkout (nodeProtocol 23).
+                    try {
+                        git(h.cache, "branch", "-D", "intent/home/" + homeId);
+                    } catch (IOException ignored) {
+                        // a stale branch stays in the cache
+                    }
                 }
+                deleteTree(dir.resolve("homes").resolve(homeId));
             }
-            deleteTree(dir.resolve("homes").resolve(homeId));
+            leaseHomes.remove(homeId);
+            ack.put("outcome", "removed");
+            l.send(ack);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
-        leaseHomes.remove(homeId);
-        ack.put("outcome", "removed");
-        l.send(ack);
     }
 
     private PtyHost ptys() {
@@ -1448,6 +1588,33 @@ final class MachineRunner {
         volatile String setupFinishedAt;
 
         volatile Long setupExitCode;
+
+        /** Launch progress until {@code started} or {@code exited} (#4631). */
+        volatile long launchSinceNanos;
+
+        volatile String launchStage;
+        volatile long launchStageSinceNanos;
+        volatile boolean launchReady;
+
+        void startLaunch(String initialStage) {
+            long now = System.nanoTime();
+            launchSinceNanos = now;
+            launchStage = initialStage;
+            launchStageSinceNanos = now;
+            launchReady = false;
+        }
+
+        void enterStage(String stage) {
+            if (!Objects.equals(launchStage, stage)) {
+                launchStage = stage;
+                launchStageSinceNanos = System.nanoTime();
+            }
+        }
+
+        void markLaunchReady() {
+            launchReady = true;
+            launchStage = null;
+        }
 
         volatile String setupError;
 
@@ -2564,6 +2731,7 @@ final class MachineRunner {
     }
 
     private void exited(Hosted a, Integer exitCode, String error) {
+        a.markLaunchReady();
         if (runtime != null && agents.get(a.agentId) == a) {
             runtime.releaseRemote(admissionKey(a.agentId));
         }
@@ -2776,6 +2944,7 @@ final class MachineRunner {
             a.owner = homeId;
             a.ownerIsHome = true;
             a.checkout = home.checkout;
+            a.startLaunch("homeSetup");
             agentHomes.put(agentId, homeId);
             Thread.ofVirtual()
                     .name("machine-launch-" + agentId)
@@ -2786,6 +2955,7 @@ final class MachineRunner {
                                     try {
                                         Thread.sleep(200);
                                     } catch (InterruptedException e) {
+                                        a.markLaunchReady();
                                         return;
                                     }
                                 }
@@ -2793,6 +2963,7 @@ final class MachineRunner {
                                     applyHomeForge(a, home);
                                 }
                                 firstTurnNotice(a, false);
+                                a.enterStage("provider");
                                 try {
                                     spawn(a, provider, model, effort);
                                 } catch (RuntimeException | AcpConnection.Failure e) {
@@ -2802,6 +2973,7 @@ final class MachineRunner {
                                     exited(a, null, START + ": " + e.getMessage());
                                     return;
                                 }
+                                a.markLaunchReady();
                                 var started = body("started");
                                 started.put("baseCommit", base);
                                 journal(a, null, started);
@@ -2825,29 +2997,34 @@ final class MachineRunner {
             a.owner = ownerId;
             a.checkout = owner.checkout;
             a.pins = owner.pins;
+            a.startLaunch("checkout");
             Thread.ofVirtual()
                     .name("machine-launch-" + agentId)
-                    .start(() -> {
-                        if (a.forgeFetch != null) {
-                            applyForgeFetch(a);
-                        }
-                        try {
-                            spawn(a, provider, model, effort);
-                        } catch (RuntimeException | AcpConnection.Failure e) {
-                            if (a.process != null) {
-                                a.process.destroyForcibly();
-                            }
-                            exited(a, null, START + ": " + e.getMessage());
-                            return;
-                        }
-                        var started = body("started");
-                        started.put("baseCommit", base);
-                        journal(a, null, started);
-                    });
+                    .start(
+                            () -> {
+                                if (a.forgeFetch != null) {
+                                    applyForgeFetch(a);
+                                }
+                                a.enterStage("provider");
+                                try {
+                                    spawn(a, provider, model, effort);
+                                } catch (RuntimeException | AcpConnection.Failure e) {
+                                    if (a.process != null) {
+                                        a.process.destroyForcibly();
+                                    }
+                                    exited(a, null, START + ": " + e.getMessage());
+                                    return;
+                                }
+                                a.markLaunchReady();
+                                var started = body("started");
+                                started.put("baseCommit", base);
+                                journal(a, null, started);
+                            });
             return;
         }
         final Map<String, Object> spec = prepared;
         final String specError = preparedError;
+        a.startLaunch("checkout");
         Thread.ofVirtual()
                 .name("machine-launch-" + agentId)
                 .start(
@@ -2934,6 +3111,7 @@ final class MachineRunner {
                             if (a.forgeFetch != null) {
                                 applyForgeFetch(a);
                             }
+                            a.enterStage("provider");
                             try {
                                 spawn(a, provider, model, effort);
                             } catch (RuntimeException | AcpConnection.Failure e) {
@@ -2943,6 +3121,7 @@ final class MachineRunner {
                                 exited(a, null, START + ": " + e.getMessage());
                                 return;
                             }
+                            a.markLaunchReady();
                             // Skills on the machine (nodeProtocol 12): the user roots here and the project roots in the
                             // checkout; the catalog joins the first prompt, and a 12+ link journals the rows first.
                             var skills = SkillService.discoverForPrompt(a.checkout);
@@ -4954,6 +5133,15 @@ final class MachineRunner {
                 : agent;
         if (a.checkout == null) {
             return false;
+        }
+        if (a.isHome) {
+            try (var ignored = homeOpenLocks.lock(a.agentId, "push")) {
+                synchronized (a.pushLock) {
+                    return pushChecked(a);
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
         }
         synchronized (a.pushLock) {
             return pushChecked(a);
