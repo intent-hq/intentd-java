@@ -970,7 +970,9 @@ public final class GitService {
                 }
             }
             var subs = GitStage.submodulePaths(worktree, GitStage.index(worktree));
-            filtered.removeIf(path -> subs.stream().anyMatch(sm -> path.startsWith(sm + "/")));
+            Path wd = GitStage.workdir(worktree);
+            filtered.removeIf(path ->
+                    subs.stream().anyMatch(sm -> path.startsWith(sm + "/")) || GitStage.nestedRepositoryContaining(wd, path) != null);
             toCommit = filtered;
             needsStage = true;
             attributionFiltered = true;

@@ -281,25 +281,69 @@ final class GitStage {
         return null;
     }
 
+    static String nestedRepositoryContaining(Path workdir, String rel) {
+        if (rel == null
+                || rel.isEmpty()
+                || rel.startsWith("/")
+                || rel.startsWith("\\")) {
+            return null;
+        }
+        String[] rawParts = rel.replace('\\', '/').split("/");
+        var parts = new ArrayList<String>(rawParts.length);
+        for (String part : rawParts) {
+            if (part.isEmpty() || ".".equals(part)) {
+                continue;
+            }
+            if ("..".equals(part)) {
+                return null;
+            }
+            parts.add(part);
+        }
+        if (parts.size() < 2) {
+            return null;
+        }
+        String owner = null;
+        var prefix = new StringBuilder();
+        Path cur = workdir;
+        for (int i = 0; i < parts.size() - 1; i++) {
+            String part = parts.get(i);
+            cur = cur.resolve(part);
+            if (prefix.length() > 0) {
+                prefix.append('/');
+            }
+            prefix.append(part);
+            if (Files.exists(cur.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
+                owner = prefix.toString();
+            }
+        }
+        return owner;
+    }
+
     static void rejectSubmoduleInternal(Path workdir, TreeSet<String> submodules, boolean ignoreCase,
             List<String> paths) {
-        if (submodules.isEmpty()) {
-            return;
-        }
         for (String raw : paths) {
-            String sm = submoduleContaining(submodules, toRepoRelative(workdir, raw, ignoreCase), ignoreCase);
-            if (sm != null) {
-                throw RpcException.internal("fatal: Pathspec '" + raw + "' is in submodule '" + sm + "'");
+            String rel = toRepoRelative(workdir, raw, ignoreCase);
+            if (!submodules.isEmpty()) {
+                String sm = submoduleContaining(submodules, rel, ignoreCase);
+                if (sm != null) {
+                    throw RpcException.internal("fatal: Pathspec '" + raw + "' is in submodule '" + sm + "'");
+                }
+            }
+            String nested = nestedRepositoryContaining(workdir, rel);
+            if (nested != null) {
+                throw RpcException.internal("fatal: Pathspec '" + raw + "' belongs to another git repository at '" + nested + "'");
             }
         }
     }
 
     /**
      * Refuse explicit {@code git.agentCommit} files that name a registered git
-     * root, an unregistered submodule gitlink, or a path inside a submodule (#4125).
+     * root, an unregistered submodule gitlink, a path inside a submodule (#4125),
+     * or a path inside an unregistered nested repository (#4633).
      */
     static void rejectAgentCommitPaths(Path workdir, TreeSet<String> submodules, boolean ignoreCase,
             List<String> paths, List<Map<String, Object>> otherRoots) {
+        var unregisteredRepos = new ArrayList<String[]>();
         for (String raw : paths) {
             String rel = toRepoRelative(workdir, raw, ignoreCase);
             Path candidate = Path.of(raw).isAbsolute() ? Path.of(raw).normalize() : workdir.resolve(raw).normalize();
@@ -333,6 +377,26 @@ final class GitStage {
                     throw RpcException.internal("Cannot commit path(s) inside a submodule from the superproject: " + raw + " (submodule '" + inside + "'). Commit these changes from within the submodule repo instead.");
                 }
             }
+            String nested = nestedRepositoryContaining(workdir, rel);
+            if (nested != null) {
+                unregisteredRepos.add(new String[] {raw, nested});
+            }
+        }
+        if (!unregisteredRepos.isEmpty()) {
+            var detail = new StringBuilder();
+            for (int i = 0; i < unregisteredRepos.size(); i++) {
+                if (i > 0) {
+                    detail.append("; ");
+                }
+                String[] pair = unregisteredRepos.get(i);
+                detail.append('\'')
+                      .append(pair[0])
+                      .append("' (repository: '")
+                      .append(workdir.resolve(pair[1]))
+                      .append("')");
+            }
+            String registerHint = unregisteredRepos.size() == 1 ? "`ws.git.registerRoot(\"" + unregisteredRepos.getFirst()[1] + "\")`" : "`ws.git.registerRoot(<path>)`";
+            throw RpcException.internal("Cannot commit path(s) that belong to another git repository: " + detail + ". Committing them here would copy that repository's files into this branch. " + "Register the repository with " + registerHint + " and call `ws.git.commit` with its `gitRootId` and `files` paths relative to that root.");
         }
     }
 
