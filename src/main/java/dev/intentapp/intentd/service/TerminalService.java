@@ -24,6 +24,7 @@ import dev.intentapp.intentd.pty.Scrollback.Chunk;
 import dev.intentapp.intentd.pty.Scrollback.LineSnapshot;
 import dev.intentapp.intentd.rpc.Params;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalText.Tail;
 import dev.intentapp.intentd.service.Workloads.Kind;
@@ -102,18 +103,49 @@ public final class TerminalService {
         void resize(String terminalId, int rows, int cols);
 
         void kill(String terminalId);
+
+        /**
+         * {@code terminal.targets}: list available terminal targets for {@code
+         * ws} (#4645).
+         */
+        List<Map<String, Object>> targets(String ws, Connection c);
+
+        /**
+         * Resolves a {@code terminal.create} {@code target} (#4645): returns
+         * null when the target is the workspace home, else {@code { nodeId,
+         * agentId?, wireTarget }}.
+         */
+        Map<String, Object> resolveTarget(String ws, Map<String, Object> targetReq, Connection c);
+
+        /**
+         * Sends {@code ptyOpen} for a non-home target (agent checkout or
+         * machine home dir, #4645).
+         */
+        void openTarget(
+                String ws,
+                String nodeId,
+                String agentId,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env,
+                int cols,
+                int rows);
     }
 
     static volatile HomeTerminals homeTerminals;
 
     public void register(Router router) {
-        router.register("terminal.create", (p, c) -> create(p));
+        router.register("terminal.create", (p, c) -> create(p, c));
         router.register("terminal.write", (p, c) -> write(p));
         router.register("terminal.resize", (p, c) -> resize(p));
         router.register("terminal.kill", (p, c) -> kill(p));
         router.register("terminal.getBuffer", (p, c) -> getBuffer(p));
         router.register("terminal.list", (p, c) -> list(p));
         router.register("terminal.readOutput", (p, c) -> readOutput(p));
+        router.register("terminal.targets", (p, c) -> targets(p, c));
     }
 
     // ---- params ------------------------------------------------------------------------------
@@ -213,15 +245,73 @@ public final class TerminalService {
         }
     }
 
-    private Map<String, Object> create(Params p) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> parseTarget(Params p) {
+        if (!p.raw().containsKey("target") || p.raw().get("target") == null) {
+            return null;
+        }
+        if (!(p.raw().get("target") instanceof Map<?, ?> m) || !(m.get("kind") instanceof String kind)) {
+            throw RpcException.invalidParams("invalid params: target must be an object with kind");
+        }
+        return switch (kind) {
+            case "home" -> {
+                if (m.size() != 1) {
+                    throw RpcException.invalidParams("invalid params: home target takes no extra fields");
+                }
+                yield Map.of("kind", "home");
+            }
+            case "agent" -> {
+                if (m.size() != 2 || !(m.get("remoteAgentId") instanceof String id) || id.isEmpty()) {
+                    throw RpcException.invalidParams("invalid params: agent target requires remoteAgentId");
+                }
+                yield Map.of("kind", "agent", "remoteAgentId", id);
+            }
+            case "machine" -> {
+                if (m.size() != 2 || !(m.get("nodeId") instanceof String id) || id.isEmpty()) {
+                    throw RpcException.invalidParams("invalid params: machine target requires nodeId");
+                }
+                yield Map.of("kind", "machine", "nodeId", id);
+            }
+            default -> throw RpcException.invalidParams("invalid params: unknown target kind " + kind);
+        };
+    }
+
+    private Map<String, Object> targets(Params p, Connection c) {
+        String ws = GitService.requireWorkspace(p);
+        var homed = homeTerminals;
+        if (!DaemonMode.orchestrator() || homed == null) {
+            throw RpcException.invalidParams("terminal.targets needs an orchestrator with workspace homes");
+        }
+        return Map.of("targets", homed.targets(ws, c));
+    }
+
+    private Map<String, Object> create(Params p, Connection c) {
         String ws = GitService.requireWorkspace(p);
         int cols = optDim(p, "cols", 80);
         int rows = optDim(p, "rows", 24);
         String cwd = optStr(p, "cwd");
         String command = optStr(p, "command");
         Map<String, String> env = optStringMap(p, "env");
-        files.refuseIfRetired(ws);
+        Map<String, Object> target = parseTarget(p);
+        boolean offHome = target != null && !"home".equals(target.get("kind"));
         var homed = homeTerminals;
+        if (offHome && (!DaemonMode.orchestrator() || homed == null)) {
+            throw RpcException.invalidParams("terminal.create target needs an orchestrator with workspace homes");
+        }
+        if (offHome) {
+            Map<String, Object> resolved = homed.resolveTarget(ws, target, c);
+            files.refuseIfRetired(ws);
+            if (resolved == null) {
+                if (!homed.homed(ws)) {
+                    throw RpcException.invalidParams("terminal.create target needs a workspace home on a machine");
+                }
+                return createOnHome(homed, ws, cwd, command, env, cols,
+                        rows);
+            }
+            return createOnTarget(homed, ws, resolved, cwd, command, env,
+                    cols, rows);
+        }
+        files.refuseIfRetired(ws);
         if (DaemonMode.orchestrator() && homed != null && homed.homed(ws)) {
             return createOnHome(homed, ws, cwd, command, env, cols,
                     rows);
@@ -334,6 +424,59 @@ public final class TerminalService {
         streamOutput(ws, id, terminalId);
         homed.open(ws, terminalId, id, pty, rel, command,
                 env, cols, rows);
+        return Map.of("terminalId", terminalId);
+    }
+
+    /**
+     * A terminal on a remote agent's checkout or another machine's home
+     * directory (nodeProtocol 29, #4645). Off the home, {@code cwd} must be
+     * relative to the target's directory.
+     */
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> createOnTarget(
+            HomeTerminals homed,
+            String ws,
+            Map<String, Object> resolved,
+            String cwd,
+            String command,
+            Map<String, String> env,
+            int cols,
+            int rows) {
+        String rel = null;
+        if (cwd != null && !cwd.isEmpty()) {
+            if (Path.of(cwd).isAbsolute()) {
+                throw RpcException.invalidParams("cwd " + cwd + " must be relative on a terminal target other than the home");
+            }
+            rel = cwd;
+        }
+        String nodeId = (String) resolved.get("nodeId");
+        String agentId = (String) resolved.get("agentId");
+        var spec = new Spec(ws, command == null ? "home-shell" : command);
+        spec.rows = rows;
+        spec.cols = cols;
+        spec.target = (Map<String, Object>) resolved.get("wireTarget");
+        String[] terminalIdHolder = new String[1];
+        long id = pty.spawnRemote(spec, rel, new RemoteIo() {
+            @Override
+            public void input(byte[] data) {
+                homed.input(terminalIdHolder[0], data);
+            }
+
+            @Override
+            public void resize(int r, int c) {
+                homed.resize(terminalIdHolder[0], r, c);
+            }
+
+            @Override
+            public void kill() {
+                homed.kill(terminalIdHolder[0]);
+            }
+        });
+        String terminalId = PtyHost.idString(id);
+        terminalIdHolder[0] = terminalId;
+        streamOutput(ws, id, terminalId);
+        homed.openTarget(ws, nodeId, agentId, terminalId, id, pty,
+                rel, command, env, cols, rows);
         return Map.of("terminalId", terminalId);
     }
 
@@ -544,6 +687,9 @@ public final class TerminalService {
             m.put("isExecutingCommand", info != null && info.alive());
             m.put("foregroundProcess", info == null ? null : info.process().foreground());
             m.put("lastProcess", info == null ? null : info.process().last());
+            if (info != null && info.target() != null) {
+                m.put("target", info.target());
+            }
             rows.add(new SimpleEntry<>(idStr, m));
         }
         rows.sort((a, b) -> GitService.byteCompare(a.getKey(), b.getKey()));

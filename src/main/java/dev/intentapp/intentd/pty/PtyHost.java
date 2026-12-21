@@ -62,6 +62,9 @@ public final class PtyHost {
         /** The workload kind this PTY runs as (memory containment), or null for none. */
         public Kind workload;
 
+        /** Optional terminal target metadata ({@code terminal.list}, #4645). */
+        public Map<String, Object> target;
+
         /** Called with every output chunk, in order, before listeners. */
         public Consumer<byte[]> sink;
 
@@ -86,7 +89,12 @@ public final class PtyHost {
 
     /** {@code PtyInfo}. */
     public record Info(String scope, String cwd, boolean alive,
-                       String name, Process process) {}
+                       String name, Process process, Map<String, Object> target) {
+        public Info(String scope, String cwd, boolean alive,
+                    String name, Process process) {
+            this(scope, cwd, alive, name, process, null);
+        }
+    }
 
     /** A host error: the id is unknown ({@code notFound}) or the operation failed. */
     public static final class PtyException extends RuntimeException {
@@ -119,6 +127,7 @@ public final class PtyHost {
         final String name;
         final boolean listed;
         final String cwd;
+        final Map<String, Object> target;
         final int pid;
         final int master;
         final Scrollback scrollback;
@@ -142,6 +151,7 @@ public final class PtyHost {
             this.name = spec.name;
             this.listed = spec.listed;
             this.cwd = cwd;
+            this.target = spec.target;
             this.pid = pid;
             this.master = master;
             this.scrollback = new Scrollback(spec.scrollbackBytes);
@@ -629,7 +639,8 @@ public final class PtyHost {
             return null;
         }
         synchronized (s) {
-            return new Info(s.scope, s.cwd, s.observeExit() == null, s.name, s.process);
+            return new Info(s.scope, s.cwd, s.observeExit() == null, s.name, s.process,
+                    s.target);
         }
     }
 

@@ -23,12 +23,14 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.logging.Logger;
 
+import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.pty.PtyHost;
 import dev.intentapp.intentd.pty.PtyHost.RemoteIo;
 import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.rpc.Router;
+import dev.intentapp.intentd.rpc.Router.Connection;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.TerminalService.HomeTerminals;
 import dev.intentapp.intentd.store.NodeLedger;
@@ -1286,6 +1288,62 @@ final class Homes {
             quiet(terminalId, Map.of("type", "ptyKill", "terminalId", terminalId));
         }
 
+        @Override
+        public List<Map<String, Object>> targets(String ws, Connection c) {
+            return terminalTargets(ws, c);
+        }
+
+        @Override
+        public Map<String, Object> resolveTarget(String ws, Map<String, Object> targetReq, Connection c) {
+            return resolveTerminalTarget(ws, targetReq, c);
+        }
+
+        @Override
+        public void openTarget(
+                String ws,
+                String nodeId,
+                String agentId,
+                String terminalId,
+                long ptyId,
+                PtyHost pty,
+                String cwd,
+                String command,
+                Map<String, String> env,
+                int cols,
+                int rows) {
+            var opened = new Terminal(ws, null, nodeId, ptyId, pty);
+            opened.rows = rows;
+            opened.cols = cols;
+            terminals.put(terminalId, opened);
+            var frame = new LinkedHashMap<String, Object>();
+            frame.put("type", "ptyOpen");
+            frame.put("terminalId", terminalId);
+            frame.put("workspaceId", ws);
+            if (agentId != null) {
+                frame.put("agentId", agentId);
+            } else {
+                frame.put("machine", true);
+            }
+            frame.put("mode", "terminal");
+            if (cwd != null) {
+                frame.put("cwd", cwd);
+            }
+            if (command != null) {
+                frame.put("command", command);
+            }
+            if (env != null && !env.isEmpty()) {
+                var list = new ArrayList<Object>();
+                env.forEach((k, v) -> list.add(Map.of("key", k, "value", v)));
+                frame.put("env", list);
+            }
+            frame.put("cols", (long) cols);
+            frame.put("rows", (long) rows);
+            if (!remote.homeSend(nodeId, frame)) {
+                terminals.remove(terminalId);
+                pty.remoteExit(ptyId, null);
+            }
+        }
+
         /** Resize and kill of a terminal that already ended are no-ops. */
         private void quiet(String terminalId, Map<String, Object> frame) {
             var t = terminalId == null ? null : terminals.get(terminalId);
@@ -1301,6 +1359,192 @@ final class Homes {
             }
         }
     };
+
+    private static RpcException targetUnknown(String message) {
+        return new RpcException(RpcException.INVALID_PARAMS, message, Map.of("code", "terminal-target-unknown"));
+    }
+
+    private static RpcException targetUnavailable(String name, String reason, String detail) {
+        var data = new LinkedHashMap<String, Object>();
+        data.put("code", "terminal-target-unavailable");
+        data.put("reason", reason);
+        return new RpcException(RpcException.INTERNAL, name + ": " + detail, data);
+    }
+
+    private static String machineTargetReason(Map<String, Object> row) {
+        String state = String.valueOf(row.get("state"));
+        return switch (state) {
+            case "connected", "standby", "disconnected" ->
+                    row.get("node_protocol") instanceof Number p && p.intValue() < Executor.PTY_TARGETS_PROTOCOL
+                            ? "update-required"
+                            : null;
+            case "update-required" -> "update-required";
+            default -> "offline";
+        };
+    }
+
+    private String connectTargetNode(String nodeId) {
+        var rows = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE id = ? AND state != 'revoked'", nodeId));
+        if (rows.isEmpty()) {
+            throw targetUnknown("No machine has id " + nodeId + ".");
+        }
+        var row = rows.getFirst();
+        String name = String.valueOf(row.get("name"));
+        int protocol = remote.connectedProtocol(nodeId);
+        if (protocol < 0) {
+            throw targetUnavailable(name, "offline", "machine is offline");
+        }
+        if (protocol < Executor.PTY_TARGETS_PROTOCOL) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("code", "machine-update-required");
+            data.put("machineName", name);
+            data.put("backendVersion", Version.DAEMON);
+            data.put("update", "machine");
+            data.put("hint", "Terminals on this machine need it on a newer Intent.");
+            throw new RpcException(RpcException.INVALID_PARAMS, "machine-update-required: update Intent on " + name + " to open terminals there", data);
+        }
+        return name;
+    }
+
+    /**
+     * {@code terminal.targets}: home, live remote agents (newest first), and
+     * other machines in walk order (owner/host-execution callers only, #4645).
+     */
+    List<Map<String, Object>> terminalTargets(String ws, Connection c) {
+        var machines = store.tx(db -> store.rows(db, "SELECT * FROM " + NodeLedger.MACHINES + " AS exposed_machine WHERE state != 'revoked'"));
+        var byId = new LinkedHashMap<String, Map<String, Object>>();
+        for (var m : machines) {
+            byId.put(String.valueOf(m.get("id")), m);
+        }
+        var out = new ArrayList<Map<String, Object>>();
+        var h = get(ws);
+        if (h != null) {
+            boolean unavailable = "detached".equals(h.state()) || "moving".equals(h.state());
+            var row = new LinkedHashMap<String, Object>();
+            row.put("kind", "home");
+            if (h.nodeId() != null) {
+                row.put("nodeId", h.nodeId());
+            }
+            row.put("label", h.name());
+            row.put("available", !unavailable);
+            if (unavailable) {
+                row.put("reason", "home-unavailable");
+            }
+            out.add(row);
+        }
+        String homeNode = h == null ? null : h.nodeId();
+        var agentRows = store.tx(db -> store.rows(db, "SELECT r.agent_id, r.node_id, a.name FROM " + RemoteLedger.AGENTS + " r JOIN agent_session a ON a.id = r.agent_id" + " WHERE r.workspace_id = ? AND a.retired_at IS NULL AND a.status NOT IN ('deleted', 'completed')" + " ORDER BY r.created_at DESC",
+                ws));
+        for (var ar : agentRows) {
+            String nodeId = String.valueOf(ar.get("node_id"));
+            var m = byId.get(nodeId);
+            String machineName = m != null ? String.valueOf(m.get("name")) : nodeId;
+            String reason = m != null ? machineTargetReason(m) : "offline";
+            var row = new LinkedHashMap<String, Object>();
+            row.put("kind", "agent");
+            row.put("nodeId", nodeId);
+            row.put("remoteAgentId", String.valueOf(ar.get("agent_id")));
+            row.put("label",
+                    ar.get("name") != null ? String.valueOf(ar.get("name")) : String.valueOf(ar.get("agent_id")));
+            row.put("machineName", machineName);
+            row.put("available", reason == null);
+            if (reason != null) {
+                row.put("reason", reason);
+            }
+            out.add(row);
+        }
+        if (c != null && c.principalId() != null) {
+            return out;
+        }
+        var ordered = new ArrayList<String>();
+        for (var key : remote.walkOrder()) {
+            if ("machine".equals(key.get("kind")) && key.get("nodeId") instanceof String nid && !ordered.contains(nid)) {
+                ordered.add(nid);
+            }
+        }
+        for (String nid : byId.keySet()) {
+            if (!ordered.contains(nid)) {
+                ordered.add(nid);
+            }
+        }
+        for (String nid : ordered) {
+            if (nid.equals(homeNode)) {
+                continue;
+            }
+            var m = byId.get(nid);
+            if (m == null) {
+                continue;
+            }
+            String reason = machineTargetReason(m);
+            var row = new LinkedHashMap<String, Object>();
+            row.put("kind", "machine");
+            row.put("nodeId", nid);
+            row.put("label", String.valueOf(m.get("name")));
+            row.put("available", reason == null);
+            if (reason != null) {
+                row.put("reason", reason);
+            }
+            out.add(row);
+        }
+        return out;
+    }
+
+    /**
+     * Resolves {@code terminal.create.target} (#4645): returns null when the
+     * target is the workspace home, else {@code { nodeId, agentId?, wireTarget }}.
+     */
+    Map<String, Object> resolveTerminalTarget(String ws, Map<String, Object> targetReq, Connection c) {
+        String kind = String.valueOf(targetReq.get("kind"));
+        if ("home".equals(kind)) {
+            return null;
+        }
+        var h = get(ws);
+        if ("machine".equals(kind)) {
+            String nodeId = String.valueOf(targetReq.get("nodeId"));
+            if (h != null && nodeId.equals(h.nodeId())) {
+                return null;
+            }
+            if (c != null && c.principalId() != null) {
+                throw RpcException.forbidden("terminal.create on another machine requires the machine owner");
+            }
+            String name = connectTargetNode(nodeId);
+            var wire = new LinkedHashMap<String, Object>();
+            wire.put("kind", "machine");
+            wire.put("nodeId", nodeId);
+            wire.put("label", name);
+            wire.put("available", true);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("nodeId", nodeId);
+            out.put("wireTarget", wire);
+            return out;
+        }
+        String remoteAgentId = String.valueOf(targetReq.get("remoteAgentId"));
+        var rows = store.tx(db -> store.rows(db, "SELECT r.node_id, a.name, a.status, a.retired_at FROM " + RemoteLedger.AGENTS + " r JOIN agent_session a ON a.id = r.agent_id" + " WHERE r.agent_id = ? AND r.workspace_id = ?",
+                remoteAgentId, ws));
+        if (rows.isEmpty()) {
+            throw targetUnknown("No remote agent " + remoteAgentId + " in this workspace.");
+        }
+        var rec = rows.getFirst();
+        String agentName = rec.get("name") != null ? String.valueOf(rec.get("name")) : remoteAgentId;
+        String status = String.valueOf(rec.get("status"));
+        if (rec.get("retired_at") != null || "deleted".equals(status) || "completed".equals(status)) {
+            throw targetUnavailable(agentName, "agent-stopped", "the agent's checkout is gone");
+        }
+        String nodeId = String.valueOf(rec.get("node_id"));
+        String machineName = connectTargetNode(nodeId);
+        var wire = new LinkedHashMap<String, Object>();
+        wire.put("kind", "agent");
+        wire.put("nodeId", nodeId);
+        wire.put("remoteAgentId", remoteAgentId);
+        wire.put("label", agentName);
+        wire.put("machineName", machineName);
+        wire.put("available", true);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("nodeId", nodeId);
+        out.put("agentId", remoteAgentId);
+        out.put("wireTarget", wire);
+        return out;
+    }
 
     /** {@code ptyOutput} / {@code ptyExited} from a home machine. */
     void onPty(String nodeId, Map<String, Object> frame) {

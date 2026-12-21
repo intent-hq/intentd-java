@@ -334,6 +334,8 @@ public final class SystemService {
         if (DaemonMode.orchestrator()) {
             // Only an orchestrator keeps workspaces' files on homes.
             capabilities.put("workspaceHomes", 1L);
+            // Terminals on other machines and sandboxes (nodes.md "Terminal targets", #4645).
+            capabilities.put("terminalTargets", 1L);
         }
         server.put("capabilities", capabilities);
         return server;

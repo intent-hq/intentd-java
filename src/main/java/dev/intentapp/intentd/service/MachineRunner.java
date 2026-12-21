@@ -777,6 +777,9 @@ final class MachineRunner {
     /** The home of each home terminal. */
     private final Map<String, String> ptyHomes = new ConcurrentHashMap<>();
 
+    /** The agent of each own-checkout agent terminal (nodeProtocol 29, #4645). */
+    private final Map<String, String> ptyAgents = new ConcurrentHashMap<>();
+
     /**
      * {@code homeStop} (reason retired): stop the home's terminals and the
      * agents sharing its checkout, push the home refs once (authorized by the
@@ -919,26 +922,72 @@ final class MachineRunner {
     @SuppressWarnings("unchecked")
     private void ptyOpen(NodeLink l, Map<String, Object> f) {
         String terminalId = String.valueOf(f.get("terminalId"));
-        var h = homes.get(String.valueOf(f.get("homeId")));
-        if (h == null || !h.workspaceId.equals(f.get("workspaceId")) || h.checkout == null) {
-            l.send(ptyExited(terminalId, null, "node-home-unknown"));
+        String workspaceId = String.valueOf(f.get("workspaceId"));
+        boolean exec = "exec".equals(f.get("mode"));
+        String homeId = f.get("homeId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        String agentId = f.get("agentId") instanceof String s && !s.isEmpty()
+                ? s
+                : null;
+        boolean machineTarget = Boolean.TRUE.equals(f.get("machine"));
+        int targets = (homeId != null ? 1 : 0)
+                + (agentId != null ? 1 : 0)
+                + (machineTarget ? 1 : 0);
+        if (targets != 1
+                || (exec && homeId == null)
+                || ((agentId != null || machineTarget) && protocol() < Executor.PTY_TARGETS_PROTOCOL)) {
+            l.send(ptyExited(terminalId, null, "node-pty-target-invalid"));
             return;
         }
-        Path cwd = h.checkout;
+        Path baseDir;
+        String ownerHome = null;
+        String ownerAgent = null;
+        if (homeId != null) {
+            var h = homes.get(homeId);
+            if (h == null || !h.workspaceId.equals(workspaceId) || h.checkout == null) {
+                l.send(ptyExited(terminalId, null, "node-home-unknown"));
+                return;
+            }
+            baseDir = h.checkout;
+            ownerHome = h.agentId;
+        } else if (agentId != null) {
+            var a = agents.get(agentId);
+            if (a == null
+                    || !a.workspaceId.equals(workspaceId)
+                    || a.checkout == null
+                    || !Files.isDirectory(a.checkout)) {
+                l.send(ptyExited(terminalId, null, "node-agent-unknown"));
+                return;
+            }
+            baseDir = a.checkout;
+            if (a.ownerIsHome && a.owner != null) {
+                ownerHome = a.owner;
+            } else {
+                ownerAgent = a.agentId;
+            }
+        } else {
+            Path userHome = PathUtils.homeDir();
+            if (userHome == null || !Files.isDirectory(userHome)) {
+                l.send(ptyExited(terminalId, null, "node-pty-start-failed: the machine user has no home directory"));
+                return;
+            }
+            baseDir = userHome;
+        }
+        Path cwd = baseDir;
         if (f.get("cwd") instanceof String rel && !rel.isEmpty()) {
-            Path at = h.checkout.resolve(rel).normalize();
-            if (Path.of(rel).isAbsolute() || !at.startsWith(h.checkout) || !Files.isDirectory(at)) {
+            Path at = baseDir.resolve(rel).normalize();
+            if (Path.of(rel).isAbsolute() || !at.startsWith(baseDir) || !Files.isDirectory(at)) {
                 l.send(ptyExited(terminalId, null, "node-pty-invalid-cwd"));
                 return;
             }
             cwd = at;
         }
-        boolean exec = "exec".equals(f.get("mode"));
         String command = f.get("command") instanceof String c ? c : null;
         String shell = System.getenv().getOrDefault("SHELL", "/bin/sh");
         var spec = exec || command != null
-                ? new Spec(h.workspaceId, "/bin/sh")
-                : new Spec(h.workspaceId, shell);
+                ? new Spec(workspaceId, "/bin/sh")
+                : new Spec(workspaceId, shell);
         // A home's exec run is a host.exec, anything else a terminal (workload containment).
         spec.workload = exec ? Kind.HOST_EXEC : Kind.TERMINAL;
         if (exec || command != null) {
@@ -969,7 +1018,12 @@ final class MachineRunner {
         }
         var state = new HomePty(id);
         homePtys.put(terminalId, state);
-        ptyHomes.put(terminalId, h.agentId);
+        if (ownerHome != null) {
+            ptyHomes.put(terminalId, ownerHome);
+        }
+        if (ownerAgent != null) {
+            ptyAgents.put(terminalId, ownerAgent);
+        }
         // Runs on this PTY's reader: waiting here stops reading the PTY until acks arrive.
         Consumer<Chunk> listener = chunk -> {
             var out = new LinkedHashMap<String, Object>();
@@ -1021,6 +1075,7 @@ final class MachineRunner {
                             }
                             homePtys.remove(terminalId);
                             ptyHomes.remove(terminalId);
+                            ptyAgents.remove(terminalId);
                             state.close();
                             pty.kill(id);
                         });
@@ -5416,6 +5471,18 @@ final class MachineRunner {
      * false when it stays.
      */
     private boolean removeCheckout(Hosted a) {
+        for (var e : ptyAgents.entrySet()) {
+            if (a.agentId.equals(e.getValue())) {
+                var state = homePtys.get(e.getKey());
+                if (state != null) {
+                    try {
+                        ptys().signal(state.ptyId, "kill");
+                    } catch (RuntimeException ignored) {
+                        // already ending
+                    }
+                }
+            }
+        }
         Path checkout = a.checkout;
         if (a.cache != null) {
             try {
