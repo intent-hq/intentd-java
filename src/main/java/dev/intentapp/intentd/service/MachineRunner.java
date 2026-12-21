@@ -4920,6 +4920,12 @@ final class MachineRunner {
                             }
                             var outcome = AcpSession.prompt(a.conn, a.sessionId, turnBlocks, new Activity());
                             b.put("stopReason", outcome.stopReason());
+                            if (outcome.usage() != null) {
+                                b.put("usage", outcome.usage());
+                            }
+                            if (outcome.meta() != null) {
+                                b.put("meta", outcome.meta());
+                            }
                         }
                     } catch (AcpConnection.Failure e) {
                         b.put("stopReason", "error");

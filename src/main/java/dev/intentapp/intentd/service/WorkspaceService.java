@@ -26,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -632,6 +633,10 @@ public final class WorkspaceService {
         return listPage(includeArchived, includeRetired, limit, (String) t, false);
     }
 
+    private static final int WORKSPACE_LIST_CONCURRENCY = 3;
+    private static final long WORKSPACE_LIST_DEADLINE_SECS = 25;
+    private final Semaphore workspaceListGate = new Semaphore(WORKSPACE_LIST_CONCURRENCY);
+
     /**
      * {@code list_workspaces_page}: one keyset page of list rows; {@code
      * lite} (the {@code workspace.subscribe} seq-0 page) omits {@code
@@ -641,50 +646,69 @@ public final class WorkspaceService {
             String t, boolean lite) {
         var scope = new ArrayList<Object>(List.of("workspace.list", includeArchived, includeRetired));
         String[] after = t == null ? null : decodeKeyset(t, scope);
-        List<WorkspaceRow> rows = new ArrayList<>(
-                store.tx(
-                        db -> store.listWorkspacesPage(
-                                db,
-                                includeArchived,
-                                includeRetired,
-                                after == null ? null : after[0],
-                                after == null ? null : after[1],
-                                limit + 1L)));
-        boolean more = rows.size() > limit;
-        if (more) {
-            rows = new ArrayList<>(rows.subList(0, limit));
-        }
-        String lastScanned = rows.isEmpty() ? null : encodeKeyset(scope, rows.getLast());
-        var out = new ArrayList<Object>();
-        for (WorkspaceRow w : rows) {
-            var row = toWire(w, derive(w), true);
-            attachMembership(row, w.id());
-            if (lite) {
-                row.remove("agentSummary");
+        boolean acquired = false;
+        try {
+            if (!lite) {
+                acquired = workspaceListGate.tryAcquire(WORKSPACE_LIST_DEADLINE_SECS, TimeUnit.SECONDS);
+                if (!acquired) {
+                    throw RpcException.internal("workspace list read did not finish within " + WORKSPACE_LIST_DEADLINE_SECS + "s; retry later");
+                }
+            } else {
+                workspaceListGate.acquire();
+                acquired = true;
             }
-            out.add(row);
-        }
-        int kept = out.size();
-        long total = 2;
-        for (int i = 0; i < out.size(); i++) {
-            long size = NoteReadBounds.jsonLen(out.get(i)) + 1;
-            if (i > 0 && total + size > NoteReadBounds.BUDGET) {
-                kept = i;
-                break;
+            List<WorkspaceRow> rows = new ArrayList<>(
+                    store.tx(
+                            db -> store.listWorkspacesPage(
+                                    db,
+                                    includeArchived,
+                                    includeRetired,
+                                    after == null ? null : after[0],
+                                    after == null ? null : after[1],
+                                    limit + 1L)));
+            boolean more = rows.size() > limit;
+            if (more) {
+                rows = new ArrayList<>(rows.subList(0, limit));
             }
-            total += size;
+            String lastScanned = rows.isEmpty() ? null : encodeKeyset(scope, rows.getLast());
+            var out = new ArrayList<Object>();
+            for (WorkspaceRow w : rows) {
+                var row = toWire(w, derive(w), true);
+                attachMembership(row, w.id());
+                if (lite) {
+                    row.remove("agentSummary");
+                }
+                out.add(row);
+            }
+            int kept = out.size();
+            long total = 2;
+            for (int i = 0; i < out.size(); i++) {
+                long size = NoteReadBounds.jsonLen(out.get(i)) + 1;
+                if (i > 0 && total + size > NoteReadBounds.BUDGET) {
+                    kept = i;
+                    break;
+                }
+                total += size;
+            }
+            String next;
+            if (kept < out.size()) {
+                out = new ArrayList<>(out.subList(0, kept));
+                next = encodeKeyset(scope, rows.get(kept - 1));
+            } else {
+                next = more ? lastScanned : null;
+            }
+            var result = new LinkedHashMap<String, Object>();
+            result.put("workspaces", out);
+            result.put("nextToken", next);
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw RpcException.internal("workspace list read interrupted");
+        } finally {
+            if (acquired) {
+                workspaceListGate.release();
+            }
         }
-        String next;
-        if (kept < out.size()) {
-            out = new ArrayList<>(out.subList(0, kept));
-            next = encodeKeyset(scope, rows.get(kept - 1));
-        } else {
-            next = more ? lastScanned : null;
-        }
-        var result = new LinkedHashMap<String, Object>();
-        result.put("workspaces", out);
-        result.put("nextToken", next);
-        return result;
     }
 
     /**

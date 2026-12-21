@@ -4527,9 +4527,8 @@ public final class RemoteAgents implements RemoteHost {
             }
             case "turnEnded" -> {
                 if (proxy != null) {
-                    proxy.turnEnded(
-                            String.valueOf(body.get("stopReason")),
-                            body.get("error") instanceof String e ? e : null);
+                    proxy.turnEnded(String.valueOf(body.get("stopReason")), body.get("error") instanceof String e ? e : null,
+                            body.get("usage"), body.get("meta"));
                 }
             }
             case "steering" -> {
@@ -4684,7 +4683,8 @@ public final class RemoteAgents implements RemoteHost {
             }
         }
 
-        void turnEnded(String stopReason, String error) {
+        void turnEnded(String stopReason, String error, Object usage,
+                       Object meta) {
             Object id = pendingPrompt;
             pendingPrompt = null;
             if (id == null) {
@@ -4693,7 +4693,15 @@ public final class RemoteAgents implements RemoteHost {
             if (error != null) {
                 error(id, -32603, error);
             } else {
-                respond(id, Map.of("stopReason", stopReason));
+                var result = new LinkedHashMap<String, Object>();
+                result.put("stopReason", stopReason);
+                if (usage != null) {
+                    result.put("usage", usage);
+                }
+                if (meta != null) {
+                    result.put("_meta", meta);
+                }
+                respond(id, result);
             }
         }
 
