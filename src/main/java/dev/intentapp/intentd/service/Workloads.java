@@ -49,34 +49,78 @@ public final class Workloads {
     static final long MIN_CEILING_BYTES = 256 * MIB;
     static final int AGENT_OOM_SCORE_ADJ = 500;
     static final int TASK_OOM_SCORE_ADJ = 800;
+    static final int DEFAULT_AGENT_NICE = 5;
     static final Path MOUNT = Path.of("/sys/fs/cgroup");
 
     /**
-     * {@code WorkloadKind}: the leaf prefix and the starting {@code
-     * oom_score_adj}.
+     * {@code WorkloadKind}: the leaf prefix, starting {@code oom_score_adj},
+     * and whether the workload starts at agent CPU/IO priority.
      */
     public enum Kind {
-        AGENT("agent", AGENT_OOM_SCORE_ADJ),
-        ADAPTER("adapter", AGENT_OOM_SCORE_ADJ),
-        MCP("mcp", AGENT_OOM_SCORE_ADJ),
-        MODEL_SERVER("model", AGENT_OOM_SCORE_ADJ),
-        SCRIPT("script", TASK_OOM_SCORE_ADJ),
-        TERMINAL("term", TASK_OOM_SCORE_ADJ),
-        HOST_EXEC("exec", TASK_OOM_SCORE_ADJ),
-        ARCHIVE("archive", TASK_OOM_SCORE_ADJ),
-        CACHE_WARM("cache-warm", TASK_OOM_SCORE_ADJ);
+        AGENT("agent", AGENT_OOM_SCORE_ADJ, true),
+        ADAPTER("adapter", AGENT_OOM_SCORE_ADJ, true),
+        MCP("mcp", AGENT_OOM_SCORE_ADJ, false),
+        MODEL_SERVER("model", AGENT_OOM_SCORE_ADJ, false),
+        SCRIPT("script", TASK_OOM_SCORE_ADJ, true),
+        TERMINAL("term", TASK_OOM_SCORE_ADJ, false),
+        AGENT_TERMINAL("agent-term", TASK_OOM_SCORE_ADJ, true),
+        HOST_EXEC("exec", TASK_OOM_SCORE_ADJ, true),
+        ARCHIVE("archive", TASK_OOM_SCORE_ADJ, true),
+        CACHE_WARM("cache-warm", TASK_OOM_SCORE_ADJ, true);
 
         final String prefix;
         final int score;
+        final boolean agentPriority;
 
-        Kind(String prefix, int score) {
+        Kind(String prefix, int score, boolean agentPriority) {
             this.prefix = prefix;
             this.score = score;
+            this.agentPriority = agentPriority;
         }
     }
 
-    /** The shim: join the leaf (when given), set the score, exec the program. */
-    static final String SHIM = "[ \"$1\" != - ] && echo 0 > \"$1/cgroup.procs\" 2>/dev/null; " + "echo \"$2\" > /proc/self/oom_score_adj 2>/dev/null; shift 2; exec \"$@\"";
+    /**
+     * The shim: join the leaf (when given), set the score (when given), lower
+     * IO and CPU priority (when requested), and exec the program.
+     */
+    static final String SHIM = "[ \"$1\" != - ] && echo 0 > \"$1/cgroup.procs\" 2>/dev/null; "
+            + "[ \"$2\" != - ] && echo \"$2\" > /proc/self/oom_score_adj 2>/dev/null; "
+            + "n=\"$3\"; io=\"$4\"; shift 4; "
+            + "if [ \"$io\" = idle ] && command -v ionice >/dev/null 2>&1; then ionice -c 3 -p $$ 2>/dev/null || true; "
+            + "elif [ \"$io\" = low ] && command -v ionice >/dev/null 2>&1; then ionice -c 2 -n 7 -p $$ 2>/dev/null || true; fi; "
+            + "if [ \"$n\" -gt 0 ] 2>/dev/null && command -v nice >/dev/null 2>&1; then exec nice -n \"$n\" \"$@\"; fi; "
+            + "exec \"$@\"";
+
+    private static final int AGENT_NICE = parseAgentNice(System.getenv("INTENTD_AGENT_NICE"));
+    private static final String AGENT_IO_PRIORITY = parseAgentIoPriority(System.getenv("INTENTD_AGENT_IO_PRIORITY"));
+
+    private static int parseAgentNice(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_AGENT_NICE;
+        }
+        try {
+            int n = Integer.parseInt(raw.trim());
+            return Math.max(0, Math.min(19, n));
+        } catch (NumberFormatException e) {
+            return DEFAULT_AGENT_NICE;
+        }
+    }
+
+    private static String parseAgentIoPriority(String raw) {
+        boolean linux = System.getProperty("os.name", "")
+                .toLowerCase()
+                .contains("linux");
+        String dflt = linux ? "idle" : "low";
+        if (raw == null || raw.isBlank()) {
+            return dflt;
+        }
+        return switch (raw.trim().toLowerCase()) {
+            case "off" -> "off";
+            case "low" -> "low";
+            case "idle" -> "idle";
+            default -> dflt;
+        };
+    }
 
     private static volatile String mode = "none";
     private static volatile String reason = "not initialised";
@@ -435,7 +479,13 @@ public final class Workloads {
      * unchanged when there is no containment.
      */
     public static List<String> wrap(Kind kind, List<String> argv) {
-        if (mode.equals("none") || argv.isEmpty() || !resolvable(argv.getFirst())) {
+        int niceInc = kind.agentPriority ? AGENT_NICE : 0;
+        String ioPrio = kind.agentPriority ? AGENT_IO_PRIORITY : "off";
+        boolean hasPriority = niceInc > 0 || !"off".equals(ioPrio);
+        boolean containment = !mode.equals("none");
+        if ((!containment && !hasPriority)
+                || argv.isEmpty()
+                || !resolvable(argv.getFirst())) {
             // A program that cannot be found fails at spawn with its own error, as without the shim.
             return argv;
         }
@@ -455,8 +505,9 @@ public final class Workloads {
                 System.getLogger("intentd.workload").log(Level.WARNING, "workload leaf cgroup not created; the workload runs in the shared box: " + dir + ": " + e.getMessage());
             }
         }
-        var out = new ArrayList<String>(List.of("/bin/sh", "-c", SHIM, "intentd-workload", leaf,
-                Integer.toString(kind.score)));
+        String score = containment ? Integer.toString(kind.score) : "-";
+        var out = new ArrayList<String>(List.of("/bin/sh", "-c", SHIM, "intentd-workload", leaf, score,
+                Integer.toString(niceInc), ioPrio));
         out.addAll(argv);
         return out;
     }

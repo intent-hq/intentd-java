@@ -115,7 +115,7 @@ final class AgentTerminals {
                 : null;
         TerminalService.ensureTerm(env, System.getenv("TERM"));
         var spec = new Spec(sessionId, command);
-        spec.workload = Kind.TERMINAL;
+        spec.workload = Kind.AGENT_TERMINAL;
         spec.args = args;
         spec.env = env;
         spec.envRemove = TerminalService.SCRUBBED_ENV_VARS
