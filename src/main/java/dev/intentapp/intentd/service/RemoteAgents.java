@@ -43,6 +43,8 @@ import dev.intentapp.intentd.config.SecretStore;
 import dev.intentapp.intentd.event.EventBus;
 import dev.intentapp.intentd.js.JsEngine.HostError;
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.pty.PtyHost;
+import dev.intentapp.intentd.pty.PtyHost.Spec;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -63,11 +65,13 @@ import dev.intentapp.intentd.service.RemoteMachines.ConnectFailure;
 import dev.intentapp.intentd.service.RemoteMachines.Linked;
 import dev.intentapp.intentd.service.RemoteMachines.Live;
 import dev.intentapp.intentd.service.RemoteRouting.Route;
+import dev.intentapp.intentd.service.ScriptService.HomeRuns;
 import dev.intentapp.intentd.service.SecretRequests.MachineAnswer;
 import dev.intentapp.intentd.service.SecretRequests.MachineSecrets;
 import dev.intentapp.intentd.store.NodeLedger;
 import dev.intentapp.intentd.store.RemoteLedger;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.ScriptDef;
 import dev.intentapp.intentd.transport.NodeSocket;
 import dev.intentapp.intentd.transport.NodeSocket.DialException;
 import dev.intentapp.intentd.transport.TailcatSupervisor;
@@ -110,7 +114,18 @@ public final class RemoteAgents implements RemoteHost {
         homes.resumeWarnings();
         homes.resumeMoves();
         TransferImport.placeImported = this::placeImportedWorkspace;
-        ScriptService.homeRuns = homes::openScript;
+        ScriptService.homeRuns = new HomeRuns() {
+            @Override
+            public Long open(String ws, ScriptDef def, Spec spec,
+                             PtyHost pty) {
+                return homes.openScript(ws, def, spec, pty);
+            }
+
+            @Override
+            public boolean isHomed(String ws) {
+                return homes.isHomed(ws);
+            }
+        };
         WorkspaceService.homes = homes;
         TerminalService.homeTerminals = homes.homeTerminals;
         workspaces.onArchive(ws -> homes.stop(ws, false));
@@ -4264,7 +4279,14 @@ public final class RemoteAgents implements RemoteHost {
             var ms = machineScripts;
             if (ms != null && method.startsWith("script.")) {
                 try {
-                    Object value = ms.call(session.workspaceId, session.id, machineId, method,
+                    var sf = agents.runtime.sessionFeatures(session);
+                    boolean secretsEffective = sf != null
+                            && sf.secretRequests()
+                            && sf.hostExec()
+                            && session.parentAgentId == null
+                            && !session.isBackground
+                            && !WorkspaceService.CHIEF_ID.equals(session.workspaceId);
+                    Object value = ms.call(session.workspaceId, session.id, machineId, secretsEffective, method,
                             args instanceof Map<?, ?> am ? am : Map.of());
                     if (value != null) {
                         var ok = new LinkedHashMap<String, Object>();

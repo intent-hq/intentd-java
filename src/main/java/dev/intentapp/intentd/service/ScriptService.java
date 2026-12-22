@@ -40,6 +40,7 @@ import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.ScriptOutputStore.SweepReport;
 import dev.intentapp.intentd.service.ScriptOutputStore.Writer;
+import dev.intentapp.intentd.service.SecretRequests.ScriptSecretRun;
 import dev.intentapp.intentd.service.Workloads.Kind;
 import dev.intentapp.intentd.store.Store;
 import dev.intentapp.intentd.store.Store.ScriptDef;
@@ -475,6 +476,9 @@ public final class ScriptService {
 
     /** Null when the call names no {@code remoteAgentId} (the home run). */
     private Object machineRun(String method, Params p) {
+        if (p.raw().get("secretEnv") != null && (method.equals("start") || method.equals("run"))) {
+            throw RpcException.invalidParams("secretEnv is only available to agents through ws.script.start / ws.script.run");
+        }
         if (p.raw().get("remoteAgentId") == null) {
             return null;
         }
@@ -499,6 +503,10 @@ public final class ScriptService {
     interface HomeRuns {
         Long open(String ws, ScriptDef def, Spec spec,
                   PtyHost pty);
+
+        default boolean isHomed(String ws) {
+            return false;
+        }
     }
 
     static volatile HomeRuns homeRuns;
@@ -2038,6 +2046,11 @@ public final class ScriptService {
     /** {@code spawn_monitored}: spawn with the run's log as the output sink. */
     private long spawnMonitored(String ws, String id, long generation,
             ScriptDef def, Path cwd) {
+        return spawnMonitored(ws, id, generation, def, cwd, null);
+    }
+
+    private long spawnMonitored(String ws, String id, long generation,
+            ScriptDef def, Path cwd, ScriptSecretRun secrets) {
         Managed m = scripts.get(key(ws, id));
         String run;
         synchronized (m == null ? new Object() : m) {
@@ -2046,7 +2059,18 @@ public final class ScriptService {
             }
             run = m.state.runId;
         }
+        var hr = homeRuns;
+        if (secrets != null && hr != null && hr.isHomed(ws)) {
+            throw RpcException.invalidParams("secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link");
+        }
         var spec = buildSpec(ws, def, cwd);
+        if (secrets != null) {
+            var env = new ArrayList<Entry<String, String>>(spec.env);
+            env.addAll(secrets.env());
+            spec.env = env;
+            spec.envRemove = ScriptRuns.scrubbedExcept(env);
+            spec.outputFilter = secrets.outputFilter();
+        }
         Writer writer = null;
         long base = 0;
         if (run != null && !isClosing(ws)) {
@@ -2065,7 +2089,6 @@ public final class ScriptService {
         long ptyId;
         try {
             // On an orchestrator a homed workspace's run is a home run (node-link.md "Home runs and setup").
-            var hr = homeRuns;
             Long remote = hr == null ? null : hr.open(ws, def, spec, pty);
             ptyId = remote != null ? remote : pty.spawn(spec);
         } catch (PtyException e) {
@@ -2356,16 +2379,20 @@ public final class ScriptService {
      * workspace is closing.
      */
     private void supervise(String ws, String id, ScriptDef def,
-                           long generation, boolean restoring) {
+                           long generation, boolean restoring, ScriptSecretRun initialSecrets) {
         boolean detect = def.mode().equals("service");
         Long prev = null;
+        var nextSecrets = initialSecrets;
         while (true) {
             if (prev != null) {
                 pty.kill(prev);
             }
             long ptyId;
             try {
-                ptyId = spawnMonitored(ws, id, generation, def, resolveCwd(ws, def));
+                var secrets = nextSecrets;
+                nextSecrets = null;
+                ptyId = spawnMonitored(ws, id, generation, def, resolveCwd(ws, def),
+                        secrets);
             } catch (RpcException e) {
                 fail(ws, id, generation, errorText(e), restoring);
                 return;
@@ -2444,10 +2471,18 @@ public final class ScriptService {
 
     /** {@code script.start}: a live script is a no-op. */
     private Map<String, Object> start(Params p) {
+        if (p.raw().get("secretEnv") != null) {
+            throw RpcException.invalidParams("secretEnv is only available to agents through ws.script.start / ws.script.run");
+        }
         String ws = GitService.requireWorkspace(p);
         String id = GitService.requireStr(p, "scriptId");
-        Map<String, Object> out = startAs(ws, id, StartKind.CLIENT);
+        Map<String, Object> out = startAs(ws, id, StartKind.CLIENT, null);
         return out;
+    }
+
+    /** Start a command-mode script with per-run {@code secretEnv} (#4680). */
+    Map<String, Object> startWithSecrets(String ws, String id, ScriptSecretRun secrets) {
+        return startAs(ws, id, StartKind.CLIENT, secrets);
     }
 
     enum StartKind {
@@ -2456,10 +2491,26 @@ public final class ScriptService {
         RESTORE
     }
 
-    /** {@code start_as}: null when a daemon start launched nothing. */
     private Map<String, Object> startAs(String ws, String id, StartKind kind) {
+        return startAs(ws, id, kind, null);
+    }
+
+    /** {@code start_as}: null when a daemon start launched nothing. */
+    private Map<String, Object> startAs(String ws, String id, StartKind kind,
+            ScriptSecretRun secrets) {
         Managed m = ensureKnown(ws, id);
-        if (kind == StartKind.CLIENT && live(m)) {
+        if (secrets != null) {
+            if (!"command".equals(m.def.mode())) {
+                throw RpcException.invalidParams("secretEnv is only supported on command-mode scripts, not service scripts");
+            }
+            if (live(m)) {
+                throw RpcException.invalidParams("script is already running; stop it before starting a run with secretEnv");
+            }
+            var hr = homeRuns;
+            if (hr != null && hr.isHomed(ws)) {
+                throw RpcException.invalidParams("secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link");
+            }
+        } else if (kind == StartKind.CLIENT && live(m)) {
             return startReply(m, id);
         }
         ReentrantLock lock = definitionLock(id);
@@ -2473,7 +2524,18 @@ public final class ScriptService {
             if (m == null) {
                 throw notFound(id);
             }
-            if (live(m)) {
+            if (secrets != null) {
+                if (!"command".equals(m.def.mode())) {
+                    throw RpcException.invalidParams("secretEnv is only supported on command-mode scripts, not service scripts");
+                }
+                if (live(m)) {
+                    throw RpcException.invalidParams("script is already running; stop it before starting a run with secretEnv");
+                }
+                var hr = homeRuns;
+                if (hr != null && hr.isHomed(ws)) {
+                    throw RpcException.invalidParams("secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link");
+                }
+            } else if (live(m)) {
                 return startReply(m, id);
             }
             if (kind == StartKind.RESTORE && !bootStartEligible(m)) {
@@ -2482,7 +2544,7 @@ public final class ScriptService {
             finishPreviousLocked(ws, id);
             prepareAdmission(ws, id, false,
                     kind == StartKind.CLIENT ? userStarter() : null);
-            return startInner(ws, id, kind == StartKind.RESTORE);
+            return startInner(ws, id, kind == StartKind.RESTORE, secrets);
         } finally {
             lock.unlock();
         }
@@ -2504,6 +2566,11 @@ public final class ScriptService {
     }
 
     private Map<String, Object> startInner(String ws, String id, boolean restoring) {
+        return startInner(ws, id, restoring, null);
+    }
+
+    private Map<String, Object> startInner(String ws, String id, boolean restoring,
+            ScriptSecretRun secrets) {
         Managed m = scripts.get(key(ws, id));
         if (m == null) {
             throw notFound(id);
@@ -2540,7 +2607,7 @@ public final class ScriptService {
                         if (launching) {
                             emitStateFor(ws, id, generation);
                         }
-                        supervise(ws, id, def, generation, restore);
+                        supervise(ws, id, def, generation, restore, secrets);
                     });
             m.supervisor.start();
             return reply(id, m.state.runId, true);
@@ -2776,6 +2843,9 @@ public final class ScriptService {
      * return its exit code and output.
      */
     private Map<String, Object> run(Params p) {
+        if (p.raw().get("secretEnv") != null) {
+            throw RpcException.invalidParams("secretEnv is only available to agents through ws.script.start / ws.script.run");
+        }
         String ws = GitService.requireWorkspace(p);
         String id = GitService.requireStr(p, "scriptId");
         Long maxLines = optInt(p.raw(), "maxLines");
@@ -2783,8 +2853,33 @@ public final class ScriptService {
         if (timeoutSeconds == null) {
             timeoutSeconds = optInt(p.raw(), "timeout");
         }
+        return runInner(ws, id, maxLines, timeoutSeconds, null);
+    }
+
+    /**
+     * Run a command-mode script to completion with per-run {@code secretEnv}
+     * (#4680).
+     */
+    Map<String, Object> runWithSecrets(String ws, String id, Long maxLines,
+            Long timeoutSeconds, ScriptSecretRun secrets) {
+        return runInner(ws, id, maxLines, timeoutSeconds, secrets);
+    }
+
+    private Map<String, Object> runInner(String ws, String id, Long maxLines,
+            Long timeoutSeconds, ScriptSecretRun secrets) {
         Managed m = ensureKnown(ws, id);
-        if (live(m)) {
+        if (secrets != null) {
+            if (!"command".equals(m.def.mode())) {
+                throw RpcException.invalidParams("secretEnv is only supported on command-mode scripts, not service scripts");
+            }
+            if (live(m)) {
+                throw RpcException.invalidParams("script is already running; stop it before starting a run with secretEnv");
+            }
+            var hr = homeRuns;
+            if (hr != null && hr.isHomed(ws)) {
+                throw RpcException.invalidParams("secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link");
+            }
+        } else if (live(m)) {
             return warning(ALREADY_RUNNING);
         }
         ReentrantLock lock = definitionLock(id);
@@ -2798,7 +2893,18 @@ public final class ScriptService {
             if (m == null) {
                 throw notFound(id);
             }
-            if (live(m)) {
+            if (secrets != null) {
+                if (!"command".equals(m.def.mode())) {
+                    throw RpcException.invalidParams("secretEnv is only supported on command-mode scripts, not service scripts");
+                }
+                if (live(m)) {
+                    throw RpcException.invalidParams("script is already running; stop it before starting a run with secretEnv");
+                }
+                var hr = homeRuns;
+                if (hr != null && hr.isHomed(ws)) {
+                    throw RpcException.invalidParams("secretEnv is not supported for scripts running on a remote workspace home; secret values never cross the node link");
+                }
+            } else if (live(m)) {
                 return warning(ALREADY_RUNNING);
             }
             boolean mayWrite;
@@ -2815,9 +2921,15 @@ public final class ScriptService {
             setArchive(ws, id, null);
             synchronized (m) {
                 if (m.def.mode().equals("service")) {
+                    if (secrets != null) {
+                        throw RpcException.invalidParams("secretEnv is only supported on command-mode scripts, not service scripts");
+                    }
                     return warning("Script is a service; use script.start instead of script.run.");
                 }
                 if (m.state.status.equals("running") || m.state.status.equals("starting")) {
+                    if (secrets != null) {
+                        throw RpcException.invalidParams("script is already running; stop it before starting a run with secretEnv");
+                    }
                     return warning(ALREADY_RUNNING);
                 }
                 prev = m.state.copy();
@@ -2852,7 +2964,8 @@ public final class ScriptService {
         }
         long ptyId;
         try {
-            ptyId = spawnMonitored(ws, id, generation, def, resolveCwd(ws, def));
+            ptyId = spawnMonitored(ws, id, generation, def, resolveCwd(ws, def),
+                    secrets);
         } catch (RpcException e) {
             fail(ws, id, generation, errorText(e), false);
             releaseLease(m, generation, reserved);

@@ -29,6 +29,7 @@ import dev.intentapp.intentd.service.AgentModel.Session;
 import dev.intentapp.intentd.service.AgentRpc.CallSpec;
 import dev.intentapp.intentd.service.Desktop.Failure;
 import dev.intentapp.intentd.service.Discussions.Target;
+import dev.intentapp.intentd.service.SecretRequests.ScriptSecretRun;
 import dev.intentapp.intentd.service.TurnAttachments.Attachment;
 import dev.intentapp.intentd.service.TurnAttachments.Policy;
 
@@ -1400,7 +1401,7 @@ final class AgentBindings implements Bindings {
                     throw new HostError("remote-script-author-readonly: remoteAuthor is set by the backend");
                 }
                 if (a.containsKey("secretEnv")) {
-                    throw new HostError("secretEnv is not supported by ws.script: secrets work only with ws.host.exec");
+                    throw new HostError("secretEnv is not supported by ws.script.create; pass secretEnv per run to ws.host.exec or command-mode ws.script.start / ws.script.run");
                 }
                 String req = "name, command, and mode are required.";
                 String name = reqStr(a, "name", req);
@@ -1453,14 +1454,41 @@ final class AgentBindings implements Bindings {
                 return rpc("script." + method, scriptParams(a));
             }
             case "start", "restart" -> {
-                Object reply = rpc("script." + method, scriptParams(a));
+                Object secretEnv = a.get("secretEnv");
+                if (secretEnv != null && method.equals("restart")) {
+                    throw new HostError("secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script");
+                }
+                var params = scriptParams(a);
+                String sid = (String) params.get("scriptId");
+                Object reply;
+                if (secretEnv != null) {
+                    if (!secretsEffective()) {
+                        throw new HostError("script: secretEnv is unavailable — " + SECRET_REQUESTS_UNAVAILABLE);
+                    }
+                    ScriptSecretRun secretRun;
+                    try {
+                        secretRun = runtime.service.secrets.resolveScriptSecretEnv(ws, session.id, secretEnv);
+                    } catch (RpcException e) {
+                        throw new HostError(errorText(e));
+                    }
+                    if (secretRun != null && runtime.scripts != null) {
+                        try {
+                            reply = CallerAgent.runAs(session.id, () -> runtime.scripts.startWithSecrets(ws, sid, secretRun));
+                        } catch (RpcException e) {
+                            throw new HostError(errorText(e));
+                        }
+                    } else {
+                        reply = rpc("script." + method, params);
+                    }
+                } else {
+                    reply = rpc("script." + method, params);
+                }
                 if (reply instanceof Map<?, ?> rm
                         && rm.get("runId") instanceof String run
                         && !run.isEmpty()
                         && runtime.scriptMonitors != null) {
                     @SuppressWarnings("unchecked")
                     var out = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
-                    String sid = (String) scriptParams(a).get("scriptId");
                     try {
                         var monitor = CallerAgent.runAs(session.id, () -> runtime.scriptMonitors.startMonitor(ws, session.id, sid, run));
                         if (monitor != null) {
@@ -1486,8 +1514,10 @@ final class AgentBindings implements Bindings {
             }
             case "run" -> {
                 var params = scriptParams(a);
-                if (a.get("maxLines") instanceof Long n) {
-                    params.put("maxLines", n);
+                String sid = (String) params.get("scriptId");
+                Long maxLines = a.get("maxLines") instanceof Long n ? n : null;
+                if (maxLines != null) {
+                    params.put("maxLines", maxLines);
                 }
                 Duration budget = WorkspaceMcpServer.evalBudget();
                 long ceiling = Math.max(1, budget.toSeconds() - RUN_TIMEOUT_MARGIN_SECS);
@@ -1508,6 +1538,25 @@ final class AgentBindings implements Bindings {
                         ? requested
                         : ceiling;
                 params.put("timeoutSeconds", timeout);
+                Object secretEnv = a.get("secretEnv");
+                if (secretEnv != null) {
+                    if (!secretsEffective()) {
+                        throw new HostError("script: secretEnv is unavailable — " + SECRET_REQUESTS_UNAVAILABLE);
+                    }
+                    ScriptSecretRun secretRun;
+                    try {
+                        secretRun = runtime.service.secrets.resolveScriptSecretEnv(ws, session.id, secretEnv);
+                    } catch (RpcException e) {
+                        throw new HostError(errorText(e));
+                    }
+                    if (secretRun != null && runtime.scripts != null) {
+                        try {
+                            return plainText(CallerAgent.runAs(session.id, () -> runtime.scripts.runWithSecrets(ws, sid, maxLines, timeout, secretRun)));
+                        } catch (RpcException e) {
+                            throw new HostError(errorText(e));
+                        }
+                    }
+                }
                 return plainText(rpc("script.run", params));
             }
             default -> throw new HostError("host: unknown method `script." + method + "`");

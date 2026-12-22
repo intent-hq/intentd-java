@@ -115,6 +115,7 @@ final class RemoteRouting {
     static final int MCP_PROXY_PROTOCOL = 11;
     static final int SECRETS_PROTOCOL = 14;
     static final int SETUP_RETRY_PROTOCOL = 22;
+    static final int SCRIPT_SECRETS_PROTOCOL = 30;
 
     enum Route {
         LOCAL,

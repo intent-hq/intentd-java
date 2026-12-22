@@ -395,6 +395,7 @@ public final class Main {
             scriptMonitors.register(router);
             scripts.useMonitors(scriptMonitors);
             agents.useScriptMonitors(scriptMonitors);
+            agents.useScripts(scripts);
             scriptMonitors.start();
             Runtime.getRuntime().addShutdownHook(new Thread(scriptMonitors::close));
             new DraftService(store, events).register(router);

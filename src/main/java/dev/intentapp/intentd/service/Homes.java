@@ -2016,6 +2016,10 @@ final class Homes {
      * caller runs it here. Its output, exit and stop go through the script
      * frames with workspaceId + homeId.
      */
+    boolean isHomed(String ws) {
+        return DaemonMode.orchestrator() && get(ws) != null;
+    }
+
     Long openScript(String ws, ScriptDef def, Spec spec,
                     PtyHost pty) {
         if (!DaemonMode.orchestrator() || get(ws) == null) {

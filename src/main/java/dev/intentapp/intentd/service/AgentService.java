@@ -142,6 +142,14 @@ public final class AgentService {
         runtime.scriptMonitors = monitors;
     }
 
+    /**
+     * Late wiring: {@code ws.script.start} / {@code ws.script.run} with per-run
+     * {@code secretEnv}.
+     */
+    public void useScripts(ScriptService scripts) {
+        runtime.scripts = scripts;
+    }
+
     /** Late wiring: {@code ws.primitive.addAgentAction}. */
     public void usePrimitives(PrimitiveService primitives) {
         runtime.primitives = primitives;

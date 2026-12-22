@@ -22,6 +22,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
@@ -78,6 +79,7 @@ import dev.intentapp.intentd.service.NodeGit.Sessions;
 import dev.intentapp.intentd.service.NodeWorkspaceApi.Forwarder;
 import dev.intentapp.intentd.service.ProfileEnv.AccountDirMissing;
 import dev.intentapp.intentd.service.ProviderLaunch.Launch;
+import dev.intentapp.intentd.service.SecretRequests.StreamingSecretRedactor;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillService.Meta;
 import dev.intentapp.intentd.service.Workloads.Kind;
@@ -5604,7 +5606,7 @@ final class MachineRunner {
     private void scriptStart(NodeLink l, Map<String, Object> f) {
         for (Object k : f.keySet()) {
             if (!List.of("type", "agentId", "workspaceId", "homeId", "scriptId", "spawnId",
-                    "command", "mode", "cwd", "env")
+                    "command", "mode", "cwd", "env", "secretEnv")
                     .contains(k)) {
                 throw new IllegalArgumentException("node-link-protocol");
             }
@@ -5626,7 +5628,8 @@ final class MachineRunner {
                 || !(f.get("command") instanceof String command)
                 || !("command".equals(f.get("mode")) || "service".equals(f.get("mode")))
                 || f.get("cwd") != null && !(f.get("cwd") instanceof String)
-                || f.get("env") != null && !(f.get("env") instanceof List<?>)) {
+                || f.get("env") != null && !(f.get("env") instanceof List<?>)
+                || f.get("secretEnv") != null && !(f.get("secretEnv") instanceof List<?>)) {
             throw new IllegalArgumentException("node-link-protocol");
         }
         var env = new ArrayList<String[]>();
@@ -5639,6 +5642,18 @@ final class MachineRunner {
                     throw new IllegalArgumentException("node-link-protocol");
                 }
                 env.add(new String[] {k, v});
+            }
+        }
+        var secretEnv = new ArrayList<String[]>();
+        if (f.get("secretEnv") instanceof List<?> list) {
+            for (Object o : list) {
+                if (!(o instanceof Map<?, ?> e)
+                        || e.size() != 2
+                        || !(e.get("variable") instanceof String varName)
+                        || !(e.get("secretName") instanceof String secretName)) {
+                    throw new IllegalArgumentException("node-link-protocol");
+                }
+                secretEnv.add(new String[] {varName, secretName});
             }
         }
         String agentId = owner;
@@ -5676,6 +5691,32 @@ final class MachineRunner {
         for (var e : env) {
             scriptEnv.put(e[0], e[1]);
         }
+        StreamingSecretRedactor redactor = null;
+        if (!secretEnv.isEmpty()) {
+            if (!"command".equals(f.get("mode"))) {
+                scriptRefused(l, agentId, scriptId, spawnId, "node-script-start-failed: secretEnv is only supported on command-mode scripts, not service scripts");
+                return;
+            }
+            if (homeRun) {
+                scriptRefused(l, agentId, scriptId, spawnId, "node-script-start-failed: secretEnv on scriptStart requires an agent-owned run");
+                return;
+            }
+            var resolved = new LinkedHashMap<String, String>();
+            for (String[] pair : secretEnv) {
+                String val = heldSecret(agentId, pair[1]);
+                if (val == null) {
+                    var exited = scriptFrame("scriptExited", agentId, scriptId, spawnId);
+                    exited.put("error", AgentBindings.errorText(SecretRequests.remoteUnavailable(pair[1])));
+                    l.send(exited);
+                    return;
+                }
+                resolved.put(pair[1], val);
+            }
+            for (String[] pair : secretEnv) {
+                scriptEnv.put(pair[0], resolved.get(pair[1]));
+            }
+            redactor = new StreamingSecretRedactor(resolved);
+        }
         var overlay = ScriptRuns.envOverlay(cwd, scriptEnv);
         var pb = new ProcessBuilder(Workloads.wrap(Kind.SCRIPT, argv))
                 .directory(cwd.toFile())
@@ -5701,23 +5742,49 @@ final class MachineRunner {
         var started = scriptFrame("scriptStarted", agentId, scriptId, spawnId);
         started.put("pid", process.pid());
         l.send(started);
+        var outputRedactor = redactor;
         Thread.ofVirtual()
                 .name("machine-script-" + scriptId)
                 .start(() -> {
                     long seq = 0;
-                    // At most 3 bytes per UTF-16 unit here, so a frame's data stays within SCRIPT_CHUNK bytes.
-                    char[] buf = new char[SCRIPT_CHUNK / 3];
-                    try (var in = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
-                        int n;
-                        while ((n = in.read(buf)) > 0) {
-                            String text = new String(buf, 0, n);
+                    if (outputRedactor != null) {
+                        byte[] buf = new byte[SCRIPT_CHUNK / 3];
+                        try (var in = process.getInputStream()) {
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                byte[] filtered = outputRedactor.push(Arrays.copyOf(buf, n));
+                                if (filtered.length > 0) {
+                                    var out = scriptFrame("scriptOutput", agentId, scriptId, spawnId);
+                                    out.put("seq", seq++);
+                                    out.put("data", new String(filtered, StandardCharsets.UTF_8));
+                                    l.send(out);
+                                }
+                            }
+                        } catch (IOException e) {
+                            // The process went away.
+                        }
+                        byte[] tail = outputRedactor.finish();
+                        if (tail.length > 0) {
                             var out = scriptFrame("scriptOutput", agentId, scriptId, spawnId);
                             out.put("seq", seq++);
-                            out.put("data", text);
+                            out.put("data", new String(tail, StandardCharsets.UTF_8));
                             l.send(out);
                         }
-                    } catch (IOException e) {
-                        // The process went away.
+                    } else {
+                        // At most 3 bytes per UTF-16 unit here, so a frame's data stays within SCRIPT_CHUNK bytes.
+                        char[] buf = new char[SCRIPT_CHUNK / 3];
+                        try (var in = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                String text = new String(buf, 0, n);
+                                var out = scriptFrame("scriptOutput", agentId, scriptId, spawnId);
+                                out.put("seq", seq++);
+                                out.put("data", text);
+                                l.send(out);
+                            }
+                        } catch (IOException e) {
+                            // The process went away.
+                        }
                     }
                     int code;
                     try {

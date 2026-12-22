@@ -1581,6 +1581,7 @@ final class AgentRuntime {
     volatile DesktopControl desktop;
     volatile PrimitiveService primitives;
     volatile ScriptMonitors scriptMonitors;
+    volatile ScriptService scripts;
     volatile AgentService service;
 
     /**

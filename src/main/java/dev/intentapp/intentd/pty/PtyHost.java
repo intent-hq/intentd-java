@@ -72,10 +72,26 @@ public final class PtyHost {
         /** Called with every output chunk, in order, before listeners. */
         public Consumer<byte[]> sink;
 
+        /**
+         * Optional stateful output filter (e.g. streaming secret redactor, #4680)
+         * applied before scrollback, sink, or listeners observe any bytes.
+         */
+        public OutputFilter outputFilter;
+
         public Spec(String scope, String command) {
             this.scope = scope;
             this.command = command;
         }
+    }
+
+    /**
+     * Stateful byte filter on PTY output ({@code intent_pty::OutputFilter},
+     * #4680).
+     */
+    public interface OutputFilter {
+        byte[] push(byte[] bytes);
+
+        byte[] finish();
     }
 
     /** {@code PtyExit}: an unobservable exit reads as code 1, not observed. */
@@ -136,6 +152,7 @@ public final class PtyHost {
         final int master;
         final Scrollback scrollback;
         final Consumer<byte[]> sink;
+        final OutputFilter outputFilter;
         final List<Consumer<Chunk>> listeners = new CopyOnWriteArrayList<>();
         final Object fanout = new Object();
         final Object writeLock = new Object();
@@ -160,6 +177,7 @@ public final class PtyHost {
             this.master = master;
             this.scrollback = new Scrollback(spec.scrollbackBytes);
             this.sink = spec.sink;
+            this.outputFilter = spec.outputFilter;
         }
 
         /** {@code observe_exit}: latch the exit once {@code waitpid} reports it. */
@@ -184,17 +202,35 @@ public final class PtyHost {
         }
 
         void publish(byte[] buf, int n) {
-            byte[] bytes = Arrays.copyOf(buf, n);
+            byte[] raw = Arrays.copyOf(buf, n);
             synchronized (fanout) {
-                long start = scrollback.endOffset();
-                scrollback.push(bytes);
-                if (sink != null) {
-                    sink.accept(bytes);
+                byte[] bytes = outputFilter != null ? outputFilter.push(raw) : raw;
+                if (bytes == null || bytes.length == 0) {
+                    return;
                 }
-                var chunk = new Chunk(bytes, start, scrollback.endOffset());
-                for (var l : listeners) {
-                    l.accept(chunk);
-                }
+                emitLocked(bytes);
+            }
+        }
+
+        void flushFilterLocked() {
+            if (outputFilter == null) {
+                return;
+            }
+            byte[] tail = outputFilter.finish();
+            if (tail != null && tail.length > 0) {
+                emitLocked(tail);
+            }
+        }
+
+        private void emitLocked(byte[] bytes) {
+            long start = scrollback.endOffset();
+            scrollback.push(bytes);
+            if (sink != null) {
+                sink.accept(bytes);
+            }
+            var chunk = new Chunk(bytes, start, scrollback.endOffset());
+            for (var l : listeners) {
+                l.accept(chunk);
             }
         }
 
@@ -212,6 +248,7 @@ public final class PtyHost {
                 }
             } finally {
                 synchronized (fanout) {
+                    flushFilterLocked();
                     eof = true;
                     fanout.notifyAll();
                 }
@@ -668,6 +705,7 @@ public final class PtyHost {
             }
         }
         synchronized (s.fanout) {
+            s.flushFilterLocked();
             s.eof = true;
             s.fanout.notifyAll();
         }

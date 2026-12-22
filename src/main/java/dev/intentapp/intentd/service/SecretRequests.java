@@ -1,8 +1,10 @@
 package dev.intentapp.intentd.service;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -14,6 +16,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 import dev.intentapp.intentd.json.Json;
+import dev.intentapp.intentd.pty.PtyHost.OutputFilter;
 import dev.intentapp.intentd.rpc.Router;
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.service.AgentModel.Session;
@@ -367,7 +370,7 @@ final class SecretRequests {
             }
         }
         service.pending.recordSecretResolution(ws, owner, requestId, outcome);
-        String content = outcome.equals("provided") ? "The user provided secret " + name + ". Use it with ws.host.exec and secretEnv: [\"" + name + "\"]; its value is never shown to you." : "The user declined to provide secret " + name + ".";
+        String content = outcome.equals("provided") ? "The user provided secret " + name + ". Use it with ws.host.exec (short commands, ≤20s) or ws.script.start / ws.script.run on a command-mode script with secretEnv: [\"" + name + "\"]; its value is never shown to you." : "The user declined to provide secret " + name + ".";
         var metadata = new LinkedHashMap<String, Object>();
         metadata.put("type", outcome.equals("provided") ? "secret_provided" : "secret_declined");
         metadata.put("source", "system");
@@ -621,5 +624,255 @@ final class SecretRequests {
             return copy;
         }
         return result;
+    }
+
+    // ---- per-run script secretEnv (#4680) ------------------------------------------------------
+
+    /**
+     * Resolved per-run secrets for one command-mode script execution: env vars
+     * to overlay last on the child process and a streaming PTY output filter.
+     */
+    record ScriptSecretRun(List<Map.Entry<String, String>> env, OutputFilter outputFilter) {}
+
+    /**
+     * Resolve {@code secretEnv} from {@code agentId}'s memory-only vault into a
+     * {@link ScriptSecretRun}, or null when {@code secretEnv} is empty.
+     */
+    ScriptSecretRun resolveScriptSecretEnv(String ws, String agentId, Object spec) {
+        return resolveScriptSecretEnvWith(spec, name -> {
+            synchronized (this) {
+                var e = agents.get(new Key(ws, agentId));
+                return e == null ? null : e.values.get(name);
+            }
+        },
+                SecretRequests::unavailable);
+    }
+
+    static ScriptSecretRun resolveScriptSecretEnvWith(Object spec, Function<String, String> lookup, Function<String, RpcException> missing) {
+        var pairs = parseSecretEnv(spec);
+        if (pairs.isEmpty()) {
+            return null;
+        }
+        var resolved = new LinkedHashMap<String, String>();
+        for (String[] p : pairs) {
+            String v = lookup.apply(p[1]);
+            if (v == null) {
+                throw missing.apply(p[1]);
+            }
+            resolved.put(p[1], v);
+        }
+        var env = new ArrayList<Map.Entry<String, String>>(pairs.size());
+        for (String[] p : pairs) {
+            env.add(Map.entry(p[0], resolved.get(p[1])));
+        }
+        return new ScriptSecretRun(env, new StreamingSecretRedactor(resolved));
+    }
+
+    /**
+     * Streaming byte redactor matching {@link #redact} across arbitrary chunk
+     * boundaries, including Unix PTY ONLCR ({@code \n -> \r\n}) and LF/CRLF
+     * variants, with chunk-boundary holdback and buffer zeroing (#4680).
+     */
+    static final class StreamingSecretRedactor implements OutputFilter {
+        private final List<byte[]> values = new ArrayList<>();
+        private final List<byte[]> placeholders = new ArrayList<>();
+        private final boolean[] firstBytes = new boolean[256];
+        private final int maxLen;
+        private byte[] pending = new byte[0];
+
+        StreamingSecretRedactor(Map<String, String> secrets) {
+            int max = 0;
+            for (var e : secrets.entrySet()) {
+                byte[] raw = e.getValue().getBytes(StandardCharsets.UTF_8);
+                if (raw.length == 0) {
+                    continue;
+                }
+                byte[] placeholder = ("[secret:" + e.getKey() + "]").getBytes(StandardCharsets.UTF_8);
+                for (byte[] variant : ptySecretVariants(raw)) {
+                    firstBytes[variant[0] & 0xff] = true;
+                    if (variant.length > max) {
+                        max = variant.length;
+                    }
+                    values.add(variant);
+                    placeholders.add(placeholder);
+                }
+            }
+            this.maxLen = max;
+        }
+
+        private static List<byte[]> ptySecretVariants(byte[] raw) {
+            var out = new ArrayList<byte[]>();
+            out.add(raw);
+            boolean hasLf = false;
+            boolean hasCrlf = false;
+            for (int i = 0; i < raw.length; i++) {
+                if (raw[i] == '\n') {
+                    hasLf = true;
+                    if (i > 0 && raw[i - 1] == '\r') {
+                        hasCrlf = true;
+                    }
+                }
+            }
+            if (!hasLf) {
+                return out;
+            }
+            var onlcr = new ByteArrayOutputStream(raw.length + 8);
+            for (byte b : raw) {
+                if (b == '\n') {
+                    onlcr.write('\r');
+                }
+                onlcr.write(b);
+            }
+            addUnique(out, onlcr.toByteArray());
+            if (hasCrlf) {
+                var lf = new ByteArrayOutputStream(raw.length);
+                for (int i = 0; i < raw.length; i++) {
+                    if (raw[i] == '\r' && i + 1 < raw.length && raw[i + 1] == '\n') {
+                        lf.write('\n');
+                        i++;
+                    } else {
+                        lf.write(raw[i]);
+                    }
+                }
+                addUnique(out, lf.toByteArray());
+                var crlf = new ByteArrayOutputStream(raw.length + 8);
+                for (int i = 0; i < raw.length; i++) {
+                    if (raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r')) {
+                        crlf.write('\r');
+                    }
+                    crlf.write(raw[i]);
+                }
+                addUnique(out, crlf.toByteArray());
+            }
+            return out;
+        }
+
+        private static void addUnique(List<byte[]> list, byte[] candidate) {
+            for (byte[] existing : list) {
+                if (Arrays.equals(existing, candidate)) {
+                    return;
+                }
+            }
+            list.add(candidate);
+        }
+
+        private int holdFrom(int cursor) {
+            int len = pending.length;
+            int startMin = Math.max(cursor, Math.max(0, len - Math.max(0, maxLen - 1)));
+            for (int pos = startMin; pos < len; pos++) {
+                if (!firstBytes[pending[pos] & 0xff]) {
+                    continue;
+                }
+                int suffixLen = len - pos;
+                for (byte[] v : values) {
+                    if (v.length > suffixLen && startsWithAt(pending, pos, v, suffixLen)) {
+                        return pos;
+                    }
+                }
+            }
+            return len;
+        }
+
+        private static boolean startsWithAt(byte[] haystack, int pos, byte[] needle,
+                int len) {
+            for (int i = 0; i < len; i++) {
+                if (haystack[pos + i] != needle[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private int longestMatchAt(byte[] buf, int pos) {
+            if (!firstBytes[buf[pos] & 0xff]) {
+                return -1;
+            }
+            int bestIdx = -1;
+            int bestLen = 0;
+            int remaining = buf.length - pos;
+            for (int i = 0; i < values.size(); i++) {
+                byte[] v = values.get(i);
+                if (v.length > bestLen && v.length <= remaining && startsWithAt(buf, pos, v, v.length)) {
+                    bestLen = v.length;
+                    bestIdx = i;
+                }
+            }
+            return bestIdx;
+        }
+
+        @Override
+        public byte[] push(byte[] bytes) {
+            if (values.isEmpty() || bytes == null || bytes.length == 0) {
+                return bytes == null ? new byte[0] : bytes;
+            }
+            byte[] next = new byte[pending.length + bytes.length];
+            System.arraycopy(pending, 0, next, 0, pending.length);
+            System.arraycopy(bytes, 0, next, pending.length, bytes.length);
+            Arrays.fill(pending, (byte) 0);
+            pending = next;
+
+            var out = new ByteArrayOutputStream(pending.length);
+            int cursor = 0;
+            while (true) {
+                int hold = holdFrom(cursor);
+                if (cursor >= hold) {
+                    break;
+                }
+                int matchPos = -1;
+                int matchIdx = -1;
+                for (int pos = cursor; pos < hold; pos++) {
+                    int idx = longestMatchAt(pending, pos);
+                    if (idx >= 0) {
+                        matchPos = pos;
+                        matchIdx = idx;
+                        break;
+                    }
+                }
+                if (matchPos >= 0) {
+                    out.write(pending, cursor, matchPos - cursor);
+                    byte[] ph = placeholders.get(matchIdx);
+                    out.write(ph, 0, ph.length);
+                    cursor = matchPos + values.get(matchIdx).length;
+                } else {
+                    out.write(pending, cursor, hold - cursor);
+                    cursor = hold;
+                    break;
+                }
+            }
+            if (cursor > 0) {
+                byte[] remaining = Arrays.copyOfRange(pending, cursor, pending.length);
+                Arrays.fill(pending, (byte) 0);
+                pending = remaining;
+            }
+            return out.toByteArray();
+        }
+
+        @Override
+        public byte[] finish() {
+            if (pending.length == 0) {
+                return new byte[0];
+            }
+            if (values.isEmpty()) {
+                byte[] out = pending;
+                pending = new byte[0];
+                return out;
+            }
+            var out = new ByteArrayOutputStream(pending.length);
+            int pos = 0;
+            while (pos < pending.length) {
+                int idx = longestMatchAt(pending, pos);
+                if (idx >= 0) {
+                    byte[] ph = placeholders.get(idx);
+                    out.write(ph, 0, ph.length);
+                    pos += values.get(idx).length;
+                } else {
+                    out.write(pending[pos]);
+                    pos++;
+                }
+            }
+            Arrays.fill(pending, (byte) 0);
+            pending = new byte[0];
+            return out.toByteArray();
+        }
     }
 }

@@ -119,25 +119,47 @@ final class MachineScripts {
      * is not about a run.
      */
     Object call(String ws, String agentId, String nodeId,
-                String method, Map<?, ?> a) {
+                boolean secretsEffective, String method, Map<?, ?> a) {
         if (a.get("remoteAgentId") instanceof String other && !other.equals(agentId)) {
             throw new HostError("remote-script-not-owned: a remote agent can only address its own machine runs");
         }
         String rest = method.substring("script.".length());
         return switch (rest) {
-            case "start" -> start(ws, agentId, nodeId, scriptId(a), false);
-            case "restart" -> start(ws, agentId, nodeId, scriptId(a), true);
+            case "start" -> start(ws, agentId, nodeId, scriptId(a), false,
+                    parseSecretEnvForRemote(secretsEffective, a.get("secretEnv")));
+            case "restart" -> {
+                if (a.get("secretEnv") != null) {
+                    throw new HostError("secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script");
+                }
+                yield start(ws, agentId, nodeId, scriptId(a), true,
+                        List.of());
+            }
             case "stop" -> stop(ws, agentId, scriptId(a));
             case "status" -> status(ws, agentId, scriptId(a));
             case "output" -> output(ws, agentId, scriptId(a),
                     a.get("maxLines") instanceof Long n ? n : null);
-            case "run" -> run(ws, agentId, nodeId, scriptId(a), a);
+            case "run" -> run(ws, agentId, nodeId, scriptId(a), a,
+                    parseSecretEnvForRemote(secretsEffective, a.get("secretEnv")));
             case "monitor" -> monitor(ws, agentId, scriptId(a), a);
             case "monitors", "monitorsPage" -> monitorList(ws, agentId);
             case "monitorDetails" -> monitorRow(ws, agentId, monitorId(a));
             case "unmonitor" -> unmonitor(ws, agentId, monitorId(a));
             default -> null;
         };
+    }
+
+    private static List<String[]> parseSecretEnvForRemote(boolean secretsEffective, Object secretEnv) {
+        if (secretEnv == null) {
+            return List.of();
+        }
+        if (!secretsEffective) {
+            throw new HostError("script: secretEnv is unavailable — " + AgentBindings.SECRET_REQUESTS_UNAVAILABLE);
+        }
+        try {
+            return SecretRequests.parseSecretEnv(secretEnv);
+        } catch (RpcException e) {
+            throw new HostError(AgentBindings.errorText(e));
+        }
     }
 
     /** The app or a local agent addressing a remote agent's existing machine run. */
@@ -152,7 +174,8 @@ final class MachineScripts {
         try {
             return switch (method) {
                 case "stop" -> stop(ws, agentId, id);
-                case "restart" -> start(ws, agentId, r.nodeId, id, true);
+                case "restart" -> start(ws, agentId, r.nodeId, id, true,
+                        List.of());
                 case "status" -> status(ws, agentId, id);
                 default -> output(ws, agentId, id,
                         p.raw().get("maxLines") instanceof Long n ? n : null);
@@ -466,8 +489,12 @@ final class MachineScripts {
     }
 
     private Map<String, Object> start(String ws, String agentId, String nodeId,
-            String id, boolean restart) {
+            String id, boolean restart, List<String[]> secretEnv) {
         var def = definition(ws, id);
+        boolean hasSecrets = secretEnv != null && !secretEnv.isEmpty();
+        if (hasSecrets && !"command".equals(def.mode())) {
+            throw new HostError("secretEnv is only supported on command-mode scripts, not service scripts");
+        }
         int protocol;
         try {
             protocol = link.protocol(nodeId);
@@ -477,11 +504,17 @@ final class MachineScripts {
         if (protocol < RemoteRouting.SCRIPT_PROTOCOL) {
             throw new HostError("machine-update-required: the agent's machine needs an update to run saved scripts");
         }
-        var r = runs.computeIfAbsent(key(ws, id, agentId), k -> new Run(ws, id, agentId, nodeId));
-        if (r.live() && !restart) {
-            return reply(id, r.state.runId);
+        if (hasSecrets && protocol < RemoteRouting.SCRIPT_SECRETS_PROTOCOL) {
+            throw new HostError("machine-update-required: Passing secretEnv to ws.script.start / ws.script.run needs the machine on a newer Intent.");
         }
+        var r = runs.computeIfAbsent(key(ws, id, agentId), k -> new Run(ws, id, agentId, nodeId));
         if (r.live()) {
+            if (hasSecrets) {
+                throw new HostError("script is already running; stop it before starting a run with secretEnv");
+            }
+            if (!restart) {
+                return reply(id, r.state.runId);
+            }
             stopProcess(r);
         }
         synchronized (r) {
@@ -493,7 +526,7 @@ final class MachineScripts {
             r.state.status = "starting";
             r.state.startedBy = Map.of("kind", "agent", "agentId", agentId);
         }
-        spawn(r);
+        spawn(r, secretEnv);
         changed(r);
         return reply(id, r.state.runId);
     }
@@ -520,6 +553,10 @@ final class MachineScripts {
     }
 
     private void spawn(Run r) {
+        spawn(r, List.of());
+    }
+
+    private void spawn(Run r, List<String[]> secretEnv) {
         var def = r.def;
         String spawnId = UUID.randomUUID().toString();
         r.spawnId = spawnId;
@@ -537,6 +574,16 @@ final class MachineScripts {
             var env = new ArrayList<Object>();
             def.env().forEach((k, v) -> env.add(Map.of("key", k, "value", v)));
             frame.put("env", env);
+        }
+        if (secretEnv != null && !secretEnv.isEmpty()) {
+            var se = new ArrayList<Object>(secretEnv.size());
+            for (String[] pair : secretEnv) {
+                var item = new LinkedHashMap<String, Object>();
+                item.put("variable", pair[0]);
+                item.put("secretName", pair[1]);
+                se.add(item);
+            }
+            frame.put("secretEnv", se);
         }
         if (!link.send(r.nodeId, frame)) {
             exited(r, spawnId, null, "remote-script-lost: the link to the machine is down");
@@ -737,11 +784,13 @@ final class MachineScripts {
     }
 
     private Map<String, Object> run(String ws, String agentId, String nodeId,
-            String id, Map<?, ?> a) {
+            String id, Map<?, ?> a, List<String[]> secretEnv) {
         long timeout = a.get("timeoutSeconds") instanceof Long t
                 ? t
                 : a.get("timeout") instanceof Long t2 ? t2 : 300;
-        start(ws, agentId, nodeId, id, true);
+        boolean hasSecrets = secretEnv != null && !secretEnv.isEmpty();
+        start(ws, agentId, nodeId, id, !hasSecrets,
+                secretEnv);
         var r = run(ws, agentId, id);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
         boolean timedOut = false;

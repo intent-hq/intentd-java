@@ -105,6 +105,33 @@ final class NodeWorkspaceApi implements Bindings {
     }
 
     private Object forward(String method, Object args) {
+        if ((method.equals("script.start") || method.equals("script.run") || method.equals("script.restart"))
+                && args instanceof Map<?, ?> m
+                && m.get("secretEnv") != null) {
+            if (method.equals("script.restart")) {
+                throw new HostError("secretEnv is not supported by ws.script.restart; use ws.script.start(scriptId, { secretEnv }) on a command-mode script");
+            }
+            if (secrets == null) {
+                throw new HostError("script: secretEnv is unavailable — " + AgentBindings.SECRET_REQUESTS_UNAVAILABLE);
+            }
+            List<String[]> pairs;
+            try {
+                pairs = SecretRequests.parseSecretEnv(m.get("secretEnv"));
+            } catch (RpcException e) {
+                throw new HostError(AgentBindings.errorText(e));
+            }
+            if (!pairs.isEmpty()) {
+                int p = head.protocol();
+                if (p < RemoteRouting.SCRIPT_SECRETS_PROTOCOL) {
+                    throw new HostError(RemoteRouting.UNSUPPORTED_CODE + ": secretEnv on ws.script.start / ws.script.run requires a newer Intent on the backend and this machine; update Intent and reconnect");
+                }
+                for (String[] pair : pairs) {
+                    if (secrets.apply(pair[1]) == null) {
+                        throw new HostError(AgentBindings.errorText(SecretRequests.remoteUnavailable(pair[1])));
+                    }
+                }
+            }
+        }
         int min = RemoteRouting.forwardMinProtocol(method);
         int protocol = head.protocol();
         if (protocol != 0 && protocol < min) {
