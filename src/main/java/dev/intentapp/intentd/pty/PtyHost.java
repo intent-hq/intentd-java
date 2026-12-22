@@ -1,9 +1,13 @@
 package dev.intentapp.intentd.pty;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -215,10 +219,114 @@ public final class PtyHost {
         }
     }
 
+    private static final String ID_LEASE_FILE = "pty-id-floor";
+    private static final long ID_LEASE_BLOCK = 4096L;
+    private static final AtomicLong FLOOR_WRITES = new AtomicLong();
+
     private final String bootId = UUID.randomUUID().toString();
     private final Map<Long, Session> sessions = new ConcurrentHashMap<>();
-    private final AtomicLong nextId = new AtomicLong();
+    private final Object idLock = new Object();
+    private long nextIdValue;
+    private Path idLeasePath;
+    private long idLeaseUntil;
     private volatile boolean shutDown;
+
+    /**
+     * Never reuse a PTY id minted by an earlier host on {@code dataDir} (a
+     * daemon restart, #4653). Call once at startup before the first spawn.
+     */
+    public void persistIdsIn(Path dataDir) throws IOException {
+        Path path = dataDir.resolve(ID_LEASE_FILE);
+        synchronized (idLock) {
+            long floor = 0L;
+            if (Files.exists(path)) {
+                String text = Files.readString(path, StandardCharsets.UTF_8).trim();
+                try {
+                    floor = Long.parseLong(text);
+                    if (floor < 0) {
+                        throw new IOException(path + ": negative pty id floor");
+                    }
+                } catch (NumberFormatException e) {
+                    throw new IOException(path + ": " + e.getMessage(), e);
+                }
+            }
+            long start = Math.max(nextIdValue, floor);
+            if (start > Long.MAX_VALUE - ID_LEASE_BLOCK) {
+                throw new IOException("pty ids exhausted");
+            }
+            long until = start + ID_LEASE_BLOCK;
+            writeFloor(path, until);
+            nextIdValue = start;
+            idLeasePath = path;
+            idLeaseUntil = until;
+        }
+    }
+
+    private long allocateId() {
+        if (shutDown) {
+            throw new PtyException("PTY host is shutting down", false);
+        }
+        synchronized (idLock) {
+            long id = nextIdValue;
+            if (idLeasePath != null && id >= idLeaseUntil) {
+                long blocks = id / ID_LEASE_BLOCK + 1;
+                if (blocks > Long.MAX_VALUE / ID_LEASE_BLOCK) {
+                    throw new PtyException("pty ids exhausted", false);
+                }
+                long until = blocks * ID_LEASE_BLOCK;
+                try {
+                    writeFloor(idLeasePath, until);
+                } catch (IOException e) {
+                    throw new PtyException("failed to persist pty id floor: " + e.getMessage(), false);
+                }
+                idLeaseUntil = until;
+            }
+            if (id == Long.MAX_VALUE) {
+                throw new PtyException("pty ids exhausted", false);
+            }
+            nextIdValue = id + 1;
+            return id;
+        }
+    }
+
+    private static void writeFloor(Path path, long floor) throws IOException {
+        Path parent = path.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Path tmp = path.resolveSibling(ID_LEASE_FILE
+                + ".tmp-"
+                + ProcessHandle.current().pid()
+                + "-"
+                + FLOOR_WRITES.getAndIncrement());
+        boolean ok = false;
+        try {
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                ByteBuffer buf = ByteBuffer.wrap(Long.toString(floor).getBytes(StandardCharsets.UTF_8));
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+                ch.force(true);
+            }
+            Files.move(tmp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            ok = true;
+        } finally {
+            if (!ok) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // best effort cleanup
+                }
+            }
+        }
+        if (parent != null) {
+            try (FileChannel dir = FileChannel.open(parent, StandardOpenOption.READ)) {
+                dir.force(true);
+            } catch (IOException ignored) {
+                // mounts without directory fsync (e.g. FUSE/network) are accepted
+            }
+        }
+    }
 
     public String daemonBootId() {
         return bootId;
@@ -334,7 +442,7 @@ public final class PtyHost {
                         sleep(REAP_POLL_MS);
                     }
                 });
-        long id = nextId.getAndIncrement();
+        long id = allocateId();
         if (shutDown) {
             Native.kill(-pid, Native.SIGKILL);
             throw new PtyException("pty host is shut down", false);
@@ -532,7 +640,7 @@ public final class PtyHost {
     public long spawnRemote(Spec spec, String cwd, RemoteIo io) {
         var s = new Session(spec, cwd, -1, -1);
         s.remote = io;
-        long id = nextId.getAndIncrement();
+        long id = allocateId();
         sessions.put(id, s);
         return id;
     }

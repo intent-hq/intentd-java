@@ -269,6 +269,11 @@ public final class Main {
             var transfer = new WorkspaceTransfer(store, events, files, dataDir.resolve("assets"));
             transfer.register(router);
             var pty = new PtyHost();
+            try {
+                pty.persistIdsIn(dataDir);
+            } catch (IOException e) {
+                System.err.println("pty ids not persisted; a restart may reuse terminal ids: " + e.getMessage());
+            }
             PtyHost.shared = pty;
             var terminals = new TerminalService(store, events, pty, files);
             terminals.register(router);
