@@ -524,6 +524,9 @@ final class MachineRunner {
 
     /** The wire methods a home answers for the orchestrator ({@code HomeMethod}). */
     static final Set<String> HOME_METHODS = Set.of(
+            "accept-changes.execute",
+            "accept-changes.getStatus",
+            "accept-changes.prepare",
             "file.list",
             "file.tree",
             "file.read",
@@ -575,6 +578,7 @@ final class MachineRunner {
 
     /** Home calls that change the checkout: a debounced home/wip push follows. */
     static final Set<String> HOME_WRITES = Set.of(
+            "accept-changes.execute",
             "file.write",
             "file.mkdir",
             "file.rename",
@@ -681,6 +685,10 @@ final class MachineRunner {
                     var copy = new LinkedHashMap<String, Object>((Map<String, Object>) m);
                     copy.put("backupPending", true);
                     result = copy;
+                }
+            } else if (method.equals("accept-changes.execute")) {
+                if (result instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("success"))) {
+                    push(h);
                 }
             } else if (HOME_WRITES.contains(method)) {
                 scheduleHomePush(h);
