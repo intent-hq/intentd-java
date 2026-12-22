@@ -1031,6 +1031,16 @@
   "proposable": true
  },
  {
+  "path": "agents.maxSubAgents",
+  "label": "Max sub-agents per parent",
+  "description": "Cap on live (non-deleted, non-retired) direct sub-agents per parent agent in a workspace, enforced on delegation and sub-agent creation as a runaway-spawn guard (minimum 1; no unlimited value; applies live, no restart required)",
+  "category": "agents",
+  "type": "number",
+  "min": 1.0,
+  "defaultValue": 50.0,
+  "proposable": true
+ },
+ {
   "path": "agents.maxDelegationDepth",
   "label": "Max delegation depth",
   "description": "Maximum sub-agent delegation depth (0 disables sub-agent delegation, 1 allows children only, 2 allows grandchildren; range 0-10; applies live, no restart required)",

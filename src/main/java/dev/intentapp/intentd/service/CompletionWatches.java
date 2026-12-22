@@ -845,7 +845,6 @@ public final class CompletionWatches {
                         dg = new LinkedHashMap<>();
                         dg.put("groupId", g.groupId);
                         dg.put("awaitMode", "all");
-                        dg.put("expectedAgentIds", new ArrayList<Object>(g.expected));
                         desc += ", delegation group " + g.groupId + " (await all, " + g.expected.size() + " expected)";
                     }
                 }

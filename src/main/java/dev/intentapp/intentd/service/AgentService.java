@@ -376,6 +376,7 @@ public final class AgentService {
 
     static final long MAX_DELEGATION_DEPTH = 2;
     static final long MAX_DELEGATION_DEPTH_LIMIT = 10;
+    static final long DEFAULT_MAX_SUB_AGENTS = 50;
 
     /** Live {@code agents.maxDelegationDepth} setting (0..=10, default 2). */
     long maxDelegationDepth() {
@@ -385,6 +386,30 @@ public final class AgentService {
             return Math.max(0L, Math.min(MAX_DELEGATION_DEPTH_LIMIT, v));
         }
         return MAX_DELEGATION_DEPTH;
+    }
+
+    /** Live {@code agents.maxSubAgents} setting (min 1, default 50, #4668). */
+    long maxSubAgents() {
+        Object raw = runtime.setting.apply("agents.maxSubAgents");
+        if (raw instanceof Number n && n.longValue() >= 1) {
+            return n.longValue();
+        }
+        return DEFAULT_MAX_SUB_AGENTS;
+    }
+
+    /**
+     * Enforces {@code agents.maxSubAgents} on live direct sub-agents per parent
+     * (#4668).
+     */
+    void enforceMaxSubAgents(String ws, String parent) {
+        long cap = maxSubAgents();
+        var rows = store.tx(db -> store.rows(db, "SELECT COUNT(*) AS n FROM agent_session WHERE workspace_id = ? AND parent_agent_id = ? AND status <> 'deleted' AND retired_at IS NULL",
+                ws, parent));
+        long live = rows.isEmpty() ? 0L : ((Number) rows.getFirst().get("n"))
+                .longValue();
+        if (live >= cap) {
+            throw RpcException.invalidParams("invalid params: Cannot create sub-agent: this parent already has " + live + " live sub-agents, at the `agents.maxSubAgents` cap (" + cap + "). Retire or delete a sub-agent, or raise the cap in settings.");
+        }
     }
 
     private static String firstNonEmpty(Object v) {
@@ -479,6 +504,9 @@ public final class AgentService {
         if (message == null) {
             message = taskTextMsg;
         }
+        if (taskNoteId == null && message == null) {
+            throw RpcException.invalidParams("invalid params: agent.delegate requires taskNoteId, taskText, or agentInstructions");
+        }
         Map<String, Object> metadata;
         if (parent != null) {
             metadata = new LinkedHashMap<>();
@@ -521,6 +549,9 @@ public final class AgentService {
         long maxDepth = maxDelegationDepth();
         if (parent != null && parentDepth >= maxDepth) {
             throw RpcException.invalidParams("invalid params: Cannot delegate task: maximum delegation depth (" + maxDepth + ") reached. You are at depth " + parentDepth + ". Please complete this task directly instead of delegating further.");
+        }
+        if (parent != null) {
+            enforceMaxSubAgents(ws, parent);
         }
         boolean parentDeleted = parentRow != null && "deleted".equals(parentRow.get("status"));
         if (parentRow != null && !parentDeleted) {
@@ -1560,6 +1591,9 @@ public final class AgentService {
         long maxDepth = maxDelegationDepth();
         if (parentDepth != null && parentDepth >= maxDepth) {
             throw RpcException.invalidParams("invalid params: agent.wakeOrCreate: delegation depth " + parentDepth + " exceeds MAX_DELEGATION_DEPTH (" + maxDepth + ")");
+        }
+        if (caller != null) {
+            enforceMaxSubAgents(ws, caller);
         }
         boolean callerDeleted = callerRow != null && "deleted".equals(callerRow.get("status"));
         if (callerRow != null && !callerDeleted) {

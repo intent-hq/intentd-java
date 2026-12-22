@@ -128,6 +128,7 @@ public final class SettingsService {
             "agents.maxConcurrent",
             "agents.maxConcurrentAdapters",
             "agents.maxTopLevelAgents",
+            "agents.maxSubAgents",
             "agents.maxDelegationDepth",
             "agents.memoryBudgetMb",
             "agents.workloadMemoryMaxMb",
