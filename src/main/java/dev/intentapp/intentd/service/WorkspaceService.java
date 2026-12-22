@@ -81,7 +81,10 @@ public final class WorkspaceService {
     static final String CHIEF_TIMESTAMP = "2026-01-01T00:00:00.000Z";
     static final int LIST_DEFAULT_LIMIT = 100;
     static final int LIST_MAX_LIMIT = 200;
-    static final int LIST_PR_CAP = 20;
+    static final int LIST_PR_CAP = 5;
+    static final int PR_PAGE_DEFAULT_LIMIT = 50;
+    static final int PR_PAGE_MAX_LIMIT = 200;
+    static final int PR_PAGE_BUDGET_BYTES = 480_000;
 
     private final Store store;
     private final EventBus events;
@@ -95,6 +98,7 @@ public final class WorkspaceService {
         router.register("workspace.create", (p, c) -> create(p));
         router.register("workspace.get", (p, c) -> get(p));
         router.register("workspace.list", (p, c) -> list(p));
+        router.register("workspace.listPullRequests", (p, c) -> listPullRequests(p));
         router.register("workspace.update", (p, c) -> update(p));
         router.register("workspace.getAutoCommit", (p, c) -> getAutoCommit(p));
         router.register("workspace.setAutoCommit", (p, c) -> setAutoCommit(p));
@@ -283,15 +287,16 @@ public final class WorkspaceService {
                 w.cols().get("pr_number"));
         putIf(m, "prUrl", w.str("pr_url"));
         putIf(m, "prStatus", w.str("pr_status"));
-        putIf(m, "activePullRequest", slimPr(json(w, "active_pull_request"), slim));
+        Object activePr = json(w, "active_pull_request");
+        putIf(m, "activePullRequest", slimPr(activePr, slim));
         Object prs = json(w, "pull_requests");
         if (prs instanceof List<?> list) {
             var out = new ArrayList<Object>();
             for (Object pr : list) {
                 out.add(slimPr(pr, slim));
             }
-            if (slim && out.size() > LIST_PR_CAP) {
-                m.put("pullRequests", capPullRequests(out));
+            if (out.size() > LIST_PR_CAP) {
+                m.put("pullRequests", capPullRequests(out, activePr));
                 m.put("pullRequestsTotal", (long) out.size());
             } else {
                 m.put("pullRequests", out);
@@ -315,9 +320,6 @@ public final class WorkspaceService {
             var background = backgroundTasksRunning;
             putTrue(m, "backgroundTasksRunning", background != null && background.test(w.id()));
         }
-        if (!slim) {
-            putIf(m, "tokenUsage", json(w, "token_usage"));
-        }
         putIf(m, "checkoutMode", w.str("checkout_mode"));
         putIf(m, "browserClientId", w.str("browser_client_id"));
         if (d != null) {
@@ -338,22 +340,64 @@ public final class WorkspaceService {
         return copy;
     }
 
-    /** The list cap: drafts, then open, then the rest, newest first, 20 kept. */
-    @SuppressWarnings("unchecked")
-    private static List<Object> capPullRequests(List<Object> prs) {
-        var sorted = new ArrayList<>(prs);
-        ToIntFunction<Object> priority = pr -> switch (pr instanceof Map<?, ?> m ? String.valueOf(m.get("status")) : "") {
-            case "Draft" -> 0;
-            case "Open" -> 1;
-            default -> 2;
+    /**
+     * Deterministic lifecycle-priority ordering for pull requests (#4675):
+     * draft, open, merged, closed; within each state active PR leads, then
+     * updatedAt desc, number desc, url asc.
+     */
+    private static void sortPullRequestsByPriority(List<Object> prs, Object activePr) {
+        ToIntFunction<Object> priority = pr -> {
+            if (!(pr instanceof Map<?, ?> m)) {
+                return 3;
+            }
+            String st = String.valueOf(m.get("status"));
+            if ("Draft".equals(st) || ("Open".equals(st) && Boolean.TRUE.equals(m.get("isDraft")))) {
+                return 0;
+            }
+            return switch (st) {
+                case "Open" -> 1;
+                case "Merged" -> 2;
+                default -> 3;
+            };
         };
-        sorted.sort(
-                Comparator.comparingInt(priority).thenComparing((Object pr) ->
-                        pr instanceof Map<?, ?> m && m.get("updatedAt") instanceof String u
-                                ? u
-                                : "",
-                        Comparator.reverseOrder()));
-        return new ArrayList<>(sorted.subList(0, LIST_PR_CAP));
+        prs.sort(
+                Comparator.comparingInt(priority)
+                        .thenComparingInt(pr -> samePullRequest(pr, activePr) ? 0 : 1)
+                        .thenComparing(pr ->
+                                pr instanceof Map<?, ?> m && m.get("updatedAt") instanceof String u
+                                        ? u
+                                        : "",
+                                Comparator.reverseOrder())
+                        .thenComparing(pr ->
+                                pr instanceof Map<?, ?> m && m.get("number") instanceof Number n
+                                        ? n.longValue()
+                                        : 0L,
+                                Comparator.reverseOrder())
+                        .thenComparing(pr ->
+                                pr instanceof Map<?, ?> m && m.get("url") instanceof String u
+                                        ? u
+                                        : ""));
+    }
+
+    private static boolean samePullRequest(Object a, Object b) {
+        if (!(a instanceof Map<?, ?> ma) || !(b instanceof Map<?, ?> mb)) {
+            return false;
+        }
+        String ua = ma.get("url") instanceof String s ? s.trim() : "";
+        String ub = mb.get("url") instanceof String s ? s.trim() : "";
+        if (!ua.isEmpty() || !ub.isEmpty()) {
+            return !ua.isEmpty() && ua.equals(ub);
+        }
+        Object na = ma.get("number");
+        Object nb = mb.get("number");
+        return na instanceof Number n1 && nb instanceof Number n2 && n1.longValue() == n2.longValue();
+    }
+
+    /** The cap: drafts, open, merged, closed; active leads; LIST_PR_CAP kept. */
+    private static List<Object> capPullRequests(List<Object> prs, Object activePr) {
+        var sorted = new ArrayList<>(prs);
+        sortPullRequestsByPriority(sorted, activePr);
+        return new ArrayList<>(sorted.subList(0, Math.min(LIST_PR_CAP, sorted.size())));
     }
 
     // ---- enrichment --------------------------------------------------------------------------
@@ -612,6 +656,85 @@ public final class WorkspaceService {
             h.attachSetupOutput(row);
         }
         return Map.of("workspace", row);
+    }
+
+    /**
+     * {@code workspace.listPullRequests}: paged full merged pull-request pool
+     * (#4675).
+     */
+    private Map<String, Object> listPullRequests(Params p) {
+        String id = requireWorkspaceId(p);
+        Object l = p.raw().get("limit");
+        if (l != null && !(l instanceof Long)) {
+            throw RpcException.invalidParams("limit must be an integer");
+        }
+        Object t = p.raw().get("nextToken");
+        if (t != null && !(t instanceof String)) {
+            throw RpcException.invalidParams("nextToken must be a string");
+        }
+        int limit = l == null ? PR_PAGE_DEFAULT_LIMIT : (int) Math.min(Math.max((Long) l, 1), PR_PAGE_MAX_LIMIT);
+        List<Object> scope = List.of("workspace.listPullRequests", id);
+        int start = t == null ? 0 : decodeOffsetToken((String) t, scope);
+        if (CHIEF_ID.equals(id)) {
+            var out = new LinkedHashMap<String, Object>();
+            out.put("pullRequests", List.of());
+            out.put("total", 0L);
+            out.put("nextToken", null);
+            return out;
+        }
+        WorkspaceRow w = requireForWorkspaceMethod(id);
+        Object prsRaw = json(w, "pull_requests");
+        var prs = new ArrayList<Object>();
+        if (prsRaw instanceof List<?> list) {
+            prs.addAll(list);
+        }
+        sortPullRequestsByPriority(prs, json(w, "active_pull_request"));
+        int total = prs.size();
+        int from = Math.min(start, total);
+        int to = Math.min(from + limit, total);
+        var window = prs.subList(from, to);
+        int kept = window.size();
+        long bytes = 2;
+        for (int i = 0; i < window.size(); i++) {
+            long sz = NoteReadBounds.jsonLen(window.get(i)) + 1;
+            if (i > 0 && bytes + sz > PR_PAGE_BUDGET_BYTES) {
+                kept = i;
+                break;
+            }
+            bytes += sz;
+        }
+        int end = from + kept;
+        var out = new LinkedHashMap<String, Object>();
+        out.put("pullRequests", new ArrayList<>(window.subList(0, kept)));
+        out.put("total", (long) total);
+        out.put("nextToken", end < total ? encodeOffsetToken(scope, end) : null);
+        return out;
+    }
+
+    private static String encodeOffsetToken(List<Object> scope, int offset) {
+        var m = new LinkedHashMap<String, Object>();
+        m.put("version", 1L);
+        m.put("scope", scope);
+        m.put("offset", (long) offset);
+        return Json.write(m);
+    }
+
+    private static int decodeOffsetToken(String token, List<Object> scope) {
+        try {
+            Object parsed = Json.parse(token);
+            if (parsed instanceof Map<?, ?> m
+                    && m.get("version") instanceof Long v
+                    && v == 1L
+                    && scope.equals(m.get("scope"))
+                    && m.get("offset") instanceof Long o
+                    && o >= 0
+                    && o <= Integer.MAX_VALUE) {
+                return o.intValue();
+            }
+        } catch (RuntimeException ignored) {
+            // fall through to invalid params
+        }
+        throw RpcException.invalidParams("invalid or mismatched nextToken");
     }
 
     private Map<String, Object> list(Params p) {

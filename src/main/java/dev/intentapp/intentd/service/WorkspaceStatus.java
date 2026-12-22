@@ -186,14 +186,131 @@ public final class WorkspaceStatus {
         return !"deleted".equals(s.get("status")) && s.get("retired_at") == null;
     }
 
+    static final int AGENT_SUMMARY_CAP = 50;
+
+    private static boolean isPrioritySummaryAgent(Map<String, Object> s) {
+        String st = s.get("status") instanceof String str ? str : "";
+        return switch (st) {
+            case "pending", "active", "processing", "waiting", "error" -> true;
+            default -> s.get("attention_request_kind") != null;
+        };
+    }
+
+    private static String strField(Map<String, Object> s, String key) {
+        return s.get(key) instanceof String v ? v : "";
+    }
+
+    private static List<Map<String, Object>> selectCappedAgentSummary(List<Map<String, Object>> live, int cap) {
+        int n = live.size();
+        var byId = new LinkedHashMap<String, Integer>(n * 2);
+        for (int i = 0; i < n; i++) {
+            byId.put(strField(live.get(i), "id"), i);
+        }
+        boolean[] claimed = new boolean[n];
+
+        var tier0 = new ArrayList<Integer>();
+        for (int i = 0; i < n; i++) {
+            if (isPrioritySummaryAgent(live.get(i))) {
+                claimed[i] = true;
+                tier0.add(i);
+            }
+        }
+        tier0.sort(
+                (a, b) -> {
+                    var sa = live.get(a);
+                    var sb = live.get(b);
+                    boolean aTop = sa.get("parent_agent_id") == null && !flag(sa.get("is_background"));
+                    boolean bTop = sb.get("parent_agent_id") == null && !flag(sb.get("is_background"));
+                    int cmp = Boolean.compare(bTop, aTop);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                    cmp = strField(sb, "updated_at").compareTo(strField(sa, "updated_at"));
+                    return cmp != 0 ? cmp : strField(sa, "id").compareTo(strField(sb, "id"));
+                });
+
+        var tier1 = new ArrayList<Integer>();
+        for (int idx : tier0) {
+            String cursor = live.get(idx).get("parent_agent_id") instanceof String p ? p : null;
+            var visited = new HashSet<String>();
+            visited.add(strField(live.get(idx), "id"));
+            while (cursor != null) {
+                if (!visited.add(cursor)) {
+                    break;
+                }
+                Integer pIdx = byId.get(cursor);
+                if (pIdx == null) {
+                    break;
+                }
+                if (!claimed[pIdx]) {
+                    claimed[pIdx] = true;
+                    tier1.add(pIdx);
+                }
+                cursor = live.get(pIdx).get("parent_agent_id") instanceof String p ? p : null;
+            }
+        }
+        tier1.sort((a, b) -> {
+            int cmp = strField(live.get(b), "updated_at").compareTo(strField(live.get(a), "updated_at"));
+            return cmp != 0 ? cmp : strField(live.get(a), "id").compareTo(strField(live.get(b), "id"));
+        });
+
+        var tier2 = new ArrayList<Integer>();
+        for (int i = 0; i < n; i++) {
+            if (!claimed[i] && live.get(i).get("parent_agent_id") == null && !flag(live.get(i).get("is_background"))) {
+                claimed[i] = true;
+                tier2.add(i);
+            }
+        }
+        tier2.sort(
+                (a, b) -> {
+                    var sa = live.get(a);
+                    var sb = live.get(b);
+                    boolean aCoord = "spec-writer".equals(sa.get("specialist"));
+                    boolean bCoord = "spec-writer".equals(sb.get("specialist"));
+                    int cmp = Boolean.compare(bCoord, aCoord);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                    cmp = strField(sb, "updated_at").compareTo(strField(sa, "updated_at"));
+                    return cmp != 0 ? cmp : strField(sa, "id").compareTo(strField(sb, "id"));
+                });
+
+        var tier3 = new ArrayList<Integer>();
+        for (int i = 0; i < n; i++) {
+            if (!claimed[i]) {
+                tier3.add(i);
+            }
+        }
+        tier3.sort((a, b) -> {
+            int cmp = strField(live.get(b), "updated_at").compareTo(strField(live.get(a), "updated_at"));
+            return cmp != 0 ? cmp : strField(live.get(a), "id").compareTo(strField(live.get(b), "id"));
+        });
+
+        var out = new ArrayList<Map<String, Object>>(Math.min(cap, n));
+        for (var tier : List.of(tier0, tier1, tier2, tier3)) {
+            for (int idx : tier) {
+                if (out.size() >= cap) {
+                    return out;
+                }
+                out.add(live.get(idx));
+            }
+        }
+        return out;
+    }
+
     /** {@code build_agent_summary}. */
     static Map<String, Object> agentSummary(List<Map<String, Object>> sessions) {
-        var agents = new ArrayList<Object>();
-        var ids = new ArrayList<Object>();
+        var live = new ArrayList<Map<String, Object>>();
         for (var s : sessions) {
-            if (!live(s)) {
-                continue;
+            if (live(s)) {
+                live.add(s);
             }
+        }
+        int count = live.size();
+        List<Map<String, Object>> selected = count <= AGENT_SUMMARY_CAP ? live : selectCappedAgentSummary(live, AGENT_SUMMARY_CAP);
+        var agents = new ArrayList<Object>(selected.size());
+        var ids = new ArrayList<Object>(selected.size());
+        for (var s : selected) {
             var a = new LinkedHashMap<String, Object>();
             a.put("id", s.get("id"));
             a.put("name", s.get("name"));
@@ -217,7 +334,7 @@ public final class WorkspaceStatus {
             ids.add(s.get("id"));
         }
         var m = new LinkedHashMap<String, Object>();
-        m.put("count", (long) agents.size());
+        m.put("count", (long) count);
         m.put("agents", agents);
         m.put("agentIds", ids);
         return m;
