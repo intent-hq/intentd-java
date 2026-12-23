@@ -80,6 +80,7 @@ import dev.intentapp.intentd.service.ProviderLaunch.Launch;
 import dev.intentapp.intentd.service.SkillCatalog.Environment;
 import dev.intentapp.intentd.service.SkillCatalog.McpServerState;
 import dev.intentapp.intentd.service.SystemPrompt.Inputs;
+import dev.intentapp.intentd.service.TurnAttachments.Attachment;
 import dev.intentapp.intentd.service.UnslothServers.Endpoint;
 import dev.intentapp.intentd.service.UnslothServers.StartError;
 import dev.intentapp.intentd.service.UsageStats.Cost;
@@ -3481,6 +3482,7 @@ final class AgentRuntime {
         final Map<String, Integer> toolUse = new LinkedHashMap<>();
         final Map<String, Integer> toolResult = new LinkedHashMap<>();
         final Map<String, Integer> proposalIndex = new LinkedHashMap<>();
+        final Map<String, String> toolContentText = new LinkedHashMap<>();
         final Set<String> openToolCalls = new TreeSet<>();
         final Set<String> identifiedToolCalls = new HashSet<>();
         final Set<String> terminalToolCalls = new HashSet<>();
@@ -3603,6 +3605,34 @@ final class AgentRuntime {
             return List.of("completed", "error", "started").contains(st) ? st : null;
         }
 
+        String toolNameFor(String toolCallId) {
+            Integer i = toolUse.get(toolCallId);
+            return i != null && blocks.get(i).get("name") instanceof String n
+                    ? n
+                    : null;
+        }
+
+        Object unidentifiedInputFor(ToolCall tc) {
+            if (tc.nameAuthoritative() || identifiedToolCalls.contains(tc.toolCallId())) {
+                return null;
+            }
+            if (tc.input() != null) {
+                return tc.input();
+            }
+            Integer i = toolUse.get(tc.toolCallId());
+            return i != null ? blocks.get(i).get("input") : null;
+        }
+
+        String contentTextFor(ToolCall tc) {
+            if (tc.contentText() != null) {
+                return tc.contentText().isEmpty() ? null : tc.contentText();
+            }
+            String prev = toolContentText.get(tc.toolCallId());
+            return prev == null || prev.isEmpty()
+                    ? null
+                    : prev;
+        }
+
         /**
          * {@code record_tool}: a first sight pushes a {@code tool_use} block (an
          * anonymous first sight is dropped, null); repeats merge the non-empty
@@ -3694,6 +3724,15 @@ final class AgentRuntime {
             }
             if (tc.editLines() != null) {
                 editLines.put(tc.toolCallId(), tc.editLines());
+            }
+            if (completed) {
+                toolContentText.remove(tc.toolCallId());
+            } else if (tc.contentText() != null) {
+                if (tc.contentText().isEmpty()) {
+                    toolContentText.remove(tc.toolCallId());
+                } else {
+                    toolContentText.put(tc.toolCallId(), tc.contentText());
+                }
             }
             if ((completed || tc.editLines() != null) && succeededToolCalls.contains(tc.toolCallId())) {
                 long added = 0;
@@ -4248,7 +4287,21 @@ final class AgentRuntime {
             }
         }
         boolean known = t.toolUse.containsKey(tc.toolCallId());
-        var recorded = t.recordTool(tc, List.of());
+        List<Object> registered = List.of();
+        if ((tc.status().equals("completed") || tc.status().equals("error"))
+                && (known || !tc.toolName()
+                                .strip()
+                                .isEmpty())) {
+            String claimName = t.toolNameFor(tc.toolCallId());
+            if (claimName == null) {
+                claimName = tc.toolName();
+            }
+            registered = pending.attachments.claimAtToolResultWithContent(s.id, tc.output(), t.contentTextFor(tc), claimName, t.unidentifiedInputFor(tc))
+                                .stream()
+                                .<Object>map(Attachment::resourceItem)
+                                .toList();
+        }
+        var recorded = t.recordTool(tc, registered);
         if (recorded == null) {
             return;
         }

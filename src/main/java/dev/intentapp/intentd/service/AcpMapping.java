@@ -100,10 +100,38 @@ final class AcpMapping {
             String toolKind,
             Object input,
             Object output,
+            String contentText,
             String status,
             boolean keepsStatus,
             long[] editLines)
-            implements Mapped {}
+            implements Mapped {
+        ToolCall(
+                String toolCallId,
+                String toolName,
+                boolean nameAuthoritative,
+                McpIdentity mcp,
+                String title,
+                String toolKind,
+                Object input,
+                Object output,
+                String status,
+                boolean keepsStatus,
+                long[] editLines) {
+            this(
+                    toolCallId,
+                    toolName,
+                    nameAuthoritative,
+                    mcp,
+                    title,
+                    toolKind,
+                    input,
+                    output,
+                    null,
+                    status,
+                    keepsStatus,
+                    editLines);
+        }
+    }
 
     record Usage(long used, long size, Double costAmount,
                  String costCurrency)
@@ -317,6 +345,7 @@ final class AcpMapping {
                 toolKindWord(kindOf(u.get("kind")), name),
                 resolved[0],
                 u.get("rawOutput"),
+                content.isEmpty() ? null : contentText(content),
                 statusWord(statusOf(u.get("status"))),
                 false,
                 content.isEmpty() ? null : editLines(content));
@@ -336,7 +365,8 @@ final class AcpMapping {
                 ? st
                 : null;
         boolean keeps = status == null && meta != null && backgrounded(meta);
-        long[] lines = u.get("content") instanceof List<?> ? editLines(contentItems(u.get("content"))) : null;
+        List<Map<String, Object>> content = u.get("content") instanceof List<?> ? contentItems(u.get("content")) : null;
+        long[] lines = content != null ? editLines(content) : null;
         return new ToolCall(
                 id,
                 name,
@@ -346,9 +376,37 @@ final class AcpMapping {
                 toolKindWord(kindOf(u.get("kind")), name),
                 resolved[0],
                 u.get("rawOutput"),
+                content != null ? contentText(content) : null,
                 status == null ? "started" : statusWord(status),
                 keeps,
                 lines);
+    }
+
+    /**
+     * Extract text payloads from ACP {@code content} items (text and
+     * text-resource blocks, #4703).
+     */
+    private static String contentText(List<Map<String, Object>> content) {
+        var out = new StringBuilder();
+        for (var item : content) {
+            if (!"content".equals(item.get("type")) || !(item.get("content") instanceof Map<?, ?> wrapped)) {
+                continue;
+            }
+            String piece = null;
+            if ("text".equals(wrapped.get("type")) && wrapped.get("text") instanceof String t) {
+                piece = t;
+            } else if ("resource".equals(wrapped.get("type")) && wrapped.get("resource") instanceof Map<?, ?> res && res.get("text") instanceof String t) {
+                piece = t;
+            }
+            if (piece == null || piece.isEmpty()) {
+                continue;
+            }
+            if (!out.isEmpty()) {
+                out.append('\n');
+            }
+            out.append(piece);
+        }
+        return out.toString();
     }
 
     static boolean backgrounded(Map<String, Object> meta) {

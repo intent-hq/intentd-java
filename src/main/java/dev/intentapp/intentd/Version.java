@@ -6,7 +6,7 @@ public final class Version {
      * build is compatible with. Reported as {@link #DAEMON} so clients and
      * remote runners recognize compatibility accurately.
      */
-    public static final String INTENTD_COMPAT = "0.11.542";
+    public static final String INTENTD_COMPAT = "0.11.543";
 
     /** Daemon version reported in hello, system.status, and node-link handshakes. */
     public static final String DAEMON = INTENTD_COMPAT;
