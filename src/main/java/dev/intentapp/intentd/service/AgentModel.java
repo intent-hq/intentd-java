@@ -60,6 +60,7 @@ final class AgentModel {
         boolean notificationsMuted;
         boolean pinned;
         String permissionPolicy;
+        boolean autoApproveProposedWorkspaces;
         String goal;
         Object goalSetBy;
         String harnessVersion = "1.0";
@@ -124,6 +125,7 @@ final class AgentModel {
         m.put("notificationsMuted", s.notificationsMuted);
         flag(m, "pinned", s.pinned);
         opt(m, "permissionPolicy", s.permissionPolicy);
+        flag(m, "autoApproveProposedWorkspaces", s.autoApproveProposedWorkspaces);
         opt(m, "goal", s.goal);
         opt(m, "goalSetBy", s.goalSetBy);
         m.put("harnessVersion", s.harnessVersion);
@@ -274,6 +276,7 @@ final class AgentModel {
         m.put("notificationsMuted", s.notificationsMuted);
         m.put("pinned", s.pinned);
         m.put("permissionPolicy", s.permissionPolicy);
+        m.put("autoApproveProposedWorkspaces", s.autoApproveProposedWorkspaces);
         opt(m, "goal", s.goal);
         opt(m, "goalSetBy", s.goalSetBy);
         m.put("harnessVersion", s.harnessVersion);

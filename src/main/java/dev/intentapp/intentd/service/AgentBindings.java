@@ -2610,7 +2610,7 @@ final class AgentBindings implements Bindings {
 
     // ---- ws.event.* (bindings/event.rs) ----------------------------------------------------------
 
-    static final List<String> AGENT_HIDDEN_FIELDS = List.of("notificationsMuted");
+    static final List<String> AGENT_HIDDEN_FIELDS = List.of("notificationsMuted", "autoApproveProposedWorkspaces");
 
     /**
      * What an agent may see of a result: intent_core's {@code

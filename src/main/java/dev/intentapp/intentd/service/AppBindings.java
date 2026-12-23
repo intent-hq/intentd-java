@@ -1756,10 +1756,114 @@ final class AppBindings {
         payload.put("params", params);
         var proposal = new LinkedHashMap<String, Object>();
         proposal.put("kind", "workspace-create");
-        proposal.put("applyToolCallId", "workspace-create-" + UUID.randomUUID());
+        String proposalId = "workspace-create-" + UUID.randomUUID();
+        proposal.put("applyToolCallId", proposalId);
         proposal.put("payload", payload);
         proposal.put("preview", preview);
-        return proposalResult(proposal);
+        Map<String, Object> extraFields = tryAutoApproveWorkspaceCreate(proposal, params, proposalId);
+        Object res = proposalResult(proposal);
+        if (!extraFields.isEmpty() && res instanceof Map<?, ?> rm) {
+            @SuppressWarnings("unchecked")
+            var out = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
+            out.putAll(extraFields);
+            if (out.get("__mcpContentItems") instanceof List<?> items
+                    && !items.isEmpty()
+                    && items.getFirst() instanceof Map<?, ?> first
+                    && first.get("text") instanceof String text) {
+                try {
+                    if (Json.parse(text) instanceof Map<?, ?> body) {
+                        @SuppressWarnings("unchecked")
+                        var merged = new LinkedHashMap<String, Object>((Map<String, Object>) body);
+                        merged.putAll(extraFields);
+                        @SuppressWarnings("unchecked")
+                        var firstCopy = new LinkedHashMap<String, Object>((Map<String, Object>) first);
+                        firstCopy.put("text", Json.writePretty(merged));
+                        var itemsCopy = new ArrayList<Object>(items);
+                        itemsCopy.set(0, firstCopy);
+                        out.put("__mcpContentItems", itemsCopy);
+                    }
+                } catch (RuntimeException ignored) {
+                    // keep original text
+                }
+            }
+            return out;
+        }
+        return res;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> tryAutoApproveWorkspaceCreate(Map<String, Object> proposal, Map<String, Object> createParams, String proposalId) {
+        var extra = new LinkedHashMap<String, Object>();
+        if (agentId == null || runtime.service == null) {
+            return extra;
+        }
+        var session = runtime.service.load(agentId);
+        if (session == null
+                || !session.autoApproveProposedWorkspaces
+                || session.isBackground
+                || session.parentAgentId != null
+                || (session.metadata instanceof Map<?, ?> md && md.get("createdByAgentId") != null)) {
+            return extra;
+        }
+        var callParams = new LinkedHashMap<String, Object>(createParams);
+        var origin = new LinkedHashMap<String, Object>();
+        origin.put("kind", "proposal");
+        origin.put("proposalId", proposalId);
+        origin.put("agentId", agentId);
+        origin.put("sourceWorkspaceId", workspaceId);
+        callParams.put("origin", origin);
+        callParams.put("idempotencyKey", proposalId);
+        try {
+            Object created = rpc.call("workspace.create", callParams);
+            proposal.put("autoApproved", true);
+            String createdId = created instanceof Map<?, ?> cm && cm.get("workspace") instanceof Map<?, ?> wm && wm.get("id") instanceof String wid
+                    ? wid
+                    : null;
+            if (createdId != null && runtime.pending != null) {
+                try {
+                    runtime.pending.recordAutoApprovedProposal(workspaceId, agentId, proposalId, createdId);
+                } catch (RuntimeException e) {
+                    extra.put("resolveWarning", "workspace " + createdId + " was created (auto-approved) but the proposal could not be marked applied: " + e.getMessage());
+                }
+            }
+            extra.put("autoApproved", true);
+            extra.put("outcome", "applied");
+            if (created instanceof Map<?, ?> cm) {
+                if (cm.get("workspace") instanceof Map<?, ?> wm) {
+                    var wsOut = new LinkedHashMap<String, Object>();
+                    for (String k : List.of("id", "title", "branch", "path")) {
+                        if (wm.get(k) != null) {
+                            wsOut.put(k, wm.get(k));
+                        }
+                    }
+                    if (createdId != null) {
+                        String title = wm.get("title") instanceof String t ? t : createdId;
+                        String link = "intent://local/workspace/" + createdId;
+                        wsOut.put("link", link);
+                        wsOut.put("markdownLink", "[" + title + "](" + link + ")");
+                    }
+                    extra.put("workspace", wsOut);
+                }
+                if (cm.get("initialAgent") instanceof Map<?, ?> ia) {
+                    var iaCopy = new LinkedHashMap<String, Object>((Map<String, Object>) ia);
+                    for (String hidden : AgentBindings.AGENT_HIDDEN_FIELDS) {
+                        iaCopy.remove(hidden);
+                    }
+                    extra.put("initialAgent", iaCopy);
+                }
+            }
+        } catch (RuntimeException e) {
+            String err = e.getMessage() == null ? e.toString() : e.getMessage();
+            if (proposal.get("preview") instanceof Map<?, ?> prev) {
+                var pm = (Map<String, Object>) prev;
+                var warns = pm.get("warnings") instanceof List<?> wl ? new ArrayList<Object>(wl) : new ArrayList<Object>();
+                warns.add("Auto-approve failed: " + err + ". Review and click Apply to retry.");
+                pm.put("warnings", warns);
+            }
+            extra.put("autoApproved", false);
+            extra.put("autoApproveError", err);
+        }
+        return extra;
     }
 
     // ---- settings ------------------------------------------------------------------------------

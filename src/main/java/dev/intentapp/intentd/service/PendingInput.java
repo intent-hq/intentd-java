@@ -269,6 +269,10 @@ final class PendingInput {
     static List<String> proposalIds(List<?> blocks) {
         var ids = new ArrayList<String>();
         for (Object b : blocks) {
+            Map<?, ?> parsed = proposalOf(b);
+            if (parsed != null && Boolean.TRUE.equals(parsed.get("autoApproved"))) {
+                continue;
+            }
             String id = proposalBlockId(b);
             if (id != null) {
                 ids.remove(id);
@@ -707,6 +711,43 @@ final class PendingInput {
             System.err.println("failed to persist pending proposals: " + e);
             return false;
         }
+    }
+
+    /**
+     * {@code agent_record_auto_approved_proposal_op} (#4705): record an
+     * auto-approved {@code workspace-create} proposal directly as applied with
+     * its created workspace link, emitting {@code agent:updated} without a
+     * system wake notice.
+     */
+    void recordAutoApprovedProposal(String ws, String agentId, String proposalId,
+            String createdWorkspaceId) {
+        if (proposalId == null || proposalId.isBlank()) {
+            throw RpcException.invalidParams("proposalId is required");
+        }
+        editAnnounced(
+                ws,
+                agentId,
+                md -> {
+                    var res = new LinkedHashMap<>(resolutions(md));
+                    res.put(proposalId, "applied");
+                    var created = objectMap(md.get("proposalCreatedWorkspaces"));
+                    created.put(proposalId, createdWorkspaceId);
+                    var remaining = new ArrayList<Object>();
+                    for (var e : pendingRaw(md)) {
+                        if (!proposalId.equals(e.get("proposalId"))) {
+                            remaining.add(e);
+                        }
+                    }
+                    var writes = new LinkedHashMap<String, Object>();
+                    writes.put("proposalResolutions", res);
+                    writes.put("proposalCreatedWorkspaces", created);
+                    writes.put("pendingProposals", remaining);
+                    var data = new LinkedHashMap<String, Object>();
+                    data.put("proposalResolutions", res);
+                    data.put("proposalCreatedWorkspaces", created);
+                    data.put("pendingProposals", remaining);
+                    return Map.entry(writes, data);
+                });
     }
 
     /** {@code agent_resolve_proposal_op}. */

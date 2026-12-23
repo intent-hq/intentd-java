@@ -226,3 +226,4 @@
 0226_drop_redundant_indexes.sql
 0227_host_member_role.sql
 0228_host_member_directory_generation.sql
+0229_agent_session_auto_approve_proposed_workspaces.sql

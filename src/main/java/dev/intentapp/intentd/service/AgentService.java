@@ -4437,6 +4437,7 @@ public final class AgentService {
         r.put("notifications_muted", s.notificationsMuted ? 1L : 0L);
         r.put("pinned", s.pinned ? 1L : 0L);
         r.put("permission_policy", s.permissionPolicy);
+        r.put("auto_approve_proposed_workspaces", s.autoApproveProposedWorkspaces ? 1L : 0L);
         r.put("goal", s.goal);
         r.put("goal_set_by", s.goalSetBy == null ? null : Json.write(s.goalSetBy));
         return r;
@@ -4586,6 +4587,7 @@ public final class AgentService {
         s.notificationsMuted = bool(r.get("notifications_muted"));
         s.pinned = bool(r.get("pinned"));
         s.permissionPolicy = (String) r.get("permission_policy");
+        s.autoApproveProposedWorkspaces = bool(r.get("auto_approve_proposed_workspaces"));
         s.goal = (String) r.get("goal");
         s.goalSetBy = json(r.get("goal_set_by"));
         s.harnessVersion = (String) r.get("harness_version");
@@ -4934,7 +4936,8 @@ public final class AgentService {
             "isBackground",
             "notificationsMuted",
             "pinned",
-            "permissionPolicy");
+            "permissionPolicy",
+            "autoApproveProposedWorkspaces");
 
     private static final List<String> STATUSES = List.of("pending", "active", "idle", "error", "deleted", "Idle",
             "Waiting", "Completed", "Processing");
@@ -5108,6 +5111,7 @@ public final class AgentService {
                         throw RpcException.invalidParams("invalid params: agent.update: `permissionPolicy` must be one of interactive, allow, auto, deny or null");
                     }
                 }
+                case "autoApproveProposedWorkspaces" -> s.autoApproveProposedWorkspaces = bool(v, "autoApproveProposedWorkspaces");
                 default -> throw new IllegalStateException(key);
             }
         }
@@ -5120,7 +5124,7 @@ public final class AgentService {
         }
         boolean preferenceOnly = !changes.isEmpty() && changes.keySet()
                 .stream()
-                .allMatch(k -> List.of("notificationsMuted", "pinned", "permissionPolicy").contains(k));
+                .allMatch(k -> List.of("notificationsMuted", "pinned", "permissionPolicy", "autoApproveProposedWorkspaces").contains(k));
         if (!preferenceOnly) {
             if (storedAcp != null && !Objects.equals(s.provider, storedProvider)
                     || storedAcp == null && s.acpSessionId != null && !Objects.equals(s.provider, storedProvider)) {
@@ -5200,6 +5204,10 @@ public final class AgentService {
         }
         if (changes.containsKey("permissionPolicy")) {
             store.tx(db -> store.exec(db, "UPDATE agent_session SET permission_policy = ? WHERE id = ?", s.permissionPolicy, id));
+        }
+        if (changes.containsKey("autoApproveProposedWorkspaces")) {
+            store.tx(db -> store.exec(db, "UPDATE agent_session SET auto_approve_proposed_workspaces = ? WHERE id = ?",
+                    s.autoApproveProposedWorkspaces ? 1L : 0L, id));
         }
         if (changes.containsKey("model") && !Objects.equals(s.model, priorModel)) {
             store.tx(db -> store.exec(db, "UPDATE agent_session SET resolved_model = NULL WHERE id = ?", id));
