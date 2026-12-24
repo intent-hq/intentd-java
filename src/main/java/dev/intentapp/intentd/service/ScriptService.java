@@ -25,6 +25,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 
 import dev.intentapp.intentd.event.EventBus;
@@ -467,6 +468,12 @@ public final class ScriptService {
      * set by {@link MachineScripts}.
      */
     static volatile BiFunction<String, String, List<Object>> machineRuns;
+
+    /**
+     * Whether a workspace has a live remote command-mode machine run (§5.1),
+     * wired by {@link MachineScripts}.
+     */
+    static volatile Predicate<String> machineCommandRunning;
 
     /**
      * The app's and local agents' calls on a remote agent's machine run ({@code
@@ -1509,12 +1516,14 @@ public final class ScriptService {
     }
 
     boolean workspaceCommandRunning(String ws) {
+        var remote = machineCommandRunning;
         return scripts.entrySet()
                       .stream()
                       .anyMatch(e -> e.getKey()
                                       .getFirst()
                                       .equals(ws)
-                              && commandInFlight(e.getValue()));
+                              && commandInFlight(e.getValue()))
+                || (remote != null && remote.test(ws));
     }
 
     /** The served value, which also seeds the transition baseline. */
@@ -1529,7 +1538,7 @@ public final class ScriptService {
      * workspace:scriptsRunning-changed} when the flag transitioned (a missing
      * baseline reads false).
      */
-    private void refreshScriptsRunning(String ws) {
+    void refreshScriptsRunning(String ws) {
         if (ws.equals(WorkspaceService.CHIEF_ID)) {
             return;
         }

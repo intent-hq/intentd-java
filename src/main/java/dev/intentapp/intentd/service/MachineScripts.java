@@ -3,6 +3,7 @@ package dev.intentapp.intentd.service;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -108,6 +109,20 @@ final class MachineScripts {
             }
             return out;
         };
+        ScriptService.machineCommandRunning = this::workspaceCommandRunning;
+    }
+
+    boolean workspaceCommandRunning(String ws) {
+        for (var r : runs.values()) {
+            ScriptDef def = r.def;
+            if (r.workspaceId.equals(ws)
+                    && def != null
+                    && "command".equals(def.mode())
+                    && r.live()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static List<String> key(String ws, String scriptId, String agentId) {
@@ -843,6 +858,7 @@ final class MachineScripts {
      * runs are settled and dropped.
      */
     void agentGone(String agentId) {
+        var affected = new LinkedHashSet<String>();
         for (var r : List.copyOf(runs.values())) {
             if (r.agentId.equals(agentId)) {
                 String spawnId = r.spawnId;
@@ -853,7 +869,11 @@ final class MachineScripts {
                     exited(r, spawnId, null, "remote-script-lost: the agent was stopped for good");
                 }
                 runs.remove(key(r.workspaceId, r.scriptId, agentId), r);
+                affected.add(r.workspaceId);
             }
+        }
+        for (String ws : affected) {
+            scripts.refreshScriptsRunning(ws);
         }
     }
 
@@ -862,13 +882,18 @@ final class MachineScripts {
      * entries go.
      */
     void definitionGone(String ws, String id) {
+        boolean removed = false;
         for (var r : List.copyOf(runs.values())) {
             if (r.workspaceId.equals(ws) && r.scriptId.equals(id)) {
                 if (r.live()) {
                     stopProcess(r);
                 }
                 runs.remove(key(ws, id, r.agentId), r);
+                removed = true;
             }
+        }
+        if (removed) {
+            scripts.refreshScriptsRunning(ws);
         }
     }
 
@@ -881,5 +906,6 @@ final class MachineScripts {
             data.put("state", r.state.toWire());
         }
         events.publish("script:state", r.workspaceId, data);
+        scripts.refreshScriptsRunning(r.workspaceId);
     }
 }
