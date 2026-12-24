@@ -1230,10 +1230,12 @@ final class AgentRuntime {
     }
 
     /**
-     * {@code split_turn_for_steer} (#4086): before a steer, the running turn
-     * persists its finished blocks as its own assistant row and carries only
-     * still-open tool calls (and proposals) into the new row, so work finished
-     * between two steers stays above the steered message.
+     * {@code split_turn_for_steer} (#4086, #4718): before a steer, the running
+     * turn persists its finished blocks as its own assistant row and carries
+     * still-open tool calls (and proposals) plus any open streaming
+     * {@code text}/{@code thinking} block intact into the new row, so work
+     * finished between two steers stays above the steered message without
+     * slicing an in-flight block mid-stream.
      */
     void splitTurnForSteer(String agentId) {
         Live l = live.get(agentId);
@@ -1245,13 +1247,16 @@ final class AgentRuntime {
         List<Map<String, Object>> blocks;
         String rowId;
         String segmentStart;
+        String movedPending;
+        String movedMessageId;
+        int movedBlockIndex;
+        String movedBlockId;
+        String movedBlockType;
         synchronized (t) {
             if (t.aborted || l.transcript != t) {
                 return;
             }
-            publishHeldText(s, t);
-            t.flushText();
-            if (t.blocks.isEmpty()) {
+            if (t.blocks.isEmpty() && t.text.isEmpty()) {
                 return;
             }
             var movedIndices = new HashSet<Integer>();
@@ -1277,15 +1282,16 @@ final class AgentRuntime {
                     kept.add(t.blocks.get(i));
                 }
             }
-            if (kept.isEmpty()) {
-                return;
-            }
             blocks = kept;
             rowId = t.messageId;
             segmentStart = t.startedAt;
             t.messageId = EventBus.uuidV7();
             t.blocks.clear();
-            t.blocks.addAll(carried);
+            for (int i = 0; i < carried.size(); i++) {
+                var moved = new LinkedHashMap<String, Object>(carried.get(i));
+                moved.put("id", t.blockId(i));
+                t.blocks.add(moved);
+            }
             var nextToolUse = new LinkedHashMap<String, Integer>();
             for (var e : t.toolUse.entrySet()) {
                 Integer ni = newIndexByOld.get(e.getValue());
@@ -1314,17 +1320,42 @@ final class AgentRuntime {
             t.proposalIndex.clear();
             t.proposalIndex.putAll(nextProposals);
             t.startedAt = Ids.now();
+            movedPending = t.text.toString();
+            movedMessageId = t.messageId;
+            movedBlockIndex = t.blocks.size();
+            movedBlockId = t.blockId(movedBlockIndex);
+            movedBlockType = t.pendingThought ? "thinking" : "text";
         }
-        String ended = Ids.now();
-        var meta = new LinkedHashMap<String, Object>();
-        meta.put("turnStartedAt", segmentStart);
-        meta.put("turnEndedAt", ended);
-        try {
-            var message = appendMessage(s.id, rowId, "assistant", blocks, meta, ended);
-            publishMessageEvents(s.workspaceId, s.id, message, currentTurns.get(s.id));
-        } catch (RuntimeException e) {
-            LOG.warning("steer split persist failed: " + s.id + ": " + e.getMessage());
+        if (!blocks.isEmpty()) {
+            String ended = Ids.now();
+            var meta = new LinkedHashMap<String, Object>();
+            meta.put("turnStartedAt", segmentStart);
+            meta.put("turnEndedAt", ended);
+            try {
+                var message = appendMessage(s.id, rowId, "assistant", blocks, meta, ended);
+                publishMessageEvents(s.workspaceId, s.id, message, currentTurns.get(s.id));
+            } catch (RuntimeException e) {
+                LOG.warning("steer split persist failed: " + s.id + ": " + e.getMessage());
+                return;
+            }
         }
+        publishMovedPendingText(s, movedMessageId, movedBlockIndex, movedBlockId, movedBlockType, movedPending);
+    }
+
+    private void publishMovedPendingText(Session s, String messageId, int blockIndex,
+            String blockId, String blockType, String pending) {
+        if (pending.isEmpty()) {
+            return;
+        }
+        var delta = new LinkedHashMap<String, Object>();
+        delta.put("agentId", s.id);
+        delta.put("content", pending);
+        delta.put("messageId", messageId);
+        delta.put("blockIndex", (long) blockIndex);
+        delta.put("blockId", blockId);
+        delta.put("blockType", blockType);
+        delta.put("textOffset", 0L);
+        events.publishAgent("chat:stream:delta", s.workspaceId, s.id, delta);
     }
 
     boolean deliverSteer(String agentId, String text) {
