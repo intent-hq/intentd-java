@@ -3262,13 +3262,7 @@ final class MachineRunner {
             if (detached && !busy && !exists) {
                 git(checkout, "checkout", "-q", "-b", local);
             }
-            enableWorktreeConfig(checkout);
-            git(checkout, "config", "--worktree", "remote.origin.url", remoteUrl);
-            git(checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
-            git(checkout, "config", "--worktree", "branch." + local + ".remote", "origin");
-            git(checkout, "config", "--worktree", "branch." + local + ".merge",
-                    "refs/heads/" + branch);
-            git(checkout, "config", "--worktree", "push.default", "upstream");
+            writeForgeConfig(checkout, local, remoteUrl, branch);
             String current = run(checkout, gitEnv(), "git", "symbolic-ref", "-q",
                     "--short", "HEAD");
             boolean onBranch = current != null && current.strip().equals(local);
@@ -3343,13 +3337,7 @@ final class MachineRunner {
         String branch = a.forge.get("branch");
         try {
             git(a.checkout, "checkout", "-q", "-B", local, "HEAD");
-            enableWorktreeConfig(a.checkout);
-            git(a.checkout, "config", "--worktree", "remote.origin.url", remoteUrl);
-            git(a.checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
-            git(a.checkout, "config", "--worktree", "branch." + local + ".remote", "origin");
-            git(a.checkout, "config", "--worktree", "branch." + local + ".merge",
-                    "refs/heads/" + branch);
-            git(a.checkout, "config", "--worktree", "push.default", "upstream");
+            writeForgeConfig(a.checkout, local, remoteUrl, branch);
             a.forgeNote = "This checkout is on the branch "
                           + local
                           + ", whose upstream is "
@@ -3372,6 +3360,51 @@ final class MachineRunner {
                           + " and pass --head "
                           + branch
                           + " to gh pr create.";
+        }
+    }
+
+    private void writeForgeConfig(Path checkout, String local, String remoteUrl,
+            String branch)
+            throws IOException {
+        enableWorktreeConfig(checkout);
+        git(checkout, "config", "--worktree", "remote.origin.url", remoteUrl);
+        git(checkout, "config", "--worktree", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+        git(checkout, "config", "--worktree", "push.default", "upstream");
+        String branchRemote = "branch." + local + ".remote";
+        String branchMerge = "branch." + local + ".merge";
+        git(checkout, "config", "--local", "--replace-all", branchRemote, "origin");
+        unsetWorktreeConfig(checkout, branchRemote);
+        git(checkout, "config", "--local", "--replace-all", branchMerge,
+                "refs/heads/" + branch);
+        unsetWorktreeConfig(checkout, branchMerge);
+    }
+
+    private void unsetWorktreeConfig(Path checkout, String key) throws IOException {
+        var argv = new ArrayList<String>(
+                List.of("git", "-c", "protocol.allow=never", "-c", "protocol.intent.allow=always", "-c",
+                        "core.hooksPath=/dev/null", "config", "--worktree", "--unset-all", key));
+        var pb = new ProcessBuilder(argv)
+                .directory(checkout.toFile())
+                .redirectErrorStream(true);
+        pb.environment().clear();
+        pb.environment().putAll(gitEnv());
+        Process p = pb.start();
+        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        try {
+            if (!p.waitFor(300, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                throw new IOException("git config timed out");
+            }
+            int code = p.exitValue();
+            // git-config exits 5 when trying to unset a key that is not present.
+            if (code != 0 && code != 5) {
+                String last = out.strip();
+                int nl = last.lastIndexOf('\n');
+                throw new IOException("git config failed: " + (nl >= 0 ? last.substring(nl + 1) : last));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted");
         }
     }
 
@@ -5502,11 +5535,14 @@ final class MachineRunner {
             }
             try {
                 // The agent-local GitHub branch goes with its checkout (nodeProtocol 15).
+                String localBranch = forgeBranch(a.agentId);
                 if (run(a.cache, gitEnv(), "git", "rev-parse", "--verify",
-                        "-q", "refs/heads/" + forgeBranch(a.agentId))
+                        "-q", "refs/heads/" + localBranch)
                         != null) {
-                    git(a.cache, "branch", "-D", forgeBranch(a.agentId));
+                    git(a.cache, "branch", "-D", localBranch);
                 }
+                run(a.cache, gitEnv(), "git", "config", "--local",
+                        "--remove-section", "branch." + localBranch);
             } catch (IOException e) {
                 // A stale branch stays in the cache.
             }
