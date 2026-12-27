@@ -205,22 +205,34 @@ final class TransferRemotes {
         return url;
     }
 
-    /** {@code validate_ref_under}. */
+    /** {@code validate_ref_under} (#4759 {@code RefName::parse_under}). */
     static boolean validRefUnder(String name, String prefix) {
-        if (!name.startsWith(prefix)) {
+        if (!prefix.endsWith("/") || !name.startsWith(prefix)) {
             return false;
         }
         String rest = name.substring(prefix.length());
         if (rest.isEmpty()
+                || rest.startsWith("-")
+                || rest.startsWith("/")
                 || rest.contains("..")
                 || rest.contains("@{")
                 || rest.endsWith(".")
                 || rest.codePoints().anyMatch(c -> Character.isISOControl(c) || Character.isWhitespace(c) || "~^:?*[\\".indexOf(c) >= 0)) {
             return false;
         }
+        if (name.startsWith("refs/remotes/")) {
+            String remoteRest = name.substring("refs/remotes/".length());
+            int slash = remoteRest.indexOf('/');
+            String remote = slash >= 0 ? remoteRest.substring(0, slash) : remoteRest;
+            String branch = slash >= 0 ? remoteRest.substring(slash + 1) : "";
+            if (remote.startsWith("-") || branch.startsWith("-")) {
+                return false;
+            }
+        }
         for (String component : rest.split("/", -1)) {
             if (component.isEmpty()
                     || component.startsWith(".")
+                    || component.endsWith(".")
                     || hasLockSuffix(component)
                     || component.equals("@")) {
                 return false;
