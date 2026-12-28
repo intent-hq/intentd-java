@@ -67,6 +67,7 @@ public final class PushRelay {
     static final String STATE_ACCOUNT = "push.relay.state";
     static final int MAX_WORKSPACES = 500;
     static final Duration DEBOUNCE = Duration.ofSeconds(1);
+    static final long ATTENTION_IDLE_SUPPRESS_MS = 5_000L;
     static final Duration MAX_BACKOFF = Duration.ofSeconds(300);
     static final long DESKTOP_GRACE_NANOS = Duration.ofSeconds(120).toNanos();
     static final String HEADER = "{\"alg\":\"EdDSA\",\"typ\":\"intent-daemon+jwt\"}";
@@ -592,11 +593,13 @@ public final class PushRelay {
                 "workspace:activity-changed",
                 "workspace:attention-changed",
                 "workspace:displayStatus-changed",
+                "agent:attention-requested",
                 "agent:idle",
                 "agent:started",
                 "agent:status-changed",
                 "agent:renamed",
-                "agent:deleted")
+                "agent:deleted",
+                "agent:updated")
                 .contains(type)) {
             wake.offer(event);
         }
@@ -606,12 +609,92 @@ public final class PushRelay {
         }
     }
 
-    record Pending(long due, List<String[]> idle) {}
+    record IdleAgent(String id, String name) {}
+
+    sealed interface AttentionTrigger permits RequestTrigger, QuestionTrigger {}
+
+    record RequestTrigger(String id, String name) implements AttentionTrigger {}
+
+    record QuestionTrigger(String id, String messageId) implements AttentionTrigger {}
+
+    record Pending(long due, List<IdleAgent> idle, List<AttentionTrigger> attention) {}
+
+    record SentState(String json, boolean running) {}
+
+    record ChosenNotice(String kind, IdleAgent agent) {}
+
+    private static boolean nonEmptyList(Map<?, ?> data, String key) {
+        return data.get(key) instanceof List<?> list && !list.isEmpty();
+    }
+
+    private static boolean skipIdleEventFastPath(Map<?, ?> data) {
+        return Boolean.TRUE.equals(data.get("workspaceArchived"))
+                || Boolean.TRUE.equals(data.get("isBackground"))
+                || Boolean.TRUE.equals(data.get("notificationsMuted"))
+                || (data.get("parentAgentId") instanceof String p && !p.isEmpty())
+                || Boolean.TRUE.equals(data.get("isWaitingForOtherAgents"))
+                || nonEmptyList(data, "waitingForAgentIds")
+                || nonEmptyList(data, "waitingOnHooks")
+                || nonEmptyList(data, "waitingOnPrMonitors")
+                || nonEmptyList(data, "waitingOnScriptMonitors");
+    }
+
+    private static Pending ensurePending(Map<String, Pending> pending, String ws) {
+        return pending.computeIfAbsent(
+                ws,
+                k -> new Pending(System.currentTimeMillis() + DEBOUNCE.toMillis(), new ArrayList<>(), new ArrayList<>()));
+    }
+
+    private static void noteEvent(Map<String, Pending> pending, Map<String, Object> event) {
+        if (!(event.get("workspaceId") instanceof String ws) || ws.isEmpty()) {
+            return;
+        }
+        Object type = event.get("type");
+        Map<?, ?> data = event.get("data") instanceof Map<?, ?> d ? d : Map.of();
+        if ("agent:updated".equals(type)) {
+            if (data.get("dismissedQuestionsMessageId") == null
+                    && data.get("agentId") instanceof String id
+                    && data.get("pendingQuestionsMessageId") instanceof String msgId
+                    && !msgId.isEmpty()) {
+                ensurePending(pending, ws)
+                        .attention()
+                        .add(new QuestionTrigger(id, msgId));
+                return;
+            }
+            if (data.get("notificationsMuted") instanceof Boolean) {
+                ensurePending(pending, ws);
+            }
+            return;
+        }
+        if ("agent:attention-requested".equals(type)) {
+            Object kind = data.get("kind");
+            if (!"blocker".equals(kind) && !"discussion".equals(kind)) {
+                return;
+            }
+            if (Boolean.TRUE.equals(data.get("notificationsMuted"))
+                    || Boolean.TRUE.equals(data.get("isBackground"))
+                    || (data.get("parentAgentId") instanceof String p && !p.isEmpty())) {
+                return;
+            }
+            if (data.get("agentId") instanceof String id) {
+                String name = data.get("agentName") instanceof String n ? n : null;
+                ensurePending(pending, ws)
+                        .attention()
+                        .add(new RequestTrigger(id, name));
+            }
+            return;
+        }
+        var entry = ensurePending(pending, ws);
+        if ("agent:idle".equals(type) && !skipIdleEventFastPath(data) && data.get("agentId") instanceof String agent) {
+            entry.idle().removeIf(a -> a.id().equals(agent));
+            entry.idle().add(new IdleAgent(agent, data.get("agentName") instanceof String n ? n : null));
+        }
+    }
 
     private void loop() {
         var pending = new HashMap<String, Pending>();
-        var sent = new HashMap<String, String>();
-        var facts = new HashMap<String, String[]>();
+        var sent = new HashMap<String, SentState>();
+        var recentAttention = new HashMap<String, Long>();
         var settled = new HashSet<String>();
         boolean online = false;
         long nextSync = 0;
@@ -650,13 +733,8 @@ public final class PushRelay {
                 return;
             }
             while (event != null) {
-                if (active && online && event.get("workspaceId") instanceof String ws && !ws.isEmpty()) {
-                    var entry = pending.computeIfAbsent(ws,
-                            k -> new Pending(System.currentTimeMillis() + DEBOUNCE.toMillis(), new ArrayList<>()));
-                    if ("agent:idle".equals(event.get("type")) && event.get("data") instanceof Map<?, ?> d && d.get("agentId") instanceof String agent) {
-                        entry.idle().removeIf(a -> a[0].equals(agent));
-                        entry.idle().add(new String[] {agent, d.get("agentName") instanceof String n ? n : null});
-                    }
+                if (active && online) {
+                    noteEvent(pending, event);
                 }
                 event = wake.poll();
             }
@@ -694,7 +772,7 @@ public final class PushRelay {
             if (!online) {
                 if (System.currentTimeMillis() >= nextSync) {
                     try {
-                        syncAll(sent, facts, settled);
+                        syncAll(sent, settled);
                         online = true;
                         backoff = 0;
                     } catch (RelayError | RuntimeException e) {
@@ -712,7 +790,7 @@ public final class PushRelay {
                 }
                 pending.remove(ws);
                 try {
-                    publishOne(ws, p.idle(), sent, facts, settled);
+                    publishOne(ws, p, sent, recentAttention, settled);
                 } catch (RelayError e) {
                     if (e.transientFailure()) {
                         online = false;
@@ -744,14 +822,19 @@ public final class PushRelay {
                 && !"Retired".equals(row.get("status"));
     }
 
-    private List<Map<String, Object>> agentRows(String ws) {
+    private List<Map<String, Object>> agentRowsOrNull(String ws) {
         try {
             @SuppressWarnings("unchecked")
             var rows = (List<Map<String, Object>>) agents.list(Map.of("workspaceId", ws)).get("agents");
             return rows == null ? List.of() : rows;
         } catch (RuntimeException e) {
-            return List.of();
+            return null;
         }
+    }
+
+    private List<Map<String, Object>> agentRows(String ws) {
+        var rows = agentRowsOrNull(ws);
+        return rows == null ? List.of() : rows;
     }
 
     static boolean agentActive(Map<String, Object> a) {
@@ -763,6 +846,34 @@ public final class PushRelay {
 
     static boolean background(Map<String, Object> a) {
         return a.get("metadata") instanceof Map<?, ?> m && Boolean.TRUE.equals(m.get("isBackground")) || Boolean.TRUE.equals(a.get("isBackground"));
+    }
+
+    static boolean isTopLevelNotifiable(Map<String, Object> a) {
+        if (a.get("parentAgentId") instanceof String p && !p.isEmpty()) {
+            return false;
+        }
+        if (a.get("metadata") instanceof Map<?, ?> m && m.get("createdByAgentId") instanceof String c && !c.isEmpty()) {
+            return false;
+        }
+        return !background(a)
+                && a.get("retiredAt") == null
+                && !"deleted".equals(a.get("status"))
+                && !Boolean.TRUE.equals(a.get("notificationsMuted"));
+    }
+
+    static boolean agentHasPendingQuestion(Map<String, Object> a) {
+        if (!(a.get("metadata") instanceof Map<?, ?> m) || !(m.get("pendingQuestionsMessageId") instanceof String pending) || pending.isEmpty()) {
+            return false;
+        }
+        return !pending.equals(m.get("dismissedQuestionsMessageId"));
+    }
+
+    static boolean agentIsWaitingExternally(Map<String, Object> a) {
+        return Boolean.TRUE.equals(a.get("isWaitingForOtherAgents"))
+                || nonEmptyList(a, "waitingForAgentIds")
+                || nonEmptyList(a, "waitingOnHooks")
+                || nonEmptyList(a, "waitingOnPrMonitors")
+                || nonEmptyList(a, "waitingOnScriptMonitors");
     }
 
     static String truncate(String s, int max) {
@@ -781,15 +892,23 @@ public final class PushRelay {
             title = ws.get("branch") instanceof String b ? b.strip() : "";
         }
         Map<String, Object> agent = null;
+        boolean anyActive = false;
         for (var a : agentRows) {
             if (!agentActive(a)) {
+                continue;
+            }
+            anyActive = true;
+            if (Boolean.TRUE.equals(a.get("notificationsMuted"))) {
                 continue;
             }
             if (agent == null) {
                 agent = a;
                 continue;
             }
-            int c = Boolean.compare(!background(a), !background(agent));
+            int c = Boolean.compare(isTopLevelNotifiable(a), isTopLevelNotifiable(agent));
+            if (c == 0) {
+                c = Boolean.compare(!background(a), !background(agent));
+            }
             if (c == 0) {
                 c = String.valueOf(a.getOrDefault("lastActivity", "")).compareTo(String.valueOf(agent.getOrDefault("lastActivity", "")));
             }
@@ -797,6 +916,7 @@ public final class PushRelay {
                 agent = a;
             }
         }
+        boolean onlyMutedActive = anyActive && agent == null;
         String last = ws.get("lastActivity") instanceof String l && !l.isEmpty()
                 ? l
                 : ws.get("updatedAt") instanceof String u && !u.isEmpty()
@@ -808,7 +928,7 @@ public final class PushRelay {
                 ws.get("statusMessage") instanceof String m && !m.strip().isEmpty()
                         ? truncate(m.strip(), 1000)
                         : null);
-        state.put("running", "agent_running".equals(ws.get("activity")));
+        state.put("running", "agent_running".equals(ws.get("activity")) && !onlyMutedActive);
         state.put("displayStatus", ws.get("displayStatus"));
         state.put("attention",
                 ws.get("attention") == null || "none".equals(ws.get("attention"))
@@ -826,12 +946,16 @@ public final class PushRelay {
     }
 
     private boolean running(Set<String> settled, String ws, boolean activityRunning,
-                            boolean inFlight, boolean noticed) {
-        if (inFlight || !activityRunning) {
+                            boolean inFlight, boolean wasRunning, boolean noticed) {
+        if (inFlight) {
             settled.remove(ws);
-            return inFlight;
+            return true;
         }
-        if (noticed) {
+        if (!activityRunning) {
+            settled.remove(ws);
+            return false;
+        }
+        if (noticed || !wasRunning) {
             settled.add(ws);
         }
         return !settled.contains(ws);
@@ -841,7 +965,7 @@ public final class PushRelay {
         return rows.stream().anyMatch(a -> Boolean.TRUE.equals(a.get("turnInFlight")));
     }
 
-    private void syncAll(Map<String, String> sent, Map<String, String[]> facts, Set<String> settled) throws RelayError {
+    private void syncAll(Map<String, SentState> sent, Set<String> settled) throws RelayError {
         String base = relayUrl();
         @SuppressWarnings("unchecked")
         var rows = new ArrayList<Map<String, Object>>((List<Map<String, Object>>) workspaces.listPage(false, false, 100_000, null, false).get("workspaces"));
@@ -852,30 +976,31 @@ public final class PushRelay {
         }
         String now = Ids.now();
         boolean active = desktopActive();
-        var states = new TreeMap<String, Object>();
-        facts.clear();
+        var states = new TreeMap<String, Map<String, Object>>();
         for (var ws : rows) {
             String id = (String) ws.get("id");
             var agentRows = "agent_running".equals(ws.get("activity")) ? agentRows(id) : List.<Map<String, Object>>of();
             var state = buildState(ws, agentRows, now, active);
-            state.put(
-                    "running",
-                    running(settled, id, (Boolean) state.get("running"),
-                            inFlight(agentRows), false));
+            boolean activityRunning = Boolean.TRUE.equals(state.get("running"));
+            boolean turnInFlight = activityRunning && inFlight(agentRows);
+            boolean wasRunning = sent.containsKey(id) && sent.get(id).running();
+            state.put("running", running(settled, id, activityRunning, turnInFlight, wasRunning, false));
             states.put(id, state);
-            facts.put(id, new String[] {String.valueOf(ws.get("attention")), String.valueOf(ws.get("displayStatus"))});
         }
         Object reply = call(base,
                 () -> send(base, "PUT", "/v1/daemons/" + daemonId() + "/workspaces", Map.of("workspaces", states)));
         noteCounts(reply);
         sent.clear();
         for (var e : states.entrySet()) {
-            sent.put(e.getKey(), Json.write(e.getValue()));
+            sent.put(
+                    e.getKey(),
+                    new SentState(Json.write(e.getValue()),
+                            Boolean.TRUE.equals(e.getValue().get("running"))));
         }
     }
 
-    private void publishOne(String ws, List<String[]> idle, Map<String, String> sent,
-                            Map<String, String[]> facts, Set<String> settled)
+    private void publishOne(String ws, Pending events, Map<String, SentState> sent,
+                            Map<String, Long> recentAttention, Set<String> settled)
             throws RelayError {
         String base = relayUrl();
         String path = "/v1/daemons/" + daemonId() + "/workspaces/" + ws;
@@ -886,7 +1011,6 @@ public final class PushRelay {
             row = null;
         }
         if (!published(row)) {
-            facts.remove(ws);
             if (sent.remove(ws) != null) {
                 var state = new LinkedHashMap<String, Object>();
                 state.put("state", null);
@@ -894,80 +1018,117 @@ public final class PushRelay {
             }
             return;
         }
-        var agentRows = agentRows(ws);
+        var agentRows = agentRowsOrNull(ws);
+        var rowsForState = agentRows != null ? agentRows : List.<Map<String, Object>>of();
         String now = Ids.now();
-        var next = buildState(row, agentRows, now, desktopActive());
-        String[] nextFacts = {String.valueOf(row.get("attention")), String.valueOf(row.get("displayStatus"))};
-        String[] prev = facts.put(ws, nextFacts);
-        String transition = null;
-        if (prev != null) {
-            if ("review_required".equals(nextFacts[0]) && !"review_required".equals(prev[0])) {
-                transition = "review_required";
-            } else if (needs(nextFacts[1]) && !needs(prev[1])) {
-                transition = "needs_attention";
-            }
+        var next = buildState(row, rowsForState, now, desktopActive());
+        long nowMs = System.currentTimeMillis();
+        recentAttention.entrySet().removeIf(e -> e.getValue() <= nowMs);
+        ChosenNotice chosen = agentRows == null ? null : chooseNotice(events, agentRows, recentAttention.keySet());
+        if (chosen != null && "needs_attention".equals(chosen.kind())) {
+            recentAttention.put(chosen.agent().id(),
+                    nowMs + ATTENTION_IDLE_SUPPRESS_MS);
         }
-        String kind = transition;
-        String[] agent = null;
-        if (kind == null) {
-            for (int i = idle.size() - 1; i >= 0; i--) {
-                if (idleAllowed(idle.get(i)[0], agentRows)) {
-                    agent = idle.get(i);
-                    kind = "done";
-                    break;
-                }
-            }
-        }
-        next.put(
-                "running",
-                running(settled, ws, (Boolean) next.get("running"),
-                        inFlight(agentRows), kind != null));
+        boolean activityRunning = Boolean.TRUE.equals(next.get("running"));
+        boolean turnInFlight = activityRunning && inFlight(rowsForState);
+        boolean wasRunning = sent.containsKey(ws) && sent.get(ws).running();
+        boolean nextRunning = running(settled, ws, activityRunning, turnInFlight, wasRunning,
+                chosen != null);
+        next.put("running", nextRunning);
         String plain = Json.write(next);
-        if (kind == null && plain.equals(sent.get(ws))) {
+        SentState prevSent = sent.get(ws);
+        if (chosen == null && prevSent != null && plain.equals(prevSent.json())) {
             return;
         }
-        if (kind != null) {
+        if (chosen != null) {
             var notice = new LinkedHashMap<String, Object>();
             notice.put("id", UUID.randomUUID().toString());
-            notice.put("kind", kind);
-            String agentId = agent != null ? agent[0] : (String) next.get("agentId");
-            String agentName = agent != null && agent[1] != null
-                    ? agent[1]
-                    : null;
-            if (agent != null && agentName == null) {
-                for (var a : agentRows) {
-                    if (agent[0].equals(a.get("id")) && a.get("name") instanceof String n) {
-                        agentName = n;
-                    }
-                }
-            }
-            notice.put("agentId", agentId);
-            notice.put("agentName",
-                    agentName != null
-                            ? agentName
-                            : agent == null ? next.get("agentName") : null);
+            notice.put("kind", chosen.kind());
+            notice.put("agentId", chosen.agent().id());
+            notice.put("agentName", chosen.agent().name());
             notice.put("at", now);
             next.put("notice", notice);
         }
         noteCounts(call(base, () -> send(base, "PUT", path, Map.of("state", next))));
-        sent.put(ws, plain);
+        sent.put(ws, new SentState(plain, nextRunning));
     }
 
-    static boolean needs(String status) {
-        return "needs_attention".equals(status) || "blocked".equals(status);
+    static IdleAgent attentionTriggerAllowed(AttentionTrigger trigger, List<Map<String, Object>> rows) {
+        String id;
+        String fallbackName;
+        if (trigger instanceof RequestTrigger r) {
+            id = r.id();
+            fallbackName = r.name();
+        } else {
+            id = ((QuestionTrigger) trigger).id();
+            fallbackName = null;
+        }
+        Map<String, Object> agent = null;
+        for (var a : rows) {
+            if (id.equals(a.get("id"))) {
+                agent = a;
+                break;
+            }
+        }
+        if (agent == null || !isTopLevelNotifiable(agent)) {
+            return null;
+        }
+        boolean active;
+        if (trigger instanceof RequestTrigger) {
+            Object kind = agent.get("metadata") instanceof Map<?, ?> m ? m.get("attentionRequestKind") : null;
+            active = "blocker".equals(kind) || "discussion".equals(kind);
+        } else {
+            String msgId = ((QuestionTrigger) trigger).messageId();
+            active = agentHasPendingQuestion(agent) && agent.get("metadata") instanceof Map<?, ?> m && msgId.equals(m.get("pendingQuestionsMessageId"));
+        }
+        if (!active) {
+            return null;
+        }
+        String name = fallbackName != null
+                ? fallbackName
+                : agent.get("name") instanceof String n ? n : null;
+        return new IdleAgent(id, name);
+    }
+
+    static ChosenNotice chooseNotice(Pending events, List<Map<String, Object>> rows, Set<String> suppressedIdle) {
+        var attention = events.attention();
+        for (int i = attention.size() - 1; i >= 0; i--) {
+            IdleAgent who = attentionTriggerAllowed(attention.get(i), rows);
+            if (who != null) {
+                return new ChosenNotice("needs_attention", who);
+            }
+        }
+        var idle = events.idle();
+        for (int i = idle.size() - 1; i >= 0; i--) {
+            IdleAgent a = idle.get(i);
+            if (!suppressedIdle.contains(a.id()) && idleAllowed(a.id(), rows)) {
+                String name = a.name();
+                if (name == null) {
+                    for (var r : rows) {
+                        if (a.id().equals(r.get("id")) && r.get("name") instanceof String n) {
+                            name = n;
+                            break;
+                        }
+                    }
+                }
+                return new ChosenNotice("done", new IdleAgent(a.id(), name));
+            }
+        }
+        return null;
     }
 
     static boolean idleAllowed(String idle, List<Map<String, Object>> rows) {
+        Map<String, Object> agent = null;
         for (var a : rows) {
-            if (idle.equals(a.get("id"))
-                    && (background(a)
-                            || Boolean.TRUE.equals(a.get("notificationsMuted"))
-                            || Boolean.TRUE.equals(a.get("isWaitingForOtherAgents"))
-                            || a.get("waitingForAgentIds") instanceof List<?> w && !w.isEmpty())) {
-                return false;
+            if (idle.equals(a.get("id"))) {
+                agent = a;
+                break;
             }
         }
+        if (agent == null || !isTopLevelNotifiable(agent) || agentIsWaitingExternally(agent)) {
+            return false;
+        }
         return rows.stream().noneMatch(a ->
-                !idle.equals(a.get("id")) && agentActive(a) && !Boolean.TRUE.equals(a.get("notificationsMuted")));
+                !idle.equals(a.get("id")) && agentActive(a) && isTopLevelNotifiable(a));
     }
 }
