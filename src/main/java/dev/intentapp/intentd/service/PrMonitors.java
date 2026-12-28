@@ -1319,12 +1319,18 @@ final class PrMonitors {
             for (Object o : overlaps.subList(0, Math.min(PrOverlap.OVERLAPS_SHOWN, overlaps.size()))) {
                 var m = (Map<?, ?>) o;
                 long files = m.get("sharedFiles") instanceof Number x ? x.longValue() : 0;
+                String queue = Boolean.TRUE.equals(m.get("isInMergeQueue"))
+                        ? (m.get("mergeQueuePosition") instanceof Number p && p.longValue() > 0
+                                ? ", in merge queue at position " + p.longValue()
+                                : ", in merge queue")
+                        : "";
                 shown.add("#"
                         + m.get("number")
                         + " ("
                         + files
                         + " file"
                         + (files == 1 ? "" : "s")
+                        + queue
                         + ")");
             }
             if (overlaps.size() > PrOverlap.OVERLAPS_SHOWN) {
@@ -1486,8 +1492,14 @@ final class PrMonitors {
                          .filter(a -> before.stream().noneMatch(b -> b.number() == a.number()))
                          .toList();
         for (var a : added.subList(0, Math.min(PrOverlap.OVERLAPS_SHOWN, added.size()))) {
+            String queue = Boolean.TRUE.equals(a.isInMergeQueue())
+                    ? (a.mergeQueuePosition() != null && a.mergeQueuePosition() > 0
+                            ? " (in merge queue at position " + a.mergeQueuePosition() + ")"
+                            : " (in merge queue)")
+                    : "";
             lines.add("new overlapping open PR #"
                     + a.number()
+                    + queue
                     + " also edits "
                     + a.sharedFiles()
                     + " file"

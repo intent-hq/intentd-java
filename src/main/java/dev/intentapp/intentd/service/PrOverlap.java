@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
@@ -41,30 +42,59 @@ final class PrOverlap {
     static final long FAILURE_MAX_AGE_NANOS = 60L * 1_000_000_000L;
     private static final int MAX_ENTRIES = 64;
 
+    private static final String MERGE_QUEUE_SELECTION = " isInMergeQueue mergeQueueEntry { position }";
+
     static final String QUERY =
             """
             query ListOpenPrFiles($owner: String!, $repo: String!) {
               repository(owner: $owner, name: $repo) {
                 pullRequests(states:OPEN,first:100,orderBy:{field:UPDATED_AT,direction:DESC}) {
                   totalCount
-                  nodes { number title url baseRefName changedFiles files(first:100) { nodes { path } } }
+                  nodes { number title url baseRefName changedFiles isInMergeQueue mergeQueueEntry { position } files(first:100) { nodes { path } } }
                 }
               }
             }""";
 
     /** {@code OpenPrFiles}. */
-    record OpenPr(long number, String title, String url,
-                  String base, List<String> files, boolean filesComplete) {}
+    record OpenPr(
+            long number,
+            String title,
+            String url,
+            String base,
+            List<String> files,
+            boolean filesComplete,
+            Boolean isInMergeQueue,
+            Long mergeQueuePosition) {}
+
+    /** Observed merge-queue state of a listed open PR. */
+    record QueueState(Boolean isInMergeQueue, Long mergeQueuePosition) {
+        static QueueState of(Boolean isInMergeQueue, Long mergeQueuePosition) {
+            Long pos = Boolean.TRUE.equals(isInMergeQueue) && mergeQueuePosition != null && mergeQueuePosition > 0
+                    ? mergeQueuePosition
+                    : null;
+            return new QueueState(isInMergeQueue, pos);
+        }
+    }
 
     /** {@code OpenPrFilesListing}: most recently updated first. */
     record Listing(List<OpenPr> prs, boolean complete) {}
 
-    /** {@code OverlapMark}: enough to tell a newly overlapping PR apart. */
-    record Mark(long number, long sharedFiles) {
+    /**
+     * {@code OverlapMark}: enough to tell a newly overlapping PR apart and
+     * render its merge-queue status.
+     */
+    record Mark(long number, long sharedFiles, Boolean isInMergeQueue,
+                Long mergeQueuePosition) {
         Map<String, Object> wire() {
             var m = new LinkedHashMap<String, Object>();
             m.put("number", number);
             m.put("sharedFiles", sharedFiles);
+            if (isInMergeQueue != null) {
+                m.put("isInMergeQueue", isInMergeQueue);
+            }
+            if (mergeQueuePosition != null) {
+                m.put("mergeQueuePosition", mergeQueuePosition);
+            }
             return m;
         }
     }
@@ -75,7 +105,7 @@ final class PrOverlap {
             long total,
             boolean complete,
             List<Mark> marks,
-            Set<Long> listed,
+            Map<Long, QueueState> listed,
             Set<Long> settled,
             boolean listingComplete,
             boolean ownComplete) {
@@ -124,6 +154,13 @@ final class PrOverlap {
                 }
             }
             boolean filesComplete = node.get("changedFiles") instanceof Number changed && changed.longValue() <= files.size();
+            Boolean isInMergeQueue = node.get("isInMergeQueue") instanceof Boolean b ? b : null;
+            Long mergeQueuePosition = Boolean.TRUE.equals(isInMergeQueue)
+                            && GitHub.at(node, "mergeQueueEntry", "position") instanceof Number p
+                            && p.longValue() > 0
+                            && p.longValue() <= 0xffffffffL
+                    ? p.longValue()
+                    : null;
             prs.add(
                     new OpenPr(
                             number.longValue(),
@@ -131,9 +168,23 @@ final class PrOverlap {
                             node.get("url") instanceof String u ? u : "",
                             base,
                             files,
-                            filesComplete));
+                            filesComplete,
+                            isInMergeQueue,
+                            mergeQueuePosition));
         }
         return new Listing(prs, total.longValue() <= prs.size());
+    }
+
+    private static Object graphqlOpenPrFiles(GitHub gh, Map<String, Object> vars) {
+        try {
+            return gh.graphql(QUERY, vars);
+        } catch (RuntimeException ex) {
+            String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase(Locale.ROOT);
+            if (!msg.contains("mergequeue") && !msg.contains("merge_queue")) {
+                throw ex;
+            }
+            return gh.graphql(QUERY.replace(MERGE_QUEUE_SELECTION, ""), vars);
+        }
     }
 
     /**
@@ -168,7 +219,7 @@ final class PrOverlap {
                 var vars = new LinkedHashMap<String, Object>();
                 vars.put("owner", owner);
                 vars.put("repo", repo);
-                Object connection = GitHub.at(gh.graphql(QUERY, vars), "repository", "pullRequests");
+                Object connection = GitHub.at(graphqlOpenPrFiles(gh, vars), "repository", "pullRequests");
                 listing = connection == null ? null : parse(connection);
             } catch (RuntimeException ex) {
                 LOG.warning("open PR files unreadable; overlaps unknown: "
@@ -226,9 +277,14 @@ final class PrOverlap {
         var marks = new ArrayList<Mark>();
         var prs = new ArrayList<Map<String, Object>>();
         for (var f : found) {
+            QueueState qs = QueueState.of(f.pr().isInMergeQueue(),
+                    f.pr().mergeQueuePosition());
             marks.add(
-                    new Mark(f.pr().number(),
-                            f.shared().size()));
+                    new Mark(
+                            f.pr().number(),
+                            f.shared().size(),
+                            qs.isInMergeQueue(),
+                            qs.mergeQueuePosition()));
             if (prs.size() < MAX_PRS) {
                 var m = new LinkedHashMap<String, Object>();
                 m.put("number", f.pr().number());
@@ -237,13 +293,20 @@ final class PrOverlap {
                 m.put("sharedFileCount", (long) f.shared().size());
                 m.put("files",
                         new ArrayList<>(f.shared().subList(0, Math.min(MAX_FILES, f.shared().size()))));
+                if (qs.isInMergeQueue() != null) {
+                    m.put("isInMergeQueue", qs.isInMergeQueue());
+                }
+                if (qs.mergeQueuePosition() != null) {
+                    m.put("mergeQueuePosition", qs.mergeQueuePosition());
+                }
                 prs.add(m);
             }
         }
-        var listed = new TreeSet<Long>();
+        var listed = new TreeMap<Long, QueueState>();
         var settled = new TreeSet<Long>();
         for (var pr : listing.prs()) {
-            listed.add(pr.number());
+            listed.put(pr.number(),
+                    QueueState.of(pr.isInMergeQueue(), pr.mergeQueuePosition()));
             if (pr.filesComplete()) {
                 settled.add(pr.number());
             }
@@ -261,11 +324,14 @@ final class PrOverlap {
     static List<Mark> carry(List<Mark> previous, Overlaps overlaps) {
         var marks = new ArrayList<>(overlaps.marks());
         for (var mark : previous == null ? List.<Mark>of() : previous) {
-            boolean unknown = overlaps.listed().contains(mark.number())
+            QueueState listedQueue = overlaps.listed().get(mark.number());
+            boolean unknown = listedQueue != null
                     ? !overlaps.ownComplete() || !overlaps.settled().contains(mark.number())
                     : !overlaps.listingComplete();
             if (unknown && marks.stream().noneMatch(m -> m.number() == mark.number())) {
-                marks.add(mark);
+                QueueState refreshed = listedQueue != null ? listedQueue : new QueueState(null, null);
+                marks.add(new Mark(mark.number(), mark.sharedFiles(), refreshed.isInMergeQueue(),
+                        refreshed.mergeQueuePosition()));
             }
         }
         marks.sort((a, b) -> a.sharedFiles() != b.sharedFiles() ? Long.compare(b.sharedFiles(), a.sharedFiles()) : Long.compare(a.number(), b.number()));
@@ -279,8 +345,15 @@ final class PrOverlap {
         var out = new ArrayList<Mark>();
         for (Object o : l) {
             if (o instanceof Map<?, ?> m && m.get("number") instanceof Number n) {
-                out.add(new Mark(n.longValue(),
-                        m.get("sharedFiles") instanceof Number s ? s.longValue() : 0));
+                Boolean inQueue = m.get("isInMergeQueue") instanceof Boolean b ? b : null;
+                Long pos = m.get("mergeQueuePosition") instanceof Number p ? p.longValue() : null;
+                QueueState qs = QueueState.of(inQueue, pos);
+                out.add(
+                        new Mark(
+                                n.longValue(),
+                                m.get("sharedFiles") instanceof Number s ? s.longValue() : 0,
+                                qs.isInMergeQueue(),
+                                qs.mergeQueuePosition()));
             }
         }
         return out;
