@@ -297,7 +297,15 @@ public final class Sharing {
      * an active credential (its {@code last_used_at} stamped), else null.
      */
     String resolveCredential(String token) {
-        String hash = hashSecret(token);
+        return resolveCredentialByHash(hashSecret(token));
+    }
+
+    /**
+     * {@code resolve_principal_credential} by precomputed SHA-256 hex token
+     * hash (used by {@link MediaService} to re-validate bound principal
+     * tickets on every HTTP request).
+     */
+    String resolveCredentialByHash(String hash) {
         var r = rows(
                 "SELECT c.principal_id FROM principal_credential c JOIN principal p ON p.id = c.principal_id " + "WHERE c.token_hash = ? AND c.revoked_at IS NULL AND p.is_primary = 0",
                 hash);
@@ -307,6 +315,11 @@ public final class Sharing {
         store.tx(db -> store.exec(db, "UPDATE principal_credential SET last_used_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
                 now(), hash));
         return (String) r.getFirst().get("principal_id");
+    }
+
+    /** Whether a credentialed principal can see workspace {@code ws}. */
+    boolean canSeeWorkspace(String principalId, String ws) {
+        return visible(principalId, roleOf(principalId), ws);
     }
 
     /**

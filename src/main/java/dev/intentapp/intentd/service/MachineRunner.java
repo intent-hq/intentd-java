@@ -524,6 +524,37 @@ final class MachineRunner {
         return head == null ? null : head.strip();
     }
 
+    /**
+     * Resolves the filesystem root for {@code GET}/{@code HEAD /node/media} on
+     * a leased workspace home (#4763).
+     */
+    Path resolveHomeMediaRoot(String homeId, String gitRootRel) {
+        var h = homes.get(homeId);
+        if (h == null || h.checkout == null || !leaseHomes.contains(h.agentId)) {
+            return null;
+        }
+        Path base = h.checkout.toAbsolutePath().normalize();
+        if (gitRootRel == null || gitRootRel.isEmpty()) {
+            return base;
+        }
+        try {
+            Path rel = Path.of(gitRootRel);
+            if (rel.isAbsolute()) {
+                return null;
+            }
+            for (Path part : rel) {
+                if ("..".equals(part.toString())) {
+                    return null;
+                }
+            }
+            Path resolved = base.resolve(rel).toRealPath();
+            Path realBase = base.toRealPath();
+            return resolved.startsWith(realBase) ? resolved : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     /** The wire methods a home answers for the orchestrator ({@code HomeMethod}). */
     static final Set<String> HOME_METHODS = Set.of(
             "accept-changes.execute",

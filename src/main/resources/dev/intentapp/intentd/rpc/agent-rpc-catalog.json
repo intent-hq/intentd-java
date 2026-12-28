@@ -1511,6 +1511,11 @@
    "reason": "Spawns an MCP server to test it."
   },
   {
+   "method": "media.mintTicket",
+   "class": "read",
+   "reason": "Mints a short-lived signed HTTP media streaming ticket."
+  },
+  {
    "method": "metrics.getAgentStats",
    "class": "read",
    "reason": "Daemon-wide agent metrics."
@@ -2797,6 +2802,7 @@
   "mcp.oauth.get": "Reads stored MCP OAuth credentials.",
   "mcp.oauth.list": "Lists stored MCP OAuth credentials.",
   "mcp.oauth.set": "Writes stored MCP OAuth credentials.",
+  "media.mintTicket": "Mints an HTTP media streaming ticket (credential material).",
   "pairing.getInfo": "Returns pairing credentials.",
   "pairing.getSelfInfo": "Returns pairing credentials.",
   "principal.revokeSelf": "Revokes a principal credential.",

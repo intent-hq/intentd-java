@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.lang.System.Logger.Level;
 import java.net.SocketTimeoutException;
@@ -1011,6 +1012,49 @@ public final class Executor implements NodeEndpoints {
     @Override
     public void serveGit(String credentialId, NodeSocket socket) {
         runner(credentialId).git.attach(socket);
+    }
+
+    @Override
+    public void serveMedia(String credentialId, String method, Map<String, String> headers,
+                           OutputStream out)
+            throws IOException {
+        String homeId = headers.get("x-intent-home-id");
+        String rawPath = headers.get("x-intent-path");
+        if (homeId == null
+                || homeId.isEmpty()
+                || rawPath == null
+                || rawPath.isEmpty()) {
+            out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return;
+        }
+        String relPath = MediaService.percentDecodeHeader(rawPath);
+        if (relPath == null) {
+            out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return;
+        }
+        String rawGitRoot = headers.get("x-intent-git-root");
+        String gitRootRel = null;
+        if (rawGitRoot != null && !rawGitRoot.isEmpty()) {
+            gitRootRel = MediaService.percentDecodeHeader(rawGitRoot);
+            if (gitRootRel == null) {
+                out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+        }
+        Path root = runner(credentialId).resolveHomeMediaRoot(homeId, gitRootRel);
+        if (root == null) {
+            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            return;
+        }
+        MediaService.serveNodeMediaHttp(out, method, headers, root, relPath,
+                () -> {
+                    var rows = store.tx(db -> store.rows(db, "SELECT revoked_at FROM executor_credential WHERE id = ?", credentialId));
+                    return rows.isEmpty() || rows.getFirst().get("revoked_at") != null;
+                });
     }
 
     // ---- capabilities ------------------------------------------------------------------------------

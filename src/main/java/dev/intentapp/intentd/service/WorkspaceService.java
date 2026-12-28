@@ -3076,6 +3076,7 @@ public final class WorkspaceService {
                 "discussionManagement",
                 "workspaceLabels",
                 "workspaceAutoArchiveOptOut",
+                "mediaStream",
                 "messageBlockPages",
                 "sessionImport",
                 "boundedReads",

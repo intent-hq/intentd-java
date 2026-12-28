@@ -285,6 +285,7 @@ public final class SystemService {
                 "workspaceLabels",
                 "secretRequests",
                 "workspaceAutoArchiveOptOut",
+                "mediaStream",
                 "messageBlockPages",
                 "boundedReads",
                 "agentPlugins",

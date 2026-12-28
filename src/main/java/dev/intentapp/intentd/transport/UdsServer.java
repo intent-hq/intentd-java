@@ -40,6 +40,19 @@ public final class UdsServer implements AutoCloseable {
     private final Set<SocketChannel> clients = ConcurrentHashMap.newKeySet();
     private ServerSocketChannel server;
     private volatile boolean closed;
+    private volatile MediaEndpoint mediaEndpoint;
+
+    /**
+     * Native HTTP {@code Range} binary media endpoint over UDS (first-byte
+     * {@code GET}/{@code HEAD} dispatch; protocol §1.1, §1.5; intentd #4763).
+     */
+    public interface MediaEndpoint {
+        void serveUds(InputStream in, OutputStream out, Runnable closer) throws IOException;
+    }
+
+    public void useMediaEndpoint(MediaEndpoint endpoint) {
+        this.mediaEndpoint = endpoint;
+    }
 
     public UdsServer(Path socketPath, Router router) {
         this.socketPath = socketPath;
@@ -100,6 +113,25 @@ public final class UdsServer implements AutoCloseable {
         try (channel;
              InputStream in = new BufferedInputStream(Channels.newInputStream(channel), 64 * 1024);
              OutputStream out = Channels.newOutputStream(channel)) {
+            var media = mediaEndpoint;
+            if (media != null) {
+                in.mark(1);
+                int first = in.read();
+                if (first < 0) {
+                    return;
+                }
+                in.reset();
+                if (first == 'G' || first == 'H') {
+                    media.serveUds(in, out, () -> {
+                        try {
+                            channel.close();
+                        } catch (IOException ignored) {
+                            // Already closed.
+                        }
+                    });
+                    return;
+                }
+            }
             Object writeLock = new Object();
             connection = new LocalConnection(out, writeLock);
             var conn = connection;

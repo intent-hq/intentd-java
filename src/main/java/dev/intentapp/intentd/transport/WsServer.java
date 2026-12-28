@@ -79,6 +79,38 @@ public final class WsServer {
         tokens.onRotate(this::closeRotatedOwners);
     }
 
+    public boolean isInsecure() {
+        return options.insecure();
+    }
+
+    /**
+     * Native HTTP {@code Range} binary media endpoint ({@code /media/<ticket>},
+     * protocol §1.5, §2.8, §5.9; intentd #4763).
+     */
+    public interface MediaEndpoint {
+        void serveWss(
+                Socket socket,
+                InputStream in,
+                OutputStream out,
+                String method,
+                String path,
+                Map<String, String> headers,
+                Predicate<String> originAllowed)
+                throws IOException;
+
+        void closeAll();
+
+        void closeRotatedOwners();
+
+        void closePrincipal(String principalId);
+    }
+
+    private volatile MediaEndpoint mediaEndpoint;
+
+    public void useMediaEndpoint(MediaEndpoint endpoint) {
+        this.mediaEndpoint = endpoint;
+    }
+
     /**
      * intentd's {@code LegacyRotation}: after the owner token rotates, each
      * {@code /ws} and {@code /tunnel} connection the old owner token admitted
@@ -97,6 +129,10 @@ public final class WsServer {
             if (t.principalId() == null && b != null && !tokens.matches(b)) {
                 t.close(1008, "credential revoked");
             }
+        }
+        var media = mediaEndpoint;
+        if (media != null) {
+            media.closeRotatedOwners();
         }
     }
 
@@ -212,6 +248,10 @@ public final class WsServer {
             t.close(code, reason);
         }
         tunnels.clear();
+        var media = mediaEndpoint;
+        if (media != null) {
+            media.closeAll();
+        }
         port = -1;
     }
 
@@ -287,9 +327,20 @@ public final class WsServer {
                     }
                 }
                 case "/node/link", "/node/claim", "/node/git" -> upgradeNode(socket, in, out, request);
+                case "/node/media" -> serveNodeMedia(socket, in, out, request);
                 default -> {
-                    respond(out, 404, "Not Found", "text/plain", "not found");
-                    socket.close();
+                    var media = mediaEndpoint;
+                    if (media != null && request.path().startsWith("/media/")) {
+                        try {
+                            media.serveWss(socket, in, out, request.method(),
+                                    request.path(), request.headers(), this::originAllowed);
+                        } finally {
+                            socket.close();
+                        }
+                    } else {
+                        respond(out, 404, "Not Found", "text/plain", "not found");
+                        socket.close();
+                    }
                 }
             }
         } catch (IOException e) {
@@ -528,6 +579,10 @@ public final class WsServer {
                 t.close(1008, "credential revoked");
             }
         }
+        var media = mediaEndpoint;
+        if (media != null) {
+            media.closePrincipal(principalId);
+        }
     }
 
     /** intentd's {@code MAX_INVITE_CONNECTIONS}. */
@@ -626,6 +681,17 @@ public final class WsServer {
 
         /** Serves one claim exchange; returns when it ends. */
         void serveClaim(NodeSocket socket);
+
+        /**
+         * Serves {@code GET}/{@code HEAD /node/media} for an authenticated
+         * backend daemon streaming a file from a leased workspace home (#4763).
+         */
+        default void serveMedia(String credentialId, String method, Map<String, String> headers,
+                                OutputStream out)
+                throws IOException {
+            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        }
     }
 
     /** intentd's claim connection limit. */
@@ -720,6 +786,37 @@ public final class WsServer {
             if (claim) {
                 claimPermits.release();
             }
+        }
+    }
+
+    private void serveNodeMedia(Socket socket, InputStream in, OutputStream out,
+            Request request)
+            throws IOException {
+        try {
+            var endpoints = nodeEndpoints;
+            if (endpoints == null) {
+                respond(out, 404, "Not Found", "text/plain", "not found");
+                return;
+            }
+            if (request.header("origin") != null) {
+                respond(out, 403, "Forbidden", "text/plain", "origin not allowed");
+                return;
+            }
+            String auth = request.header("authorization");
+            String token = auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7)
+                    ? auth.substring(7).strip()
+                    : null;
+            String credential = token == null || token.isEmpty()
+                    ? null
+                    : endpoints.admit(token);
+            if (credential == null) {
+                respond(out, 401, "Unauthorized", "text/plain", "unauthorized");
+                return;
+            }
+            socket.setSoTimeout(0);
+            endpoints.serveMedia(credential, request.method(), request.headers(), out);
+        } finally {
+            socket.close();
         }
     }
 

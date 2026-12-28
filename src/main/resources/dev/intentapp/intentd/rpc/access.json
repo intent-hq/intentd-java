@@ -123,6 +123,7 @@
   "hook.list",
   "host.status",
   "host.toolAvailability",
+  "media.mintTicket",
   "metrics.getAgentStats",
   "models.list",
   "note.add",

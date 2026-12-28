@@ -51,6 +51,7 @@ import dev.intentapp.intentd.service.HostService;
 import dev.intentapp.intentd.service.LinkTraffic;
 import dev.intentapp.intentd.service.LiveChannels;
 import dev.intentapp.intentd.service.McpService;
+import dev.intentapp.intentd.service.MediaService;
 import dev.intentapp.intentd.service.ModelCatalog;
 import dev.intentapp.intentd.service.NodeGitHelper;
 import dev.intentapp.intentd.service.NoteService;
@@ -494,6 +495,13 @@ public final class Main {
             workspaces.startRepoCacheUpkeep();
             // An orchestrator runs the workspace's file, git and search calls on its home (nodeProtocol 19).
             remoteAgents.routeHomes(router);
+            var media = new MediaService(store, files, dataDir.resolve("assets"), tokens,
+                    wss.server());
+            media.useSharing(sharing);
+            media.useRemoteAgents(remoteAgents);
+            media.register(router);
+            wss.server().useMediaEndpoint(media);
+            uds.useMediaEndpoint(media);
 
             if (insecure) {
                 System.err.println("WARNING: insecure mode: WSS serves plain ws:// with TLS and bearer auth disabled");
