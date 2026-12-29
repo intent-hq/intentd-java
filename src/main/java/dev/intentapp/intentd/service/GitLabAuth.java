@@ -673,17 +673,11 @@ final class GitLabAuth {
 
     private void persist(String access, String refresh, Long expiresAt) {
         try {
-            secrets.store(TOKEN_ACCOUNT, access);
-            if (refresh != null) {
-                secrets.store(REFRESH_ACCOUNT, refresh);
-            } else {
-                secrets.delete(REFRESH_ACCOUNT);
-            }
-            if (expiresAt != null) {
-                secrets.store(EXPIRES_ACCOUNT, Long.toUnsignedString(expiresAt));
-            } else {
-                secrets.delete(EXPIRES_ACCOUNT);
-            }
+            var batch = new LinkedHashMap<String, String>();
+            batch.put(TOKEN_ACCOUNT, access);
+            batch.put(REFRESH_ACCOUNT, refresh);
+            batch.put(EXPIRES_ACCOUNT, expiresAt != null ? Long.toUnsignedString(expiresAt) : null);
+            secrets.updateMany(batch);
         } catch (IOException e) {
             throw new ScError(Kind.API, "could not persist gitlab token: " + e.getMessage());
         }
@@ -691,9 +685,11 @@ final class GitLabAuth {
 
     private void deleteStored() {
         try {
-            secrets.delete(TOKEN_ACCOUNT);
-            secrets.delete(REFRESH_ACCOUNT);
-            secrets.delete(EXPIRES_ACCOUNT);
+            var batch = new LinkedHashMap<String, String>();
+            batch.put(TOKEN_ACCOUNT, null);
+            batch.put(REFRESH_ACCOUNT, null);
+            batch.put(EXPIRES_ACCOUNT, null);
+            secrets.updateMany(batch);
         } catch (IOException e) {
             throw RpcException.internal("could not delete gitlab token: " + e.getMessage());
         }

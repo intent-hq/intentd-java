@@ -85,6 +85,35 @@ public final class SecretStore {
         values.remove(account);
     }
 
+    /**
+     * Applies a batch of {@code (account, value)} mutations ({@code null}
+     * deletes, non-null stores) in one atomic file rewrite (#4770). Absent
+     * deletes are idempotent and skip rewriting when no key changed.
+     */
+    public synchronized void updateMany(Map<String, String> updates) throws IOException {
+        if (updates == null || updates.isEmpty()) {
+            return;
+        }
+        var next = new TreeMap<>(values);
+        boolean persistNeeded = false;
+        for (var entry : updates.entrySet()) {
+            String key = entry.getKey();
+            String val = entry.getValue();
+            if (val != null) {
+                next.put(key, val);
+                persistNeeded = true;
+            } else if (next.remove(key) != null) {
+                persistNeeded = true;
+            }
+        }
+        if (!persistNeeded) {
+            return;
+        }
+        save(next);
+        values.clear();
+        values.putAll(next);
+    }
+
     private void save(Map<String, String> snapshot) throws IOException {
         Files.createDirectories(file.toAbsolutePath().getParent());
         Path tmp = file.resolveSibling(".secrets.json.tmp." + Long.toHexString(System.nanoTime()));
