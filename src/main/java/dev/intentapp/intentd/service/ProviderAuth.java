@@ -109,11 +109,27 @@ final class ProviderAuth {
 
     /** {@code resolve_cached}: single-flighted; a demotion during the probe wins. */
     static Verdict resolveCached(String key, Supplier<Verdict> probe) {
+        return resolveCachedFor(key, key, probe);
+    }
+
+    /**
+     * {@code resolve_cached_for} (#4785): single-flighted probe for
+     * {@code cacheKey} that also tracks the runtime demotion epoch of
+     * {@code baseKey}. If a demotion/promotion lands mid-flight on either key,
+     * the stale verdict is discarded; otherwise {@code cacheKey} is populated
+     * and any stale pre-login demotion on {@code baseKey} is cleared.
+     */
+    static Verdict resolveCachedFor(String cacheKey, String baseKey, Supplier<Verdict> probe) {
         var mine = new CompletableFuture<Verdict>();
-        CompletableFuture<Verdict> cell = INFLIGHT.putIfAbsent(key, mine);
+        CompletableFuture<Verdict> cell = INFLIGHT.putIfAbsent(cacheKey, mine);
         if (cell == null) {
             cell = mine;
-            long epoch = DEMOTIONS.getOrDefault(key, 0L);
+            long cacheEpoch;
+            long baseEpoch;
+            synchronized (DEMOTIONS) {
+                cacheEpoch = DEMOTIONS.getOrDefault(cacheKey, 0L);
+                baseEpoch = DEMOTIONS.getOrDefault(baseKey, 0L);
+            }
             Verdict v;
             try {
                 v = probe.get();
@@ -121,15 +137,21 @@ final class ProviderAuth {
                 v = Verdict.UNKNOWN;
             }
             synchronized (DEMOTIONS) {
-                if (DEMOTIONS.getOrDefault(key, 0L) != epoch) {
-                    Verdict f = fresh(key);
+                if (DEMOTIONS.getOrDefault(cacheKey, 0L) != cacheEpoch || DEMOTIONS.getOrDefault(baseKey, 0L) != baseEpoch) {
+                    Verdict f = fresh(baseKey);
+                    if (f == null && !cacheKey.equals(baseKey)) {
+                        f = fresh(cacheKey);
+                    }
                     v = f == null ? Verdict.UNKNOWN : f;
                 } else {
-                    CACHE.put(key, new Cached(System.nanoTime(), v));
+                    CACHE.put(cacheKey, new Cached(System.nanoTime(), v));
+                    if (!cacheKey.equals(baseKey)) {
+                        CACHE.remove(baseKey);
+                    }
                 }
             }
             mine.complete(v);
-            INFLIGHT.remove(key, mine);
+            INFLIGHT.remove(cacheKey, mine);
             return v;
         }
         try {
@@ -183,6 +205,7 @@ final class ProviderAuth {
     private static CliOutput run(Path program, List<String> args, Map<String, String> env,
             Path cwd, Duration timeout)
             throws IOException {
+        Path dir = cwd != null ? cwd : ModelCatalog.neutralCwd();
         var argv = new ArrayList<String>();
         argv.add(program.toString());
         argv.addAll(args);
@@ -190,9 +213,9 @@ final class ProviderAuth {
             var full = new TreeMap<String, String>(System.getenv());
             full.putAll(env);
             PROFILE.get().applyTo(full);
-            return AdapterProbe.runCli(argv, full, cwd, timeout, true);
+            return AdapterProbe.runCli(argv, full, dir, timeout, true);
         }
-        return AdapterProbe.runCli(argv, env, cwd, timeout);
+        return AdapterProbe.runCli(argv, env, dir, timeout);
     }
 
     /**
@@ -260,7 +283,21 @@ final class ProviderAuth {
                 ? HostService.resolveAuggie(override)
                 : PROVIDERS.contains(base) ? probeBinary(base, override) : null;
         if (program == null) {
-            return entry(reference, Verdict.UNKNOWN);
+            Path bundled = bundledProgram(base);
+            if (bundled == null) {
+                return entry(reference, Verdict.UNKNOWN);
+            }
+            String fallbackKey = key + "#npx";
+            if (!force) {
+                Verdict fallbackCached = fresh(fallbackKey);
+                if (fallbackCached != null) {
+                    return entry(reference, fallbackCached);
+                }
+            }
+            ProfileEnv launch = profile.withApiKeyHome(PathUtils.homeDir());
+            Verdict v = resolveCachedFor(fallbackKey, key,
+                    () -> ScopedValue.where(PROFILE, launch).call(() -> profileProbe(base, bundled)));
+            return entry(reference, v);
         }
         ProfileEnv launch = profile.withApiKeyHome(PathUtils.homeDir());
         Verdict v = resolveCached(key,
@@ -813,7 +850,7 @@ final class ProviderAuth {
                     return cached;
                 }
             }
-            return resolveCached(key, () -> {
+            return resolveCachedFor(key, id, () -> {
                 if (authArgs(id).isEmpty()) {
                     return Verdict.UNKNOWN;
                 }
