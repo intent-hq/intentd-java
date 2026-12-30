@@ -28,6 +28,7 @@ import dev.intentapp.intentd.service.AgentService;
 import dev.intentapp.intentd.service.AgentTmp;
 import dev.intentapp.intentd.service.AssetService;
 import dev.intentapp.intentd.service.AttachmentService;
+import dev.intentapp.intentd.service.Attachments;
 import dev.intentapp.intentd.service.BackgroundJobs;
 import dev.intentapp.intentd.service.BrowserTabs;
 import dev.intentapp.intentd.service.ChatChannel;
@@ -499,6 +500,7 @@ public final class Main {
                     wss.server());
             media.useSharing(sharing);
             media.useRemoteAgents(remoteAgents);
+            Attachments.useRemoteAgents(remoteAgents);
             media.register(router);
             wss.server().useMediaEndpoint(media);
             uds.useMediaEndpoint(media);

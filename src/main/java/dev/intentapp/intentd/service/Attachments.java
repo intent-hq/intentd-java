@@ -1,5 +1,6 @@
 package dev.intentapp.intentd.service;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -15,6 +16,7 @@ import java.util.function.Function;
 
 import dev.intentapp.intentd.rpc.RpcException;
 import dev.intentapp.intentd.store.Store;
+import dev.intentapp.intentd.store.Store.Attachment;
 
 /**
  * Message attachments (PROTOCOL §5.5; intentd agent_ops.rs {@code
@@ -28,10 +30,16 @@ import dev.intentapp.intentd.store.Store;
  * file as a text notice telling the agent to fetch it with {@code
  * ws.file.getAttachment}.
  */
-final class Attachments {
+public final class Attachments {
     private Attachments() {}
 
     static final long IMAGE_REF_MAX_BYTES = 30L * 1024 * 1024;
+    private static final long HOME_FALLBACK_CHUNK_BYTES = 1024L * 1024;
+    private static volatile Homes homes;
+
+    public static void useRemoteAgents(RemoteAgents remoteAgents) {
+        homes = remoteAgents == null ? null : remoteAgents.homes;
+    }
 
     private static boolean nonBlank(Object v) {
         return v instanceof String s && !s.isBlank();
@@ -172,26 +180,7 @@ final class Attachments {
                             + reason
                             + ". Reattach the image and retry.");
                     var record = store.tx(db -> store.findAttachment(db, id)).orElseThrow(() -> invalid.apply("cannot load attachment record: not found"));
-                    var w = store.tx(db -> store.findWorkspace(db, record.workspaceId())).orElse(null);
-                    Path root = w == null ? null : GitService.worktreePath(w);
-                    if (root == null || !root.isAbsolute()) {
-                        throw invalid.apply("attachment workspace has no safe resolved root");
-                    }
-                    Path path;
-                    try {
-                        path = FileService.resolveWithin(root.toString(), record.storedPath());
-                    } catch (RpcException e) {
-                        throw invalid.apply("stored path is unsafe: " + e.getMessage());
-                    }
-                    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                        throw invalid.apply("attachment must be a regular file");
-                    }
-                    byte[] bytes;
-                    try (InputStream in = Files.newInputStream(path)) {
-                        bytes = in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, IMAGE_REF_MAX_BYTES + 1));
-                    } catch (IOException e) {
-                        throw invalid.apply("cannot read attachment file: " + e.getMessage());
-                    }
+                    byte[] bytes = readImageAttachmentBytes(store, record, invalid);
                     if (bytes.length > IMAGE_REF_MAX_BYTES) {
                         throw invalid.apply("attachment exceeds the " + IMAGE_REF_MAX_BYTES + " byte cap for image references");
                     }
@@ -230,6 +219,86 @@ final class Attachments {
             }
         }
         return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static byte[] readImageAttachmentBytes(Store store, Attachment record, Function<String, RpcException> invalid) {
+        var w = store.tx(db -> store.findWorkspace(db, record.workspaceId())).orElse(null);
+        Path root = w == null ? null : GitService.worktreePath(w);
+        if (root != null && root.isAbsolute()) {
+            Path path;
+            try {
+                path = FileService.resolveWithin(root.toString(), record.storedPath());
+            } catch (RpcException e) {
+                throw invalid.apply("stored path is unsafe: " + e.getMessage());
+            }
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                    throw invalid.apply("attachment must be a regular file");
+                }
+                try (InputStream in = Files.newInputStream(path)) {
+                    return in.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, IMAGE_REF_MAX_BYTES + 1));
+                } catch (IOException e) {
+                    throw invalid.apply("cannot read attachment file: " + e.getMessage());
+                }
+            }
+        }
+        Homes h = homes;
+        if (DaemonMode.orchestrator() && h != null && h.get(record.workspaceId()) != null) {
+            return readAttachmentFromHome(h, record, invalid);
+        }
+        if (root == null || !root.isAbsolute()) {
+            throw invalid.apply("attachment workspace has no safe resolved root");
+        }
+        throw invalid.apply("cannot access attachment file: No such file or directory");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static byte[] readAttachmentFromHome(Homes h, Attachment record, Function<String, RpcException> invalid) {
+        var buf = new ByteArrayOutputStream();
+        long offset = 0L;
+        Long expectedSize = null;
+        while (true) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("workspaceId", record.workspaceId());
+            params.put("path", record.storedPath());
+            params.put("offset", offset);
+            params.put("length", HOME_FALLBACK_CHUNK_BYTES);
+            Map<String, Object> reply;
+            try {
+                reply = (Map<String, Object>) h.call(record.workspaceId(), "file.readChunk", params);
+            } catch (RpcException e) {
+                throw invalid.apply("cannot read attachment file from workspace home: " + e.getMessage());
+            }
+            long reportedSize = reply.get("size") instanceof Number n ? n.longValue() : -1L;
+            if (reportedSize < 0) {
+                throw invalid.apply("workspace home returned invalid attachment size");
+            }
+            if (reportedSize > IMAGE_REF_MAX_BYTES) {
+                throw invalid.apply("attachment exceeds the " + IMAGE_REF_MAX_BYTES + " byte cap for image references");
+            }
+            if (expectedSize == null) {
+                expectedSize = reportedSize;
+            } else if (expectedSize != reportedSize) {
+                throw invalid.apply("attachment size changed while reading from workspace home");
+            }
+            if (expectedSize == 0L) {
+                return new byte[0];
+            }
+            String b64 = reply.get("content") instanceof String s ? s : "";
+            byte[] chunk = b64.isEmpty() ? new byte[0] : Base64.getDecoder().decode(b64);
+            if (chunk.length == 0) {
+                throw invalid.apply("attachment truncated while reading from workspace home");
+            }
+            buf.write(chunk, 0, chunk.length);
+            offset += chunk.length;
+            if (offset > IMAGE_REF_MAX_BYTES) {
+                throw invalid.apply("attachment exceeds the " + IMAGE_REF_MAX_BYTES + " byte cap for image references");
+            }
+            if (offset >= expectedSize) {
+                return buf.toByteArray();
+            }
+        }
     }
 
     /** {@code mime_from_extension}: the common image types, else octet-stream. */

@@ -215,60 +215,121 @@ public final class AttachmentService {
         } catch (IOException e) {
             throw FileService.io(e);
         }
-        String[] parts = splitName(name);
-        String chosen = name;
-        int n = 2;
+        Path stagingDir = dir.getParent() != null ? dir.getParent() : dir;
+        Path staged = stagingDir.resolve(".att-" + UUID.randomUUID()
+                .toString()
+                .replace("-", "")
+                + ".tmp");
+        long size;
+        try {
+            try {
+                if (source.bytes() != null) {
+                    Files.write(staged, source.bytes());
+                    size = source.bytes().length;
+                } else {
+                    Files.copy(source.copyFrom(), staged, StandardCopyOption.REPLACE_EXISTING);
+                    size = Files.size(staged);
+                }
+            } catch (IOException e) {
+                if (source.bytes() != null) {
+                    throw FileService.io(e);
+                }
+                Path src = source.copyFrom();
+                if (e instanceof NoSuchFileException || e instanceof NotDirectoryException) {
+                    throw invalid("sourcePath does not exist: " + src);
+                }
+                if (e instanceof AccessDeniedException) {
+                    throw invalid("sourcePath is not readable by the daemon (permission denied): " + src);
+                }
+                throw RpcException.internal("failed to copy sourcePath " + src + ": " + FileService.ioText(e));
+            }
+            String[] parts = splitName(name);
+            String chosen = name;
+            int n = 2;
+            while (true) {
+                Path candidate = dir.resolve(chosen);
+                try {
+                    Files.createLink(candidate, staged);
+                    break;
+                } catch (FileAlreadyExistsException e) {
+                    chosen = nextAttachmentName(parts, n++);
+                } catch (UnsupportedOperationException e) {
+                    chosen = claimAndCopyFallback(dir, staged, parts, chosen, n);
+                    break;
+                } catch (IOException e) {
+                    if (isHardLinkUnsupported(e)) {
+                        chosen = claimAndCopyFallback(dir, staged, parts, chosen, n);
+                        break;
+                    }
+                    throw FileService.io(e);
+                }
+            }
+            var m = new LinkedHashMap<String, Object>();
+            m.put("ok", true);
+            m.put("path", ATTACHMENTS_DIR + "/" + chosen);
+            m.put("fileName", chosen);
+            m.put("size", size);
+            return m;
+        } finally {
+            try {
+                Files.deleteIfExists(staged);
+            } catch (IOException ignored) {
+                // Best effort.
+            }
+        }
+    }
+
+    private static String nextAttachmentName(String[] parts, int n) {
+        return n > 1000 ? parts[0] + "-" + UUID.randomUUID()
+                .toString()
+                .replace("-", "")
+                + parts[1]
+                : parts[0] + "-" + n + parts[1];
+    }
+
+    private static boolean isHardLinkUnsupported(IOException e) {
+        if (e instanceof AccessDeniedException) {
+            return true;
+        }
+        String msg = e.getMessage();
+        if (msg == null) {
+            return false;
+        }
+        String lower = msg.toLowerCase(Locale.ROOT);
+        return lower.contains("operation not permitted")
+                || lower.contains("not supported")
+                || lower.contains("cross-device")
+                || lower.contains("too many links");
+    }
+
+    private static String claimAndCopyFallback(Path dir, Path staged, String[] parts,
+            String chosen, int n) {
+        String current = chosen;
+        int next = n;
         Path full;
         while (true) {
-            Path candidate = dir.resolve(chosen);
+            Path candidate = dir.resolve(current);
             try {
                 Files.newOutputStream(candidate, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW).close();
                 full = candidate;
                 break;
             } catch (FileAlreadyExistsException e) {
-                chosen = n > 1000 ? parts[0] + "-" + UUID.randomUUID()
-                        .toString()
-                        .replace("-", "")
-                        + parts[1]
-                        : parts[0] + "-" + n + parts[1];
-                n++;
+                current = nextAttachmentName(parts, next++);
             } catch (IOException e) {
                 throw FileService.io(e);
             }
         }
-        long size;
         try {
-            if (source.bytes() != null) {
-                Files.write(full, source.bytes());
-                size = source.bytes().length;
-            } else {
-                Files.copy(source.copyFrom(), full, StandardCopyOption.REPLACE_EXISTING);
-                size = Files.size(full);
-            }
+            Files.copy(staged, full, StandardCopyOption.REPLACE_EXISTING);
+            return current;
         } catch (IOException e) {
             try {
                 Files.deleteIfExists(full);
             } catch (IOException ignored) {
                 // Best effort.
             }
-            if (source.bytes() != null) {
-                throw FileService.io(e);
-            }
-            Path src = source.copyFrom();
-            if (e instanceof NoSuchFileException || e instanceof NotDirectoryException) {
-                throw invalid("sourcePath does not exist: " + src);
-            }
-            if (e instanceof AccessDeniedException) {
-                throw invalid("sourcePath is not readable by the daemon (permission denied): " + src);
-            }
-            throw RpcException.internal("failed to copy sourcePath " + src + ": " + FileService.ioText(e));
+            throw FileService.io(e);
         }
-        var m = new LinkedHashMap<String, Object>();
-        m.put("ok", true);
-        m.put("path", ATTACHMENTS_DIR + "/" + chosen);
-        m.put("fileName", chosen);
-        m.put("size", size);
-        return m;
     }
 
     // ---- registered placement ----------------------------------------------------------------
