@@ -2928,6 +2928,12 @@ public final class WorkspaceService {
         String id = workspaceIdParam(p);
         WorkspaceRow w = store.tx(db -> store.findWorkspace(db, id)).orElseThrow(() -> RpcException.notFound("Workspace not found"));
         Object usage = w.str("token_usage") == null ? null : Json.parse(w.str("token_usage"));
+        if (usage instanceof Map<?, ?> rawMap) {
+            @SuppressWarnings("unchecked")
+            var bounded = new LinkedHashMap<String, Object>((Map<String, Object>) rawMap);
+            UsageStats.boundTokenUsage(bounded);
+            usage = bounded;
+        }
         if (usage == null) {
             var totals = new LinkedHashMap<String, Object>();
             totals.put("inputTokens", 0L);

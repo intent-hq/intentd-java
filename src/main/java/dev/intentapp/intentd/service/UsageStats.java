@@ -16,6 +16,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1200,6 +1201,7 @@ final class UsageStats {
                         out.put("agentNames", new LinkedHashMap<String, Object>(names));
                     }
                     out.put("lastScanAt", Ids.now());
+                    boundTokenUsage(out);
                     var w = store.rows(db, "SELECT token_usage FROM workspace WHERE id = ?", workspaceId);
                     if (w.isEmpty()) {
                         return null;
@@ -1217,8 +1219,198 @@ final class UsageStats {
         var data = new LinkedHashMap<String, Object>();
         data.put("workspaceId", workspaceId);
         data.put("tokenUsage", usage);
-        events.publish("workspace:tokenUsage-changed", workspaceId, data);
+        events.publishTransient("workspace:tokenUsage-changed", workspaceId, data);
         return true;
+    }
+
+    static final int TOKEN_USAGE_MAX_AGENTS = 50;
+    static final String TOKEN_USAGE_OTHER_AGENT_ID = "other";
+
+    private static final class CostBucket {
+        private final TreeMap<String, Double> byCurrency = new TreeMap<>();
+
+        void add(Cost cost) {
+            if (cost != null && Double.isFinite(cost.amount()) && cost.currency() != null) {
+                byCurrency.merge(cost.currency(), cost.amount(), Double::sum);
+            }
+        }
+
+        Cost resolve() {
+            return byCurrency.entrySet()
+                             .stream()
+                             .max(Comparator.<Entry<String, Double>>comparingDouble(Entry::getValue).thenComparing(Entry::getKey, Comparator.reverseOrder()))
+                             .map(e -> new Cost(e.getValue(), e.getKey()))
+                             .orElse(null);
+        }
+    }
+
+    private static String otherAgentsLabel(int count) {
+        return count == 1 ? "Other (1 agent)" : "Other (" + count + " agents)";
+    }
+
+    private record ActiveAgentRank(String id, long processed, long cache,
+            long msgs) {}
+
+    /**
+     * {@code bound_token_usage} (#4777): caps per-agent projections
+     * ({@code byAgentId}, {@code byAgentModel}, {@code agentNames}) to the top
+     * 50 active agents plus an {@code "other"} rollup bucket. Idempotent on
+     * already-bounded snapshots; preserves {@code totals} and {@code byModel}.
+     */
+    @SuppressWarnings("unchecked")
+    static void boundTokenUsage(Map<String, Object> usage) {
+        if (usage == null) {
+            return;
+        }
+        Map<String, Object> byAgent = usage.get("byAgentId") instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        List<Object> byAgentModel = usage.get("byAgentModel") instanceof List<?> l ? (List<Object>) l : null;
+        Map<String, Object> agentNames = usage.get("agentNames") instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        if (byAgent == null && byAgentModel == null) {
+            return;
+        }
+        var nonOtherIds = new HashSet<String>();
+        if (byAgent != null) {
+            for (String id : byAgent.keySet()) {
+                if (!TOKEN_USAGE_OTHER_AGENT_ID.equals(id)) {
+                    nonOtherIds.add(id);
+                }
+            }
+        }
+        if (byAgentModel != null) {
+            for (Object o : byAgentModel) {
+                if (o instanceof Map<?, ?> row && row.get("agentId") instanceof String id && !TOKEN_USAGE_OTHER_AGENT_ID.equals(id)) {
+                    nonOtherIds.add(id);
+                }
+            }
+        }
+        if (nonOtherIds.size() <= TOKEN_USAGE_MAX_AGENTS) {
+            return;
+        }
+        var messageCounts = new HashMap<String, Long>();
+        var hasCellActivity = new HashSet<String>();
+        if (byAgentModel != null) {
+            for (Object o : byAgentModel) {
+                if (!(o instanceof Map<?, ?> row) || !(row.get("agentId") instanceof String id)) {
+                    continue;
+                }
+                if (TOKEN_USAGE_OTHER_AGENT_ID.equals(id)) {
+                    continue;
+                }
+                long human = row.get("humanMessages") instanceof Number n ? n.longValue() : 0L;
+                long agent = row.get("agentMessages") instanceof Number n ? n.longValue() : 0L;
+                long msgs = sat(human, agent);
+                Totals rt = Totals.fromJson(row.get("totals"));
+                if (msgs > 0 || (rt != null && !rt.isDefault())) {
+                    hasCellActivity.add(id);
+                    messageCounts.put(id, sat(messageCounts.getOrDefault(id, 0L), msgs));
+                }
+            }
+        }
+        var active = new ArrayList<ActiveAgentRank>();
+        var inactive = new HashSet<String>();
+        for (String id : nonOtherIds) {
+            Totals t = byAgent == null ? null : Totals.fromJson(byAgent.get(id));
+            boolean hasTotals = t != null && !t.isDefault();
+            long msgs = messageCounts.getOrDefault(id, 0L);
+            if (hasTotals || hasCellActivity.contains(id)) {
+                long processed = t == null ? 0L : sat(sat(t.input, t.output), t.thought);
+                long cache = t == null ? 0L : sat(t.cacheRead, t.cacheCreation);
+                active.add(new ActiveAgentRank(id, processed, cache, msgs));
+            } else {
+                inactive.add(id);
+            }
+        }
+        if (!inactive.isEmpty()) {
+            if (byAgent != null) {
+                byAgent.keySet().removeAll(inactive);
+            }
+            if (agentNames != null) {
+                agentNames.keySet().removeAll(inactive);
+            }
+            if (byAgentModel != null) {
+                byAgentModel.removeIf(o ->
+                        o instanceof Map<?, ?> row && row.get("agentId") instanceof String id && inactive.contains(id));
+            }
+        }
+        if (active.size() <= TOKEN_USAGE_MAX_AGENTS) {
+            return;
+        }
+        active.sort(Comparator.comparingLong(ActiveAgentRank::processed)
+                .reversed()
+                .thenComparing(Comparator.comparingLong(ActiveAgentRank::cache).reversed())
+                .thenComparing(Comparator.comparingLong(ActiveAgentRank::msgs).reversed())
+                .thenComparing(ActiveAgentRank::id));
+        int overflowCount = active.size() - TOKEN_USAGE_MAX_AGENTS;
+        var keptIds = new HashSet<String>();
+        for (int i = 0; i < TOKEN_USAGE_MAX_AGENTS; i++) {
+            keptIds.add(active.get(i).id());
+        }
+        if (byAgent != null) {
+            var otherTotals = new Totals();
+            var otherCosts = new CostBucket();
+            var nextByAgent = new TreeMap<String, Object>();
+            for (var e : byAgent.entrySet()) {
+                if (keptIds.contains(e.getKey())) {
+                    nextByAgent.put(e.getKey(), e.getValue());
+                } else {
+                    Totals t = Totals.fromJson(e.getValue());
+                    if (t != null) {
+                        otherTotals.add(t);
+                        otherCosts.add(t.cost);
+                    }
+                }
+            }
+            otherTotals.cost = otherCosts.resolve();
+            nextByAgent.put(TOKEN_USAGE_OTHER_AGENT_ID, otherTotals.json());
+            usage.put("byAgentId", new LinkedHashMap<>(nextByAgent));
+        }
+        if (byAgentModel != null) {
+            var keptRows = new ArrayList<Map<String, Object>>();
+            var otherByModel = new TreeMap<String, Object[]>();
+            for (Object o : byAgentModel) {
+                if (!(o instanceof Map<?, ?> rawRow) || !(rawRow.get("agentId") instanceof String id)) {
+                    continue;
+                }
+                if (keptIds.contains(id)) {
+                    keptRows.add((Map<String, Object>) rawRow);
+                } else {
+                    String model = rawRow.get("model") instanceof String s ? s : UNKNOWN;
+                    Object[] bucket = otherByModel.computeIfAbsent(model,
+                            k -> new Object[] {new Totals(), new CostBucket(), 0L, 0L});
+                    Totals bt = (Totals) bucket[0];
+                    CostBucket bc = (CostBucket) bucket[1];
+                    Totals rt = Totals.fromJson(rawRow.get("totals"));
+                    if (rt != null) {
+                        bt.add(rt);
+                        bc.add(rt.cost);
+                    }
+                    long human = rawRow.get("humanMessages") instanceof Number n ? n.longValue() : 0L;
+                    long agent = rawRow.get("agentMessages") instanceof Number n ? n.longValue() : 0L;
+                    bucket[2] = sat((Long) bucket[2], human);
+                    bucket[3] = sat((Long) bucket[3], agent);
+                }
+            }
+            for (var e : otherByModel.entrySet()) {
+                Object[] b = e.getValue();
+                Totals bt = (Totals) b[0];
+                bt.cost = ((CostBucket) b[1]).resolve();
+                keptRows.add(crossRow(TOKEN_USAGE_OTHER_AGENT_ID, e.getKey(), bt,
+                        (Long) b[2], (Long) b[3]));
+            }
+            keptRows.sort(Comparator.<Map<String, Object>, String>comparing(r -> (String) r.get("agentId"))
+                    .thenComparing(r -> (String) r.get("model")));
+            usage.put("byAgentModel", keptRows);
+        }
+        var nextNames = new TreeMap<String, Object>();
+        if (agentNames != null) {
+            for (var e : agentNames.entrySet()) {
+                if (keptIds.contains(e.getKey())) {
+                    nextNames.put(e.getKey(), e.getValue());
+                }
+            }
+        }
+        nextNames.put(TOKEN_USAGE_OTHER_AGENT_ID, otherAgentsLabel(overflowCount));
+        usage.put("agentNames", new LinkedHashMap<>(nextNames));
     }
 
     private static Object safeParse(String raw) {

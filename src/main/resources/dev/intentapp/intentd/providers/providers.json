@@ -688,7 +688,7 @@
     "supportsTestPrompt": true,
     "autoAllowOnce": false,
     "allowAlwaysScopes": [],
-    "systemPromptNote": null,
+    "systemPromptNote": "## Subagents\n\nDo not use Antigravity's built-in subagent or orchestration tools (`invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `run_workflow`, or `swarm`) — they run invisibly outside Intent. To hand work to another agent, use Intent's workspace tools (`ws.agent.create` or `ws.agent.delegate`) so the work stays visible in Intent.",
     "profile": {
       "credentialKeys": [
         "GEMINI_API_KEY"
