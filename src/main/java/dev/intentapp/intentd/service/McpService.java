@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,6 +67,14 @@ public final class McpService {
     static final String SETTING_KEY = "mcp.servers";
     static final String MCP_PROTOCOL_VERSION = "2024-11-05";
     static final String MCP_HTTP_PROTOCOL_VERSION = "2025-03-26";
+    static final String MCP_MODERN_PROTOCOL_VERSION = "2026-07-28";
+    private static final String META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+    private static final String META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
+    private static final String META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
+    private static final String MCP_EVENTS_EXTENSION_ID = "io.modelcontextprotocol/events";
+    private static final long ERR_HEADER_MISMATCH = -32020L;
+    private static final long ERR_MISSING_REQUIRED_CAPABILITY = -32021L;
+    private static final long ERR_UNSUPPORTED_PROTOCOL_VERSION = -32022L;
     static final Duration HANDSHAKE_TIMEOUT = Duration.ofSeconds(10);
     static final Duration PROBE_TIMEOUT = Duration.ofSeconds(15);
     static final Duration PING_TIMEOUT = Duration.ofSeconds(5);
@@ -190,6 +199,7 @@ public final class McpService {
         Map<String, Object> status;
         int failures;
         long generation;
+        volatile boolean modern;
     }
 
     public void register(Router router) {
@@ -904,7 +914,7 @@ public final class McpService {
     static final Duration PROXY_TOOL_TIMEOUT = Duration.ofMinutes(10);
 
     private record Target(McpConnection conn, String url, Map<String, Object> config,
-                          long generation) {}
+                          long generation, boolean modern) {}
 
     /**
      * {@code tool_target}: the live stdio connection, or the url of a running
@@ -921,7 +931,7 @@ public final class McpService {
                 if (r.conn == null) {
                     throw notFound("mcp server " + id + " is not running (state: error)");
                 }
-                return new Target(r.conn, null, r.config, r.generation);
+                return new Target(r.conn, null, r.config, r.generation, r.modern);
             }
             String transport = r.config.get("transport") instanceof String t ? t : "http";
             if (transport.equals("sse")) {
@@ -938,7 +948,7 @@ public final class McpService {
             if (!(r.config.get("url") instanceof String url) || url.isEmpty()) {
                 throw invalid(transport + " server requires a url");
             }
-            return new Target(null, url, r.config, r.generation);
+            return new Target(null, url, r.config, r.generation, MODERN_HTTP_URLS.contains(url));
         }
     }
 
@@ -960,7 +970,11 @@ public final class McpService {
         Target t = toolTarget(id);
         if (t.conn() != null) {
             try {
-                return t.conn().request(method, params, timeout, true);
+                Object sent = t.modern() ? withModernMeta(params) : params;
+                if ("tools/list".equals(method)) {
+                    return stdioListToolsPaginated(t.conn(), t.modern(), timeout);
+                }
+                return t.conn().request(method, sent, timeout, true);
             } catch (Failure e) {
                 String m = e.getMessage() == null ? "" : e.getMessage();
                 throw internal(m.contains("timed out") || m.contains("timeout")
@@ -970,6 +984,26 @@ public final class McpService {
         }
         var headers = remoteHeaders(id, t.config());
         var client = client();
+        if (t.modern()) {
+            try {
+                if ("tools/list".equals(method)) {
+                    return modernHttpListToolsPaginated(client, t.url(), headers, timeout);
+                }
+                String toolName = "tools/call".equals(method) && params instanceof Map<?, ?> pm && pm.get("name") instanceof String n
+                        ? n
+                        : null;
+                var resp = postRpc(client, t.url(), headers, null, MCP_MODERN_PROTOCOL_VERSION,
+                        method, toolName, rpc(1L, method, withModernMeta(params)), timeout);
+                if (resp.statusCode() / 100 != 2) {
+                    closeQuietly(resp);
+                }
+                checkStatus(resp.statusCode());
+                return validateRpcResult(readRpcResponse(resp, 1), 1, method);
+            } catch (Fail f) {
+                authFailed(id, t.generation(), f);
+                throw f;
+            }
+        }
         var init = postRpc(client, t.url(), headers, null, null,
                 initBody(), timeout);
         if (init.statusCode() / 100 != 2) {
@@ -1317,7 +1351,7 @@ public final class McpService {
         var conn = new McpConnection(p.getOutputStream(), p.getInputStream(), p.getErrorStream());
         Long tools;
         try {
-            tools = handshake(conn);
+            tools = handshake(conn, r);
         } catch (Fail f) {
             reapProcess(p);
             throw f;
@@ -1336,7 +1370,96 @@ public final class McpService {
         return m;
     }
 
-    private static Long handshake(McpConnection conn) {
+    private static Map<String, Object> modernMeta() {
+        var caps = new LinkedHashMap<String, Object>();
+        caps.put("extensions", Map.of(MCP_EVENTS_EXTENSION_ID, new LinkedHashMap<String, Object>()));
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put(META_PROTOCOL_VERSION, MCP_MODERN_PROTOCOL_VERSION);
+        meta.put(META_CLIENT_INFO, clientInfo());
+        meta.put(META_CLIENT_CAPABILITIES, caps);
+        return meta;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> withModernMeta(Object params) {
+        var out = params instanceof Map<?, ?> pm ? new LinkedHashMap<String, Object>((Map<String, Object>) pm) : new LinkedHashMap<String, Object>();
+        out.put("_meta", modernMeta());
+        return out;
+    }
+
+    private static boolean isModernRpcErrorCode(long code) {
+        return code == ERR_HEADER_MISMATCH || code == ERR_MISSING_REQUIRED_CAPABILITY || code == ERR_UNSUPPORTED_PROTOCOL_VERSION;
+    }
+
+    private static boolean isModernFailureMessage(String msg) {
+        if (msg == null) {
+            return false;
+        }
+        return msg.contains("JSON-RPC error -32020:") || msg.contains("JSON-RPC error -32021:") || msg.contains("JSON-RPC error -32022:");
+    }
+
+    private static boolean discoverSupportsModern(Object result) {
+        if (!(result instanceof Map<?, ?> m) || !(m.get("supportedVersions") instanceof List<?> versions)) {
+            return false;
+        }
+        return versions.contains(MCP_MODERN_PROTOCOL_VERSION);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> stdioListToolsPaginated(McpConnection conn, boolean modern, Duration timeout) throws Failure {
+        var allTools = new ArrayList<Object>();
+        Map<String, Object> lastPage = null;
+        String cursor = modern ? "" : null;
+        for (int page = 0; page < 64; page++) {
+            var params = new LinkedHashMap<String, Object>();
+            if (cursor != null) {
+                params.put("cursor", cursor);
+            }
+            Object reqParams = modern ? withModernMeta(params) : params;
+            Object v = conn.request("tools/list", reqParams, timeout, true);
+            if (!(v instanceof Map<?, ?> m)) {
+                var out = new LinkedHashMap<String, Object>();
+                out.put("tools", allTools);
+                return out;
+            }
+            lastPage = (Map<String, Object>) m;
+            if (m.get("tools") instanceof List<?> l) {
+                allTools.addAll(l);
+            }
+            String next = m.get("nextCursor") instanceof String nc && !nc.isEmpty()
+                    ? nc
+                    : null;
+            if (next == null) {
+                break;
+            }
+            cursor = next;
+        }
+        var out = lastPage != null ? new LinkedHashMap<String, Object>(lastPage) : new LinkedHashMap<String, Object>();
+        out.put("tools", allTools);
+        out.remove("nextCursor");
+        return out;
+    }
+
+    private static Long handshake(McpConnection conn, Running r) {
+        // Dual-era MCP 2026-07-28 negotiation (#4789): try server/discover first,
+        // falling back to legacy initialize unless a modern-era error code is returned.
+        try {
+            Object discovered = conn.request("server/discover", withModernMeta(Map.of()), HANDSHAKE_TIMEOUT);
+            if (discoverSupportsModern(discovered)) {
+                r.modern = true;
+                try {
+                    var listed = stdioListToolsPaginated(conn, true, HANDSHAKE_TIMEOUT);
+                    return listed.get("tools") instanceof List<?> l ? (long) l.size() : null;
+                } catch (Failure e) {
+                    return null;
+                }
+            }
+        } catch (Failure e) {
+            if (isModernFailureMessage(e.getMessage())) {
+                throw internal("mcp server/discover failed: " + e.getMessage());
+            }
+        }
+        r.modern = false;
         var init = new LinkedHashMap<String, Object>();
         init.put("protocolVersion", MCP_PROTOCOL_VERSION);
         init.put("capabilities", new LinkedHashMap<String, Object>());
@@ -1348,10 +1471,8 @@ public final class McpService {
         }
         conn.notify("notifications/initialized", new LinkedHashMap<String, Object>());
         try {
-            Object v = conn.request("tools/list", new LinkedHashMap<String, Object>(), HANDSHAKE_TIMEOUT);
-            return v instanceof Map<?, ?> m && m.get("tools") instanceof List<?> l
-                    ? (long) l.size()
-                    : null;
+            var listed = stdioListToolsPaginated(conn, false, HANDSHAKE_TIMEOUT);
+            return listed.get("tools") instanceof List<?> l ? (long) l.size() : null;
         } catch (Failure e) {
             return null;
         }
@@ -1417,11 +1538,24 @@ public final class McpService {
                 continue;
             }
             boolean ok;
-            try {
-                r.conn.request("ping", new LinkedHashMap<String, Object>(), PING_TIMEOUT);
-                ok = true;
-            } catch (Failure f) {
-                ok = false;
+            if (r.modern) {
+                if (r.process == null || !r.process.isAlive()) {
+                    ok = false;
+                } else {
+                    try {
+                        r.conn.request("server/discover", withModernMeta(Map.of()), PING_TIMEOUT);
+                        ok = true;
+                    } catch (Failure f) {
+                        ok = false;
+                    }
+                }
+            } else {
+                try {
+                    r.conn.request("ping", new LinkedHashMap<String, Object>(), PING_TIMEOUT);
+                    ok = true;
+                } catch (Failure f) {
+                    ok = false;
+                }
             }
             int failures;
             Map<String, Object> config;
@@ -1621,12 +1755,28 @@ public final class McpService {
         return null;
     }
 
+    private static final Set<String> MODERN_HTTP_URLS = ConcurrentHashMap.newKeySet();
+
     private static HttpResponse<InputStream> postRpc(
             HttpClient client,
             String url,
             List<String[]> headers,
             String session,
             String version,
+            Map<String, Object> body,
+            Duration timeout) {
+        return postRpc(client, url, headers, session, version, null,
+                null, body, timeout);
+    }
+
+    private static HttpResponse<InputStream> postRpc(
+            HttpClient client,
+            String url,
+            List<String[]> headers,
+            String session,
+            String version,
+            String mcpMethod,
+            String mcpName,
             Map<String, Object> body,
             Duration timeout) {
         var b = request(url, headers)
@@ -1640,7 +1790,52 @@ public final class McpService {
         if (version != null) {
             b.header("MCP-Protocol-Version", version);
         }
+        if (mcpMethod != null) {
+            b.header("Mcp-Method", mcpMethod);
+        }
+        if (mcpName != null && !mcpName.isEmpty()) {
+            b.header("Mcp-Name", mcpName);
+        }
         return send(client, b.build(), BodyHandlers.ofInputStream(), url);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> modernHttpListToolsPaginated(HttpClient client, String url, List<String[]> headers,
+            Duration timeout) {
+        var allTools = new ArrayList<Object>();
+        Map<String, Object> lastPage = null;
+        String cursor = "";
+        long reqId = 2L;
+        for (int page = 0; page < 64; page++) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("cursor", cursor);
+            var resp = postRpc(client, url, headers, null, MCP_MODERN_PROTOCOL_VERSION, "tools/list",
+                    null, rpc(reqId, "tools/list", withModernMeta(params)), timeout);
+            if (resp.statusCode() / 100 != 2) {
+                closeQuietly(resp);
+            }
+            checkStatus(resp.statusCode());
+            Object res = validateRpcResult(readRpcResponse(resp, reqId), reqId, "tools/list");
+            reqId++;
+            if (!(res instanceof Map<?, ?> m)) {
+                break;
+            }
+            lastPage = (Map<String, Object>) m;
+            if (m.get("tools") instanceof List<?> l) {
+                allTools.addAll(l);
+            }
+            String next = m.get("nextCursor") instanceof String nc && !nc.isEmpty()
+                    ? nc
+                    : null;
+            if (next == null) {
+                break;
+            }
+            cursor = next;
+        }
+        var out = lastPage != null ? new LinkedHashMap<String, Object>(lastPage) : new LinkedHashMap<String, Object>();
+        out.put("tools", allTools);
+        out.remove("nextCursor");
+        return out;
     }
 
     private static void closeQuietly(HttpResponse<InputStream> resp) {
@@ -1763,6 +1958,47 @@ public final class McpService {
     }
 
     private static Long probeHttpHandshake(HttpClient client, String url, List<String[]> headers) {
+        // Dual-era MCP 2026-07-28 negotiation (#4789): try stateless server/discover first.
+        try {
+            var discResp = postRpc(client, url, headers, null, MCP_MODERN_PROTOCOL_VERSION, "server/discover",
+                    null, rpc(1L, "server/discover", withModernMeta(Map.of())), HANDSHAKE_TIMEOUT);
+            if (discResp.statusCode() / 100 != 2) {
+                closeQuietly(discResp);
+            }
+            if (discResp.statusCode() == 401 || discResp.statusCode() == 403) {
+                checkStatus(discResp.statusCode());
+            }
+            if (discResp.statusCode() / 100 == 2) {
+                Object envelope = readRpcResponse(discResp, 1);
+                if (envelope instanceof Map<?, ?> em
+                        && em.get("error") instanceof Map<?, ?> err
+                        && err.get("code") instanceof Number cn
+                        && isModernRpcErrorCode(cn.longValue())) {
+                    throw internal("mcp server/discover failed: " + Json.write(err));
+                }
+                if (envelope instanceof Map<?, ?> em && em.containsKey("result") && !em.containsKey("error")) {
+                    Object res = em.get("result");
+                    if (discoverSupportsModern(res)) {
+                        MODERN_HTTP_URLS.add(url);
+                        try {
+                            var listed = modernHttpListToolsPaginated(client, url, headers, HANDSHAKE_TIMEOUT);
+                            return listed.get("tools") instanceof List<?> l ? (long) l.size() : null;
+                        } catch (Fail f) {
+                            if (isAuthFailure(f)) {
+                                throw f;
+                            }
+                            return null;
+                        }
+                    }
+                }
+            }
+        } catch (Fail f) {
+            if (isAuthFailure(f) || isModernFailureMessage(f.getMessage())) {
+                throw f;
+            }
+            // Fall through to legacy initialize.
+        }
+        MODERN_HTTP_URLS.remove(url);
         var resp = postRpc(client, url, headers, null, null,
                 initBody(), HANDSHAKE_TIMEOUT);
         if (resp.statusCode() / 100 != 2) {

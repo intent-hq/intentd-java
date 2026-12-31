@@ -3564,12 +3564,18 @@ final class MachineRunner {
      */
     static final Duration MCP_PROXY_LINK_TIMEOUT = Duration.ofSeconds(630);
 
+    private static final List<String> MCP_SUPPORTED_VERSIONS = List.of("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05");
+    private static final String MCP_META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+    private static final String MCP_META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
+
     /**
-     * A proxy listener: answers initialize and ping itself, sends tools/list
-     * and tools/call to the backend, refuses everything else. A failed
-     * tools/call is an error tool result the agent can read; a failed
-     * tools/list is a JSON-RPC error.
+     * A dual-era MCP proxy listener (#4789): answers {@code server/discover},
+     * {@code initialize}, and {@code ping} itself, sends {@code tools/list} and
+     * {@code tools/call} to the backend, refuses everything else. A failed
+     * {@code tools/call} is an error tool result the agent can read; a failed
+     * {@code tools/list} is a JSON-RPC error.
      */
+    @SuppressWarnings("unchecked")
     private Object proxyHandle(Hosted a, String name, String serverId,
             Object message) {
         if (!(message instanceof Map<?, ?> m) || !(m.get("method") instanceof String method) || !m.containsKey("id")) {
@@ -3577,8 +3583,36 @@ final class MachineRunner {
         }
         Object id = m.get("id");
         var params = m.get("params") instanceof Map<?, ?> pm ? pm : Map.of();
+        String modernVersion = params.get("_meta") instanceof Map<?, ?> meta && meta.get(MCP_META_PROTOCOL_VERSION) instanceof String v
+                ? v
+                : null;
+        if (modernVersion != null && !MCP_SUPPORTED_VERSIONS.contains(modernVersion)) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("supported", new ArrayList<Object>(MCP_SUPPORTED_VERSIONS));
+            data.put("requested", modernVersion);
+            var e = new LinkedHashMap<String, Object>();
+            e.put("code", -32022L);
+            e.put("message", "Unsupported protocol version");
+            e.put("data", data);
+            var r = new LinkedHashMap<String, Object>();
+            r.put("jsonrpc", "2.0");
+            r.put("id", id);
+            r.put("error", e);
+            return r;
+        }
+        boolean isModern = "2026-07-28".equals(modernVersion);
         try {
             return switch (method) {
+                case "server/discover" -> {
+                    var result = new LinkedHashMap<String, Object>();
+                    result.put("resultType", "complete");
+                    result.put("supportedVersions", new ArrayList<Object>(MCP_SUPPORTED_VERSIONS));
+                    result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
+                    result.put("_meta", Map.of(MCP_META_SERVER_INFO, Map.of("name", name, "version", Version.DAEMON)));
+                    result.put("ttlMs", 3_600_000L);
+                    result.put("cacheScope", "private");
+                    yield rpcResult(id, result);
+                }
                 case "initialize" -> {
                     var result = new LinkedHashMap<String, Object>();
                     result.put("protocolVersion", params.get("protocolVersion") instanceof String v ? v : "2024-11-05");
@@ -3587,10 +3621,16 @@ final class MachineRunner {
                     yield rpcResult(id, result);
                 }
                 case "ping" -> rpcResult(id, new LinkedHashMap<String, Object>());
-                case "tools/list" -> rpcResult(
-                        id,
-                        forward(a.agentId, RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD, Map.of("serverId", serverId),
-                                Duration.ofSeconds(45).toMillis()));
+                case "tools/list" -> {
+                    Object res = forward(a.agentId, RemoteRouting.MCP_PROXY_LIST_TOOLS_METHOD, Map.of("serverId", serverId),
+                            Duration.ofSeconds(45).toMillis());
+                    if (isModern && res instanceof Map<?, ?> rm) {
+                        var copy = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
+                        stampProxyModern(copy, name, true);
+                        res = copy;
+                    }
+                    yield rpcResult(id, res);
+                }
                 case "tools/call" -> {
                     var args = new LinkedHashMap<String, Object>();
                     args.put("serverId", serverId);
@@ -3598,13 +3638,21 @@ final class MachineRunner {
                     args.put("arguments",
                             params.get("arguments") == null ? new LinkedHashMap<String, Object>() : params.get("arguments"));
                     try {
-                        yield rpcResult(
-                                id,
-                                forward(a.agentId, RemoteRouting.MCP_PROXY_CALL_TOOL_METHOD, args, MCP_PROXY_LINK_TIMEOUT.toMillis()));
+                        Object res = forward(a.agentId, RemoteRouting.MCP_PROXY_CALL_TOOL_METHOD,
+                                args, MCP_PROXY_LINK_TIMEOUT.toMillis());
+                        if (isModern && res instanceof Map<?, ?> rm) {
+                            var copy = new LinkedHashMap<String, Object>((Map<String, Object>) rm);
+                            stampProxyModern(copy, name, false);
+                            res = copy;
+                        }
+                        yield rpcResult(id, res);
                     } catch (HostError e) {
                         var result = new LinkedHashMap<String, Object>();
                         result.put("content", List.of(Map.of("type", "text", "text", e.getMessage())));
                         result.put("isError", true);
+                        if (isModern) {
+                            stampProxyModern(result, name, false);
+                        }
                         yield rpcResult(id, result);
                     }
                 }
@@ -3612,6 +3660,18 @@ final class MachineRunner {
             };
         } catch (HostError e) {
             return rpcError(id, -32603, e.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void stampProxyModern(Map<String, Object> result, String name, boolean cacheable) {
+        result.putIfAbsent("resultType", "complete");
+        var meta = result.get("_meta") instanceof Map<?, ?> existing ? new LinkedHashMap<String, Object>((Map<String, Object>) existing) : new LinkedHashMap<String, Object>();
+        meta.put(MCP_META_SERVER_INFO, Map.of("name", name, "version", Version.DAEMON));
+        result.put("_meta", meta);
+        if (cacheable) {
+            result.putIfAbsent("ttlMs", 3_600_000L);
+            result.putIfAbsent("cacheScope", "private");
         }
     }
 

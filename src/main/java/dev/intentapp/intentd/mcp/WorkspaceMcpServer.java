@@ -36,6 +36,11 @@ import dev.intentapp.intentd.mcp.WorkspaceApiDocs.ModelOptions;
  */
 public final class WorkspaceMcpServer {
     public static final String MCP_PROTOCOL_VERSION = "2024-11-05";
+    public static final String MCP_MODERN_PROTOCOL_VERSION = "2026-07-28";
+    private static final List<String> SUPPORTED_PROTOCOL_VERSIONS = List.of(MCP_MODERN_PROTOCOL_VERSION, "2025-11-25", "2025-06-18", "2025-03-26", MCP_PROTOCOL_VERSION);
+    private static final long UNSUPPORTED_PROTOCOL_VERSION_CODE = -32022L;
+    private static final String META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+    private static final String META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
     public static final Duration WORKSPACE_API_TIMEOUT = Duration.ofSeconds(30);
     static final int DEFAULT_MAX_OUTPUT_CHARS = 100_000;
     static final int OUTPUT_PREVIEW_CHARS = 2000;
@@ -200,17 +205,77 @@ public final class WorkspaceMcpServer {
     // ---- JSON-RPC --------------------------------------------------------------------------------
 
     /** {@code handle_message}: null for notifications. */
+    @SuppressWarnings("unchecked")
     public Object handle(Object message) {
         if (!(message instanceof Map<?, ?> m) || !(m.get("method") instanceof String method) || !m.containsKey("id")) {
             return null;
         }
         Object id = m.get("id");
+        String modernVersion = m.get("params") instanceof Map<?, ?> pm && pm.get("_meta") instanceof Map<?, ?> meta && meta.get(META_PROTOCOL_VERSION) instanceof String v
+                ? v
+                : null;
+        if (modernVersion != null && !SUPPORTED_PROTOCOL_VERSIONS.contains(modernVersion)) {
+            var data = new LinkedHashMap<String, Object>();
+            data.put("supported", new ArrayList<Object>(SUPPORTED_PROTOCOL_VERSIONS));
+            data.put("requested", modernVersion);
+            return errWithData(id, UNSUPPORTED_PROTOCOL_VERSION_CODE, "Unsupported protocol version", data);
+        }
+        boolean isModern = MCP_MODERN_PROTOCOL_VERSION.equals(modernVersion);
         return switch (method) {
+            case "server/discover" -> ok(id, discoverResult());
             case "initialize" -> ok(id, initializeResult());
-            case "tools/list" -> ok(id, listTools());
-            case "tools/call" -> callTool(id, m.get("params"));
+            case "ping" -> ok(id, new LinkedHashMap<String, Object>());
+            case "tools/list" -> {
+                var result = listTools();
+                if (isModern) {
+                    stampModernResult(result, true);
+                }
+                yield ok(id, result);
+            }
+            case "tools/call" -> {
+                Object resp = callTool(id, m.get("params"));
+                if (isModern && resp instanceof Map<?, ?> rm && rm.get("result") instanceof Map<?, ?> res) {
+                    stampModernResult((Map<String, Object>) res, false);
+                }
+                yield resp;
+            }
             default -> err(id, -32601, "Unknown method: " + method);
         };
+    }
+
+    private Map<String, Object> discoverResult() {
+        var tools = new LinkedHashMap<String, Object>();
+        tools.put("listChanged", false);
+        var caps = new LinkedHashMap<String, Object>();
+        caps.put("tools", tools);
+        var info = new LinkedHashMap<String, Object>();
+        info.put("name", name);
+        info.put("version", version);
+        var meta = new LinkedHashMap<String, Object>();
+        meta.put(META_SERVER_INFO, info);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("resultType", "complete");
+        out.put("supportedVersions", new ArrayList<Object>(SUPPORTED_PROTOCOL_VERSIONS));
+        out.put("capabilities", caps);
+        out.put("_meta", meta);
+        out.put("ttlMs", 3_600_000L);
+        out.put("cacheScope", "private");
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stampModernResult(Map<String, Object> result, boolean cacheable) {
+        result.putIfAbsent("resultType", "complete");
+        var meta = result.get("_meta") instanceof Map<?, ?> existing ? (Map<String, Object>) existing : new LinkedHashMap<String, Object>();
+        result.put("_meta", meta);
+        var info = new LinkedHashMap<String, Object>();
+        info.put("name", name);
+        info.put("version", version);
+        meta.put(META_SERVER_INFO, info);
+        if (cacheable) {
+            result.putIfAbsent("ttlMs", 3_600_000L);
+            result.putIfAbsent("cacheScope", "private");
+        }
     }
 
     private Map<String, Object> initializeResult() {
@@ -272,9 +337,17 @@ public final class WorkspaceMcpServer {
     }
 
     static Map<String, Object> err(Object id, long code, String message) {
+        return errWithData(id, code, message, null);
+    }
+
+    static Map<String, Object> errWithData(Object id, long code, String message,
+            Object data) {
         var e = new LinkedHashMap<String, Object>();
         e.put("code", code);
         e.put("message", message);
+        if (data != null) {
+            e.put("data", data);
+        }
         var out = new LinkedHashMap<String, Object>();
         out.put("jsonrpc", "2.0");
         out.put("id", id);
