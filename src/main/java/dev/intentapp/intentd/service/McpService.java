@@ -167,6 +167,16 @@ public final class McpService {
     private final EventBus events;
     private volatile SettingsService settings;
     private final McpOauth oauth;
+    private volatile McpEventsService mcpEvents;
+
+    public void useEvents(McpEventsService mcpEvents) {
+        this.mcpEvents = mcpEvents;
+    }
+
+    McpEventsService eventsService() {
+        return mcpEvents;
+    }
+
     private final ReentrantLock mutations = new ReentrantLock();
     private final Map<String, Running> servers = new HashMap<>();
     private final AtomicLong nextGeneration = new AtomicLong(1);
@@ -1151,6 +1161,17 @@ public final class McpService {
         requireAgentMcp();
         requireEnabledServer(workspaceId, id);
         return listTools(id);
+    }
+
+    Object agentListEvents(String workspaceId, String id) {
+        requireAgentMcp();
+        requireEnabledServer(workspaceId, id);
+        return forward(id, "events/list", new LinkedHashMap<String, Object>(), TOOL_TIMEOUT);
+    }
+
+    void requireAgentServerEnabled(String workspaceId, String id) {
+        requireAgentMcp();
+        requireEnabledServer(workspaceId, id);
     }
 
     Object agentCallTool(String workspaceId, String id, String tool,

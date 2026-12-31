@@ -112,7 +112,9 @@ final class AgentBindings implements Bindings {
      */
     private Object mcp(String method, Map<?, ?> a) {
         McpService hub = runtime.mcp;
-        if (hub == null || !List.of("listServers", "listTools", "callTool").contains(method)) {
+        if (hub == null || !List.of("listServers", "listTools", "callTool", "listEvents", "subscribeEvent", "listEventSubscriptions",
+                "unsubscribeEvent")
+                .contains(method)) {
             throw new HostError("host: unknown method `mcp." + method + "`");
         }
         String ws = session.workspaceId;
@@ -120,6 +122,31 @@ final class AgentBindings implements Bindings {
             return switch (method) {
                 case "listServers" -> hub.agentListServers(ws);
                 case "listTools" -> hub.agentListTools(ws, reqStr(a, "serverId", null));
+                case "listEvents" -> {
+                    McpEventsService ev = hub.eventsService();
+                    yield ev != null ? ev.agentListEvents(ws, reqStr(a, "serverId", null)) : hub.agentListEvents(ws, reqStr(a, "serverId", null));
+                }
+                case "subscribeEvent" -> {
+                    McpEventsService ev = hub.eventsService();
+                    if (ev == null) {
+                        throw new HostError("mcp events service is not available");
+                    }
+                    yield ev.agentSubscribeEvent(ws, session.id, a);
+                }
+                case "listEventSubscriptions" -> {
+                    McpEventsService ev = hub.eventsService();
+                    if (ev == null) {
+                        throw new HostError("mcp events service is not available");
+                    }
+                    yield ev.agentListEventSubscriptions(ws, session.id, Boolean.TRUE.equals(a.get("includeInactive")));
+                }
+                case "unsubscribeEvent" -> {
+                    McpEventsService ev = hub.eventsService();
+                    if (ev == null) {
+                        throw new HostError("mcp events service is not available");
+                    }
+                    yield ev.agentUnsubscribeEvent(ws, session.id, reqStr(a, "subscriptionId", null));
+                }
                 default -> {
                     String server = reqStr(a, "serverId", null);
                     String tool = reqStr(a, "toolName", null);

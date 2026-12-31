@@ -1,6 +1,7 @@
 package dev.intentapp.intentd.service;
 
 import java.lang.System.Logger.Level;
+import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +14,7 @@ import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.regex.Pattern;
 
+import com.sun.management.OperatingSystemMXBean;
 import dev.intentapp.intentd.Version;
 import dev.intentapp.intentd.json.Json;
 import dev.intentapp.intentd.rpc.Params;
@@ -376,6 +378,10 @@ public final class SystemService {
         m.put("host", host);
         m.put("pid", PID);
         m.put("memoryBytes", runtime.totalMemory() - runtime.freeMemory());
+        Double hostCpu = sampleHostCpuPercent();
+        if (hostCpu != null) {
+            m.put("hostCpuPercent", hostCpu);
+        }
         double[] loadAvg = sampleLoadAverage();
         if (loadAvg != null) {
             var la = new LinkedHashMap<String, Object>();
@@ -404,6 +410,24 @@ public final class SystemService {
      * volume, or null.
      */
     private volatile long[] workspacesDisk;
+
+    /**
+     * Whole-host CPU usage across all cores ({@code [0.0, 100.0]}) for
+     * {@code system.status.hostCpuPercent} (#4784); returns {@code null} when
+     * unavailable or invalid.
+     */
+    private static Double sampleHostCpuPercent() {
+        var bean = ManagementFactory.getOperatingSystemMXBean();
+        if (bean instanceof OperatingSystemMXBean os) {
+            double load = os.getCpuLoad();
+            if (!Double.isFinite(load) || load < 0.0) {
+                return null;
+            }
+            double pct = Math.min(100.0, load * 100.0);
+            return pct == 0.0 ? 0.0 : pct;
+        }
+        return null;
+    }
 
     /**
      * {@code spawn_workspaces_disk_sampler} (intentd 1f181fe82): one sample

@@ -1451,6 +1451,16 @@
    "reason": "The signed-in Linear user. Single object, no page."
   },
   {
+   "method": "mcp.events.cancel",
+   "class": "mutation",
+   "reason": "Cancels an MCP event subscription."
+  },
+  {
+   "method": "mcp.events.list",
+   "class": "read",
+   "reason": "Active MCP event subscriptions."
+  },
+  {
    "method": "mcp.oauth.delete",
    "class": "mutation",
    "reason": "Deletes MCP OAuth state."
