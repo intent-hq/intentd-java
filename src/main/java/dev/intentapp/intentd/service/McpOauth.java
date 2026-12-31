@@ -74,11 +74,23 @@ final class McpOauth {
 
     Map<String, Object> set(String serverId, Object bag) {
         requireServerId(serverId);
+        if (bag instanceof Map<?, ?> obj) {
+            for (String key : List.of("issuer", "resource")) {
+                Object val = obj.get(key);
+                if (val != null) {
+                    if (!(val instanceof String raw)) {
+                        throw RpcException.invalidParams("mcp oauth `" + key + "` must be a URL string");
+                    }
+                    validateOauthIdentifierUrl(key, raw);
+                }
+            }
+        }
         String raw = Json.write(bag);
         store.tx(db -> {
             store.setMcpOauthToken(db, serverId, raw, Ids.now());
             return null;
         });
+        REFRESH_FAILED_AT.remove(serverId);
         var out = new LinkedHashMap<String, Object>();
         out.put("serverId", serverId);
         out.put("value", SettingsService.REDACTED);
@@ -110,12 +122,105 @@ final class McpOauth {
      * or null.
      */
     String authorizationHeader(String serverId) {
+        return authorizationHeaderForUrl(serverId, null);
+    }
+
+    /**
+     * Build the {@code Authorization} header for {@code serverId}, enforcing
+     * RFC 8707 resource binding when both the stored bag's {@code resource} URI
+     * and the target {@code serverUrl} are known.
+     */
+    String authorizationHeaderForUrl(String serverId, String serverUrl) {
         Optional<String> raw = token(serverId);
         if (raw.isEmpty()) {
             return null;
         }
-        Object bag = refreshIfExpired(serverId, parse(raw.get()));
+        Object bag = parse(raw.get());
+        if (!bagMatchesTargetUrl(serverId, bag, serverUrl)) {
+            return null;
+        }
+        bag = refreshIfExpired(serverId, bag);
+        if (!bagMatchesTargetUrl(serverId, bag, serverUrl)) {
+            return null;
+        }
         return headerFromBag(bag);
+    }
+
+    static void validateOauthIdentifierUrl(String field, String raw) {
+        String trimmed = raw.strip();
+        if (trimmed.isEmpty()) {
+            throw RpcException.invalidParams("mcp oauth `" + field + "` must not be empty");
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw RpcException.invalidParams("mcp oauth `" + field + "` must be a valid URL");
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null
+                || (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https"))
+                || uri.getHost() == null) {
+            throw RpcException.invalidParams("mcp oauth `" + field + "` must use http or https scheme");
+        }
+        if (uri.getRawFragment() != null) {
+            throw RpcException.invalidParams("mcp oauth `" + field + "` must not contain a URI fragment");
+        }
+    }
+
+    static boolean resourceMatchesTarget(String boundResource, String targetUrl) {
+        URI bound;
+        URI target;
+        try {
+            bound = URI.create(boundResource.strip());
+            target = URI.create(targetUrl.strip());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (bound.getScheme() == null || target.getScheme() == null || !bound.getScheme().equalsIgnoreCase(target.getScheme())) {
+            return false;
+        }
+        if (bound.getHost() == null || target.getHost() == null || !bound.getHost().equalsIgnoreCase(target.getHost())) {
+            return false;
+        }
+        if (effectivePort(bound) != effectivePort(target)) {
+            return false;
+        }
+        String boundPath = stripTrailingSlashes(bound.getPath() == null ? "" : bound.getPath());
+        String targetPath = stripTrailingSlashes(target.getPath() == null ? "" : target.getPath());
+        if (boundPath.isEmpty()) {
+            return true;
+        }
+        return targetPath.equals(boundPath) || targetPath.startsWith(boundPath + "/");
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
+    private static String stripTrailingSlashes(String path) {
+        int end = path.length();
+        while (end > 0 && path.charAt(end - 1) == '/') {
+            end--;
+        }
+        return path.substring(0, end);
+    }
+
+    private static boolean bagMatchesTargetUrl(String serverId, Object bag, String serverUrl) {
+        if (serverUrl != null
+                && !serverUrl.isEmpty()
+                && bag instanceof Map<?, ?> m
+                && m.get("resource") instanceof String boundResource
+                && !boundResource.isEmpty()) {
+            if (!resourceMatchesTarget(boundResource, serverUrl)) {
+                System.err.println("mcp oauth bag resource does not match configured server URL for " + serverId + "; refusing to send credentials across origins/resources");
+                return false;
+            }
+        }
+        return true;
     }
 
     static String headerFromBag(Object bag) {
@@ -170,8 +275,14 @@ final class McpOauth {
         return System.currentTimeMillis() + REFRESH_SKEW_SECS * 1000;
     }
 
-    private record RefreshParams(String refreshToken, String endpoint, String clientId,
-            String clientSecret, String scope) {
+    private record RefreshParams(
+            String refreshToken,
+            String endpoint,
+            String clientId,
+            String clientSecret,
+            String scope,
+            String resource,
+            String issuer) {
         static RefreshParams from(Object bag) {
             if (!(bag instanceof Map<?, ?> m)) {
                 return null;
@@ -183,7 +294,7 @@ final class McpOauth {
                 return null;
             }
             return new RefreshParams(rt, ep, cid, field(m, "client_secret"),
-                    field(m, "scope"));
+                    field(m, "scope"), field(m, "resource"), field(m, "issuer"));
         }
 
         private static String field(Map<?, ?> m, String k) {
@@ -277,6 +388,9 @@ final class McpOauth {
         if (p.scope() != null) {
             form.add(new String[] {"scope", p.scope()});
         }
+        if (p.resource() != null) {
+            form.add(new String[] {"resource", p.resource()});
+        }
         var body = new StringBuilder();
         for (String[] kv : form) {
             if (!body.isEmpty()) {
@@ -313,7 +427,16 @@ final class McpOauth {
         } catch (RuntimeException e) {
             throw new RefreshFailure("token endpoint response was not valid JSON");
         }
-        if (!(parsed instanceof Map<?, ?> m) || !(m.get("access_token") instanceof String t) || t.isEmpty()) {
+        if (!(parsed instanceof Map<?, ?> m)) {
+            throw new RefreshFailure("token endpoint response missing access_token");
+        }
+        if (p.issuer() != null) {
+            Object rawIss = m.get("issuer") != null ? m.get("issuer") : m.get("iss");
+            if (rawIss instanceof String returnedIss && !returnedIss.equals(p.issuer())) {
+                throw new RefreshFailure("token endpoint issuer mismatch (expected `" + p.issuer() + "`, got `" + returnedIss + "`)");
+            }
+        }
+        if (!(m.get("access_token") instanceof String t) || t.isEmpty()) {
             throw new RefreshFailure("token endpoint response missing access_token");
         }
         return (Map<String, Object>) m;

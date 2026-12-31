@@ -158,7 +158,7 @@ final class AgentBindings implements Bindings {
                         }
                         timeout = ms;
                     }
-                    yield hub.agentCallTool(ws, server, tool, args, timeout);
+                    yield hub.agentCallTool(ws, session.id, server, tool, args, timeout);
                 }
             };
         } catch (HostError e) {

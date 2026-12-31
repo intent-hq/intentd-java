@@ -1451,6 +1451,16 @@
    "reason": "The signed-in Linear user. Single object, no page."
   },
   {
+   "method": "mcp.elicitation.list",
+   "class": "read",
+   "reason": "Pending interactive MCP elicitations."
+  },
+  {
+   "method": "mcp.elicitation.respond",
+   "class": "mutation",
+   "reason": "Responds to a pending MCP elicitation."
+  },
+  {
    "method": "mcp.events.cancel",
    "class": "mutation",
    "reason": "Cancels an MCP event subscription."

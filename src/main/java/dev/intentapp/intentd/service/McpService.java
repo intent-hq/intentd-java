@@ -168,9 +168,15 @@ public final class McpService {
     private volatile SettingsService settings;
     private final McpOauth oauth;
     private volatile McpEventsService mcpEvents;
+    private volatile McpElicitationService elicitation;
+    private final AtomicLong nextModernHttpRpcId = new AtomicLong(1);
 
     public void useEvents(McpEventsService mcpEvents) {
         this.mcpEvents = mcpEvents;
+    }
+
+    public void useElicitation(McpElicitationService elicitation) {
+        this.elicitation = elicitation;
     }
 
     McpEventsService eventsService() {
@@ -720,6 +726,9 @@ public final class McpService {
         if (!exists) {
             throw notFound("workspace " + workspaceId);
         }
+        if (!enabled && elicitation != null) {
+            elicitation.cancelForWorkspaceServer(workspaceId, id);
+        }
         var out = new LinkedHashMap<String, Object>();
         out.put("status", status(id));
         out.put("workspaceDisabled", !enabled);
@@ -971,20 +980,67 @@ public final class McpService {
         }
     }
 
+    private record ElicitationTarget(String workspaceId, String agentId, String serverId,
+            String serverName) {}
+
+    String serverDisplayName(String id) {
+        synchronized (servers) {
+            Running r = servers.get(id);
+            if (r != null && r.config.get("name") instanceof String n && !n.isEmpty()) {
+                return n;
+            }
+        }
+        return id;
+    }
+
     /**
      * {@code forward}: one tool request on the server's transport, bounded by
      * {@code timeout}.
      */
     Object forward(String id, String method, Object params,
                    Duration timeout) {
+        return forward(id, method, params, timeout, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    Object forward(String id, String method, Object params,
+                   Duration timeout, ElicitationTarget elicit) {
         Target t = toolTarget(id);
+        boolean allowElicit = elicit != null && elicitation != null;
         if (t.conn() != null) {
             try {
-                Object sent = t.modern() ? withModernMeta(params) : params;
                 if ("tools/list".equals(method)) {
                     return stdioListToolsPaginated(t.conn(), t.modern(), timeout);
                 }
-                return t.conn().request(method, sent, timeout, true);
+                if (!t.modern()) {
+                    return t.conn().request(method, params, timeout, true);
+                }
+                Map<String, Object> baseParams = params instanceof Map<?, ?> pm ? new LinkedHashMap<>((Map<String, Object>) pm) : new LinkedHashMap<>();
+                Object currentParams = params;
+                int round = 0;
+                while (true) {
+                    Object res = t.conn().request(method, withModernMeta(currentParams, allowElicit), timeout, true);
+                    if (res instanceof Map<?, ?> rm && "input_required".equals(rm.get("resultType"))) {
+                        if (!allowElicit) {
+                            throw new Fail(Kind.UNSUPPORTED, "mcp " + method + " returned input_required in a non-interactive context");
+                        }
+                        if (round >= McpElicitationService.MAX_MRTR_ROUNDS) {
+                            throw internal("mcp " + method + " exceeded maximum MRTR rounds (" + McpElicitationService.MAX_MRTR_ROUNDS + ")");
+                        }
+                        String reqState = rm.get("requestState") instanceof String s ? s : null;
+                        currentParams = elicitation.resolveMrtrRetryParams(
+                                baseParams,
+                                rm.get("inputRequests"),
+                                reqState,
+                                elicit.workspaceId(),
+                                elicit.agentId(),
+                                elicit.serverId(),
+                                elicit.serverName());
+                        round++;
+                        continue;
+                    }
+                    return res;
+                }
             } catch (Failure e) {
                 String m = e.getMessage() == null ? "" : e.getMessage();
                 throw internal(m.contains("timed out") || m.contains("timeout")
@@ -1002,13 +1058,39 @@ public final class McpService {
                 String toolName = "tools/call".equals(method) && params instanceof Map<?, ?> pm && pm.get("name") instanceof String n
                         ? n
                         : null;
-                var resp = postRpc(client, t.url(), headers, null, MCP_MODERN_PROTOCOL_VERSION,
-                        method, toolName, rpc(1L, method, withModernMeta(params)), timeout);
-                if (resp.statusCode() / 100 != 2) {
-                    closeQuietly(resp);
+                Map<String, Object> baseParams = params instanceof Map<?, ?> pm ? new LinkedHashMap<>((Map<String, Object>) pm) : new LinkedHashMap<>();
+                Object currentParams = params;
+                int round = 0;
+                while (true) {
+                    long rpcId = nextModernHttpRpcId.getAndIncrement();
+                    var resp = postRpc(client, t.url(), headers, null, MCP_MODERN_PROTOCOL_VERSION,
+                            method, toolName, rpc(rpcId, method, withModernMeta(currentParams, allowElicit)), timeout);
+                    if (resp.statusCode() / 100 != 2) {
+                        closeQuietly(resp);
+                    }
+                    checkStatus(resp.statusCode());
+                    Object res = validateRpcResult(readRpcResponse(resp, rpcId), rpcId, method);
+                    if (res instanceof Map<?, ?> rm && "input_required".equals(rm.get("resultType"))) {
+                        if (!allowElicit) {
+                            throw new Fail(Kind.UNSUPPORTED, "mcp " + method + " returned input_required in a non-interactive context");
+                        }
+                        if (round >= McpElicitationService.MAX_MRTR_ROUNDS) {
+                            throw internal("mcp " + method + " exceeded maximum MRTR rounds (" + McpElicitationService.MAX_MRTR_ROUNDS + ")");
+                        }
+                        String reqState = rm.get("requestState") instanceof String s ? s : null;
+                        currentParams = elicitation.resolveMrtrRetryParams(
+                                baseParams,
+                                rm.get("inputRequests"),
+                                reqState,
+                                elicit.workspaceId(),
+                                elicit.agentId(),
+                                elicit.serverId(),
+                                elicit.serverName());
+                        round++;
+                        continue;
+                    }
+                    return res;
                 }
-                checkStatus(resp.statusCode());
-                return validateRpcResult(readRpcResponse(resp, 1), 1, method);
             } catch (Fail f) {
                 authFailed(id, t.generation(), f);
                 throw f;
@@ -1084,10 +1166,15 @@ public final class McpService {
 
     Object callTool(String id, String tool, Object args,
                     Duration timeout) {
+        return callTool(id, tool, args, timeout, null);
+    }
+
+    Object callTool(String id, String tool, Object args,
+                    Duration timeout, ElicitationTarget elicit) {
         var params = new LinkedHashMap<String, Object>();
         params.put("name", tool);
         params.put("arguments", args == null ? new LinkedHashMap<String, Object>() : args);
-        return forward(id, "tools/call", params, timeout);
+        return forward(id, "tools/call", params, timeout, elicit);
     }
 
     /**
@@ -1176,11 +1263,22 @@ public final class McpService {
 
     Object agentCallTool(String workspaceId, String id, String tool,
                          Object args, Long timeoutMs) {
+        return agentCallTool(workspaceId, null, id, tool, args, timeoutMs);
+    }
+
+    Object agentCallTool(String workspaceId, String agentId, String id,
+                         String tool, Object args, Long timeoutMs) {
         requireAgentMcp();
         requireEnabledServer(workspaceId, id);
         Duration t = timeoutMs == null ? TOOL_TIMEOUT : Duration.ofMillis(timeoutMs);
+        ElicitationTarget elicit = workspaceId != null
+                        && agentId != null
+                        && !agentId.isEmpty()
+                        && elicitation != null
+                ? new ElicitationTarget(workspaceId, agentId, id, serverDisplayName(id))
+                : null;
         return callTool(id, tool, args,
-                t.compareTo(TOOL_TIMEOUT_CAP) > 0 ? TOOL_TIMEOUT_CAP : t);
+                t.compareTo(TOOL_TIMEOUT_CAP) > 0 ? TOOL_TIMEOUT_CAP : t, elicit);
     }
 
     /**
@@ -1278,6 +1376,9 @@ public final class McpService {
     }
 
     boolean stop(String id) {
+        if (elicitation != null) {
+            elicitation.cancelForServer(id);
+        }
         boolean existed = stopInner(id);
         if (existed) {
             publish(stopped(id));
@@ -1391,9 +1492,15 @@ public final class McpService {
         return m;
     }
 
-    private static Map<String, Object> modernMeta() {
+    private static Map<String, Object> modernMeta(boolean includeElicitation) {
         var caps = new LinkedHashMap<String, Object>();
         caps.put("extensions", Map.of(MCP_EVENTS_EXTENSION_ID, new LinkedHashMap<String, Object>()));
+        if (includeElicitation) {
+            var elicitCap = new LinkedHashMap<String, Object>();
+            elicitCap.put("form", new LinkedHashMap<String, Object>());
+            elicitCap.put("url", new LinkedHashMap<String, Object>());
+            caps.put("elicitation", elicitCap);
+        }
         var meta = new LinkedHashMap<String, Object>();
         meta.put(META_PROTOCOL_VERSION, MCP_MODERN_PROTOCOL_VERSION);
         meta.put(META_CLIENT_INFO, clientInfo());
@@ -1401,10 +1508,14 @@ public final class McpService {
         return meta;
     }
 
-    @SuppressWarnings("unchecked")
     private static Map<String, Object> withModernMeta(Object params) {
+        return withModernMeta(params, false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> withModernMeta(Object params, boolean includeElicitation) {
         var out = params instanceof Map<?, ?> pm ? new LinkedHashMap<String, Object>((Map<String, Object>) pm) : new LinkedHashMap<String, Object>();
-        out.put("_meta", modernMeta());
+        out.put("_meta", modernMeta(includeElicitation));
         return out;
     }
 
@@ -1631,8 +1742,9 @@ public final class McpService {
         if (headers.stream().anyMatch(h -> h[0].equalsIgnoreCase("authorization"))) {
             return headers;
         }
+        String serverUrl = config.get("url") instanceof String u ? u : null;
         try {
-            String value = oauth.authorizationHeader(id);
+            String value = oauth.authorizationHeaderForUrl(id, serverUrl);
             if (value != null) {
                 headers.add(new String[] {"Authorization", value});
             }
@@ -2086,7 +2198,7 @@ public final class McpService {
             Object saved = readAllConfigs(List.of()).get(serverName);
             if (saved instanceof Map<?, ?> m && m.get("url") instanceof String savedUrl && WhatwgUrl.sameOrigin(savedUrl, url)) {
                 try {
-                    String value = oauth.authorizationHeader(serverName);
+                    String value = oauth.authorizationHeaderForUrl(serverName, url);
                     if (value != null) {
                         headers.add(new String[] {"Authorization", value});
                     }
