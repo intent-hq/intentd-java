@@ -259,8 +259,7 @@ final class CliEnv {
             "HF_TOKEN",
             "HUGGING_FACE_HUB_TOKEN");
 
-    static final List<String> CREDENTIAL_ENV_PREFIXES = List.of("AUGGIE_", "OPENCODE_", "DROID_", "CORTEX_", "GROK_", "PI_",
-            "DSH_");
+    static final List<String> CREDENTIAL_ENV_PREFIXES = List.of("AUGGIE_", "OPENCODE_", "DROID_", "GROK_", "PI_", "DSH_");
 
     static boolean isCredentialAllowListed(String name) {
         if (isInstalledCliEnv(name) || CREDENTIAL_ENV_EXACT.contains(name)) {

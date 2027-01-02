@@ -499,7 +499,6 @@ public final class ModelCatalog {
     static final List<Source> SOURCES = List.of(
             new Source("antigravity"),
             new Source("auggie"),
-            new Source("cortex"),
             new Source("claude-code"),
             new Source("codex"),
             new Source("pi"),
@@ -575,11 +574,6 @@ public final class ModelCatalog {
     /** Probe the provider (no cache). */
     Fetch fetch(String provider) {
         return switch (provider) {
-            case "cortex" -> {
-                String reason = gatedReason("cortex");
-                yield new Fetch(new ArrayList<>(),
-                        reason == null ? null : "Cortex not available (" + reason + ")", null);
-            }
             case "droid" -> {
                 String reason = gatedReason("droid");
                 if (reason != null) {

@@ -430,8 +430,8 @@ public final class HostService {
         return findBinaryOp(name, stringList(p.get("commonPaths")));
     }
 
-    static final List<String> DEFAULT_TOOLS = List.of("claude", "claude-agent-acp", "opencode", "codex", "codex-acp", "cortex",
-            "grok", "git", "code");
+    static final List<String> DEFAULT_TOOLS = List.of("claude", "claude-agent-acp", "opencode", "codex", "codex-acp", "grok",
+            "git", "code");
 
     /**
      * {@code host.toolAvailability}: {@code {tools: {name: findBinary result}}}

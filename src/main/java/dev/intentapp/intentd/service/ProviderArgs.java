@@ -11,7 +11,7 @@ import dev.intentapp.intentd.service.UnslothServers.Endpoint;
 /**
  * intent-providers' {@code args.rs}: a provider's launch arguments (base args,
  * model, quiet, rules file, MCP config, removed tools) and spawn environment
- * (the Node heap cap, Codex's permission mode, Cortex's Electron flag, DSH
+ * (the Node heap cap, Codex's permission mode, DSH
  * telemetry, opencode's inline config).
  */
 final class ProviderArgs {
@@ -223,7 +223,6 @@ final class ProviderArgs {
                     env.put(CODEX_INITIAL_AGENT_MODE_ENV, "agent-full-access");
                 }
             }
-            case "cortex" -> env.put("ELECTRON_RUN_AS_NODE", "1");
             case "dsh" -> env.put("DSH_TELEMETRY_DISABLED", "1");
             case "opencode", "unsloth" -> {
                 var parts = new ArrayList<String>();

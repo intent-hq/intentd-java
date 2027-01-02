@@ -2644,7 +2644,7 @@ final class AgentRuntime {
         String prompt = assembleSystemPrompt(s, cwd);
         Map<String, Object> cfg = ProviderService.provider(s.provider.contains("@") ? s.provider.substring(0, s.provider.indexOf('@')) : s.provider);
         if (cfg == null) {
-            throw new Failure("unknown provider: " + s.provider);
+            throw new Failure("agent spawn: provider \"" + s.provider + "\" is no longer available; choose another model to continue");
         }
         String injection = (String) cfg.get("injectionMechanism");
         Path rulesPath = null;

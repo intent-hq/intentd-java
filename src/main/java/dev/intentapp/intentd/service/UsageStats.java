@@ -316,7 +316,7 @@ final class UsageStats {
         return switch (p) {
             case "claude-code", "grok" -> Semantics.PER_TURN;
             case "codex", "opencode", "unsloth" -> Semantics.LAST_REQUEST;
-            case "pi", "auggie", "droid", "cortex" -> Semantics.NO_REPORT;
+            case "pi", "auggie", "droid" -> Semantics.NO_REPORT;
             default -> Semantics.CUMULATIVE;
         };
     }
