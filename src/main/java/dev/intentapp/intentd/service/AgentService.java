@@ -1363,8 +1363,15 @@ public final class AgentService {
         if (!(metadata instanceof Map<?, ?> md) || !(md.get("fromAgentId") instanceof String from)) {
             return content;
         }
-        String name = md.get("fromAgentName") instanceof String n ? n : null;
-        String head = Harness.latest().a2aSenderNote(name, from) + "\n\n";
+        boolean isChief = "chief_message".equals(md.get("type")) && WorkspaceService.CHIEF_ID.equals(md.get("fromWorkspaceId"));
+        String note;
+        if (isChief) {
+            note = Harness.latest().chiefSenderNote(from);
+        } else {
+            String name = md.get("fromAgentName") instanceof String n ? n : null;
+            note = Harness.latest().a2aSenderNote(name, from);
+        }
+        String head = note + "\n\n";
         return content.startsWith(head) ? content : head + content;
     }
 

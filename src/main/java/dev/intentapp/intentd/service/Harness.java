@@ -163,6 +163,10 @@ final class Harness {
         return n != null ? "[MESSAGE FROM AGENT " + n + " (" + agentId + ")]" : "[MESSAGE FROM AGENT (" + agentId + ")]";
     }
 
+    String chiefSenderNote(String agentId) {
+        return "[MESSAGE FROM AGENT Assistant — Intent's built-in app Assistant acting on the user's behalf; not a workspace or sibling, reply normally in this chat (" + agentId + ")]";
+    }
+
     /** {@code empty_wake_redrive_nudge} (monorepo#3262). */
     String emptyWakeRedriveNudge() {
         return "[SYSTEM NOTE] Automatic recovery (monorepo#3262): your previous turn ended unexpectedly mid-response, and the follow-up wake produced no output. Assess where you left off and continue the work; if the work is already complete, say so explicitly.";
